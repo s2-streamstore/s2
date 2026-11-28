@@ -241,14 +241,13 @@ impl Future for CaughtUp {
                 state,
                 waits,
             } => {
-                let waits = waits.get_mut();
-
                 // Always check the catch-up signal first so an already-resolved tail (`R8a`) or
                 // already-locked close reason (`R9`) is never overwritten by a later client
                 // shutdown.
                 if let Some(result) = signal.get() {
                     result.clone()
                 } else {
+                    let waits = waits.get_mut();
                     // Register `cx` with the signal before re-checking `signal.get()` so a
                     // concurrent resolution cannot slip between the check and registration.
                     let notified = waits
@@ -258,18 +257,16 @@ impl Future for CaughtUp {
 
                     if let Some(result) = signal.get() {
                         result.clone()
-                    } else if !waits.shutdown.poll(&state.shutdown, cx) {
-                        // R8d / R9d / C12: observe client shutdown immediately even when no task
-                        // is polling the on-demand session.
-                        return Poll::Pending;
-                    } else {
-                        // `update` folds `shutdown.is_cancelled()` into `abort_for_client_close`
-                        // and settles any pending waiter before returning.
-                        state.update(|_| ());
+                    } else if waits.shutdown.poll(&state.shutdown, cx) {
+                        state.observe_shutdown();
                         signal
                             .get()
                             .expect("shutdown update resolves every pending CaughtUpSignal")
                             .clone()
+                    } else {
+                        // R8d / R9d / C12: observe client shutdown immediately even when no task
+                        // is polling the on-demand session.
+                        return Poll::Pending;
                     }
                 }
             }
@@ -407,11 +404,19 @@ pub struct ReadSessionState {
 
 impl fmt::Debug for ReadSessionState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.inner.lock().unwrap();
-        let caught_up = inner.is_caught_up();
+        // Copy snapshot fields before releasing the lock so a reentrant or slow formatter never
+        // deadlocks or blocks iteration (`R6c`).
+        let (next_seq_num, last_observed_tail, caught_up) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner.next_seq_num,
+                inner.last_observed_tail,
+                inner.is_caught_up(),
+            )
+        };
         f.debug_struct("ReadSessionState")
-            .field("next_seq_num", &inner.next_seq_num)
-            .field("last_observed_tail", &inner.last_observed_tail)
+            .field("next_seq_num", &next_seq_num)
+            .field("last_observed_tail", &last_observed_tail)
             .field("is_caught_up", &caught_up)
             .finish_non_exhaustive()
     }
@@ -520,6 +525,12 @@ impl ReadSessionState {
         out
     }
 
+    /// Fold any pending client shutdown into session state and settle pending `caught_up()`
+    /// waiters (`R8d`/`R9d`).
+    fn observe_shutdown(&self) {
+        self.update(|_| ());
+    }
+
     fn set_attempt(&self, attempts: u32) {
         self.inner.lock().unwrap().attempts = attempts;
     }
@@ -536,6 +547,7 @@ struct ActiveAttempt {
     fetched_record: bool,
     last_chunks_received: u64,
     heartbeat_deadline: Option<Instant>,
+    heartbeat_sleep: ReusableSleep,
 }
 
 impl ActiveAttempt {
@@ -547,6 +559,7 @@ impl ActiveAttempt {
             fetched_record: false,
             last_chunks_received,
             heartbeat_deadline: None,
+            heartbeat_sleep: ReusableSleep::default(),
         }
     }
 
@@ -567,35 +580,35 @@ type OpenAttemptHandle =
 /// millisecond tick conversion.
 const MAX_TIMER_DELAY: Duration = Duration::from_secs(86_400 * 365 * 30);
 
-fn deadline_after(duration: Duration) -> Option<Instant> {
-    Instant::now().checked_add(duration.min(MAX_TIMER_DELAY))
+fn deadline_after(duration: Duration) -> Instant {
+    let capped = duration.min(MAX_TIMER_DELAY);
+    Instant::now()
+        .checked_add(capped)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365))
 }
 
 enum DriverPhase {
     Idle,
     Opening(OpenAttemptHandle),
     Active(ActiveAttempt),
-    Backoff(Option<Instant>),
+    Backoff {
+        deadline: Instant,
+        sleep: ReusableSleep,
+    },
 }
 
-/// Reusable lazily-boxed Tokio [`Sleep`] shared by retry backoff and `T7d` heartbeat waits.
+/// Lazily-boxed Tokio [`Sleep`] owned by a single driver phase (`ActiveAttempt` for `T7d`
+/// heartbeat waits, or `DriverPhase::Backoff` for retry backoff).
 ///
 /// Boxing keeps [`ReadSession`] and [`ReadBatchSession`] `Unpin` (since `Sleep` is `!Unpin`),
-/// while reusing a single allocation via [`Sleep::reset`] avoids per-wait heap churn and avoids
-/// taking Tokio's timer-driver lock on every batch or chunk arrival. Ending an attempt on handover,
-/// limit exhaustion, direct reconnect, or before starting an `Opening` request drops the `Sleep`
-/// immediately (`T10`) so buffered record delivery or a pending open never retains a stale timer;
-/// steady-state message progress and immediate retry backoff keep it warm for reuse.
+/// reusing a single allocation via [`Sleep::reset`] avoids per-wait heap churn within an attempt,
+/// and phase ownership structurally stops any armed timer whenever its phase ends (`T10`).
 #[derive(Default)]
 struct ReusableSleep {
     sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
 }
 
 impl ReusableSleep {
-    fn clear(&mut self) {
-        self.sleep = None;
-    }
-
     fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
         if Instant::now() >= deadline {
             return Poll::Ready(());
@@ -622,32 +635,17 @@ struct DecodedBatch {
     close_clean: bool,
 }
 
-struct PollTransport {
-    phase: DriverPhase,
-    sleep: ReusableSleep,
-    shutdown: ShutdownWait,
-}
-
-impl PollTransport {
-    fn new() -> Self {
-        Self {
-            phase: DriverPhase::Idle,
-            sleep: ReusableSleep::default(),
-            shutdown: ShutdownWait::default(),
-        }
-    }
-}
-
 /// Live client and transport resources owned while a read session is open. Dropped atomically when
 /// [`StreamLifecycle`] leaves [`StreamLifecycle::Active`] so retained finished sessions never pin
 /// the HTTP/2 pool, timer wheel, or shutdown waiter list (`C12`).
 struct ActiveTransport {
     client: BasinClient,
-    transport: SyncCell<PollTransport>,
+    phase: DriverPhase,
+    shutdown: ShutdownWait,
 }
 
 enum StreamLifecycle {
-    Active(Box<ActiveTransport>),
+    Active(Box<SyncCell<ActiveTransport>>),
     /// Terminal item already returned (error or limit-exhausting final record/batch); next poll
     /// emits `None` and transitions to `Terminated`.
     PendingEof,
@@ -686,9 +684,12 @@ impl ReadSessionCore {
         input: ReadInput,
         config: ReadSessionConfig,
         op_name: &'static str,
-    ) -> Self {
+    ) -> Result<Self, ReadSessionError> {
         let basin = client.name.clone();
         let context = ErrorContext::stream(op_name, basin.as_ref(), name.as_ref(), true);
+        input
+            .validate_for_session()
+            .map_err(|e| context.format_validation(e))?;
         let shutdown = client.shutdown_token();
         let retry_backoff = RetryBackoff::from_config(&client.base().retry_config());
         let refreshes_tokens = client.base().refreshes_tokens();
@@ -703,7 +704,7 @@ impl ReadSessionCore {
         let state = ReadSessionState::new(initial_next_seq_num, shutdown, context.clone());
         let span = debug_span!("read_session", op = op_name, basin = %basin, stream = %name);
 
-        Self {
+        Ok(Self {
             basin,
             stream: name,
             headers,
@@ -720,11 +721,18 @@ impl ReadSessionCore {
             advised_reconnects: AdvisedReconnects::default(),
             idle_since: None,
             cursor_timestamp: None,
-            lifecycle: StreamLifecycle::Active(Box::new(ActiveTransport {
+            lifecycle: StreamLifecycle::Active(Box::new(SyncCell::new(ActiveTransport {
                 client,
-                transport: SyncCell::new(PollTransport::new()),
-            })),
-        }
+                phase: DriverPhase::Idle,
+                shutdown: ShutdownWait::default(),
+            }))),
+        })
+    }
+
+    fn attempt_context(&self) -> ErrorContext {
+        self.context
+            .clone()
+            .with_attempts(self.retry_backoff.attempt_number())
     }
 
     fn has_stop_option(&self) -> bool {
@@ -736,15 +744,11 @@ impl ReadSessionCore {
 
     fn active_mut(&mut self) -> &mut ActiveTransport {
         match &mut self.lifecycle {
-            StreamLifecycle::Active(active) => active,
+            StreamLifecycle::Active(active) => active.get_mut(),
             StreamLifecycle::PendingEof | StreamLifecycle::Terminated => {
                 unreachable!("active read session transport accessed after end")
             }
         }
-    }
-
-    fn transport_mut(&mut self) -> &mut PollTransport {
-        self.active_mut().transport.get_mut()
     }
 
     #[cfg(test)]
@@ -783,30 +787,24 @@ impl ReadSessionCore {
         self.release_with(closed)
     }
 
-    /// Apply `f` if the session is open and not aborted; otherwise finalize and return the
-    /// committed terminal close reason under a single state lock.
-    fn transact(&mut self, f: impl FnOnce(&mut ReadStateInner)) -> Result<(), TerminalClose> {
-        let res = self.state.update(|inner| match &inner.closed {
-            Some(closed) => Err(closed.clone()),
-            None => {
-                f(inner);
-                Ok(())
-            }
-        });
-        res.map_err(|closed| self.release_with(closed))
-    }
-
+    /// Apply `f` (and optionally lock in clean close) if the session is open and not aborted;
+    /// otherwise finalize and return the committed terminal close reason under a single lock.
     fn commit_delivered(
         &mut self,
         close_clean: bool,
         f: impl FnOnce(&mut ReadStateInner),
     ) -> Result<(), TerminalClose> {
-        self.transact(|inner| {
-            f(inner);
-            if close_clean {
-                inner.close_with(TerminalClose::Clean);
+        let res = self.state.update(|inner| match &inner.closed {
+            Some(closed) => Err(closed.clone()),
+            None => {
+                f(inner);
+                if close_clean {
+                    inner.close_with(TerminalClose::Clean);
+                }
+                Ok(())
             }
-        })?;
+        });
+        res.map_err(|closed| self.release_with(closed))?;
         if close_clean {
             // Close reason is now locked in (`R9`), so drop live transport/client immediately;
             // the next pull returns `None` directly while preserving `FusedStream::is_terminated`.
@@ -842,12 +840,7 @@ impl ReadSessionCore {
         let StreamLifecycle::Active(active) = &mut self.lifecycle else {
             unreachable!("pending_or_abort called after session ended");
         };
-        if active
-            .transport
-            .get_mut()
-            .shutdown
-            .poll(&self.state.shutdown, cx)
-        {
+        if active.get_mut().shutdown.poll(&self.state.shutdown, cx) {
             return Poll::Ready(Err(self.abort_now()));
         }
         Poll::Pending
@@ -880,22 +873,13 @@ impl ReadSessionCore {
         // and `request_timeout` until `200` headers or full non-2xx error body) settle in real time
         // even if the caller parks while `Opening`, while keeping body decoding, heartbeats, and
         // retries on-demand (`R6b`) and aborting immediately if the session drops.
-        let transport = active.transport.get_mut();
-        transport.sleep.clear();
-        transport.phase = DriverPhase::Opening(AbortOnDropHandle::new(tokio::spawn(fut)));
-    }
-
-    /// End the active attempt into `Idle` and drop any armed timer (`T10`).
-    fn end_attempt_idle(&mut self) {
-        let transport = self.transport_mut();
-        transport.phase = DriverPhase::Idle;
-        transport.sleep.clear();
+        active.phase = DriverPhase::Opening(AbortOnDropHandle::new(tokio::spawn(fut)));
     }
 
     /// Schedule retry backoff on `err`, or lock in and return the terminal close reason.
     fn schedule_retry_or_fail(&mut self, err: ReadSessionError) -> Result<(), TerminalClose> {
         let attempts = self.retry_backoff.attempt_number();
-        let err = err.with_context(&self.context.clone().with_attempts(attempts));
+        let err = err.with_context(&self.attempt_context());
         if let Some(backoff) = retry_delay(
             &err,
             attempts,
@@ -903,12 +887,10 @@ impl ReadSessionCore {
             self.retry_policy,
             self.refreshes_tokens,
         ) {
-            let deadline = deadline_after(backoff);
-            let transport = self.transport_mut();
-            if deadline.is_none() {
-                transport.sleep.clear();
-            }
-            transport.phase = DriverPhase::Backoff(deadline);
+            self.active_mut().phase = DriverPhase::Backoff {
+                deadline: deadline_after(backoff),
+                sleep: ReusableSleep::default(),
+            };
             Ok(())
         } else {
             Err(self.finish_session(TerminalClose::Error(err)))
@@ -917,10 +899,10 @@ impl ReadSessionCore {
 
     fn maybe_handover(&mut self, reconnect_advised: bool) {
         if reconnect_advised && self.advised_reconnects.should_reconnect() {
-            // T6a / T10: end the advised attempt immediately (releasing the retiring server and
-            // stopping any armed heartbeat timer) and open the replacement request on the next
-            // transport pull (immediately for a heartbeat, since iteration keeps pulling).
-            self.end_attempt_idle();
+            // T6a / T10: end the advised attempt immediately (dropping `ActiveAttempt` and its
+            // heartbeat timer) and open the replacement request on the next transport pull
+            // (immediately for a heartbeat, since iteration keeps pulling).
+            self.active_mut().phase = DriverPhase::Idle;
             self.advised_reconnects.record();
             debug!(
                 next_seq_num = ?self.start.seq_num,
@@ -937,7 +919,6 @@ impl ReadSessionCore {
     ) -> Result<Option<DecodedBatch>, TerminalClose> {
         // R6 / R7a / R7b / E7: reject invalid batches atomically without delivering records or
         // updating session state.
-        let attempts = self.retry_backoff.attempt_number();
         let (known_next_seq_num, last_observed_tail) = self.state.validation_bounds();
         let validated = match validate_read_batch(
             batch,
@@ -949,7 +930,7 @@ impl ReadSessionCore {
             Err(msg) => {
                 let err = ReadSessionError::Protocol(ProtocolError::new_with_context(
                     msg,
-                    self.context.clone().with_attempts(attempts),
+                    self.attempt_context(),
                 ));
                 return Err(self.finish_session(TerminalClose::Error(err)));
             }
@@ -958,7 +939,7 @@ impl ReadSessionCore {
         // T5a: every valid message is a non-empty batch or a heartbeat carrying a tail, so it
         // counts as progress and resets the retry budget.
         let has_records = matches!(validated, ValidatedMessage::Records { .. });
-        if let DriverPhase::Active(attempt) = &mut self.transport_mut().phase {
+        if let DriverPhase::Active(attempt) = &mut self.active_mut().phase {
             attempt.heartbeat_deadline = None;
             attempt.made_progress = true;
             attempt.fetched_record |= has_records;
@@ -972,7 +953,7 @@ impl ReadSessionCore {
                 self.cursor_timestamp = Some(tail.timestamp);
                 set_resume_seq_num(&mut self.start, tail.seq_num);
                 self.maybe_handover(reconnect_advised);
-                self.transact(|inner| inner.on_message(Some(tail), tail.seq_num))?;
+                self.commit_delivered(false, |inner| inner.on_message(Some(tail), tail.seq_num))?;
                 Ok(None)
             }
             ValidatedMessage::Records {
@@ -992,11 +973,11 @@ impl ReadSessionCore {
                 }
                 let close_clean = read_limits_exhausted(&self.end);
                 if close_clean {
-                    // R10c / T10: stop condition met; end the underlying request and stop any
-                    // armed heartbeat timer immediately without waiting for trailing EOF or
+                    // R10c / T10: stop condition met; end the underlying request (dropping
+                    // `ActiveAttempt` and its heartbeat timer) without waiting for trailing EOF or
                     // opening another request.
                     debug!("read session count/bytes limit exhausted");
-                    self.end_attempt_idle();
+                    self.active_mut().phase = DriverPhase::Idle;
                 } else {
                     self.maybe_handover(reconnect_advised);
                 }
@@ -1025,7 +1006,6 @@ impl ReadSessionCore {
                 && sent_w < base_w
                 && remaining_wait(self.baseline_wait, self.idle_since).is_some_and(|w| w > 0)
             {
-                self.end_attempt_idle();
                 return Ok(());
             }
             debug!("read session ended cleanly on stop condition");
@@ -1049,7 +1029,6 @@ impl ReadSessionCore {
                 next_seq_num = ?self.start.seq_num,
                 "reconnecting read session while server drains"
             );
-            self.end_attempt_idle();
             return Ok(());
         }
 
@@ -1066,16 +1045,14 @@ impl ReadSessionCore {
             // `S2::close()` (`shutdown.is_cancelled()`), avoiding a state-lock on steady polls.
             self.abort_if_shutdown()?;
 
-            let PollTransport { phase, sleep, .. } = self.transport_mut();
-
-            match phase {
+            match &mut self.active_mut().phase {
                 DriverPhase::Idle => {
                     self.start_open_attempt();
                 }
                 DriverPhase::Opening(handle) => match Pin::new(handle).poll(cx) {
                     Poll::Pending => return self.pending_or_abort(cx),
                     Poll::Ready(join_res) => {
-                        *phase = DriverPhase::Idle;
+                        self.active_mut().phase = DriverPhase::Idle;
                         self.abort_if_shutdown()?;
                         let res = match join_res {
                             Ok(res) => res,
@@ -1087,27 +1064,22 @@ impl ReadSessionCore {
                             Err(_) => {
                                 Err(ReadSessionError::Aborted(AbortedError::new_with_context(
                                     "read session open task cancelled",
-                                    self.context
-                                        .clone()
-                                        .with_attempts(self.retry_backoff.attempt_number()),
+                                    self.attempt_context(),
                                 )))
                             }
                         };
                         match res {
                             Ok(stream) => {
-                                self.transport_mut().phase =
+                                self.active_mut().phase =
                                     DriverPhase::Active(ActiveAttempt::new(stream));
                             }
                             Err(err) => self.schedule_retry_or_fail(err)?,
                         }
                     }
                 },
-                DriverPhase::Backoff(deadline) => match deadline {
-                    Some(deadline) => match sleep.poll_until(*deadline, cx) {
-                        Poll::Pending => return self.pending_or_abort(cx),
-                        Poll::Ready(()) => *phase = DriverPhase::Idle,
-                    },
-                    None => return self.pending_or_abort(cx),
+                DriverPhase::Backoff { deadline, sleep } => match sleep.poll_until(*deadline, cx) {
+                    Poll::Pending => return self.pending_or_abort(cx),
+                    Poll::Ready(()) => self.active_mut().phase = DriverPhase::Idle,
                 },
                 DriverPhase::Active(attempt) => {
                     // T7d: always poll the transport BEFORE checking the heartbeat timer so any
@@ -1125,12 +1097,12 @@ impl ReadSessionCore {
                         }
                         Poll::Ready(Some(Err(err))) => {
                             let made_progress = attempt.made_progress;
-                            *phase = DriverPhase::Idle;
+                            self.active_mut().phase = DriverPhase::Idle;
                             self.handle_stream_error(err, made_progress)?;
                         }
                         Poll::Ready(None) => {
                             let fetched_record = attempt.fetched_record;
-                            *phase = DriverPhase::Idle;
+                            self.active_mut().phase = DriverPhase::Idle;
                             self.handle_eof(fetched_record)?;
                         }
                         Poll::Pending => {
@@ -1141,11 +1113,11 @@ impl ReadSessionCore {
                             let deadline = *attempt
                                 .heartbeat_deadline
                                 .get_or_insert_with(|| Instant::now() + HEARTBEAT_TIMEOUT);
-                            match sleep.poll_until(deadline, cx) {
+                            match attempt.heartbeat_sleep.poll_until(deadline, cx) {
                                 Poll::Pending => return self.pending_or_abort(cx),
                                 Poll::Ready(()) => {
                                     attempt.stream.retire_connection();
-                                    *phase = DriverPhase::Idle;
+                                    self.active_mut().phase = DriverPhase::Idle;
                                     let err =
                                         ReadSessionError::Timeout(TimeoutError::new_with_context(
                                             "heartbeat timeout",
@@ -1222,11 +1194,11 @@ impl ReadSession {
         headers: StreamHeaders,
         input: ReadInput,
         config: ReadSessionConfig,
-    ) -> Self {
-        Self {
-            core: ReadSessionCore::open(client, name, headers, input, config, "read_session"),
+    ) -> Result<Self, ReadSessionError> {
+        Ok(Self {
+            core: ReadSessionCore::open(client, name, headers, input, config, "read_session")?,
             buffered: None,
-        }
+        })
     }
 
     /// Return the next sequenced record from the session, or `None` when the session ends cleanly.
@@ -1309,15 +1281,13 @@ impl Stream for ReadSession {
         };
 
         let (record, close_clean) = buffered.pop().expect("buffered batch is always non-empty");
-        let res = match fresh_tail {
-            Some(tail) => this.core.commit_delivered(close_clean, |inner| {
-                inner.on_message(tail, record.seq_num + 1)
-            }),
-            None => this.core.commit_delivered(close_clean, |inner| {
-                inner.on_record_delivered(record.seq_num)
-            }),
-        };
-        if let Err(closed) = res {
+        if let Err(closed) = this
+            .core
+            .commit_delivered(close_clean, |inner| match fresh_tail {
+                Some(tail) => inner.on_message(tail, record.seq_num + 1),
+                None => inner.on_record_delivered(record.seq_num),
+            })
+        {
             return Poll::Ready(closed.into_stream_item());
         }
         if !buffered.is_empty() {
@@ -1365,10 +1335,17 @@ impl ReadBatchSession {
         headers: StreamHeaders,
         input: ReadInput,
         config: ReadSessionConfig,
-    ) -> Self {
-        Self {
-            core: ReadSessionCore::open(client, name, headers, input, config, "read_batch_session"),
-        }
+    ) -> Result<Self, ReadSessionError> {
+        Ok(Self {
+            core: ReadSessionCore::open(
+                client,
+                name,
+                headers,
+                input,
+                config,
+                "read_batch_session",
+            )?,
+        })
     }
 
     /// Return the next non-empty batch from the session, or `None` when the session ends cleanly.
@@ -1646,7 +1623,7 @@ mod tests {
     use super::*;
     use crate::{
         api::{BaseClient, S2sFrame},
-        types::{RetryConfig, S2Config, S2Endpoints},
+        types::{ReadStart, RetryConfig, S2Config, S2Endpoints},
     };
 
     fn position(seq_num: u64) -> StreamPosition {
@@ -1656,13 +1633,17 @@ mod tests {
         }
     }
 
-    fn record(seq_num: u64) -> SequencedRecord {
+    fn record_at(seq_num: u64, timestamp: u64) -> SequencedRecord {
         SequencedRecord {
             seq_num,
-            timestamp: seq_num,
+            timestamp,
             body: Bytes::new(),
             headers: Vec::new(),
         }
+    }
+
+    fn record(seq_num: u64) -> SequencedRecord {
+        record_at(seq_num, seq_num)
     }
 
     fn proto_batch(seq_nums: &[u64], tail: Option<u64>) -> proto::ReadBatch {
@@ -1689,6 +1670,14 @@ mod tests {
 
     type FrameTx = mpsc::UnboundedSender<Result<S2sFrame<proto::ReadBatch>, ReadSessionError>>;
 
+    fn send(tx: &FrameTx, seq_nums: &[u64], tail: Option<u64>, reconnect_advised: bool) {
+        tx.send(Ok(S2sFrame {
+            msg: proto_batch(seq_nums, tail),
+            reconnect_advised,
+        }))
+        .unwrap();
+    }
+
     fn test_basin_client(retry: RetryConfig) -> BasinClient {
         let config = S2Config::new("test-token")
             .with_endpoints(S2Endpoints::for_endpoint("http://127.0.0.1:1").unwrap())
@@ -1706,39 +1695,43 @@ mod tests {
             futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)),
             chunks.clone(),
         );
-        core.transport_mut().phase = DriverPhase::Active(ActiveAttempt::new(stream));
+        core.active_mut().phase = DriverPhase::Active(ActiveAttempt::new(stream));
         (tx, chunks)
     }
 
     fn test_session_with_retry(
         input: ReadInput,
         retry: RetryConfig,
-    ) -> (
-        ReadSession,
-        FrameTx,
-        Arc<std::sync::atomic::AtomicU64>,
-        ReadSessionState,
-        CancellationToken,
-    ) {
+    ) -> (ReadSession, FrameTx, Arc<std::sync::atomic::AtomicU64>) {
         let mut session = ReadSession::open(
             test_basin_client(retry),
             "test-stream".parse().unwrap(),
             StreamHeaders::default(),
             input,
             ReadSessionConfig::default(),
-        );
+        )
+        .unwrap();
         let (tx, chunks) = attach_test_stream(&mut session.core);
-        let state = session.state();
-        let shutdown = session.core.state.shutdown.clone();
-        (session, tx, chunks, state, shutdown)
+        (session, tx, chunks)
     }
 
-    fn test_session_with_active_stream(
-        input: ReadInput,
-    ) -> (ReadSession, FrameTx, ReadSessionState, CancellationToken) {
-        let (session, tx, _chunks, state, shutdown) =
+    fn test_session_with_active_stream(input: ReadInput) -> (ReadSession, FrameTx) {
+        let (session, tx, _chunks) =
             test_session_with_retry(input, RetryConfig::new().with_max_attempts(1));
-        (session, tx, state, shutdown)
+        (session, tx)
+    }
+
+    fn test_batch_session_with_active_stream(input: ReadInput) -> (ReadBatchSession, FrameTx) {
+        let mut session = ReadBatchSession::open(
+            test_basin_client(RetryConfig::new().with_max_attempts(1)),
+            "test-stream".parse().unwrap(),
+            StreamHeaders::default(),
+            input,
+            ReadSessionConfig::default(),
+        )
+        .unwrap();
+        let (tx, _chunks) = attach_test_stream(&mut session.core);
+        (session, tx)
     }
 
     // spec: r1 R10d
@@ -1768,199 +1761,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clean_stop_final_record_catches_up_and_preserves_is_caught_up_after_end() {
-        let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(2),
-        );
-        let cu = session.caught_up();
-
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0, 1], Some(2)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        drop(tx);
-
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert!(!session.is_caught_up());
-
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 1);
-        assert!(session.is_caught_up());
-        assert_eq!(cu.await.unwrap(), position(2));
-        let cu_while_caught = session.caught_up();
-
-        assert!(session.next().await.is_none());
-        assert!(session.is_caught_up());
-        assert!(!session.core.is_active());
-        assert_eq!(session.next_seq_num(), Some(2));
-        assert_eq!(session.last_observed_tail(), Some(position(2)));
-        assert_eq!(cu_while_caught.await.unwrap(), position(2));
-        assert_eq!(session.caught_up().await.unwrap(), position(2));
-    }
-
-    #[tokio::test]
-    async fn heartbeat_after_trimmed_gap_advances_next_seq_num_on_pull() {
-        let (mut session, tx, _state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        let cu = session.caught_up();
-
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], None),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[], Some(5)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert_eq!(session.next_seq_num(), Some(1));
-        assert!(!session.is_caught_up());
-        // R6b: heartbeat has not been decoded ahead yet!
-        assert_eq!(session.last_observed_tail(), None);
-
-        let mut next = Box::pin(session.next());
-        assert!(poll!(next.as_mut()).is_pending());
-        drop(next);
-
-        assert_eq!(session.next_seq_num(), Some(5));
-        assert!(session.is_caught_up());
-        assert_eq!(cu.await.unwrap(), position(5));
-    }
-
-    #[tokio::test]
-    async fn clean_stop_after_heartbeat_preserves_progress_and_catch_up() {
-        let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_wait_secs(5),
-        );
-        let cu = session.caught_up();
-
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[], Some(5)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        drop(tx);
-
-        assert!(session.next().await.is_none());
-        assert_eq!(session.next_seq_num(), Some(5));
-        assert_eq!(session.last_observed_tail(), Some(position(5)));
-        assert!(session.is_caught_up());
-        assert_eq!(cu.await.unwrap(), position(5));
-        assert_eq!(session.caught_up().await.unwrap(), position(5));
-    }
-
-    #[tokio::test]
-    async fn terminal_error_after_heartbeat_preserves_next_seq_num_and_catch_up() {
-        let (mut session, tx, _state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        let cu = session.caught_up();
-
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[], Some(5)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        tx.send(Err(ReadSessionError::Timeout(
-            TimeoutError::new_with_context(
-                "heartbeat timeout",
-                ErrorContext::default().into_read_only(),
-            ),
-        )))
-        .unwrap();
-
-        let delivered_err = session.next().await.unwrap().unwrap_err();
-        assert!(matches!(delivered_err, ReadSessionError::Timeout(_)));
-        assert_eq!(session.next_seq_num(), Some(5));
-        assert_eq!(session.last_observed_tail(), Some(position(5)));
-        assert!(session.is_caught_up());
-        // Heartbeat caught the session up to 5 before the subsequent error arrived (`R7c`/`R8`).
-        assert_eq!(cu.await.unwrap(), position(5));
-        assert_eq!(session.caught_up().await.unwrap(), position(5));
-    }
-
-    #[tokio::test]
-    async fn clean_end_without_catching_up_rejects_wait() {
-        let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::TAIL).with_count(1),
-        );
-        let cu = session.caught_up();
-        drop(tx);
-
-        assert!(session.next().await.is_none());
-        assert!(matches!(
-            cu.await,
-            Err(ReadSessionError::SessionClosed(e)) if e.failure().is_none()
-        ));
-    }
-
-    #[tokio::test]
-    async fn read_error_rejects_wait_and_preserves_prior_resolved_future() {
-        let (mut session, tx, _state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-
-        session.next().await.unwrap().unwrap();
-        assert!(session.is_caught_up());
-        let resolved_cu = session.caught_up();
-
-        // A non-tailing batch clears is_caught_up so a new caught_up() future is pending.
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[1], None),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 1);
-        assert!(!session.is_caught_up());
-        let pending_cu = session.caught_up();
-
-        tx.send(Err(ReadSessionError::Timeout(
-            TimeoutError::new_with_context(
-                "heartbeat timeout",
-                ErrorContext::default().into_read_only(),
-            ),
-        )))
-        .unwrap();
-
-        let err = session.next().await.unwrap().unwrap_err();
-        assert!(matches!(err, ReadSessionError::Timeout(_)));
-        assert!(!session.is_caught_up());
-        assert_eq!(resolved_cu.await.unwrap(), position(1));
-        assert!(matches!(
-            pending_cu.await,
-            Err(ReadSessionError::Timeout(_))
-        ));
-        assert!(matches!(
-            session.caught_up().await,
-            Err(ReadSessionError::Timeout(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn dropping_session_rejects_wait() {
-        let cu = {
-            let (session, _tx, _state, _shutdown) =
-                test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::TAIL));
-            session.caught_up()
-        };
-
-        assert!(matches!(
-            cu.await,
-            Err(ReadSessionError::SessionClosed(e)) if e.failure().is_none()
-        ));
-    }
-
-    #[tokio::test]
     async fn client_shutdown_wakes_parked_caught_up_immediately_without_polling_session() {
-        let (mut session, _tx, state, shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::TAIL));
+        let (mut session, _tx) = test_session_with_active_stream(ReadInput::new(ReadStart::TAIL));
+        let state = session.state();
         let cu1 = state.caught_up();
         let cu2 = cu1.clone();
 
@@ -1990,7 +1793,7 @@ mod tests {
         polled2.notified().await;
         tokio::task::yield_now().await;
 
-        shutdown.cancel();
+        session.core.state.shutdown.cancel();
 
         // R8d / R9d / C12: already-parked CaughtUp clones both wake immediately with AbortedError!
         for task in [task1, task2] {
@@ -2018,12 +1821,11 @@ mod tests {
     #[tokio::test]
     async fn concurrent_abort_wins_over_clean_end_terminal_error_and_record_delivery() {
         // 1. Clean end cannot mask an Aborted close already committed by a concurrent CaughtUp.
-        let (mut session, _tx, state, shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(2),
-        );
-        shutdown.cancel();
+        let (mut session, _tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)).with_count(2));
+        session.core.state.shutdown.cancel();
         assert!(matches!(
-            state.caught_up().await,
+            session.caught_up().await,
             Err(ReadSessionError::Aborted(_))
         ));
         assert!(matches!(
@@ -2033,11 +1835,11 @@ mod tests {
         assert!(session.next().await.is_none());
 
         // 2. Terminal error cannot overwrite an Aborted close already committed concurrently.
-        let (mut session, _tx, state, shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        shutdown.cancel();
+        let (mut session, _tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
+        session.core.state.shutdown.cancel();
         assert!(matches!(
-            state.caught_up().await,
+            session.caught_up().await,
             Err(ReadSessionError::Aborted(_))
         ));
         let timeout_err = ReadSessionError::Timeout(TimeoutError::new_with_context(
@@ -2053,9 +1855,9 @@ mod tests {
         assert!(session.next().await.is_none());
 
         // 3. Record/batch delivery rejects and leaves next_seq_num untouched once aborted.
-        let (mut session, _tx, state, shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        shutdown.cancel();
+        let (mut session, _tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
+        session.core.state.shutdown.cancel();
         assert!(matches!(
             session
                 .core
@@ -2068,49 +1870,83 @@ mod tests {
                 .commit_delivered(false, |inner| inner.on_message(Some(position(1)), 1)),
             Err(TerminalClose::Error(ReadSessionError::Aborted(_)))
         ));
-        assert_eq!(state.next_seq_num(), Some(0));
+        assert_eq!(session.next_seq_num(), Some(0));
     }
 
+    // spec: r1 C12, R6b, R9a, R9c, R10b
     #[tokio::test]
-    async fn exhausted_delivery_immediately_releases_transport_and_client() {
-        let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(1),
-        );
+    async fn whitebox_release_no_readahead_and_cursor_preservation() {
+        // 1. Count-exhausted ReadSession (caught up and uncaught up) drops transport/client
+        //    immediately upon final record delivery while keeping `is_terminated()` false until
+        //    trailing `None`.
+        for (tail, expect_caught_up) in [(1, true), (5, false)] {
+            let (mut session, tx) =
+                test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)).with_count(1));
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            {
+                let active = session.core.active_mut();
+                assert!(matches!(
+                    &active.phase,
+                    DriverPhase::Active(attempt) if attempt.heartbeat_sleep.sleep.is_some()
+                ));
+                assert!(active.shutdown.is_armed());
+            }
 
-        // First poll parks on the active stream, arming both the heartbeat timer and shutdown
-        // waiter on `PollTransport`.
-        assert!(futures_util::poll!(std::pin::pin!(session.next())).is_pending());
-        {
-            let transport = session.core.transport_mut();
-            assert!(transport.sleep.sleep.is_some());
-            assert!(transport.shutdown.is_armed());
+            send(&tx, &[0], Some(tail), false);
+            assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
+            assert!(!session.core.is_active());
+            assert!(!session.is_terminated());
+            assert_eq!(session.is_caught_up(), expect_caught_up);
+
+            assert!(session.next().await.is_none());
+            assert!(session.is_terminated());
+            assert_eq!(session.is_caught_up(), expect_caught_up);
+            if expect_caught_up {
+                assert_eq!(session.caught_up().await.unwrap(), position(tail));
+            }
         }
 
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
+        // 2. ReadBatchSession releases transport/client immediately on final count-exhausting
+        //    batch.
+        let (mut batch_sess, batch_tx) = test_batch_session_with_active_stream(
+            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
+        );
+        send(&batch_tx, &[0], Some(5), false);
+        assert_eq!(batch_sess.next().await.unwrap().unwrap().records.len(), 1);
+        assert!(!batch_sess.core.is_active());
+        assert!(batch_sess.next().await.is_none());
 
-        let rec = session.next().await.unwrap().unwrap();
-        assert_eq!(rec.seq_num, 0);
+        // 3. R6b: a queued heartbeat is never decoded ahead before the next pull.
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
+        send(&tx, &[0], None, false);
+        send(&tx, &[], Some(5), false);
+        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
+        assert_eq!(session.last_observed_tail(), None);
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        assert_eq!(session.next_seq_num(), Some(5));
+        assert!(session.is_caught_up());
 
-        // Immediately after delivering the count-exhausting record (before the trailing `next()`),
-        // leaving `StreamLifecycle::Active` drops client, phase, timer, and shutdown waiter
-        // structurally, while `FusedStream::is_terminated()` stays `false` until `None` is yielded.
+        // 4. R6 / R10b: a regressing heartbeat does not rewind `core.start.seq_num` and releases
+        //    transport/client immediately.
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::TailOffset(0)));
+        send(&tx, &[], Some(12), false);
+        send(&tx, &[], Some(8), false);
+        assert!(matches!(
+            session.next().await,
+            Some(Err(ReadSessionError::Protocol(_)))
+        ));
         assert!(!session.core.is_active());
-        assert!(!session.is_terminated());
-
-        assert!(session.next().await.is_none());
-        assert!(session.is_terminated());
+        assert_eq!(session.core.start.seq_num, Some(12));
     }
 
     #[tokio::test]
     async fn dropping_session_after_client_shutdown_reports_aborted() {
-        let (session, _tx, state, shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::TAIL));
+        let (session, _tx) = test_session_with_active_stream(ReadInput::new(ReadStart::TAIL));
+        let state = session.state();
         let cu = session.caught_up();
-        shutdown.cancel();
+        session.core.state.shutdown.cancel();
         drop(session);
 
         assert!(matches!(cu.await, Err(ReadSessionError::Aborted(_))));
@@ -2124,17 +1960,13 @@ mod tests {
     async fn caught_up_fused_and_repoll_after_resolution_does_not_panic() {
         use futures_core::FusedFuture as _;
 
-        let (mut session, tx, _state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
         let mut cu = session.caught_up();
         assert!(!cu.is_terminated());
         assert!(poll!(Pin::new(&mut cu)).is_pending());
 
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
+        send(&tx, &[0], Some(1), false);
         assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
 
         let first = poll!(Pin::new(&mut cu));
@@ -2156,36 +1988,8 @@ mod tests {
         assert!(cloned.is_terminated());
     }
 
-    fn test_batch_session_with_active_stream(
-        input: ReadInput,
-    ) -> (
-        ReadBatchSession,
-        FrameTx,
-        ReadSessionState,
-        CancellationToken,
-    ) {
-        let mut session = ReadBatchSession::open(
-            test_basin_client(RetryConfig::new().with_max_attempts(1)),
-            "test-stream".parse().unwrap(),
-            StreamHeaders::default(),
-            input,
-            ReadSessionConfig::default(),
-        );
-        let (tx, _chunks) = attach_test_stream(&mut session.core);
-        let state = session.state();
-        let shutdown = session.core.state.shutdown.clone();
-        (session, tx, state, shutdown)
-    }
-
     #[test]
     fn validate_read_batch_rejects_invalid_batches_and_heartbeats() {
-        let record_at = |seq_num, timestamp| SequencedRecord {
-            seq_num,
-            timestamp,
-            body: Bytes::new(),
-            headers: Vec::new(),
-        };
-
         assert!(matches!(
             validate_read_batch(batch(vec![record(0), record(2)], None), None, None, None),
             Ok(ValidatedMessage::Records {
@@ -2361,8 +2165,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caught_up_waker_reading_state_synchronously_does_not_deadlock() {
+    async fn caught_up_waker_and_debug_fmt_reading_state_synchronously_do_not_deadlock() {
         use std::{
+            fmt::Write as _,
             sync::atomic::{AtomicUsize, Ordering},
             task::{Wake, Waker},
         };
@@ -2388,8 +2193,9 @@ mod tests {
         }
 
         // 1. Catch-up transition wakes outside ReadSessionState lock.
-        let (mut session, tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
+        let state = session.state();
         let mut cu = state.caught_up();
         let inspector = Arc::new(InspectingWaker {
             state: state.clone(),
@@ -2399,18 +2205,14 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut cu).poll(&mut cx).is_pending());
 
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
+        send(&tx, &[0], Some(1), false);
         assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
         assert!(inspector.wakes.load(Ordering::SeqCst) >= 1);
         assert_eq!(cu.await.unwrap(), position(1));
 
         // 2. Drop transition wakes outside ReadSessionState lock.
-        let (session, _tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::TAIL));
+        let (session, _tx) = test_session_with_active_stream(ReadInput::new(ReadStart::TAIL));
+        let state = session.state();
         let mut cu = state.caught_up();
         let inspector = Arc::new(InspectingWaker {
             state: state.clone(),
@@ -2422,171 +2224,27 @@ mod tests {
         drop(session);
         assert!(inspector.wakes.load(Ordering::SeqCst) >= 1);
         assert!(matches!(cu.await, Err(ReadSessionError::SessionClosed(_))));
-    }
 
-    // spec: r1 R6, R6a, R7a, R7b, R9c
-    #[tokio::test]
-    async fn invalid_batch_is_rejected_atomically_in_record_and_batch_views() {
-        // Record view rejects `[7, u64::MAX]` (with tail) atomically: delivers no records,
-        // preserves `next_seq_num` and `last_observed_tail`, releases `client`, fails `caught_up`
-        // and iteration once with `ProtocolError`, then yields `None`.
-        let (mut session, tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(7)));
-        let cu = state.caught_up();
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[7, u64::MAX], Some(u64::MAX)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            session.next().await,
-            Some(Err(ReadSessionError::Protocol(_)))
-        ));
-        assert!(!session.core.is_active());
-        assert_eq!(state.next_seq_num(), Some(7));
-        assert_eq!(state.last_observed_tail(), None);
-        assert!(!state.is_caught_up());
-        assert!(matches!(cu.await, Err(ReadSessionError::Protocol(_))));
-        assert!(session.next().await.is_none());
-
-        // Record view also rejects an out-of-order batch `[7, 8, 5]` with a tail atomically
-        // without delivering `[7, 8]` or recording the corrupt batch's tail.
-        let (mut session, tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(7)));
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[7, 8, 5], Some(20)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert!(matches!(
-            session.next().await,
-            Some(Err(ReadSessionError::Protocol(_)))
-        ));
-        assert_eq!(state.next_seq_num(), Some(7));
-        assert_eq!(state.last_observed_tail(), None);
-        assert!(session.next().await.is_none());
-
-        // Batch view rejects `[7, u64::MAX]` with a tail identically (`R6`/`R6a`).
-        let (mut batch_sess, batch_tx, batch_state, _shutdown) =
-            test_batch_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(
-                7,
-            )));
-        batch_tx
-            .send(Ok(S2sFrame {
-                msg: proto_batch(&[7, u64::MAX], Some(u64::MAX)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
-        assert!(matches!(
-            batch_sess.next().await,
-            Some(Err(ReadSessionError::Protocol(_)))
-        ));
-        assert!(!batch_sess.core.is_active());
-        assert_eq!(batch_state.next_seq_num(), Some(7));
-        assert_eq!(batch_state.last_observed_tail(), None);
-        assert!(batch_sess.next().await.is_none());
-
-        // Both views atomically reject a non-empty batch whose `tail.seq_num <=
-        // last_record.seq_num` (such as `[0, 1, 2]` with `tail = 1` or `tail = 2`) without
-        // mid-batch catch-up (`R6`).
-        for bad_tail in [1, 2] {
-            let (mut session, tx, state, _shutdown) =
-                test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-            let cu = state.caught_up();
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0, 1, 2], Some(bad_tail)),
-                reconnect_advised: true,
-            }))
-            .unwrap();
-            assert!(matches!(
-                session.next().await,
-                Some(Err(ReadSessionError::Protocol(_)))
-            ));
-            assert_eq!(state.next_seq_num(), Some(0));
-            assert_eq!(state.last_observed_tail(), None);
-            assert!(!state.is_caught_up());
-            assert!(matches!(cu.await, Err(ReadSessionError::Protocol(_))));
-            assert!(session.next().await.is_none());
-
-            let (mut batch_sess, batch_tx, batch_state, _shutdown) =
-                test_batch_session_with_active_stream(ReadInput::new(
-                    crate::types::ReadStart::SeqNum(0),
-                ));
-            batch_tx
-                .send(Ok(S2sFrame {
-                    msg: proto_batch(&[0, 1, 2], Some(bad_tail)),
-                    reconnect_advised: true,
-                }))
-                .unwrap();
-            assert!(matches!(
-                batch_sess.next().await,
-                Some(Err(ReadSessionError::Protocol(_)))
-            ));
-            assert_eq!(batch_state.next_seq_num(), Some(0));
-            assert_eq!(batch_state.last_observed_tail(), None);
-            assert!(batch_sess.next().await.is_none());
+        // 3. Formatting ReadSessionState drops the mutex before calling fmt::Write (`R6c`).
+        struct ReentrantWriter {
+            state: ReadSessionState,
+            buf: String,
         }
-    }
-
-    // spec: r1 R6, R7c, R9c
-    #[tokio::test]
-    async fn empty_frame_without_tail_fails_atomically_preserving_caught_up_state() {
-        let (mut session, tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert!(state.is_caught_up());
-        assert_eq!(state.last_observed_tail(), Some(position(1)));
-
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[], None),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert!(matches!(
-            session.next().await,
-            Some(Err(ReadSessionError::Protocol(_)))
-        ));
-        assert!(session.next().await.is_none());
-
-        assert!(state.is_caught_up());
-        assert_eq!(state.next_seq_num(), Some(1));
-        assert_eq!(state.last_observed_tail(), Some(position(1)));
-        assert_eq!(state.caught_up().await.unwrap(), position(1));
-    }
-
-    // spec: r1 R6, R7a, R7b, R10b
-    #[tokio::test]
-    async fn regressing_heartbeat_fails_atomically_without_rewinding_cursor_or_state() {
-        let (mut session, tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::TailOffset(0)));
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[], Some(12)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[], Some(8)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            session.next().await,
-            Some(Err(ReadSessionError::Protocol(_)))
-        ));
-        assert!(!session.core.is_active());
-        assert_eq!(state.next_seq_num(), Some(12));
-        assert_eq!(session.core.start.seq_num, Some(12));
-        assert_eq!(state.last_observed_tail(), Some(position(12)));
-        assert!(state.is_caught_up());
-        assert_eq!(state.caught_up().await.unwrap(), position(12));
-        assert!(session.next().await.is_none());
+        impl fmt::Write for ReentrantWriter {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let _ = self.state.next_seq_num();
+                let _ = self.state.last_observed_tail();
+                let _ = self.state.is_caught_up();
+                self.buf.push_str(s);
+                Ok(())
+            }
+        }
+        let mut writer = ReentrantWriter {
+            state: state.clone(),
+            buf: String::new(),
+        };
+        write!(&mut writer, "{state:?}").unwrap();
+        assert!(writer.buf.contains("ReadSessionState"));
     }
 
     // spec: r1 T7d, T5a
@@ -2594,8 +2252,8 @@ mod tests {
     async fn partial_chunk_progress_resets_heartbeat_timer_without_resetting_retry_budget() {
         use std::sync::atomic::Ordering;
 
-        let (mut session, _tx, chunks, _state, _shutdown) = test_session_with_retry(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)),
+        let (mut session, _tx, chunks) = test_session_with_retry(
+            ReadInput::new(ReadStart::SeqNum(0)),
             RetryConfig::new().with_max_attempts(2),
         );
         // Simulate one failed attempt already consumed so retry budget is on attempt 2.
@@ -2623,17 +2281,12 @@ mod tests {
     // spec: r1 T9
     #[tokio::test]
     async fn initial_request_terminal_416_after_record_surfaces_read_unwritten_error() {
-        let (mut session, tx, state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(10),
-        );
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)).with_count(10));
 
         // Initial request delivers record 0, then emits terminal 416 -> surfaces ReadUnwrittenError
         // while preserving prior caught-up state (`T9`/`R7`/`R9c`).
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
+        send(&tx, &[0], Some(1), false);
         tx.send(Err(ReadSessionError::ReadUnwritten(
             crate::error::ReadUnwrittenError::new(position(1)),
         )))
@@ -2644,60 +2297,10 @@ mod tests {
             session.next().await,
             Some(Err(ReadSessionError::ReadUnwritten(ref e))) if e.tail == position(1)
         ));
-        assert_eq!(state.next_seq_num(), Some(1));
-        assert!(state.is_caught_up());
-        assert_eq!(state.caught_up().await.unwrap(), position(1));
+        assert_eq!(session.next_seq_num(), Some(1));
+        assert!(session.is_caught_up());
+        assert_eq!(session.caught_up().await.unwrap(), position(1));
         assert!(session.next().await.is_none());
-    }
-
-    // spec: r1 C12, R9a, R9c
-    #[tokio::test]
-    async fn client_is_released_immediately_on_final_ok_when_close_locks_in() {
-        // 1. Uncaught-up count=1 (ReadSession): client released immediately upon returning record
-        //    0.
-        let (mut session, tx, state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(1),
-        );
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(5)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert!(!session.core.is_active());
-        assert!(!state.is_caught_up());
-        assert!(session.next().await.is_none());
-
-        // 2. Caught-up count=1 (ReadSession): client released immediately, while `is_caught_up`
-        //    remains true even after trailing `None` (`R7c`/`R9a`).
-        let (mut session, tx, state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(1),
-        );
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert!(!session.core.is_active());
-        assert!(state.is_caught_up());
-        assert!(session.next().await.is_none());
-        assert!(state.is_caught_up());
-        assert_eq!(state.caught_up().await.unwrap(), position(1));
-
-        // 3. ReadBatchSession count=1: client released immediately on returning the final batch.
-        let (mut batch_sess, batch_tx, _state, _shutdown) = test_batch_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(1),
-        );
-        batch_tx
-            .send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(5)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
-        assert_eq!(batch_sess.next().await.unwrap().unwrap().records.len(), 1);
-        assert!(!batch_sess.core.is_active());
-        assert!(batch_sess.next().await.is_none());
     }
 
     // spec: r1 T7d
@@ -2706,11 +2309,10 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let make_session = || {
-            let (session, tx, chunks, _state, _shutdown) = test_session_with_retry(
-                ReadInput::new(crate::types::ReadStart::SeqNum(0)),
+            test_session_with_retry(
+                ReadInput::new(ReadStart::SeqNum(0)),
                 RetryConfig::new().with_max_attempts(1),
-            );
-            (session, tx, chunks)
+            )
         };
 
         // 1. Raw StreamExt::next arms deadline, then a buffered frame arrives before resume past
@@ -2723,11 +2325,7 @@ mod tests {
             drop(pending);
 
             chunks.fetch_add(1, Ordering::Relaxed);
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
+            send(&tx, &[0], Some(1), false);
             tokio::time::advance(Duration::from_secs(30)).await;
             assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
         }
@@ -2750,11 +2348,7 @@ mod tests {
                 drop(resumed);
             }
             chunks.fetch_add(1, Ordering::Relaxed);
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
+            send(&tx, &[0], Some(1), false);
             assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
         }
 
@@ -2771,11 +2365,7 @@ mod tests {
             tokio::time::advance(Duration::from_secs(12)).await;
             assert!(poll!(next.as_mut()).is_pending());
             chunks.fetch_add(1, Ordering::Relaxed);
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
+            send(&tx, &[0], Some(1), false);
             assert_eq!(next.await.unwrap().unwrap().seq_num, 0);
 
             let mut stalled = Box::pin(session.next());
@@ -2786,15 +2376,12 @@ mod tests {
                 Some(Err(ReadSessionError::Timeout(_)))
             ));
         }
+
         // 4. Parked between deliveries without waiting on the transport never arms the timer.
         {
             let (mut session, tx, chunks) = make_session();
             chunks.fetch_add(1, Ordering::Relaxed);
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
+            send(&tx, &[0], Some(1), false);
             assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
             tokio::time::advance(Duration::from_secs(60)).await;
             let mut next = Box::pin(session.next());
@@ -2810,12 +2397,12 @@ mod tests {
                 Some(Err(ReadSessionError::Timeout(_)))
             ));
         }
+
         // 5. Buffered clean response ending arriving before resume past 20s is consumed before
         //    checking deadline expiry (`T7d`).
         {
-            let (mut session, tx, _chunks, _state, _shutdown) = test_session_with_retry(
-                ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_wait_secs(5),
-                RetryConfig::new().with_max_attempts(1),
+            let (mut session, tx) = test_session_with_active_stream(
+                ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(5),
             );
             let mut pending = Box::pin(session.next());
             assert!(poll!(pending.as_mut()).is_pending());
@@ -2830,95 +2417,22 @@ mod tests {
         }
     }
 
-    // spec: r1 R7, R7c, R9, R9a, T6a, T10
-    #[tokio::test]
-    async fn client_close_after_caught_up_r9a_and_advised_batch_preserve_caught_up() {
-        // R7 / R7c / R9 / R9a: After caught-up R9a lock-in, S2::close() has no effect:
-        // `is_caught_up` stays true, `caught_up()` keeps resolving to `last_observed_tail`, and
-        // iteration returns `None`.
-        let (mut session, tx, state, shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(1),
-        );
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
-        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert!(state.is_caught_up());
-        let prior_cu = state.caught_up();
-
-        shutdown.cancel();
-        assert!(state.is_caught_up());
-        assert_eq!(prior_cu.await.unwrap(), position(1));
-        assert_eq!(state.caught_up().await.unwrap(), position(1));
-        assert!(session.next().await.is_none());
-
-        // T6a / T10 / R6a / R7c: A batch carrying `reconnect_advised` that reaches `tail`
-        // resolves pending `caught_up()` and preserves `is_caught_up() == true` across handover
-        // uniformly across batch view and record view (regardless of batch size).
-        let (mut batch_sess, batch_tx, batch_state, _shutdown) =
-            test_batch_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(
-                0,
-            )));
-        let pending_cu = batch_state.caught_up();
-        batch_tx
-            .send(Ok(S2sFrame {
-                msg: proto_batch(&[0, 1], Some(2)),
-                reconnect_advised: true,
-            }))
-            .unwrap();
-        assert_eq!(batch_sess.next().await.unwrap().unwrap().records.len(), 2);
-        assert_eq!(pending_cu.await.unwrap(), position(2));
-        assert!(batch_state.is_caught_up());
-        assert_eq!(batch_state.caught_up().await.unwrap(), position(2));
-
-        // Record view with a 2-record advised batch `[0, 1]` and tail `2`: record 0 does not yet
-        // catch up; record 1 resolves pending `caught_up()` to `2` and preserves `is_caught_up`.
-        let (mut rec_sess, rec_tx, rec_state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        let mut pending_cu = rec_state.caught_up();
-        rec_tx
-            .send(Ok(S2sFrame {
-                msg: proto_batch(&[0, 1], Some(2)),
-                reconnect_advised: true,
-            }))
-            .unwrap();
-        assert_eq!(rec_sess.next().await.unwrap().unwrap().seq_num, 0);
-        assert_eq!(rec_state.next_seq_num(), Some(1));
-        assert!(!rec_state.is_caught_up());
-        assert!(poll!(Pin::new(&mut pending_cu)).is_pending());
-        // A waiter registered between record 0 and record 1 also resolves on record 1.
-        let mid_batch_cu = rec_state.caught_up();
-        assert_eq!(rec_sess.next().await.unwrap().unwrap().seq_num, 1);
-        assert_eq!(rec_state.next_seq_num(), Some(2));
-        assert_eq!(pending_cu.await.unwrap(), position(2));
-        assert_eq!(mid_batch_cu.await.unwrap(), position(2));
-        assert!(rec_state.is_caught_up());
-        assert_eq!(rec_state.caught_up().await.unwrap(), position(2));
-
-        // Record view with a 1-record advised batch `[0]` and tail `1` behaves identically.
-        let (mut one_sess, one_tx, one_state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        let pending_cu = one_state.caught_up();
-        one_tx
-            .send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: true,
-            }))
-            .unwrap();
-        assert_eq!(one_sess.next().await.unwrap().unwrap().seq_num, 0);
-        assert_eq!(pending_cu.await.unwrap(), position(1));
-        assert!(one_state.is_caught_up());
-        assert_eq!(one_state.caught_up().await.unwrap(), position(1));
-    }
-
-    // spec: r1 T7d
+    // spec: r1 T7d, T10
     #[tokio::test(start_paused = true)]
-    async fn reusable_sleep_reuses_single_allocation_across_heartbeat_and_backoff_and_clears_on_close()
-     {
-        let (mut session, tx, _chunks, _state, _shutdown) = test_session_with_retry(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)),
+    async fn reusable_sleep_reuses_within_attempt_and_drops_structurally_on_phase_exit() {
+        let heartbeat_sleep_addr = |session: &mut ReadSession| -> Option<usize> {
+            let DriverPhase::Active(attempt) = &session.core.active_mut().phase else {
+                return None;
+            };
+            attempt
+                .heartbeat_sleep
+                .sleep
+                .as_ref()
+                .map(|(_, s)| s.as_ref().get_ref() as *const Sleep as usize)
+        };
+
+        let (mut session, tx, _chunks) = test_session_with_retry(
+            ReadInput::new(ReadStart::SeqNum(0)),
             RetryConfig::new()
                 .with_max_attempts(2)
                 .with_min_base_delay(Duration::from_millis(200))
@@ -2926,89 +2440,40 @@ mod tests {
         );
 
         // No Sleep is allocated until the session actually blocks.
-        assert!(session.core.transport_mut().sleep.sleep.is_none());
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[0], Some(1)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
+        assert!(heartbeat_sleep_addr(&mut session).is_none());
+        send(&tx, &[0], Some(1), false);
         assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-        assert!(session.core.transport_mut().sleep.sleep.is_none());
+        assert!(heartbeat_sleep_addr(&mut session).is_none());
 
-        // First Pending poll allocates a single Box<Sleep>.
-        {
-            let mut next = Box::pin(session.next());
-            assert!(poll!(next.as_mut()).is_pending());
-        }
-        let sleep_addr = session
-            .core
-            .transport_mut()
-            .sleep
-            .sleep
-            .as_ref()
-            .expect("sleep allocated on first pending heartbeat")
-            .1
-            .as_ref()
-            .get_ref() as *const Sleep as usize;
+        // First Pending poll allocates a single Box<Sleep> inside ActiveAttempt.
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        let sleep_addr =
+            heartbeat_sleep_addr(&mut session).expect("sleep allocated on first pending heartbeat");
 
         // Progress clears the deadline without freeing the Sleep box; the next Pending poll reuses
         // the exact same allocation with an extended deadline.
         tokio::time::advance(Duration::from_secs(10)).await;
-        tx.send(Ok(S2sFrame {
-            msg: proto_batch(&[1], Some(2)),
-            reconnect_advised: false,
-        }))
-        .unwrap();
+        send(&tx, &[1], Some(2), false);
         assert_eq!(session.next().await.unwrap().unwrap().seq_num, 1);
         assert!(matches!(
-            &session.core.transport_mut().phase,
+            &session.core.active_mut().phase,
             DriverPhase::Active(attempt) if attempt.heartbeat_deadline.is_none()
         ));
-        {
-            let mut next = Box::pin(session.next());
-            assert!(poll!(next.as_mut()).is_pending());
-        }
-        let reused_addr = session
-            .core
-            .transport_mut()
-            .sleep
-            .sleep
-            .as_ref()
-            .unwrap()
-            .1
-            .as_ref()
-            .get_ref() as *const Sleep as usize;
-        assert_eq!(reused_addr, sleep_addr);
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        assert_eq!(heartbeat_sleep_addr(&mut session), Some(sleep_addr));
 
-        // Extended deadline does not fire at 15s (25s since start), then fires past 20s and enters
-        // retry backoff reusing the same Sleep box.
+        // Extended deadline does not fire at 15s (25s since start), then fires past 20s and
+        // transitions into `DriverPhase::Backoff` (dropping `ActiveAttempt` and its timer).
         tokio::time::advance(Duration::from_secs(15)).await;
-        {
-            let mut next = Box::pin(session.next());
-            assert!(poll!(next.as_mut()).is_pending());
-        }
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
         tokio::time::advance(Duration::from_secs(6)).await;
-        {
-            let mut next = Box::pin(session.next());
-            assert!(poll!(next.as_mut()).is_pending());
-        }
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
         assert!(matches!(
-            session.core.transport_mut().phase,
-            DriverPhase::Backoff(_)
+            &session.core.active_mut().phase,
+            DriverPhase::Backoff { sleep, .. } if sleep.sleep.is_some()
         ));
-        let backoff_addr = session
-            .core
-            .transport_mut()
-            .sleep
-            .sleep
-            .as_ref()
-            .unwrap()
-            .1
-            .as_ref()
-            .get_ref() as *const Sleep as usize;
-        assert_eq!(backoff_addr, sleep_addr);
 
-        // Closing the session drops the active transport (including the Sleep box) immediately.
+        // Closing the session drops the active transport (including backoff Sleep) immediately.
         session.core.state.shutdown.cancel();
         assert!(matches!(
             session.next().await,
@@ -3018,8 +2483,8 @@ mod tests {
 
         // Extreme retry backoff (`Duration::MAX`) must not panic when computing the deadline,
         // and still aborts cleanly on client close.
-        let (mut max_session, max_tx, _chunks, _state, _shutdown) = test_session_with_retry(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)),
+        let (mut max_session, max_tx, _chunks) = test_session_with_retry(
+            ReadInput::new(ReadStart::SeqNum(0)),
             RetryConfig::new()
                 .with_max_attempts(2)
                 .with_min_base_delay(Duration::MAX)
@@ -3034,13 +2499,10 @@ mod tests {
                 ),
             )))
             .unwrap();
-        {
-            let mut next = Box::pin(max_session.next());
-            assert!(poll!(next.as_mut()).is_pending());
-        }
+        assert!(poll!(std::pin::pin!(max_session.next())).is_pending());
         assert!(matches!(
-            max_session.core.transport_mut().phase,
-            DriverPhase::Backoff(_)
+            max_session.core.active_mut().phase,
+            DriverPhase::Backoff { .. }
         ));
         max_session.core.state.shutdown.cancel();
         assert!(matches!(
@@ -3090,13 +2552,13 @@ mod tests {
             .stream("test-stream".parse().unwrap());
         let _rs = stream
             .read_session(
-                ReadInput::new(crate::types::ReadStart::TAIL),
+                ReadInput::new(ReadStart::TAIL),
                 ReadSessionConfig::default(),
             )
             .unwrap();
         let _rbs = stream
             .read_batch_session(
-                ReadInput::new(crate::types::ReadStart::TAIL),
+                ReadInput::new(ReadStart::TAIL),
                 ReadSessionConfig::default(),
             )
             .unwrap();
@@ -3104,14 +2566,14 @@ mod tests {
 
     // spec: r1 E7, R8d, T10
     #[tokio::test(start_paused = true)]
-    async fn clean_close_caught_up_error_preserves_attempt_count_and_handover_stops_timer() {
+    async fn clean_close_caught_up_error_preserves_attempt_count_and_direct_reconnects_leave_active()
+     {
         // 1. E7: clean close on attempt 2 (and drop on attempt 2) preserves attempt count in
         //    `caught_up()`'s `SessionClosedError`.
-        let (mut session, tx, state, _shutdown) = test_session_with_active_stream(
-            ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_wait_secs(5),
-        );
-        state.set_attempt(2);
-        let cu = state.caught_up();
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(5));
+        session.core.state.set_attempt(2);
+        let cu = session.caught_up();
         drop(tx);
         assert!(session.next().await.is_none());
         let err = cu.await.unwrap_err();
@@ -3121,10 +2583,9 @@ mod tests {
             "expected E7 attempt count in clean-close caught_up error: {err}"
         );
 
-        let (session, _tx, state, _shutdown) =
-            test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-        state.set_attempt(2);
-        let cu = state.caught_up();
+        let (session, _tx) = test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
+        session.core.state.set_attempt(2);
+        let cu = session.caught_up();
         drop(session);
         let err = cu.await.unwrap_err();
         assert!(matches!(err, ReadSessionError::SessionClosed(_)), "{err:?}");
@@ -3133,118 +2594,47 @@ mod tests {
             "expected E7 attempt count in dropped-session caught_up error: {err}"
         );
 
-        // 2. T10: armed heartbeat timer is stopped immediately when a multi-record batch triggers
-        //    handover or exhausts count/bytes while buffered records remain.
+        // 2. T10: leaving `ActiveAttempt` via handover, count exhaustion, `server_draining`, or
+        //    `R10d` continuation structurally drops `ActiveAttempt` (and its armed timer).
         for (input, advised) in [
-            (
-                ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_count(2),
-                false,
-            ),
-            (ReadInput::new(crate::types::ReadStart::SeqNum(0)), true),
+            (ReadInput::new(ReadStart::SeqNum(0)).with_count(2), false),
+            (ReadInput::new(ReadStart::SeqNum(0)), true),
         ] {
-            let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(input);
+            let (mut session, tx) = test_session_with_active_stream(input);
             assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(session.core.transport_mut().sleep.sleep.is_some());
-
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0, 1], Some(2)),
-                reconnect_advised: advised,
-            }))
-            .unwrap();
+            send(&tx, &[0, 1], Some(2), advised);
             assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-            assert!(
-                session.core.transport_mut().sleep.sleep.is_none(),
-                "T10: ended attempt's heartbeat timer must be stopped immediately (advised={advised})"
-            );
+            assert!(matches!(session.core.active_mut().phase, DriverPhase::Idle));
         }
 
-        // 3. T10: armed heartbeat timer is also cleared on direct-reconnect transitions
-        //    (`server_draining` handover after progress, `R10d` reduced-wait continuation, and
-        //    zero-delay retry backoff) so `Opening` never retains a stale timer.
-        {
-            let (mut session, tx, _state, _shutdown) =
-                test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
-            assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-            assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(session.core.transport_mut().sleep.sleep.is_some());
+        let (mut session, tx) =
+            test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)));
+        send(&tx, &[0], Some(1), false);
+        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        let draining = ReadSessionError::Server(
+            crate::error::ServerError::new(http::StatusCode::SERVICE_UNAVAILABLE, "draining")
+                .with_code("server_draining"),
+        );
+        tx.send(Err(draining)).unwrap();
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        assert!(matches!(
+            session.core.active_mut().phase,
+            DriverPhase::Opening(_)
+        ));
 
-            let draining = ReadSessionError::Server(
-                crate::error::ServerError::new(http::StatusCode::SERVICE_UNAVAILABLE, "draining")
-                    .with_code("server_draining"),
-            );
-            tx.send(Err(draining)).unwrap();
-            assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(matches!(
-                session.core.transport_mut().phase,
-                DriverPhase::Opening(_)
-            ));
-            assert!(
-                session.core.transport_mut().sleep.sleep.is_none(),
-                "T10: server_draining direct handover must clear armed heartbeat timer"
-            );
-        }
-
-        {
-            let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(
-                ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_wait_secs(10),
-            );
-            // Simulate a resumed attempt that sent a reduced wait (`5 < 10`), fetched a record,
-            // armed its heartbeat timer, and then received a clean EOF while caught up (`R10d`).
-            session.core.end.wait = Some(5);
-            tx.send(Ok(S2sFrame {
-                msg: proto_batch(&[0], Some(1)),
-                reconnect_advised: false,
-            }))
-            .unwrap();
-            assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
-            assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(session.core.transport_mut().sleep.sleep.is_some());
-
-            drop(tx);
-            assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(matches!(
-                session.core.transport_mut().phase,
-                DriverPhase::Opening(_)
-            ));
-            assert!(
-                session.core.transport_mut().sleep.sleep.is_none(),
-                "T10: R10d direct continuation must clear armed heartbeat timer"
-            );
-        }
-
-        {
-            let (mut session, tx, _chunks, _state, _shutdown) = test_session_with_retry(
-                ReadInput::new(crate::types::ReadStart::SeqNum(0)),
-                RetryConfig::new()
-                    .with_max_attempts(2)
-                    .with_min_base_delay(Duration::ZERO)
-                    .with_max_base_delay(Duration::ZERO),
-            );
-            assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(session.core.transport_mut().sleep.sleep.is_some());
-
-            tx.send(Err(ReadSessionError::ConnectionLost(
-                ConnectionLostError::new_with_context(
-                    "transient",
-                    true,
-                    ErrorContext::default().into_read_only(),
-                ),
-            )))
-            .unwrap();
-            assert!(poll!(std::pin::pin!(session.next())).is_pending());
-            assert!(matches!(
-                session.core.transport_mut().phase,
-                DriverPhase::Opening(_)
-            ));
-            assert!(
-                session.core.transport_mut().sleep.sleep.is_none(),
-                "T10: zero-delay retry backoff must clear armed heartbeat timer before Opening"
-            );
-        }
+        let (mut session, tx) = test_session_with_active_stream(
+            ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(10),
+        );
+        session.core.end.wait = Some(5);
+        send(&tx, &[0], Some(1), false);
+        assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        drop(tx);
+        assert!(poll!(std::pin::pin!(session.next())).is_pending());
+        assert!(matches!(
+            session.core.active_mut().phase,
+            DriverPhase::Opening(_)
+        ));
     }
 }

@@ -15,7 +15,7 @@ use s2_common::{
     basin::BasinName,
     caps::RECORD_BATCH_MAX,
     http::extract::Header,
-    read_extent::{ReadLimit, ReadUntil},
+    read_extent::ReadLimit,
     record::{Metered, MeteredSize as _},
     stream::{ReadBatch, ReadEnd, ReadFrom, ReadSessionOutput, ReadStart, StreamName},
 };
@@ -210,14 +210,12 @@ pub async fn read(
             response_mime,
         } => {
             let (start, end) = prepare_read(start, end, ReadMode::Unary)?;
-            let may_follow = end.may_follow();
-            let until = end.until;
             let session = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
                 .read(start, end)
                 .await?;
-            let batch = merge_read_session(session, may_follow, until).await?;
+            let batch = merge_read_session(session, end).await?;
             match response_mime {
                 JsonOrProto::Json => Ok(Json(v1t::stream::json::serialize_read_batch(
                     format, &batch,
@@ -330,9 +328,10 @@ pub async fn read(
 
 async fn merge_read_session(
     session: impl Stream<Item = Result<ReadSessionOutput, ReadError>>,
-    may_follow: bool,
-    until: ReadUntil,
+    end: ReadEnd,
 ) -> Result<ReadBatch, ServiceError> {
+    let may_follow = end.may_follow();
+    let until = end.until;
     let mut acc = ReadBatch {
         records: Metered::with_capacity(RECORD_BATCH_MAX.count),
         tail: None,
@@ -2031,6 +2030,25 @@ mod tests {
             }
         }
 
+        async fn assert_future_until_416_unary_heartbeat_streaming(
+            app: &axum::Router,
+            basin: &BasinName,
+            stream: &StreamName,
+            query: &str,
+            expected_tail: StreamPosition,
+            label: &str,
+        ) {
+            let resp = send(
+                app,
+                request_builder("GET", records_uri(stream, query), basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_416(resp, expected_tail, label).await;
+            assert_streaming_tail_heartbeat(app, basin, stream, query, expected_tail).await;
+        }
+
         // 1. Empty stream (tail = (0, 0)).
         let (empty_app, _empty_backend, empty_basin, empty_stream) = setup_app_with_config(
             "until-empty-stop",
@@ -2055,24 +2073,13 @@ mod tests {
         }
 
         // Empty stream with future-reachable until=1 -> unary 416, streaming tail heartbeat.
-        let resp = send(
-            &empty_app,
-            request_builder(
-                "GET",
-                records_uri(&empty_stream, "seq_num=0&until=1"),
-                &empty_basin,
-            )
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await;
-        assert_416(resp, StreamPosition::MIN, "unary empty future until").await;
-        assert_streaming_tail_heartbeat(
+        assert_future_until_416_unary_heartbeat_streaming(
             &empty_app,
             &empty_basin,
             &empty_stream,
             "seq_num=0&until=1",
             StreamPosition::MIN,
+            "unary empty future until",
         )
         .await;
 
@@ -2127,16 +2134,15 @@ mod tests {
         assert_eq!(tokio::time::Instant::now(), started);
 
         // Future-reachable until=2001 at tail -> unary 416, streaming tail heartbeat.
-        let resp = send(
+        assert_future_until_416_unary_heartbeat_streaming(
             &app,
-            request_builder("GET", records_uri(&stream, "seq_num=2&until=2001"), &basin)
-                .body(Body::empty())
-                .unwrap(),
+            &basin,
+            &stream,
+            "seq_num=2&until=2001",
+            ack.end,
+            "unary nonempty future until",
         )
         .await;
-        assert_416(resp, ack.end, "unary nonempty future until").await;
-        assert_streaming_tail_heartbeat(&app, &basin, &stream, "seq_num=2&until=2001", ack.end)
-            .await;
 
         // Strictly beyond tail without clamp -> 416 across all modes even when until <=
         // tail.timestamp.

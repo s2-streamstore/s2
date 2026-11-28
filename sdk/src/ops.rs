@@ -1114,19 +1114,15 @@ impl S2Stream {
         config: ReadSessionConfig,
     ) -> Result<ReadSession, ReadSessionError> {
         self.ensure_open("read_session", true)?;
-        let scope = self.client.stream_scope("read_session", &self.name, true);
         let input = input.into();
-        input
-            .validate_for_session()
-            .map_err(|e| scope.context(1).format_validation(e))?;
         let headers = self.headers(input.stream_config());
-        Ok(ReadSession::open(
+        ReadSession::open(
             self.client.clone(),
             self.name.clone(),
             headers,
             input,
             config,
-        ))
+        )
     }
 
     /// Create a continuous read session yielding whole non-empty [`ReadBatch`]es.
@@ -1147,20 +1143,14 @@ impl S2Stream {
         config: ReadSessionConfig,
     ) -> Result<ReadBatchSession, ReadSessionError> {
         self.ensure_open("read_batch_session", true)?;
-        let scope = self
-            .client
-            .stream_scope("read_batch_session", &self.name, true);
         let input = input.into();
-        input
-            .validate_for_session()
-            .map_err(|e| scope.context(1).format_validation(e))?;
         let headers = self.headers(input.stream_config());
-        Ok(ReadBatchSession::open(
+        ReadBatchSession::open(
             self.client.clone(),
             self.name.clone(),
             headers,
             input,
             config,
-        ))
+        )
     }
 }

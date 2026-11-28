@@ -388,8 +388,21 @@ async fn spec_vectors_numbers() {
     let dummy_batch = AppendRecordBatch::try_from_iter([AppendRecord::new("").unwrap()]).unwrap();
     let http_endpoints = S2Endpoints::for_endpoint("http://localhost:8080").unwrap();
     let (basin_name, stream_name) = test_basin_and_stream();
-    let client = S2::new(S2Config::new("token").with_endpoints(http_endpoints.clone())).unwrap();
+    let seen_query = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let unary_server = MockH2Server::start({
+        let seen_query = seen_query.clone();
+        move |_conn_id, req, respond| {
+            let seen_query = seen_query.clone();
+            async move {
+                *seen_query.lock().unwrap() = query_pairs(req.uri());
+                send_proto(respond, proto_read_batch_records(&[], Some(0)));
+            }
+        }
+    })
+    .await;
+    let client = unary_server.client(no_retry_config());
     let stream = client.basin(basin_name).stream(stream_name);
+    let mut skipped_unrepresentable = 0usize;
 
     for case in &file.cases {
         let label = format!(
@@ -405,13 +418,19 @@ async fn spec_vectors_numbers() {
             other => panic!("{label}: unexpected expect {other:?}"),
         };
 
+        let mut skip_unrepresentable = || {
+            assert!(!expect_valid, "{label}: expected valid Rust value");
+            skipped_unrepresentable += 1;
+            eprintln!("numbers.json: skipped unrepresentable Rust case {label}");
+        };
+
         if let Some(raw) = &case.value {
-            let check_u64 = |verify: &dyn Fn(u64)| match raw.parse::<u64>() {
+            let mut check_u64 = |verify: &dyn Fn(u64)| match raw.parse::<u64>() {
                 Ok(v) => {
                     assert!(expect_valid, "{label}");
                     verify(v);
                 }
-                Err(_) => assert!(!expect_valid, "{label}: expected valid u64"),
+                Err(_) => skip_unrepresentable(),
             };
             match case.field.as_str() {
                 "record.timestamp" => check_u64(&|v| {
@@ -437,20 +456,31 @@ async fn spec_vectors_numbers() {
                     let input = ReadInput::new(ReadStart::TailOffset(v));
                     assert_eq!(input.start(), ReadStart::TailOffset(v), "{label}");
                 }),
-                "read.stop.count" => check_u64(&|v| {
-                    assert_eq!(
-                        ReadInput::new(ReadStart::TAIL).with_count(v).count(),
-                        Some(v),
-                        "{label}"
-                    );
-                }),
-                "read.stop.bytes" => check_u64(&|v| {
-                    assert_eq!(
-                        ReadInput::new(ReadStart::TAIL).with_bytes(v).bytes(),
-                        Some(v),
-                        "{label}"
-                    );
-                }),
+                "read.stop.count" | "read.stop.bytes" => {
+                    let (param, apply_limit): (&str, fn(ReadInput, u64) -> ReadInput) =
+                        if case.field == "read.stop.count" {
+                            ("count", ReadInput::with_count)
+                        } else {
+                            ("bytes", ReadInput::with_bytes)
+                        };
+                    match raw.parse::<u64>() {
+                        Ok(v) => {
+                            assert!(expect_valid, "{label}");
+                            let input = apply_limit(ReadInput::new(ReadStart::TAIL), v);
+                            seen_query.lock().unwrap().clear();
+                            stream
+                                .read(input)
+                                .await
+                                .unwrap_or_else(|e| panic!("{label}: unary read failed: {e:?}"));
+                            assert_eq!(
+                                seen_query.lock().unwrap().get(param).map(String::as_str),
+                                Some(raw.as_str()),
+                                "{label}: unary read query param `{param}`"
+                            );
+                        }
+                        Err(_) => skip_unrepresentable(),
+                    }
+                }
                 "read_session.stop.count" | "read_session.stop.bytes" => {
                     let apply_limit: fn(ReadInput, u64) -> ReadInput =
                         if case.field == "read_session.stop.count" {
@@ -478,7 +508,7 @@ async fn spec_vectors_numbers() {
                                 );
                             }
                         }
-                        Err(_) => assert!(!expect_valid, "{label}"),
+                        Err(_) => skip_unrepresentable(),
                     }
                 }
                 "read.stop.until" => check_u64(&|v| {
@@ -501,7 +531,7 @@ async fn spec_vectors_numbers() {
                         );
                         assert_eq!(res.is_ok(), expect_valid, "{label}");
                     }
-                    Err(_) => assert!(!expect_valid, "{label}"),
+                    Err(_) => skip_unrepresentable(),
                 },
                 "session.max_unacked_bytes" => match raw.parse::<usize>() {
                     Ok(v) => {
@@ -521,7 +551,7 @@ async fn spec_vectors_numbers() {
                             );
                         }
                     }
-                    Err(_) => assert!(!expect_valid, "{label}"),
+                    Err(_) => skip_unrepresentable(),
                 },
                 "session.max_unacked_batches" => match raw.parse::<usize>() {
                     Ok(v) => {
@@ -535,7 +565,7 @@ async fn spec_vectors_numbers() {
                             );
                         }
                     }
-                    Err(_) => assert!(!expect_valid, "{label}"),
+                    Err(_) => skip_unrepresentable(),
                 },
                 "batching.max_batch_records" => match raw.parse::<usize>() {
                     Ok(v) => {
@@ -571,7 +601,7 @@ async fn spec_vectors_numbers() {
                             );
                         }
                     }
-                    Err(_) => assert!(!expect_valid, "{label}"),
+                    Err(_) => skip_unrepresentable(),
                 },
                 "batching.max_batch_bytes" => match raw.parse::<usize>() {
                     Ok(v) => {
@@ -607,7 +637,7 @@ async fn spec_vectors_numbers() {
                             );
                         }
                     }
-                    Err(_) => assert!(!expect_valid, "{label}"),
+                    Err(_) => skip_unrepresentable(),
                 },
                 other => panic!("unhandled value field {other:?}"),
             }
@@ -632,10 +662,7 @@ async fn spec_vectors_numbers() {
                                 "{label}"
                             );
                         }
-                        None => assert!(
-                            !expect_valid,
-                            "{label}: unrepresentable in Rust u32 whole seconds"
-                        ),
+                        None => skip_unrepresentable(),
                     }
                 }
                 "stream_config.retention_age" => match parse_whole_secs_u64() {
@@ -649,10 +676,7 @@ async fn spec_vectors_numbers() {
                             "{label}"
                         );
                     }
-                    None => assert!(
-                        !expect_valid,
-                        "{label}: unrepresentable in Rust u64 whole seconds"
-                    ),
+                    None => skip_unrepresentable(),
                 },
                 "stream_config.delete_on_empty.min_age" => match parse_whole_secs_u64() {
                     Some(secs) => {
@@ -672,10 +696,7 @@ async fn spec_vectors_numbers() {
                             "{label}"
                         );
                     }
-                    None => assert!(
-                        !expect_valid,
-                        "{label}: unrepresentable in Rust u64 whole seconds"
-                    ),
+                    None => skip_unrepresentable(),
                 },
                 other => match raw_ms.parse::<u64>() {
                     Ok(ms) => {
@@ -713,10 +734,7 @@ async fn spec_vectors_numbers() {
                             other => panic!("unhandled millis field {other:?}"),
                         }
                     }
-                    Err(_) => assert!(
-                        !expect_valid,
-                        "{label}: negative or non-integer millis is unrepresentable in Duration"
-                    ),
+                    Err(_) => skip_unrepresentable(),
                 },
             }
         } else {
@@ -724,6 +742,8 @@ async fn spec_vectors_numbers() {
         }
     }
 
+    eprintln!("numbers.json: skipped {skipped_unrepresentable} unrepresentable Rust cases");
+    assert!(skipped_unrepresentable > 0);
     // Cross-field constraint (C2): min_base_delay <= max_base_delay checked at S2::new().
     let bad_retry = RetryConfig::new()
         .with_min_base_delay(Duration::from_secs(2))
@@ -1746,31 +1766,29 @@ enum ReadStateAction {
     Disconnect,
 }
 
-struct AttemptChannel {
+struct AttemptControl {
     tx: tokio::sync::mpsc::UnboundedSender<ReadStateAction>,
-    rx: Option<tokio::sync::mpsc::UnboundedReceiver<ReadStateAction>>,
-    opened_tx: Option<tokio::sync::oneshot::Sender<BTreeMap<String, String>>>,
     opened_rx: Option<tokio::sync::oneshot::Receiver<BTreeMap<String, String>>>,
 }
 
-impl AttemptChannel {
-    fn new() -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
-        Self {
-            tx,
-            rx: Some(rx),
-            opened_tx: Some(opened_tx),
-            opened_rx: Some(opened_rx),
-        }
-    }
+struct AttemptServerSlot {
+    rx: tokio::sync::mpsc::UnboundedReceiver<ReadStateAction>,
+    opened_tx: tokio::sync::oneshot::Sender<BTreeMap<String, String>>,
 }
 
-fn ensure_attempt(attempts: &mut Vec<AttemptChannel>, idx: usize) -> &mut AttemptChannel {
-    while attempts.len() <= idx {
-        attempts.push(AttemptChannel::new());
+fn preallocate_attempts(count: usize) -> (Vec<AttemptControl>, Vec<Option<AttemptServerSlot>>) {
+    let mut controls = Vec::with_capacity(count);
+    let mut slots = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        controls.push(AttemptControl {
+            tx,
+            opened_rx: Some(opened_rx),
+        });
+        slots.push(Some(AttemptServerSlot { rx, opened_tx }));
     }
-    &mut attempts[idx]
+    (controls, slots)
 }
 
 enum ReadStateSession {
@@ -2007,9 +2025,8 @@ struct ReadStateHarness {
     client: S2,
     state: ReadSessionState,
     slot: ReadStateSessionSlot,
-    attempts: Arc<Mutex<Vec<AttemptChannel>>>,
+    attempts: Vec<AttemptControl>,
     server_attempt: Arc<AtomicUsize>,
-    unexpected_requests: Arc<AtomicUsize>,
     expects_initial_request: bool,
     pending_cu: Option<CaughtUp>,
     resolved_cus: Vec<(CaughtUp, (u64, u64))>,
@@ -2018,11 +2035,6 @@ struct ReadStateHarness {
 
 impl ReadStateHarness {
     fn assert_no_unexpected_requests(&self, label: &str) {
-        assert_eq!(
-            self.unexpected_requests.load(Ordering::SeqCst),
-            0,
-            "{label}: SDK opened unexpected extra request(s)"
-        );
         let expected_max = if self.expects_initial_request {
             self.target_attempt + 1
         } else {
@@ -2036,19 +2048,14 @@ impl ReadStateHarness {
     }
 
     fn push_action(&self, action: ReadStateAction) {
-        let tx = {
-            let mut guard = self.attempts.lock().unwrap();
-            ensure_attempt(&mut guard, self.target_attempt).tx.clone()
-        };
-        let _ = tx.send(action);
+        let _ = self.attempts[self.target_attempt].tx.send(action);
     }
 
     fn take_opened_rx(
-        &self,
+        &mut self,
         attempt_idx: usize,
     ) -> tokio::sync::oneshot::Receiver<BTreeMap<String, String>> {
-        let mut guard = self.attempts.lock().unwrap();
-        ensure_attempt(&mut guard, attempt_idx)
+        self.attempts[attempt_idx]
             .opened_rx
             .take()
             .expect("opened_rx not yet consumed")
@@ -2189,13 +2196,116 @@ impl ReadStateHarness {
     }
 }
 
+async fn handle_read_state_request(
+    req: http::Request<h2::RecvStream>,
+    respond: h2::server::SendResponse<Bytes>,
+    server_slots: Arc<Mutex<Vec<Option<AttemptServerSlot>>>>,
+    server_attempt: Arc<AtomicUsize>,
+) {
+    let idx = server_attempt.fetch_add(1, Ordering::SeqCst);
+    let slot = {
+        let mut guard = server_slots.lock().unwrap();
+        guard.get_mut(idx).and_then(Option::take)
+    };
+    let Some(AttemptServerSlot { mut rx, opened_tx }) = slot else {
+        if let Some(mut s2s) = S2sResponder::open(respond) {
+            s2s.reset(h2::Reason::INTERNAL_ERROR);
+        }
+        return;
+    };
+    let _ = opened_tx.send(query_pairs(req.uri()));
+
+    let mut respond = Some(respond);
+    let mut s2s: Option<S2sResponder> = None;
+    let ensure_s2s = |s2s: &mut Option<S2sResponder>,
+                      respond: &mut Option<h2::server::SendResponse<Bytes>>|
+     -> bool {
+        if s2s.is_none() {
+            let Some(r) = respond.take() else {
+                return false;
+            };
+            *s2s = S2sResponder::open(r);
+        }
+        s2s.is_some()
+    };
+
+    while let Some(action) = rx.recv().await {
+        match action {
+            ReadStateAction::Batch {
+                records,
+                tail,
+                reconnect_advised,
+            } => {
+                if !ensure_s2s(&mut s2s, &mut respond) {
+                    break;
+                }
+                let payload = ProtoReadBatch {
+                    records: records
+                        .into_iter()
+                        .map(|(seq_num, timestamp, body_len)| ProtoSequencedRecord {
+                            seq_num,
+                            timestamp,
+                            headers: vec![],
+                            body: Bytes::from(vec![0u8; body_len]),
+                        })
+                        .collect(),
+                    tail: tail
+                        .map(|(seq_num, timestamp)| ProtoStreamPosition { seq_num, timestamp }),
+                }
+                .encode_to_vec();
+                s2s.as_mut()
+                    .unwrap()
+                    .send_regular(&payload, reconnect_advised, false);
+            }
+            ReadStateAction::CleanEnd => {
+                if ensure_s2s(&mut s2s, &mut respond) {
+                    s2s.take().unwrap().send_eof();
+                }
+                break;
+            }
+            ReadStateAction::Error {
+                status,
+                code,
+                message,
+                tail,
+            } => {
+                let body = if status == 416
+                    && let Some((seq_num, timestamp)) = tail
+                {
+                    format!(r#"{{"tail":{{"seq_num":{seq_num},"timestamp":{timestamp}}}}}"#)
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    if let Some(c) = code {
+                        obj.insert("code".to_owned(), serde_json::Value::String(c));
+                    }
+                    obj.insert(
+                        "message".to_owned(),
+                        serde_json::Value::String(message.unwrap_or_default()),
+                    );
+                    serde_json::Value::Object(obj).to_string()
+                };
+                if let Some(mut s) = s2s.take() {
+                    s.send_terminal(status, body.as_bytes());
+                } else if let Some(r) = respond.take() {
+                    send_json(r, status, body);
+                }
+                break;
+            }
+            ReadStateAction::Disconnect => {
+                if ensure_s2s(&mut s2s, &mut respond) {
+                    s2s.take().unwrap().reset(h2::Reason::INTERNAL_ERROR);
+                }
+                break;
+            }
+        }
+    }
+}
+
 async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
     let view = if batch_view { "batch" } else { "record" };
     let case_label = format!("[{}][{view}] {}", case.rule, case.name);
     let representable = case_is_representable(case);
-    let attempts: Arc<Mutex<Vec<AttemptChannel>>> = Arc::new(Mutex::new(Vec::new()));
     let server_attempt = Arc::new(AtomicUsize::new(0));
-    let unexpected_requests = Arc::new(AtomicUsize::new(0));
     let expects_initial_request = case.steps.iter().any(|s| {
         matches!(
             s,
@@ -2216,123 +2326,14 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
     } else {
         0
     };
+    let (attempts, server_slots) = preallocate_attempts(max_allowed_attempts);
+    let server_slots = Arc::new(Mutex::new(server_slots));
 
     let server = MockH2Server::start({
-        let attempts = attempts.clone();
+        let server_slots = server_slots.clone();
         let server_attempt = server_attempt.clone();
-        let unexpected_requests = unexpected_requests.clone();
         move |_conn_id, req, respond| {
-            let attempts = attempts.clone();
-            let server_attempt = server_attempt.clone();
-            let unexpected_requests = unexpected_requests.clone();
-            async move {
-                let idx = server_attempt.fetch_add(1, Ordering::SeqCst);
-                if idx >= max_allowed_attempts {
-                    unexpected_requests.fetch_add(1, Ordering::SeqCst);
-                    if let Some(mut s2s) = S2sResponder::open(respond) {
-                        s2s.reset(h2::Reason::INTERNAL_ERROR);
-                    }
-                    return;
-                }
-                let params = query_pairs(req.uri());
-                let (mut rx, opened_tx) = {
-                    let mut guard = attempts.lock().unwrap();
-                    let ch = ensure_attempt(&mut guard, idx);
-                    (ch.rx.take().unwrap(), ch.opened_tx.take())
-                };
-                if let Some(tx) = opened_tx {
-                    let _ = tx.send(params);
-                }
-
-                let mut respond = Some(respond);
-                let mut s2s: Option<S2sResponder> = None;
-                let ensure_s2s = |s2s: &mut Option<S2sResponder>,
-                                  respond: &mut Option<h2::server::SendResponse<Bytes>>|
-                 -> bool {
-                    if s2s.is_none() {
-                        let Some(r) = respond.take() else {
-                            return false;
-                        };
-                        *s2s = S2sResponder::open(r);
-                    }
-                    s2s.is_some()
-                };
-
-                while let Some(action) = rx.recv().await {
-                    match action {
-                        ReadStateAction::Batch {
-                            records,
-                            tail,
-                            reconnect_advised,
-                        } => {
-                            if !ensure_s2s(&mut s2s, &mut respond) {
-                                break;
-                            }
-                            let payload = ProtoReadBatch {
-                                records: records
-                                    .into_iter()
-                                    .map(|(seq_num, timestamp, body_len)| ProtoSequencedRecord {
-                                        seq_num,
-                                        timestamp,
-                                        headers: vec![],
-                                        body: Bytes::from(vec![0u8; body_len]),
-                                    })
-                                    .collect(),
-                                tail: tail.map(|(seq_num, timestamp)| ProtoStreamPosition {
-                                    seq_num,
-                                    timestamp,
-                                }),
-                            }
-                            .encode_to_vec();
-                            s2s.as_mut()
-                                .unwrap()
-                                .send_regular(&payload, reconnect_advised, false);
-                        }
-                        ReadStateAction::CleanEnd => {
-                            if ensure_s2s(&mut s2s, &mut respond) {
-                                s2s.take().unwrap().send_eof();
-                            }
-                            break;
-                        }
-                        ReadStateAction::Error {
-                            status,
-                            code,
-                            message,
-                            tail,
-                        } => {
-                            let body = if status == 416
-                                && let Some((seq_num, timestamp)) = tail
-                            {
-                                format!(
-                                    r#"{{"tail":{{"seq_num":{seq_num},"timestamp":{timestamp}}}}}"#
-                                )
-                            } else {
-                                let mut obj = serde_json::Map::new();
-                                if let Some(c) = code {
-                                    obj.insert("code".to_owned(), serde_json::Value::String(c));
-                                }
-                                obj.insert(
-                                    "message".to_owned(),
-                                    serde_json::Value::String(message.unwrap_or_default()),
-                                );
-                                serde_json::Value::Object(obj).to_string()
-                            };
-                            if let Some(mut s) = s2s.take() {
-                                s.send_terminal(status, body.as_bytes());
-                            } else if let Some(r) = respond.take() {
-                                send_json(r, status, body);
-                            }
-                            break;
-                        }
-                        ReadStateAction::Disconnect => {
-                            if ensure_s2s(&mut s2s, &mut respond) {
-                                s2s.take().unwrap().reset(h2::Reason::INTERNAL_ERROR);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
+            handle_read_state_request(req, respond, server_slots.clone(), server_attempt.clone())
         }
     })
     .await;
@@ -2389,7 +2390,6 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
         slot: ReadStateSessionSlot::new(session),
         attempts,
         server_attempt,
-        unexpected_requests,
         expects_initial_request,
         pending_cu,
         resolved_cus: Vec::new(),

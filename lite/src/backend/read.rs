@@ -472,9 +472,9 @@ mod tests {
         (backend, basin, stream)
     }
 
-    fn append_input(record: Record) -> AppendInput {
+    fn append_input_with_timestamp(record: Record, timestamp: Option<Timestamp>) -> AppendInput {
         let record: AppendRecord = AppendRecordParts {
-            timestamp: None,
+            timestamp,
             record: Metered::from(record),
         }
         .try_into()
@@ -485,6 +485,10 @@ mod tests {
             match_seq_num: None,
             fencing_token: None,
         }
+    }
+
+    fn append_input(record: Record) -> AppendInput {
+        append_input_with_timestamp(record, None)
     }
 
     fn map_test_output(
@@ -1173,18 +1177,7 @@ mod tests {
     }
 
     fn append_input_at(record: Record, timestamp: Timestamp) -> AppendInput {
-        let record: AppendRecord = AppendRecordParts {
-            timestamp: Some(timestamp),
-            record: Metered::from(record),
-        }
-        .try_into()
-        .unwrap();
-        let records: AppendRecordBatch = vec![record].try_into().unwrap();
-        AppendInput {
-            records,
-            match_seq_num: None,
-            fencing_token: None,
-        }
+        append_input_with_timestamp(record, Some(timestamp))
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
