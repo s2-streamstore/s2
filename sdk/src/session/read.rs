@@ -183,10 +183,11 @@ enum CaughtUpInner {
 /// [`ReadSessionState::caught_up`].
 ///
 /// Resolves immediately to [`ReadSessionState::last_observed_tail`] if
-/// [`ReadSessionState::is_caught_up`] is `true` (even after the session closes), or the next time
-/// it becomes `true`. If an open, non-caught-up session closes or aborts while this future is
-/// pending (or is already closed while not caught up), it fails with the session's failure (or
-/// [`SessionClosedError`] if the session closed cleanly or was dropped).
+/// [`ReadSessionState::is_caught_up`] is `true` (even after the session closes, including after a
+/// terminal error or abort), or the next time it becomes `true`. If an open, non-caught-up
+/// session closes or aborts while this future is pending (or is already closed while not caught
+/// up), it fails with the session's failure (or [`SessionClosedError`] if the session closed
+/// cleanly or was dropped).
 ///
 /// **Important:** Does not drive reading — continue polling the session concurrently (for example
 /// via [`ReadSession::next`] in another task or `tokio::select!`) while awaiting this future, even
@@ -459,9 +460,9 @@ impl ReadSessionState {
     ///
     /// Because reading is on-demand, this is not a live lag or liveness check while the session is
     /// parked; use [`S2Stream::check_tail`](crate::S2Stream::check_tail) for a fresh stream tail.
-    /// Preserved across disconnects, retries, handovers, and session close; returns `true` if and
-    /// only if [`caught_up`](Self::caught_up) resolves immediately to
-    /// [`last_observed_tail`](Self::last_observed_tail).
+    /// Preserved across disconnects, retries, handovers, and session close (including after a
+    /// terminal error or abort); returns `true` if and only if [`caught_up`](Self::caught_up)
+    /// resolves immediately to [`last_observed_tail`](Self::last_observed_tail).
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         self.inner.lock().unwrap().is_caught_up()
@@ -471,11 +472,12 @@ impl ReadSessionState {
     /// session is caught up.
     ///
     /// Resolves immediately if [`is_caught_up`](Self::is_caught_up) is `true` (even after the
-    /// session closes), or the next time it becomes `true`. Once resolved, its value never
-    /// changes. Does not drive reading — continue polling the session while awaiting it (even on
-    /// an empty stream). Remains pending across retries, handovers, and continuations. If an open,
-    /// non-caught-up session closes or is aborted (including via [`S2::close`](crate::S2::close)
-    /// while parked), pending and subsequent futures fail immediately.
+    /// session closes, including after a terminal error or abort), or the next time it becomes
+    /// `true`. Once resolved, its value never changes. Does not drive reading — continue polling
+    /// the session while awaiting it (even on an empty stream). Remains pending across retries,
+    /// handovers, and continuations. If an open, non-caught-up session closes or is aborted
+    /// (including via [`S2::close`](crate::S2::close) while parked), pending and subsequent futures
+    /// fail immediately.
     pub fn caught_up(&self) -> CaughtUp {
         let inner = self.update(|inner| match inner.caught_up_outcome() {
             Some(result) => CaughtUpInner::Ready(result),
@@ -580,15 +582,20 @@ enum DriverPhase {
 ///
 /// Boxing keeps [`ReadSession`] and [`ReadBatchSession`] `Unpin` (since `Sleep` is `!Unpin`),
 /// while reusing a single allocation via [`Sleep::reset`] avoids per-wait heap churn and avoids
-/// taking Tokio's timer-driver lock on every batch or chunk arrival. Ending an attempt on handover
-/// or limit exhaustion drops the `Sleep` immediately (`T10`) so buffered record delivery never
-/// retains a stale timer; steady-state message progress keeps it warm for the next wait.
+/// taking Tokio's timer-driver lock on every batch or chunk arrival. Ending an attempt on handover,
+/// limit exhaustion, direct reconnect, or before starting an `Opening` request drops the `Sleep`
+/// immediately (`T10`) so buffered record delivery or a pending open never retains a stale timer;
+/// steady-state message progress and immediate retry backoff keep it warm for reuse.
 #[derive(Default)]
 struct ReusableSleep {
     sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
 }
 
 impl ReusableSleep {
+    fn clear(&mut self) {
+        self.sleep = None;
+    }
+
     fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
         if Instant::now() >= deadline {
             return Poll::Ready(());
@@ -873,8 +880,16 @@ impl ReadSessionCore {
         // and `request_timeout` until `200` headers or full non-2xx error body) settle in real time
         // even if the caller parks while `Opening`, while keeping body decoding, heartbeats, and
         // retries on-demand (`R6b`) and aborting immediately if the session drops.
-        active.transport.get_mut().phase =
-            DriverPhase::Opening(AbortOnDropHandle::new(tokio::spawn(fut)));
+        let transport = active.transport.get_mut();
+        transport.sleep.clear();
+        transport.phase = DriverPhase::Opening(AbortOnDropHandle::new(tokio::spawn(fut)));
+    }
+
+    /// End the active attempt into `Idle` and drop any armed timer (`T10`).
+    fn end_attempt_idle(&mut self) {
+        let transport = self.transport_mut();
+        transport.phase = DriverPhase::Idle;
+        transport.sleep.clear();
     }
 
     /// Schedule retry backoff on `err`, or lock in and return the terminal close reason.
@@ -888,7 +903,12 @@ impl ReadSessionCore {
             self.retry_policy,
             self.refreshes_tokens,
         ) {
-            self.transport_mut().phase = DriverPhase::Backoff(deadline_after(backoff));
+            let deadline = deadline_after(backoff);
+            let transport = self.transport_mut();
+            if deadline.is_none() {
+                transport.sleep.clear();
+            }
+            transport.phase = DriverPhase::Backoff(deadline);
             Ok(())
         } else {
             Err(self.finish_session(TerminalClose::Error(err)))
@@ -900,9 +920,7 @@ impl ReadSessionCore {
             // T6a / T10: end the advised attempt immediately (releasing the retiring server and
             // stopping any armed heartbeat timer) and open the replacement request on the next
             // transport pull (immediately for a heartbeat, since iteration keeps pulling).
-            let transport = self.transport_mut();
-            transport.phase = DriverPhase::Idle;
-            transport.sleep = ReusableSleep::default();
+            self.end_attempt_idle();
             self.advised_reconnects.record();
             debug!(
                 next_seq_num = ?self.start.seq_num,
@@ -978,9 +996,7 @@ impl ReadSessionCore {
                     // armed heartbeat timer immediately without waiting for trailing EOF or
                     // opening another request.
                     debug!("read session count/bytes limit exhausted");
-                    let transport = self.transport_mut();
-                    transport.phase = DriverPhase::Idle;
-                    transport.sleep = ReusableSleep::default();
+                    self.end_attempt_idle();
                 } else {
                     self.maybe_handover(reconnect_advised);
                 }
@@ -1009,6 +1025,7 @@ impl ReadSessionCore {
                 && sent_w < base_w
                 && remaining_wait(self.baseline_wait, self.idle_since).is_some_and(|w| w > 0)
             {
+                self.end_attempt_idle();
                 return Ok(());
             }
             debug!("read session ended cleanly on stop condition");
@@ -1032,6 +1049,7 @@ impl ReadSessionCore {
                 next_seq_num = ?self.start.seq_num,
                 "reconnecting read session while server drains"
             );
+            self.end_attempt_idle();
             return Ok(());
         }
 
@@ -1246,6 +1264,9 @@ impl ReadSession {
 
     /// Return whether the latest valid received message (as of the last pull) reported a tail
     /// equal to [`next_seq_num`](Self::next_seq_num).
+    ///
+    /// Preserved across disconnects, retries, handovers, and session close (including after a
+    /// terminal error or abort). See [`ReadSessionState::is_caught_up`] for full details.
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         self.core.state.is_caught_up()
@@ -1385,6 +1406,9 @@ impl ReadBatchSession {
 
     /// Return whether the latest valid received message (as of the last pull) reported a tail
     /// equal to [`next_seq_num`](Self::next_seq_num).
+    ///
+    /// Preserved across disconnects, retries, handovers, and session close (including after a
+    /// terminal error or abort). See [`ReadSessionState::is_caught_up`] for full details.
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         self.core.state.is_caught_up()
@@ -3131,6 +3155,95 @@ mod tests {
             assert!(
                 session.core.transport_mut().sleep.sleep.is_none(),
                 "T10: ended attempt's heartbeat timer must be stopped immediately (advised={advised})"
+            );
+        }
+
+        // 3. T10: armed heartbeat timer is also cleared on direct-reconnect transitions
+        //    (`server_draining` handover after progress, `R10d` reduced-wait continuation, and
+        //    zero-delay retry backoff) so `Opening` never retains a stale timer.
+        {
+            let (mut session, tx, _state, _shutdown) =
+                test_session_with_active_stream(ReadInput::new(crate::types::ReadStart::SeqNum(0)));
+            tx.send(Ok(S2sFrame {
+                msg: proto_batch(&[0], Some(1)),
+                reconnect_advised: false,
+            }))
+            .unwrap();
+            assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            assert!(session.core.transport_mut().sleep.sleep.is_some());
+
+            let draining = ReadSessionError::Server(
+                crate::error::ServerError::new(http::StatusCode::SERVICE_UNAVAILABLE, "draining")
+                    .with_code("server_draining"),
+            );
+            tx.send(Err(draining)).unwrap();
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            assert!(matches!(
+                session.core.transport_mut().phase,
+                DriverPhase::Opening(_)
+            ));
+            assert!(
+                session.core.transport_mut().sleep.sleep.is_none(),
+                "T10: server_draining direct handover must clear armed heartbeat timer"
+            );
+        }
+
+        {
+            let (mut session, tx, _state, _shutdown) = test_session_with_active_stream(
+                ReadInput::new(crate::types::ReadStart::SeqNum(0)).with_wait_secs(10),
+            );
+            // Simulate a resumed attempt that sent a reduced wait (`5 < 10`), fetched a record,
+            // armed its heartbeat timer, and then received a clean EOF while caught up (`R10d`).
+            session.core.end.wait = Some(5);
+            tx.send(Ok(S2sFrame {
+                msg: proto_batch(&[0], Some(1)),
+                reconnect_advised: false,
+            }))
+            .unwrap();
+            assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            assert!(session.core.transport_mut().sleep.sleep.is_some());
+
+            drop(tx);
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            assert!(matches!(
+                session.core.transport_mut().phase,
+                DriverPhase::Opening(_)
+            ));
+            assert!(
+                session.core.transport_mut().sleep.sleep.is_none(),
+                "T10: R10d direct continuation must clear armed heartbeat timer"
+            );
+        }
+
+        {
+            let (mut session, tx, _chunks, _state, _shutdown) = test_session_with_retry(
+                ReadInput::new(crate::types::ReadStart::SeqNum(0)),
+                RetryConfig::new()
+                    .with_max_attempts(2)
+                    .with_min_base_delay(Duration::ZERO)
+                    .with_max_base_delay(Duration::ZERO),
+            );
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            assert!(session.core.transport_mut().sleep.sleep.is_some());
+
+            tx.send(Err(ReadSessionError::ConnectionLost(
+                ConnectionLostError::new_with_context(
+                    "transient",
+                    true,
+                    ErrorContext::default().into_read_only(),
+                ),
+            )))
+            .unwrap();
+            assert!(poll!(std::pin::pin!(session.next())).is_pending());
+            assert!(matches!(
+                session.core.transport_mut().phase,
+                DriverPhase::Opening(_)
+            ));
+            assert!(
+                session.core.transport_mut().sleep.sleep.is_none(),
+                "T10: zero-delay retry backoff must clear armed heartbeat timer before Opening"
             );
         }
     }

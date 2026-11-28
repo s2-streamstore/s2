@@ -30,7 +30,7 @@ use s2_sdk::{
         AccessTokenScope, AppendInput, AppendRecord, AppendRecordBatch, AppendRetryPolicy,
         Compression, CreateBasinInput, CreateStreamInput, EncryptionKey, Header, Http2Config,
         IssueAccessTokenInput, ListBasinsInput, Operation, ReadInput, ReadStart, RetryConfig,
-        S2Config, S2Endpoints,
+        S2Config, S2Endpoints, Timestamp,
     },
 };
 
@@ -752,7 +752,23 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         ),
         Err(ReadSessionError::ClientClosed(_))
     ));
-    // C12: closed-client check takes precedence over option validation on session constructors.
+    // C12: closed-client check takes precedence over input/option validation.
+    assert!(matches!(
+        s2.issue_access_token(
+            IssueAccessTokenInput::new("tok".parse().unwrap(), AccessTokenScope::default())
+                .with_expires_at(Timestamp::MIN)
+        )
+        .await,
+        Err(RequestError::ClientClosed(_))
+    ));
+    let invalid_fence_record = AppendRecord::new(vec![b'x'; 37])
+        .unwrap()
+        .with_headers([Header::new("", "fence")])
+        .unwrap();
+    assert!(matches!(
+        stream.append(invalid_fence_record).await,
+        Err(AppendError::ClientClosed(_))
+    ));
     assert!(matches!(
         stream.read_session(
             ReadInput::new(ReadStart::TAIL).with_count(0),

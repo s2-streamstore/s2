@@ -403,6 +403,9 @@ impl S2 {
         input: IssueAccessTokenInput,
     ) -> Result<String, RequestError> {
         let scope = OpScope::account("issue_access_token", false);
+        if self.base.is_closed() {
+            return Err(ClientClosedError::new_with_context(scope.context(1)).into());
+        }
         let req = input
             .try_into_api()
             .map_err(|e| scope.context(1).format_validation(e))?;
@@ -975,6 +978,7 @@ impl S2Stream {
     ) -> Result<AppendAck, AppendError> {
         use prost::Message as _;
 
+        self.ensure_open("append", false)?;
         let scope = self.client.stream_scope("append", &self.name, false);
         input
             .validate_for_write()
