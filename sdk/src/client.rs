@@ -2746,7 +2746,6 @@ where
     }
 
     fn close(&self) {
-        self.shutdown.cancel();
         let pools: Vec<_> = {
             let mut hosts = self.hosts.write().unwrap();
             hosts.closed = true;
@@ -2756,8 +2755,9 @@ where
             pool.clear_and_detach();
         }
         // C12: synchronously tear down all live/handshaking sockets and abort dial tasks before
-        // `S2::close()` returns.
+        // `S2::close()` returns, then notify `shutdown` outside all locks.
         self.close_registry.close_all();
+        self.shutdown.cancel();
     }
 }
 

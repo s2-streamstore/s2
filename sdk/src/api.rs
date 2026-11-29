@@ -37,7 +37,7 @@ use crate::{
         ErrorContext, OpScope, ProtocolError, ReadSessionError, TransportError, ValidationError,
     },
     retry::RetryBackoff,
-    session::StreamHeaders,
+    session::{ClientCloseWake, StreamHeaders},
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
         NetworkPolicySelector, RetryConfig, S2Config, S2Endpoints, StreamName,
@@ -167,11 +167,11 @@ pub(crate) fn authorization_header(access_token: &str) -> Result<HeaderValue, Va
     Ok(header)
 }
 
-/// Live session hook invoked synchronously during `S2::close()` after `shutdown.cancel()` so
-/// in-progress ack commits and outgoing HTTP/2 writes finish before `S2::close()` returns (`C12`,
-/// `A8c`), and permit pools close immediately to wake capacity waiters.
+/// Live session hook invoked synchronously during `S2::close()` so in-progress ack commits and
+/// outgoing HTTP/2 writes finish before `S2::close()` returns (`C12`, `A8c`), returning deferred
+/// wakes to run after all client locks are released.
 pub(crate) trait ClientCloseHook: Send + Sync {
-    fn on_client_close(&self);
+    fn on_client_close(&self) -> ClientCloseWake;
 }
 
 #[derive(Default)]
@@ -202,13 +202,11 @@ impl Drop for ClientCloseRegistration {
 
 impl SessionCloseRegistry {
     fn register(&self, hook: Weak<dyn ClientCloseHook>) -> ClientCloseRegistration {
+        let mut wake = None;
         let id = {
             let mut state = self.inner.lock().unwrap();
             if state.closed {
-                drop(state);
-                if let Some(hook) = hook.upgrade() {
-                    hook.on_client_close();
-                }
+                wake = hook.upgrade().map(|h| h.on_client_close());
                 None
             } else {
                 let id = state.next_id;
@@ -217,28 +215,31 @@ impl SessionCloseRegistry {
                 Some(id)
             }
         };
+        if let Some(wake) = wake {
+            wake.finish();
+        }
         ClientCloseRegistration {
             registry: self.clone(),
             id,
         }
     }
 
-    fn close_all(&self) {
+    fn close_all(&self) -> Vec<ClientCloseWake> {
         let hooks: Vec<Weak<dyn ClientCloseHook>> = {
             let mut state = self.inner.lock().unwrap();
             state.closed = true;
             state.hooks.drain().map(|(_, hook)| hook).collect()
         };
-        for hook in hooks {
-            if let Some(hook) = hook.upgrade() {
-                hook.on_client_close();
-            }
-        }
+        hooks
+            .into_iter()
+            .filter_map(|hook| hook.upgrade().map(|h| h.on_client_close()))
+            .collect()
     }
 }
 
 struct BaseClientInner {
     client: Arc<dyn client::RequestExecutor>,
+    closed: AtomicBool,
     shutdown: CancellationToken,
     session_close: SessionCloseRegistry,
     close_lock: Mutex<()>,
@@ -362,6 +363,7 @@ impl BaseClient {
         Self {
             inner: Arc::new(BaseClientInner {
                 client: Arc::new(pool),
+                closed: AtomicBool::new(false),
                 shutdown,
                 session_close: SessionCloseRegistry::default(),
                 close_lock: Mutex::new(()),
@@ -387,10 +389,18 @@ impl BaseClient {
     }
 
     pub(crate) fn close(&self) {
-        let _guard = self.inner.close_lock.lock().unwrap();
-        self.inner.shutdown.cancel();
-        self.inner.session_close.close_all();
+        self.inner.closed.store(true, Ordering::Release);
+        let wakes = {
+            let _guard = self.inner.close_lock.lock().unwrap();
+            self.inner.session_close.close_all()
+        };
+        // `Pool::close` serializes socket teardown internally (`teardown_lock`), so running it
+        // outside `close_lock` ensures no caller waker fires while `close_lock` is held.
         self.inner.client.close();
+        for wake in wakes {
+            wake.finish();
+        }
+        self.inner.shutdown.cancel();
     }
 
     pub(crate) fn register_client_close(
@@ -401,7 +411,7 @@ impl BaseClient {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.inner.shutdown.is_cancelled()
+        self.inner.closed.load(Ordering::Acquire) || self.inner.shutdown.is_cancelled()
     }
 
     fn shutdown_token(&self) -> CancellationToken {
@@ -1341,6 +1351,7 @@ mod tests {
         BaseClient {
             inner: Arc::new(BaseClientInner {
                 client: executor,
+                closed: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
                 session_close: SessionCloseRegistry::default(),
                 close_lock: Mutex::new(()),
@@ -1679,6 +1690,7 @@ mod tests {
         let client = BaseClient {
             inner: Arc::new(BaseClientInner {
                 client: executor.clone(),
+                closed: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
                 session_close: SessionCloseRegistry::default(),
                 close_lock: Mutex::new(()),
