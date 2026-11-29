@@ -399,6 +399,7 @@ pub struct AppendInput {
     /// The total size of a batch of records may not exceed 1 MiB of metered bytes.
     pub records: Vec<AppendRecord>,
     /// Enforce that the sequence number assigned to the first record matches.
+    /// When set, `start.seq_num` in the resulting `AppendAck` equals `match_seq_num`.
     pub match_seq_num: Option<record::SeqNum>,
     /// Enforce a fencing token, which starts out as an empty string that can be overridden by a `fence` command record.
     pub fencing_token: Option<record::FencingToken>,
@@ -431,10 +432,10 @@ pub struct AppendAck {
     /// Sequence number and timestamp of the first record that was appended.
     pub start: StreamPosition,
     /// Sequence number of the last record that was appended `+ 1`, and timestamp of the last record that was appended.
-    /// The difference between `end.seq_num` and `start.seq_num` will be the number of records appended.
+    /// `end.seq_num` equals `start.seq_num` plus the number of records appended, and `end.timestamp >= start.timestamp` (equal when appending one record).
     pub end: StreamPosition,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record on the stream.
-    /// This can be greater than the `end` position in case of concurrent appends.
+    /// `tail.seq_num >= end.seq_num` and `tail.timestamp >= end.timestamp`; `tail` can be greater than `end` in case of concurrent appends.
     pub tail: StreamPosition,
 }
 
