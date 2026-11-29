@@ -2281,10 +2281,8 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
 
     let proto_indef = ProtocolError::new("bad frame");
     assert!(!proto_indef.is_retryable() && !proto_indef.has_no_side_effects());
-    assert!(S2Error::from(ReadError::from(proto_indef)).has_no_side_effects());
-    let proto_def = ProtocolError::new("encode failed").with_no_side_effects(true);
-    assert!(!proto_def.is_retryable() && proto_def.has_no_side_effects());
-    assert!(AppendSessionError::from(proto_def).has_no_side_effects());
+    assert!(S2Error::from(ReadError::from(proto_indef.clone())).has_no_side_effects());
+    assert!(!AppendSessionError::from(proto_indef).has_no_side_effects());
 
     let closed = ClientClosedError::new();
     let closed_default = ClientClosedError::default();

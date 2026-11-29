@@ -576,15 +576,15 @@ fn error_helpers_debug_and_conversions() {
     assert_eq!(s2_err.known_code(), Some(ErrorCode::StreamNotFound));
     assert!(s2_err.has_error_code(ErrorCode::StreamNotFound));
 
-    // Clean Debug does not dump internal ErrorContext or no_side_effects internals.
-    let proto = ProtocolError::new_definite(
-        "encode failed",
+    // Clean Debug does not dump internal ErrorContext internals.
+    let proto = ProtocolError::new_with_context(
+        "bad frame",
         ErrorContext::stream("append_session", "b", "s", false),
     );
-    assert!(proto.has_no_side_effects());
+    assert!(!proto.has_no_side_effects());
     let proto_dbg = format!("{proto:?}");
     assert!(!proto_dbg.contains("ErrorContext"));
-    assert!(proto_dbg.contains("has_no_side_effects: true"));
+    assert!(proto_dbg.contains("has_no_side_effects: false"));
 
     // Wrapper From conversions and into_* owned accessors.
     let indef = IndefiniteAppendError::new(AppendError::Server(ServerError::new(

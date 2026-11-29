@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     pin::{Pin, pin},
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -166,9 +167,81 @@ pub(crate) fn authorization_header(access_token: &str) -> Result<HeaderValue, Va
     Ok(header)
 }
 
+/// Live session hook invoked synchronously during `S2::close()` after `shutdown.cancel()` so
+/// in-progress ack commits and outgoing HTTP/2 writes finish before `S2::close()` returns (`C12`,
+/// `A8c`), and permit pools close immediately to wake capacity waiters.
+pub(crate) trait ClientCloseHook: Send + Sync {
+    fn on_client_close(&self);
+}
+
+#[derive(Default)]
+struct SessionCloseRegistryState {
+    closed: bool,
+    next_id: u64,
+    hooks: HashMap<u64, Weak<dyn ClientCloseHook>>,
+}
+
+#[derive(Clone, Default)]
+struct SessionCloseRegistry {
+    inner: Arc<Mutex<SessionCloseRegistryState>>,
+}
+
+/// Drop guard that unregisters a live session's [`ClientCloseHook`] when its task ends.
+pub(crate) struct ClientCloseRegistration {
+    registry: SessionCloseRegistry,
+    id: Option<u64>,
+}
+
+impl Drop for ClientCloseRegistration {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.registry.inner.lock().unwrap().hooks.remove(&id);
+        }
+    }
+}
+
+impl SessionCloseRegistry {
+    fn register(&self, hook: Weak<dyn ClientCloseHook>) -> ClientCloseRegistration {
+        let id = {
+            let mut state = self.inner.lock().unwrap();
+            if state.closed {
+                drop(state);
+                if let Some(hook) = hook.upgrade() {
+                    hook.on_client_close();
+                }
+                None
+            } else {
+                let id = state.next_id;
+                state.next_id += 1;
+                state.hooks.insert(id, hook);
+                Some(id)
+            }
+        };
+        ClientCloseRegistration {
+            registry: self.clone(),
+            id,
+        }
+    }
+
+    fn close_all(&self) {
+        let hooks: Vec<Weak<dyn ClientCloseHook>> = {
+            let mut state = self.inner.lock().unwrap();
+            state.closed = true;
+            state.hooks.drain().map(|(_, hook)| hook).collect()
+        };
+        for hook in hooks {
+            if let Some(hook) = hook.upgrade() {
+                hook.on_client_close();
+            }
+        }
+    }
+}
+
 struct BaseClientInner {
     client: Arc<dyn client::RequestExecutor>,
     shutdown: CancellationToken,
+    session_close: SessionCloseRegistry,
+    close_lock: Mutex<()>,
     default_headers: HeaderMap,
     #[cfg(feature = "_hidden")]
     access_token_provider: Option<Arc<dyn crate::types::AccessTokenProvider>>,
@@ -241,8 +314,10 @@ impl BaseClient {
     fn prepare(config: &S2Config) -> Result<(HeaderMap, PreparedTokenProvider), ValidationError> {
         let user_agent = config.validate_and_parse_user_agent()?;
         let mut default_headers = config.default_headers.clone();
-        // `Authorization` and `s2-basin` are SDK-managed headers; never let caller-supplied
-        // defaults leak onto account or Cloud basin requests (`C3`).
+        // Sanitize caller-supplied default headers before inserting SDK-managed headers so
+        // HTTP/1.1 hop-by-hop `Connection: ...` values cannot strip `Authorization`, `s2-basin`,
+        // or `Content-Encoding` (`C3`).
+        client::strip_connection_headers(&mut default_headers);
         default_headers.remove(AUTHORIZATION);
         default_headers.remove(&BASIN_HEADER);
         let provider = match &config.access_token {
@@ -288,6 +363,8 @@ impl BaseClient {
             inner: Arc::new(BaseClientInner {
                 client: Arc::new(pool),
                 shutdown,
+                session_close: SessionCloseRegistry::default(),
+                close_lock: Mutex::new(()),
                 default_headers,
                 #[cfg(feature = "_hidden")]
                 access_token_provider: access_token_provider.provider,
@@ -298,14 +375,29 @@ impl BaseClient {
         }
     }
 
-    pub(crate) fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
-        retry.validate()?;
+    pub(crate) fn with_retry(
+        self,
+        retry: RetryConfig,
+        scope: OpScope<'_>,
+    ) -> Result<Self, ValidationError> {
+        retry
+            .validate()
+            .map_err(|err| scope.context(1).format_validation(err))?;
         Ok(Self { retry, ..self })
     }
 
     pub(crate) fn close(&self) {
+        let _guard = self.inner.close_lock.lock().unwrap();
         self.inner.shutdown.cancel();
+        self.inner.session_close.close_all();
         self.inner.client.close();
+    }
+
+    pub(crate) fn register_client_close(
+        &self,
+        hook: Weak<dyn ClientCloseHook>,
+    ) -> ClientCloseRegistration {
+        self.inner.session_close.register(hook)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -557,11 +649,11 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        // Track whether any body bytes left the SDK for non-read-only unary requests so pre-send
-        // `ConnectionLostError` is classified as definite (`E3`) and `no_side_effects` retries
-        // remain safe (`T2c`). The body is driven inline in `execute_unary_on_stream`, so no frame
-        // can be sent after `send_attempt` returns or is dropped (`T10`).
-        let track_sent = !self.scope.read_only && request.has_non_empty_body();
+        // Track whether the request was sent for non-read-only unary calls (first `send_data`
+        // write for body-bearing requests; successful `send_request` for bodyless mutations) so
+        // pre-send `ConnectionLostError` is definite (`Terms`, `E3`, `T2c`). The body is driven
+        // inline in `execute_unary_on_stream`, so no frame can be sent after return/drop (`T10`).
+        let track_sent = !self.scope.read_only;
 
         let mut retry_backoff = RetryBackoff::from_config(&self.client.retry_config());
         let mut prior_uncertainty = false;
@@ -791,8 +883,17 @@ impl BasinClient {
         &self.base_url
     }
 
-    pub(crate) fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
-        let base = self.base.with_retry(retry)?;
+    pub(crate) fn with_retry(
+        self,
+        retry: RetryConfig,
+        op: &'static str,
+        stream: Option<&StreamName>,
+    ) -> Result<Self, ValidationError> {
+        let scope = match stream {
+            Some(stream) => OpScope::stream(op, self.name.as_ref(), stream.as_ref(), true),
+            None => OpScope::basin(op, self.name.as_ref(), true),
+        };
+        let base = self.base.with_retry(retry, scope)?;
         Ok(Self { base, ..self })
     }
 
@@ -802,6 +903,13 @@ impl BasinClient {
 
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
         self.base.shutdown_token()
+    }
+
+    pub(crate) fn register_client_close(
+        &self,
+        hook: Weak<dyn ClientCloseHook>,
+    ) -> ClientCloseRegistration {
+        self.base.register_client_close(hook)
     }
 
     pub(crate) fn uri(&self, path: impl AsRef<str>) -> Uri {
@@ -1234,6 +1342,8 @@ mod tests {
             inner: Arc::new(BaseClientInner {
                 client: executor,
                 shutdown: CancellationToken::new(),
+                session_close: SessionCloseRegistry::default(),
+                close_lock: Mutex::new(()),
                 default_headers,
                 access_token_provider: access_token_provider.provider,
                 request_timeout: config.request_timeout,
@@ -1570,6 +1680,8 @@ mod tests {
             inner: Arc::new(BaseClientInner {
                 client: executor.clone(),
                 shutdown: CancellationToken::new(),
+                session_close: SessionCloseRegistry::default(),
+                close_lock: Mutex::new(()),
                 default_headers: HeaderMap::new(),
                 access_token_provider: Some(provider.clone()),
                 request_timeout: Duration::from_secs(1),
@@ -1909,5 +2021,27 @@ mod tests {
         }
         assert!(held_a.is_some());
         assert_eq!(decoded2, 3);
+    }
+
+    #[cfg(feature = "_hidden")]
+    #[test]
+    fn default_headers_connection_does_not_strip_sdk_headers() {
+        let mut defaults = HeaderMap::new();
+        defaults.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("authorization, content-encoding, s2-basin, x-hop"),
+        );
+        defaults.insert("x-hop", HeaderValue::from_static("drop-me"));
+        defaults.insert(http::header::TE, HeaderValue::from_static("Trailers"));
+        defaults.insert("x-keep", HeaderValue::from_static("ok"));
+
+        let config = S2Config::new("secret-token").with_default_headers(defaults);
+        let (prepared, _) = BaseClient::prepare(&config).unwrap();
+
+        assert!(prepared.contains_key(AUTHORIZATION));
+        assert!(!prepared.contains_key(http::header::CONNECTION));
+        assert!(!prepared.contains_key("x-hop"));
+        assert_eq!(prepared[http::header::TE], "trailers");
+        assert_eq!(prepared["x-keep"], "ok");
     }
 }

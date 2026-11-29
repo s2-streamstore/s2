@@ -3,8 +3,8 @@ pub mod read;
 
 pub(crate) use append::{
     AppendPermit, AppendPermits, AppendSession, AppendSessionConfig, AppendSessionCore, Command,
-    FinishOnDrop, FlushQueue, FrontendAccounting, ProducerBatchOutcome, RecordAckTx, SessionAbort,
-    SessionFrontend, SubmitTicket, define_submit_ticket, validate_max_unacked_bytes,
+    FinishOnDrop, FlushQueue, FrontendAccounting, RecordAckTx, SessionAbort, SessionFrontend,
+    SubmitTicket, define_submit_ticket, ticket_channel, validate_max_unacked_bytes,
     validate_reserve_bytes,
 };
 pub(crate) use read::{ReadBatchSession, ReadSession, ReadSessionConfig};

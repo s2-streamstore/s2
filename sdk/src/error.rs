@@ -812,96 +812,15 @@ define_message_error! {
     }
 }
 
-/// A successful response or session message could not be decoded or violated an SDK check.
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct ProtocolError {
-    /// Diagnostic detail describing the protocol failure.
-    pub message: String,
-    pub(crate) no_side_effects: bool,
-    pub(crate) context: ErrorContext,
-}
-
-impl fmt::Debug for ProtocolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ds = f.debug_struct("ProtocolError");
-        ds.field("message", &self.message)
-            .field("has_no_side_effects", &self.has_no_side_effects());
-        self.context.debug_fields(&mut ds);
-        ds.finish()
+define_message_error! {
+    /// A successful response or session message could not be decoded or violated an SDK check.
+    pub struct ProtocolError {
+        field_doc: "Diagnostic detail describing the protocol failure.",
+        prefix: "protocol",
+        retryable: false,
+        retryable_doc: "Whether retrying the request may succeed (always `false`).",
     }
 }
-
-impl ProtocolError {
-    /// Construct a [`ProtocolError`] with the given diagnostic message.
-    ///
-    /// Defaults [`has_no_side_effects`](Self::has_no_side_effects) to `false` (indefinite); call
-    /// [`with_no_side_effects`](Self::with_no_side_effects) to mark a local pre-send failure as
-    /// definite. Intended for building fixtures in downstream tests.
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self::new_with_context(message, ErrorContext::default())
-    }
-
-    /// Mark whether the protocol failure occurred before any side effects were possible.
-    #[must_use]
-    pub fn with_no_side_effects(mut self, no_side_effects: bool) -> Self {
-        self.no_side_effects = no_side_effects;
-        if !no_side_effects {
-            self.context.set_read_only_flag(false);
-        }
-        self
-    }
-
-    pub(crate) fn new_with_context(message: impl Into<String>, context: ErrorContext) -> Self {
-        Self {
-            message: message.into(),
-            no_side_effects: false,
-            context,
-        }
-    }
-
-    /// Construct a protocol error that occurred strictly before any bytes could be sent
-    /// (such as local frame encoding on `submit()`), guaranteeing no side effects (`Terms`/`E3`).
-    pub(crate) fn new_definite(message: impl Into<String>, context: ErrorContext) -> Self {
-        Self {
-            message: message.into(),
-            no_side_effects: true,
-            context,
-        }
-    }
-
-    pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.context.merge_missing(context);
-        self
-    }
-
-    pub(crate) fn into_read_only(mut self) -> Self {
-        self.context.set_read_only();
-        self
-    }
-
-    /// Whether retrying the request may succeed (always `false`).
-    #[must_use]
-    pub fn is_retryable(&self) -> bool {
-        false
-    }
-
-    /// Whether the failed attempt certainly had no side effects.
-    #[must_use]
-    pub fn has_no_side_effects(&self) -> bool {
-        self.no_side_effects || self.context.is_read_only()
-    }
-}
-
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.context
-            .format_with(f, format_args!("protocol: {}", self.message))
-    }
-}
-
-impl std::error::Error for ProtocolError {}
 
 /// A call was made on a client after `close()`.
 #[derive(Clone)]
@@ -2382,10 +2301,11 @@ pub(crate) fn classify_http_error<E: TransportError>(
             ConnectionLostError::new_with_context(detail, refused, context).into()
         }
         client::HttpError::RequestBuild(message) => {
-            ProtocolError::new_definite(format!("request build: {message}"), context).into()
+            ProtocolError::new_with_context(format!("request build: {message}"), context).into()
         }
         client::HttpError::RequestCompression(message) => {
-            ProtocolError::new_definite(format!("request compression: {message}"), context).into()
+            ProtocolError::new_with_context(format!("request compression: {message}"), context)
+                .into()
         }
         client::HttpError::ResponseCompression(message) => {
             ProtocolError::new_with_context(format!("response compression: {message}"), context)
@@ -2652,16 +2572,24 @@ mod tests {
     }
 
     #[test]
-    fn pre_send_request_build_and_compression_errors_are_definite() {
-        let ctx = ErrorContext::stream("append", "b", "s", false);
+    fn request_build_and_compression_errors_map_to_protocol_error() {
+        let write_ctx = ErrorContext::stream("append", "b", "s", false);
+        let read_ctx = ErrorContext::stream("read", "b", "s", true);
         for err in [
             client::HttpError::RequestBuild("bad header".into()),
             client::HttpError::RequestCompression("zstd failed".into()),
         ] {
-            let classified = classify_http_error::<AppendError>(err, ctx.clone());
+            let classified = classify_http_error::<AppendError>(err, write_ctx.clone());
             assert!(matches!(classified, AppendError::Protocol(_)));
-            assert!(classified.has_no_side_effects());
+            assert!(!classified.has_no_side_effects());
             assert!(!classified.is_retryable());
         }
+        let classified = classify_http_error::<RequestError>(
+            client::HttpError::RequestBuild("bad header".into()),
+            read_ctx,
+        );
+        assert!(matches!(classified, RequestError::Protocol(_)));
+        assert!(classified.has_no_side_effects());
+        assert!(!classified.is_retryable());
     }
 }

@@ -169,15 +169,7 @@ impl Request {
         &mut self.headers
     }
 
-    pub(crate) fn has_non_empty_body(&self) -> bool {
-        matches!(&self.body.0, BodyInner::Full(bytes) if !bytes.is_empty())
-    }
-
     pub(crate) fn with_sent_flag(self, sent: Arc<AtomicBool>) -> Self {
-        debug_assert!(
-            self.has_non_empty_body(),
-            "sent flag should only be attached to non-empty unary bodies"
-        );
         Self {
             sent: Some(sent),
             ..self
@@ -1227,7 +1219,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 }
 
 /// Strip RFC 9113 §8.2.2 connection-specific headers that `h2` rejects with `MalformedHeaders`.
-fn strip_connection_headers(headers: &mut HeaderMap) {
+pub(crate) fn strip_connection_headers(headers: &mut HeaderMap) {
     const CONNECTION_HEADERS: [HeaderName; 4] = [
         HeaderName::from_static("keep-alive"),
         HeaderName::from_static("proxy-connection"),
@@ -1237,8 +1229,19 @@ fn strip_connection_headers(headers: &mut HeaderMap) {
     for header in &CONNECTION_HEADERS {
         headers.remove(header);
     }
-    if headers.get_all(TE).iter().any(|v| v != "trailers") {
-        headers.remove(TE);
+    if headers.contains_key(TE) {
+        let all_trailers = headers
+            .get_all(TE)
+            .iter()
+            .all(|v| v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("trailers")));
+        if all_trailers {
+            // `h2` checks `te == "trailers"` case-sensitively; normalize valid case variants.
+            if headers.get_all(TE).iter().any(|v| v != "trailers") {
+                headers.insert(TE, HeaderValue::from_static("trailers"));
+            }
+        } else {
+            headers.remove(TE);
+        }
     }
     if let http::header::Entry::Occupied(entry) = headers.entry(CONNECTION) {
         let (_, values) = entry.remove_entry_mult();
@@ -1749,9 +1752,14 @@ impl<C> HostPool<C> {
             let Some(pos) = state.connections.iter().position(|conn| conn.id == id) else {
                 return false;
             };
-            state.connections.remove(pos)
+            let removed = state.connections.remove(pos);
+            // Mark retired before releasing `state` (`HostPool.state -> ConnShared.permits`) so
+            // a concurrent `retire()` cannot observe `id` already gone while `retired` is still
+            // false (`T6`).
+            removed.shared.mark_retired();
+            removed
         };
-        removed.shared.mark_retired();
+        drop(removed);
         true
     }
 }
@@ -1937,11 +1945,13 @@ where
         let removed = {
             let mut state = self.state.write().unwrap();
             state.detached = true;
-            std::mem::take(&mut state.connections)
+            let removed = std::mem::take(&mut state.connections);
+            for conn in &removed {
+                conn.shared.mark_retired();
+            }
+            removed
         };
-        for conn in removed {
-            conn.shared.mark_retired();
-        }
+        drop(removed);
     }
 
     /// Reap connections idle for at least `idle_timeout` and return the earliest
@@ -2014,7 +2024,7 @@ async fn drive_connection<T>(
     let mut ka_state = if shared.has_active_requests() {
         ka_sleep
             .as_mut()
-            .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
+            .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
         KeepAliveState::WaitingForInterval
     } else {
         KeepAliveState::Idle
@@ -2048,7 +2058,7 @@ async fn drive_connection<T>(
                         if shared.has_active_requests() {
                             ka_sleep
                                 .as_mut()
-                                .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
+                                .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
                             ka_state = KeepAliveState::WaitingForInterval;
                         } else {
                             ka_state = KeepAliveState::Idle;
@@ -2107,7 +2117,7 @@ async fn drive_connection<T>(
                 if shared.has_active_requests() {
                     ka_sleep
                         .as_mut()
-                        .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
+                        .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
                     ka_state = KeepAliveState::WaitingForInterval;
                 }
             }
@@ -2456,7 +2466,13 @@ where
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Err(HttpError::Closed),
-            res = fut => res,
+            res = fut => {
+                if self.shutdown.is_cancelled() {
+                    Err(HttpError::Closed)
+                } else {
+                    res
+                }
+            }
         }
     }
 }
@@ -2701,6 +2717,9 @@ where
             let sent_stream = self
                 .checkout_and_send(http_request, end_of_stream, request.timeout)
                 .await?;
+            if end_of_stream && let Some(ref flag) = sent {
+                flag.store(true, Ordering::Release);
+            }
             execute_unary_on_stream(sent_stream, remaining, sent).await
         })
         .await

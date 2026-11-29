@@ -2,7 +2,7 @@ use std::{
     error::Error as StdError,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -4264,16 +4264,26 @@ async fn spec_t10_early_complete_412_does_not_leak_queued_unary_data_after_retur
                 )
                 .expect("send 412 body");
 
-                // Wait until the client has returned Err(SeqNumMismatch), then grant send window
-                // credit to verify ResetOnDrop cancelled the stream so no request DATA leaks out.
+                // Wait until the client has returned Err(SeqNumMismatch), then assert the peer
+                // actively observes RST_STREAM(CANCEL) with zero leaked request DATA (`T10`).
                 client_returned.notified().await;
-                let _ = body.flow_control().release_capacity(65_536);
                 let mut total = 0usize;
-                while let Ok(Some(Ok(chunk))) =
-                    tokio::time::timeout(Duration::from_millis(50), body.data()).await
+                let mut saw_cancel = false;
+                while let Ok(Some(item)) =
+                    tokio::time::timeout(Duration::from_secs(2), body.data()).await
                 {
-                    total += chunk.len();
+                    match item {
+                        Ok(chunk) => total += chunk.len(),
+                        Err(err) => {
+                            saw_cancel = err.is_reset() && err.reason() == Some(h2::Reason::CANCEL);
+                            break;
+                        }
+                    }
                 }
+                assert!(
+                    saw_cancel,
+                    "T10: early 412 must actively reset unfinished request stream with CANCEL"
+                );
                 post_return_data_bytes.store(total, Ordering::SeqCst);
                 server_done.notify_one();
             }
@@ -4546,16 +4556,26 @@ async fn spec_t10_early_complete_2xx_does_not_leak_queued_unary_data_after_retur
                 send.send_data(bytes::Bytes::from(proto_append_ack(0, 1)), true)
                     .expect("send 200 ack body");
 
-                // After client returns Ok(ack), grant window credit and ensure ResetOnDrop cleared
-                // the stream so zero request DATA leaks out post-return.
+                // After client returns Ok(ack), assert the peer actively observes
+                // RST_STREAM(CANCEL) with zero leaked request DATA (`T10`).
                 client_returned.notified().await;
-                let _ = body.flow_control().release_capacity(65_536);
                 let mut total = 0usize;
-                while let Ok(Some(Ok(chunk))) =
-                    tokio::time::timeout(Duration::from_millis(50), body.data()).await
+                let mut saw_cancel = false;
+                while let Ok(Some(item)) =
+                    tokio::time::timeout(Duration::from_secs(2), body.data()).await
                 {
-                    total += chunk.len();
+                    match item {
+                        Ok(chunk) => total += chunk.len(),
+                        Err(err) => {
+                            saw_cancel = err.is_reset() && err.reason() == Some(h2::Reason::CANCEL);
+                            break;
+                        }
+                    }
                 }
+                assert!(
+                    saw_cancel,
+                    "T10: early 2xx must actively reset unfinished request stream with CANCEL"
+                );
                 post_return_data_bytes.store(total, Ordering::SeqCst);
                 server_done.notify_one();
             }
@@ -4606,6 +4626,10 @@ async fn spec_t6a_t10_half_closed_append_stream_resets_on_early_response_end() {
             let server_done = server_done.clone();
             let leaked_after_close = leaked_after_close.clone();
             async move {
+                if req.method() == http::Method::GET {
+                    send_tail_json(respond, 200, 0, 0);
+                    return;
+                }
                 let n = attempt_counter.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(n, 0);
                 let Some(mut s2s) = S2sResponder::open(respond) else {
@@ -4618,7 +4642,8 @@ async fn spec_t6a_t10_half_closed_append_stream_resets_on_early_response_end() {
                     .await
                     .expect("batch 0");
                 let _ = frame0;
-                // Wait for batch 1's first chunk to arrive (so batch 1 is partially written).
+                // Wait for batch 1's first chunk to arrive (so batch 1 is partially written and
+                // blocked on the 256-byte stream window).
                 let first_chunk_b1 = body
                     .data()
                     .await
@@ -4626,21 +4651,34 @@ async fn spec_t6a_t10_half_closed_append_stream_resets_on_early_response_end() {
                     .expect("no error");
                 assert!(!first_chunk_b1.is_empty());
 
-                // Send ack(0) with reconnect_advised=true (`T6a`): client marks draining, keeps
-                // writing batch 1, and once batch 1 finishes calls `close_gracefully()`, keeping
-                // `ResetOnDrop` alive! Immediately fail the response with terminal 412 while
-                // holding back window credit.
+                // Send ack(0) with reconnect_advised=true (`T6a`): client enters draining while
+                // batch 1 is still partially written and blocked on window credit. Immediately fail
+                // the response with terminal 412 while holding back window credit so ending the
+                // attempt must actively reset the unfinished request stream (`T10`).
                 s2s.send_ack(0, 1, false, true);
                 s2s.send_terminal(412, br#"{"seq_num_mismatch":99}"#);
 
                 client_closed.notified().await;
-                let _ = body.flow_control().release_capacity(65_536);
+                body.flow_control()
+                    .release_capacity(first_chunk_b1.len())
+                    .expect("release received chunk capacity");
                 let mut extra = 0usize;
-                while let Ok(Some(Ok(chunk))) =
-                    tokio::time::timeout(Duration::from_millis(50), body.data()).await
+                let mut saw_cancel = false;
+                while let Ok(Some(item)) =
+                    tokio::time::timeout(Duration::from_secs(2), body.data()).await
                 {
-                    extra += chunk.len();
+                    match item {
+                        Ok(chunk) => extra += chunk.len(),
+                        Err(err) => {
+                            saw_cancel = err.is_reset() && err.reason() == Some(h2::Reason::CANCEL);
+                            break;
+                        }
+                    }
                 }
+                assert!(
+                    saw_cancel,
+                    "T10: ended append attempt must actively reset request stream with CANCEL"
+                );
                 leaked_after_close.store(extra, Ordering::SeqCst);
                 server_done.notify_one();
             }
@@ -4648,10 +4686,11 @@ async fn spec_t6a_t10_half_closed_append_stream_resets_on_early_response_end() {
     })
     .await;
 
-    let session = server
-        .stream(no_retry_config())
-        .append_session(AppendSessionConfig::new())
-        .unwrap();
+    let stream = server.stream(no_retry_config());
+    // Warm up the HTTP/2 connection so the server's `SETTINGS_INITIAL_WINDOW_SIZE = 256` is
+    // applied before the append stream starts sending frames.
+    stream.check_tail().await.unwrap();
+    let session = stream.append_session(AppendSessionConfig::new()).unwrap();
     let t0 = session.submit(sample_append_input()).await.unwrap();
     let t1 = session.submit(sized_append_input(1024)).await.unwrap();
 
@@ -5114,4 +5153,261 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close() {
         assert!(!prod.is_open());
         assert_eq!(prod.unacked_bytes(), 0);
     });
+}
+
+// spec: r1 A7, A9
+#[tokio::test]
+async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
+    use std::task::{Context, Wake, Waker};
+
+    struct InspectWake<F: Fn() + Send + Sync> {
+        inspect: F,
+        woken: AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl<F: Fn() + Send + Sync> Wake for InspectWake<F> {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            (self.inspect)();
+            self.woken.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+        }
+    }
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let server = gated_ack_s2s_server(gate.clone(), None).await;
+    let stream = server.stream(no_retry_config());
+
+    // 1. AppendSession: custom waker reads A9 accessors synchronously on wake.
+    {
+        let sess = Arc::new(stream.append_session(AppendSessionConfig::new()).unwrap());
+        let mut ticket = Box::pin(sess.submit(sample_append_input()).await.unwrap());
+        let observed_acked = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new(InspectWake {
+            inspect: {
+                let sess = sess.clone();
+                let observed_acked = observed_acked.clone();
+                move || {
+                    let acked = sess.acked_batches();
+                    let _ = (
+                        sess.unacked_batches(),
+                        sess.unacked_bytes(),
+                        sess.last_ack(),
+                    );
+                    observed_acked.store(acked, Ordering::SeqCst);
+                }
+            },
+            woken: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        });
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(ticket.as_mut().poll(&mut cx).is_pending());
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), wake.notify.notified())
+            .await
+            .expect("ticket waker must fire without deadlocking on accounting mutex");
+        assert!(wake.woken.load(Ordering::SeqCst));
+        assert_eq!(observed_acked.load(Ordering::SeqCst), 1);
+        assert_eq!(ticket.await.unwrap().end.seq_num, 1);
+        sess.close().await.unwrap();
+    }
+
+    // 2. Producer: custom waker reads A9 accessors synchronously on wake.
+    {
+        let prod = Arc::new(
+            stream
+                .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+                .unwrap(),
+        );
+        let mut ticket = Box::pin(prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap());
+        let observed_acked = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new(InspectWake {
+            inspect: {
+                let prod = prod.clone();
+                let observed_acked = observed_acked.clone();
+                move || {
+                    let acked = prod.acked_records();
+                    let _ = (
+                        prod.unacked_records(),
+                        prod.unacked_bytes(),
+                        prod.last_ack(),
+                    );
+                    observed_acked.store(acked, Ordering::SeqCst);
+                }
+            },
+            woken: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        });
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(ticket.as_mut().poll(&mut cx).is_pending());
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), wake.notify.notified())
+            .await
+            .expect("producer ticket waker must fire without deadlocking on accounting mutex");
+        assert!(wake.woken.load(Ordering::SeqCst));
+        assert_eq!(observed_acked.load(Ordering::SeqCst), 1);
+        assert_eq!(ticket.await.unwrap().seq_num, 0);
+        prod.close().await.unwrap();
+    }
+}
+
+// spec: r1 A8a
+#[tokio::test]
+async fn spec_a8a_producer_close_before_final_ack_with_trailing_unsolicited_ack_succeeds() {
+    let first_seen = Arc::new(tokio::sync::Notify::new());
+    let release_frames = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let first_seen = first_seen.clone();
+        let release_frames = release_frames.clone();
+        move |_conn_id, req, respond| {
+            let first_seen = first_seen.clone();
+            let release_frames = release_frames.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_append_input(&mut body, &mut buf).await.is_some() {
+                    first_seen.notify_one();
+                    release_frames.notified().await;
+                    let mut combined = BytesMut::new();
+                    combined.extend_from_slice(&encode_s2s_regular_frame(
+                        &proto_append_ack(0, 1),
+                        false,
+                    ));
+                    combined.extend_from_slice(&encode_s2s_regular_frame(
+                        &proto_append_ack(1, 2),
+                        false,
+                    ));
+                    s2s.send_raw(combined.freeze(), false);
+                    let _ = s2s.wait_reset().await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let prod = server
+        .stream(no_retry_config())
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+    let ticket = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), first_seen.notified())
+        .await
+        .expect("batch 0 must reach server");
+
+    // Start `close()` BEFORE releasing the combined `[ack(0, 1), unsolicited_ack(1, 2)]` frame.
+    // Even if `ProducerTask` has not yet forwarded `Command::Close` to its owned session, shared
+    // `close_at_id` ensures the owned session ends the attempt on ack 0 and closes cleanly (`A8a`).
+    let mut close_fut = Box::pin(prod.close());
+    assert!(futures_util::poll!(close_fut.as_mut()).is_pending());
+
+    release_frames.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), close_fut)
+        .await
+        .expect("producer close must settle")
+        .expect("A8a: close() started before final ack must close cleanly without reading trailing unsolicited ack");
+    assert_eq!(ticket.await.unwrap().seq_num, 0);
+    assert_eq!(prod.acked_records(), 1);
+}
+
+// spec: r1 C12, A4c, A8c, A9
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spec_c12_a4c_client_close_wakes_reserve_waiter_and_linearizes_ack() {
+    // 1. `S2::close()` wakes a backpressured `reserve()` waiter immediately.
+    {
+        let server = auto_ack_s2s_server().await;
+        let client = server.client(no_retry_config());
+        let (basin, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin).stream(stream_name);
+
+        let sess = stream
+            .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+            .unwrap();
+        let _held = sess.reserve(64).await.unwrap();
+        let mut waiting = Box::pin(sess.reserve(64));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        client.close();
+        let err = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("S2::close() must wake backpressured reserve() immediately")
+            .expect_err("waiting reserve() must fail after S2::close()");
+        assert!(
+            matches!(err, AppendSessionError::SessionClosed(ref c) if c.failure().is_none()),
+            "idle session close on S2::close() must yield clean SessionClosed(None), got {err:?}"
+        );
+    }
+
+    // 2. Racing `S2::close()` against ack delivery never leaves `is_open() == false` with
+    //    `ticket.try_ack() == None` that later flips to `Some(Ok)`.
+    let batch_received = Arc::new(tokio::sync::Notify::new());
+    let release_ack = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let batch_received = batch_received.clone();
+        let release_ack = release_ack.clone();
+        move |_conn_id, req, respond| {
+            let batch_received = batch_received.clone();
+            let release_ack = release_ack.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_append_input(&mut body, &mut buf).await.is_some() {
+                    batch_received.notify_one();
+                    release_ack.notified().await;
+                    s2s.send_ack(0, 1, false, false);
+                    let _ = s2s.wait_reset().await;
+                }
+            }
+        }
+    })
+    .await;
+
+    for iter in 0..20 {
+        let client = server.client(no_retry_config());
+        let (basin, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin).stream(stream_name);
+        let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+        let mut ticket = sess.submit(sample_append_input()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+            .await
+            .expect("batch must reach server");
+
+        release_ack.notify_one();
+        if iter % 2 == 1 {
+            tokio::task::yield_now().await;
+        }
+        client.close();
+        assert!(!sess.is_open());
+        let immediate = ticket.try_ack();
+        let close_res = sess.close().await;
+        match close_res {
+            Ok(()) => {
+                assert!(
+                    matches!(immediate, Some(Ok(_))),
+                    "iter {iter}: if ack won before S2::close() returned, ticket.try_ack() must already be Some(Ok), got {immediate:?}"
+                );
+                assert_eq!(sess.acked_batches(), 1);
+            }
+            Err(AppendSessionError::Aborted(_)) => {
+                assert!(
+                    !matches!(immediate, Some(Ok(_))),
+                    "iter {iter}: aborted session cannot have Ok ticket"
+                );
+                assert!(matches!(ticket.await, Err(AppendSessionError::Aborted(_))));
+                assert_eq!(sess.acked_batches(), 0);
+            }
+            other => panic!("iter {iter}: unexpected close result: {other:?}"),
+        }
+    }
 }

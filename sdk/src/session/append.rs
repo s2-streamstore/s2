@@ -4,7 +4,7 @@ use std::{
     future::Future,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
         atomic::{AtomicU32, Ordering},
     },
     task::{Context, Poll},
@@ -22,7 +22,7 @@ use tokio::{
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
-    api::{BasinClient, Streaming},
+    api::{BasinClient, ClientCloseHook, ClientCloseRegistration, Streaming},
     batching::{MatchSeqState, RECORD_BATCH_MIN},
     cancel::CancellationToken,
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
@@ -78,8 +78,52 @@ pub(crate) fn validate_max_unacked_bytes(max_unacked_bytes: usize) -> Result<(),
     Ok(())
 }
 
+struct TicketSlot<T> {
+    outcome: OnceLock<Result<T, AppendSessionError>>,
+}
+
+/// Two-phase ticket sender separating lock-free outcome publication from `oneshot` wakeup so
+/// caller `Waker`s never execute while [`FrontendAccounting`] is locked.
+pub(crate) struct TicketSender<T> {
+    slot: Arc<TicketSlot<T>>,
+    wake: oneshot::Sender<()>,
+}
+
+impl<T> TicketSender<T> {
+    /// Publish the outcome into the lock-free slot without invoking any caller wakers.
+    /// Returns the wake handle to fire after releasing any mutex.
+    pub(crate) fn publish(self, res: Result<T, AppendSessionError>) -> oneshot::Sender<()> {
+        let _ = self.slot.outcome.set(res);
+        self.wake
+    }
+
+    /// Publish and immediately wake waiters (when no mutex is held).
+    pub(crate) fn send(self, res: Result<T, AppendSessionError>) {
+        let _ = self.publish(res).send(());
+    }
+}
+
+pub(crate) struct TicketReceiver<T> {
+    slot: Arc<TicketSlot<T>>,
+    wake_rx: oneshot::Receiver<()>,
+}
+
+pub(crate) fn ticket_channel<T>() -> (TicketSender<T>, TicketReceiver<T>) {
+    let slot = Arc::new(TicketSlot {
+        outcome: OnceLock::new(),
+    });
+    let (wake, wake_rx) = oneshot::channel();
+    (
+        TicketSender {
+            slot: slot.clone(),
+            wake,
+        },
+        TicketReceiver { slot, wake_rx },
+    )
+}
+
 enum TicketState<T> {
-    Pending(oneshot::Receiver<Result<T, AppendSessionError>>),
+    Pending(TicketReceiver<T>),
     Done(Result<T, AppendSessionError>),
 }
 
@@ -91,10 +135,7 @@ pub(crate) struct SubmitTicket<T> {
 }
 
 impl<T: Clone> SubmitTicket<T> {
-    pub(crate) fn from_frontend<S>(
-        rx: oneshot::Receiver<Result<T, AppendSessionError>>,
-        frontend: &SessionFrontend<S>,
-    ) -> Self {
+    pub(crate) fn from_frontend<S>(rx: TicketReceiver<T>, frontend: &SessionFrontend<S>) -> Self {
         Self {
             state: TicketState::Pending(rx),
             lifecycle: frontend.lifecycle.clone(),
@@ -114,11 +155,27 @@ impl<T: Clone> SubmitTicket<T> {
 
     pub(crate) fn try_ack(&mut self) -> Option<Result<T, AppendSessionError>> {
         let res = match &mut self.state {
-            TicketState::Pending(rx) => match rx.try_recv() {
-                Ok(res) => res,
-                Err(oneshot::error::TryRecvError::Closed) => Err(self.closed_err()),
-                Err(oneshot::error::TryRecvError::Empty) => return None,
-            },
+            TicketState::Pending(rx) => {
+                if let Some(res) = rx.slot.outcome.get() {
+                    res.clone()
+                } else {
+                    match rx.wake_rx.try_recv() {
+                        Ok(()) => rx
+                            .slot
+                            .outcome
+                            .get()
+                            .expect("outcome published before wake")
+                            .clone(),
+                        Err(oneshot::error::TryRecvError::Closed) => rx
+                            .slot
+                            .outcome
+                            .get()
+                            .cloned()
+                            .unwrap_or_else(|| Err(self.closed_err())),
+                        Err(oneshot::error::TryRecvError::Empty) => return None,
+                    }
+                }
+            }
             TicketState::Done(_) => return None,
         };
         self.state = TicketState::Done(res.clone());
@@ -133,17 +190,34 @@ impl<T: Clone + Unpin> Future for SubmitTicket<T> {
         let this = self.get_mut();
         match &mut this.state {
             TicketState::Done(outcome) => Poll::Ready(outcome.clone()),
-            TicketState::Pending(rx) => match Pin::new(rx).poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(recv) => {
-                    let res = match recv {
-                        Ok(res) => res,
-                        Err(_) => Err(this.closed_err()),
-                    };
+            TicketState::Pending(rx) => {
+                if let Some(res) = rx.slot.outcome.get() {
+                    let res = res.clone();
                     this.state = TicketState::Done(res.clone());
-                    Poll::Ready(res)
+                    return Poll::Ready(res);
                 }
-            },
+                match Pin::new(&mut rx.wake_rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(recv) => {
+                        let res = match recv {
+                            Ok(()) => rx
+                                .slot
+                                .outcome
+                                .get()
+                                .expect("outcome published before wake")
+                                .clone(),
+                            Err(_) => rx
+                                .slot
+                                .outcome
+                                .get()
+                                .cloned()
+                                .unwrap_or_else(|| Err(this.closed_err())),
+                        };
+                        this.state = TicketState::Done(res.clone());
+                        Poll::Ready(res)
+                    }
+                }
+            }
         }
     }
 }
@@ -392,13 +466,6 @@ impl SessionLifecycle {
         }
     }
 
-    pub(crate) fn session_closed_err(&self, context: &ErrorContext) -> AppendSessionError {
-        AppendSessionError::SessionClosed(SessionClosedError::new_with_context(
-            self.terminal_err(),
-            context.clone(),
-        ))
-    }
-
     pub(crate) fn finish(&self, result: Result<(), AppendSessionError>) {
         self.state.send_if_modified(|s| {
             if matches!(s, LifecycleState::Closed(_)) {
@@ -545,11 +612,16 @@ pub(crate) enum Command<S> {
 ///
 /// [`Producer`](crate::producer::Producer) and its owned [`AppendSessionCore`] share a single
 /// `Arc<StdMutex<FrontendAccounting>>` and [`SessionAbort`] so ack commits, permit releases,
-/// outgoing HTTP/2 writes, and synchronous `abort()` linearize atomically (`A8`, `A9`, `T10`).
+/// outgoing HTTP/2 writes, `close()` cut points, and synchronous `abort()` / `S2::close()`
+/// linearize atomically (`A8`, `A9`, `T10`, `C12`).
 pub(crate) struct FrontendAccounting {
     last_accepted_id: u64,
     acked_count: u64,
     last_ack: Option<AppendAck>,
+    /// Set to `Some(last_accepted_id)` on `start_close()` so an owned append session ends
+    /// immediately upon acknowledging the final accepted record without waiting for
+    /// `ProducerTask` to forward `Command::Close` (`A8a`).
+    close_at_id: Option<u64>,
     match_seq: MatchSeqState,
 }
 
@@ -559,6 +631,7 @@ impl FrontendAccounting {
             last_accepted_id: 0,
             acked_count: 0,
             last_ack: None,
+            close_at_id: None,
             match_seq,
         }))
     }
@@ -578,6 +651,22 @@ pub(crate) struct SessionFrontend<S> {
     abort: SessionAbort,
     permits: Option<AppendPermits>,
     context: ErrorContext,
+}
+
+impl<S: Send + 'static> ClientCloseHook for SessionFrontend<S> {
+    fn on_client_close(&self) {
+        let wakes = {
+            // Acquire `accounting` after `shutdown.cancel()` so any in-progress `try_settle_ack`
+            // or `run_if_not_aborted` finishes before `S2::close()` returns (`C12`, `A8c`), and
+            // close `permits` immediately so `unacked_bytes()` drops to 0 and waiters wake.
+            let _accounting = self.accounting.lock().unwrap();
+            self.permits
+                .as_ref()
+                .map(AppendPermits::close_deferred)
+                .unwrap_or_else(PermitWakes::empty)
+        };
+        wakes.wake();
+    }
 }
 
 impl<S> SessionFrontend<S> {
@@ -636,23 +725,20 @@ impl<S> SessionFrontend<S> {
             .and_then(SessionLifecycle::terminal_err)
     }
 
-    fn is_terminated(&self) -> bool {
+    fn is_closed_or_failed(&self) -> bool {
         self.lifecycle.is_closed()
             || self.lifecycle.has_terminal_err()
-            || self.abort.is_cancelled()
             || self.owned_has_terminal_err()
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.is_closed_or_failed() || self.abort.is_cancelled()
     }
 
     pub(crate) fn head_waiter_bytes(&self) -> Option<usize> {
         self.permits
             .as_ref()
             .and_then(AppendPermits::head_waiter_bytes)
-    }
-
-    fn is_terminally_closing(&self) -> bool {
-        self.abort.is_cancelled()
-            || self.lifecycle.has_terminal_err()
-            || self.owned_has_terminal_err()
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -693,7 +779,8 @@ impl<S> SessionFrontend<S> {
     }
 
     /// Run `f` under `accounting` if the session has not been aborted, returning `None` if already
-    /// aborted. Linearizes outgoing HTTP/2 writes with synchronous `abort()` (`A8c`, `T10`).
+    /// aborted. Linearizes outgoing HTTP/2 writes with synchronous `abort()` and `S2::close()`
+    /// (`A8c`, `T10`, `C12`).
     pub(crate) fn run_if_not_aborted<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
         let _accounting = self.accounting.lock().unwrap();
         if self.abort.is_cancelled() {
@@ -702,19 +789,20 @@ impl<S> SessionFrontend<S> {
         Some(f())
     }
 
-    /// Atomically commit an ack under `accounting -> permits` (`A8a`, `A8c`, `A9`).
+    /// Atomically commit an ack under `accounting -> permits` (`A8a`, `A8c`, `A9`), returning
+    /// `(new_acked, close_complete, on_commit_output)`.
     ///
-    /// Returns `None` if `abort()` or `client.close()` already cancelled the session, preventing
-    /// any late ack arriving after the abort boundary from turning an aborted session into
-    /// success (`T10`). `on_commit` runs while `accounting` is held so `acked_count` never
-    /// advances ahead of permit release or ticket dispatch (`A7`) and a concurrent `abort()`
-    /// cannot return before the committed ack's ticket is ready.
-    pub(crate) fn try_settle_ack(
+    /// Returns `None` if `abort()` or `S2::close()` already cancelled the session, preventing any
+    /// late ack arriving after the abort boundary from turning an aborted session into success
+    /// (`T10`). `on_commit` publishes ticket outcomes and releases permit capacity while
+    /// `accounting` is held, returning deferred wake handles to fire outside the lock so caller
+    /// `Waker`s never re-enter `accounting`.
+    pub(crate) fn try_settle_ack<R>(
         &self,
         count: usize,
         ack: AppendAck,
-        on_commit: impl FnOnce(u64),
-    ) -> Option<u64> {
+        on_commit: impl FnOnce() -> R,
+    ) -> Option<(u64, bool, R)> {
         let mut accounting = self.accounting.lock().unwrap();
         if self.abort.is_cancelled() {
             return None;
@@ -722,8 +810,9 @@ impl<S> SessionFrontend<S> {
         accounting.acked_count += count as u64;
         accounting.last_ack = Some(ack);
         let new_acked = accounting.acked_count;
-        on_commit(new_acked);
-        Some(new_acked)
+        let close_complete = accounting.close_at_id == Some(new_acked);
+        let out = on_commit();
+        Some((new_acked, close_complete, out))
     }
 
     pub(crate) fn validate_monotonic(&self, ack: &AppendAck) -> Result<(), AppendSessionError> {
@@ -745,27 +834,10 @@ impl<S> SessionFrontend<S> {
         ))
     }
 
-    async fn wait_closed_session_err(&self) -> AppendSessionError {
-        let _ = self.lifecycle.wait_closed().await;
-        self.lifecycle.session_closed_err(&self.context)
-    }
-
-    /// Complete an async `submit()` after acquiring a permit, waiting for final settlement when
-    /// the session is terminally closing so the returned [`SessionClosedError`] carries the
-    /// settled session failure (`A4c`, `E6`).
-    pub(crate) async fn finish_submit<T>(
-        &self,
-        res: Result<T, AppendSessionError>,
-    ) -> Result<T, AppendSessionError> {
-        match res {
-            Err(AppendSessionError::SessionClosed(_)) if self.is_terminally_closing() => {
-                Err(self.wait_closed_session_err().await)
-            }
-            other => other,
-        }
-    }
-
-    fn closed_err_on_submit(&self, has_unacked: bool) -> AppendSessionError {
+    /// Snapshot the `SessionClosedError` for a rejected `reserve()`/`submit()` call under
+    /// `accounting` (`E6`, `A8`).
+    fn closed_err_locked(&self, accounting: &FrontendAccounting) -> AppendSessionError {
+        let has_unacked = accounting.last_accepted_id > accounting.acked_count;
         let failure = self
             .lifecycle
             .terminal_err()
@@ -783,6 +855,20 @@ impl<S> SessionFrontend<S> {
         self.session_closed_err(failure)
     }
 
+    fn closed_err(&self) -> AppendSessionError {
+        let accounting = self.accounting.lock().unwrap();
+        self.closed_err_locked(&accounting)
+    }
+
+    fn check_open_for_reserve(&self) -> Result<(), AppendSessionError> {
+        let accounting = self.accounting.lock().unwrap();
+        if self.is_open() {
+            Ok(())
+        } else {
+            Err(self.closed_err_locked(&accounting))
+        }
+    }
+
     /// Atomically check open state, construct the submit payload under `accounting`, enqueue
     /// `Command::Submit`, and advance `last_accepted_id` (`A4b`, `A4c`).
     pub(crate) fn accept<F>(&self, build: F) -> Result<(), AppendSessionError>
@@ -790,13 +876,12 @@ impl<S> SessionFrontend<S> {
         F: FnOnce(&mut MatchSeqState) -> Result<S, AppendSessionError>,
     {
         let mut accounting = self.accounting.lock().unwrap();
-        let has_unacked = accounting.last_accepted_id > accounting.acked_count;
         if !self.is_open() {
-            return Err(self.closed_err_on_submit(has_unacked));
+            return Err(self.closed_err_locked(&accounting));
         }
         let item = build(&mut accounting.match_seq)?;
         if self.cmd_tx.send(Command::Submit(item)).is_err() {
-            return Err(self.closed_err_on_submit(has_unacked));
+            return Err(self.closed_err_locked(&accounting));
         }
         accounting.last_accepted_id += 1;
         Ok(())
@@ -816,50 +901,31 @@ impl<S> SessionFrontend<S> {
         }
     }
 
-    async fn check_open_for_reserve(&self) -> Result<(), AppendSessionError> {
-        if self.lifecycle.is_closed() {
-            return Err(self.lifecycle.session_closed_err(&self.context));
-        }
-        if self.is_terminally_closing() {
-            return Err(self.wait_closed_session_err().await);
-        }
-        if self.lifecycle.is_closing_or_closed() {
-            return Err(self.lifecycle.session_closed_err(&self.context));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn reserve(&self, bytes: usize) -> Result<AppendPermit, AppendSessionError> {
         let permits = self
             .permits
             .as_ref()
             .expect("reserve requires a permit pool");
 
-        self.check_open_for_reserve().await?;
+        self.check_open_for_reserve()?;
 
         let permit = tokio::select! {
             biased;
-            _ = self.lifecycle.wait_closing_or_closed() => {
-                return Err(self
-                    .check_open_for_reserve()
-                    .await
-                    .expect_err("lifecycle is closing or closed"));
-            }
+            _ = self.abort.cancelled() => return Err(self.closed_err()),
+            _ = self.lifecycle.wait_closing_or_closed() => return Err(self.closed_err()),
             _ = async {
                 match self.owned_lifecycle.as_ref() {
                     Some(owned) => owned.wait_closing_or_closed().await,
                     None => std::future::pending().await,
                 }
-            } => {
-                return Err(self.wait_closed_session_err().await);
-            }
+            } => return Err(self.closed_err()),
             permit = permits.acquire(bytes) => match permit {
                 Some(permit) => permit,
-                None => return Err(self.wait_closed_session_err().await),
+                None => return Err(self.closed_err()),
             },
         };
 
-        self.check_open_for_reserve().await?;
+        self.check_open_for_reserve()?;
         Ok(permit)
     }
 
@@ -868,7 +934,7 @@ impl<S> SessionFrontend<S> {
             let accounting = self.accounting.lock().unwrap();
             let target_id = accounting.last_accepted_id;
 
-            // Every ack dispatches its ticket while holding `accounting`, so
+            // Every ack publishes its ticket outcome while holding `accounting`, so
             // `acked_count >= target_id` guarantees every covered ticket is already ready (`A7`,
             // `A9`). Still skip the fast path while an abort has not yet committed closed state
             // (`A8c`).
@@ -926,8 +992,10 @@ impl<S> SessionFrontend<S> {
     }
 
     pub(crate) fn start_close(&self) {
-        let _accounting = self.accounting.lock().unwrap();
+        let mut accounting = self.accounting.lock().unwrap();
         if !self.abort.is_cancelled() && self.lifecycle.mark_closing() {
+            let last_id = accounting.last_accepted_id;
+            accounting.close_at_id.get_or_insert(last_id);
             let _ = self.cmd_tx.send(Command::Close);
         }
     }
@@ -942,21 +1010,22 @@ impl<S> SessionFrontend<S> {
     /// counters drop to `0` immediately and no late ack or unsent write can cross the abort
     /// boundary (`T10`).
     pub(crate) fn abort(&self, explicit: bool) {
-        let _accounting = self.accounting.lock().unwrap();
-        if self.lifecycle.is_closed()
-            || self.lifecycle.has_terminal_err()
-            || self.owned_has_terminal_err()
-        {
-            return;
-        }
-        if explicit {
-            self.abort.cancel_explicit();
-        } else {
-            self.abort.cancel_dropped();
-        }
-        if let Some(ref permits) = self.permits {
-            permits.close();
-        }
+        let wakes = {
+            let _accounting = self.accounting.lock().unwrap();
+            if self.is_closed_or_failed() {
+                return;
+            }
+            if explicit {
+                self.abort.cancel_explicit();
+            } else {
+                self.abort.cancel_dropped();
+            }
+            self.permits
+                .as_ref()
+                .map(AppendPermits::close_deferred)
+                .unwrap_or_else(PermitWakes::empty)
+        };
+        wakes.wake();
     }
 
     /// Phase 1 of session settlement (`A8`, `A9`): under `accounting`, drain queued commands,
@@ -968,23 +1037,29 @@ impl<S> SessionFrontend<S> {
         cmd_rx: &mut mpsc::UnboundedReceiver<Command<S>>,
         compute_failure: impl FnOnce(&[Command<S>]) -> (Option<AppendSessionError>, R),
     ) -> (Vec<Command<S>>, Option<AppendSessionError>, R) {
-        let _accounting = self.accounting.lock().unwrap();
-        cmd_rx.close();
-        let mut queued = Vec::new();
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            queued.push(cmd);
-        }
-        let (session_failure, extra) = compute_failure(&queued);
-        if let Some(ref permits) = self.permits {
-            permits.close();
-        }
-        match &session_failure {
-            Some(err) => self.lifecycle.set_terminal_err(err.clone()),
-            None => {
-                self.lifecycle.mark_closing();
+        let (res, wakes) = {
+            let _accounting = self.accounting.lock().unwrap();
+            cmd_rx.close();
+            let mut queued = Vec::new();
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                queued.push(cmd);
             }
-        }
-        (queued, session_failure, extra)
+            let (session_failure, extra) = compute_failure(&queued);
+            let wakes = self
+                .permits
+                .as_ref()
+                .map(AppendPermits::close_deferred)
+                .unwrap_or_else(PermitWakes::empty);
+            match &session_failure {
+                Some(err) => self.lifecycle.set_terminal_err(err.clone()),
+                None => {
+                    self.lifecycle.mark_closing();
+                }
+            }
+            ((queued, session_failure, extra), wakes)
+        };
+        wakes.wake();
+        res
     }
 
     /// Phase 2 of session settlement (`A7`, `A8a`): settle all pending flushes and publish the
@@ -1029,7 +1104,9 @@ impl AppendSessionCore {
             dropped_abort_msg,
         );
         let accounting = FrontendAccounting::new(MatchSeqState::from_option(None));
-        Self::new_inner(client, stream, headers, permits, op, abort, accounting)
+        Self::new_inner(
+            client, stream, headers, permits, op, abort, accounting, true,
+        )
     }
 
     pub(crate) fn new_owned(
@@ -1040,9 +1117,10 @@ impl AppendSessionCore {
         abort: SessionAbort,
         accounting: Arc<StdMutex<FrontendAccounting>>,
     ) -> Self {
-        Self::new_inner(client, stream, headers, None, op, abort, accounting)
+        Self::new_inner(client, stream, headers, None, op, abort, accounting, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         client: BasinClient,
         stream: StreamName,
@@ -1051,6 +1129,7 @@ impl AppendSessionCore {
         op: &'static str,
         abort: SessionAbort,
         accounting: Arc<StdMutex<FrontendAccounting>>,
+        register_client_close: bool,
     ) -> Self {
         let basin = client.name.clone();
         let compression = client.base().compression().into_api();
@@ -1059,6 +1138,9 @@ impl AppendSessionCore {
 
         let span = debug_span!("append_session", op, basin = %basin, stream = %stream);
         let finish_guard = FinishOnDrop::from_frontend(&frontend);
+        let client_close_reg = register_client_close.then(|| {
+            client.register_client_close(Arc::downgrade(&frontend) as Weak<dyn ClientCloseHook>)
+        });
         let task = AppendSessionTask {
             client,
             stream: stream.clone(),
@@ -1072,6 +1154,7 @@ impl AppendSessionCore {
                 closing: false,
             },
             _finish_guard: finish_guard,
+            _client_close_reg: client_close_reg,
         };
         tokio::spawn(task.run().instrument(span));
 
@@ -1087,23 +1170,19 @@ impl AppendSessionCore {
         self.frontend.lifecycle()
     }
 
-    fn encode_batch(&self, input: AppendInput) -> Result<(Bytes, BatchMeta), AppendSessionError> {
+    fn encode_batch(&self, input: AppendInput) -> (Bytes, BatchMeta) {
         // Encode and compress on the caller task before taking the gate so the session task stays
-        // focused on network I/O and state transitions.
+        // focused on network I/O and state transitions. Every A2-validated batch (<= 1 MiB) fits
+        // well within the 16 MiB S2S frame ceiling, and compressing into a Vec is infallible.
         let meta = BatchMeta {
             record_count: input.records().len() as u64,
             match_seq_num: input.match_seq_num(),
         };
         let api_input = input.into_proto();
         let frame = s2s::SessionMessage::regular(self.compression, &api_input)
-            .map_err(|err| {
-                AppendSessionError::Protocol(ProtocolError::new_definite(
-                    format!("failed to encode append frame: {err}"),
-                    self.frontend.context().clone(),
-                ))
-            })?
+            .expect("validated append batch fits within s2s frame limits")
             .encode();
-        Ok((frame, meta))
+        (frame, meta)
     }
 
     pub(crate) fn submit(
@@ -1111,8 +1190,8 @@ impl AppendSessionCore {
         input: AppendInput,
         permit: Option<AppendPermit>,
     ) -> Result<BatchSubmitTicket, AppendSessionError> {
-        let (frame, meta) = self.encode_batch(input)?;
-        let (ack_tx, ack_rx) = oneshot::channel();
+        let (frame, meta) = self.encode_batch(input);
+        let (ack_tx, ack_rx) = ticket_channel();
         self.frontend.accept(|_| {
             Ok(InflightAppend {
                 frame,
@@ -1132,31 +1211,33 @@ impl AppendSessionCore {
         input: AppendInput,
         ack_txs: Vec<RecordAckTx>,
         permit: AppendPermit,
-    ) -> Result<oneshot::Receiver<ProducerBatchOutcome>, (Vec<RecordAckTx>, AppendPermit)> {
-        let Ok((frame, meta)) = self.encode_batch(input) else {
-            return Err((ack_txs, permit));
-        };
-        let (done_tx, done_rx) = oneshot::channel();
+    ) -> Result<(), (Vec<RecordAckTx>, AppendPermit)> {
+        let (frame, meta) = self.encode_batch(input);
         let append = InflightAppend {
             frame,
             meta,
-            settlement: BatchSettlement::Producer {
-                ack_txs,
-                permit,
-                done_tx,
-            },
+            settlement: BatchSettlement::Producer { ack_txs, permit },
             may_have_been_appended: false,
         };
         match self.frontend.accept_owned(append) {
-            Ok(()) => Ok(done_rx),
+            Ok(()) => Ok(()),
             Err(InflightAppend {
-                settlement:
-                    BatchSettlement::Producer {
-                        ack_txs, permit, ..
-                    },
+                settlement: BatchSettlement::Producer { ack_txs, permit },
                 ..
             }) => Err((ack_txs, permit)),
             Err(_) => unreachable!("accept_owned returns the submitted Producer batch"),
+        }
+    }
+
+    pub(crate) fn forward_flush(&self, flush: PendingFlush) -> Result<(), PendingFlush> {
+        let _accounting = self.frontend.accounting.lock().unwrap();
+        if !self.frontend.is_open() {
+            return Err(flush);
+        }
+        match self.frontend.cmd_tx.send(Command::Flush(flush)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendError(Command::Flush(flush))) => Err(flush),
+            Err(_) => unreachable!("sent Command::Flush"),
         }
     }
 
@@ -1256,10 +1337,7 @@ impl AppendSession {
             .map_err(|e| self.core.frontend.context.format_validation(e))?;
         let bytes = input.metered_bytes();
         let permit = self.reserve(bytes).await?;
-        self.core
-            .frontend
-            .finish_submit(permit.submit_validated(input, bytes))
-            .await
+        permit.submit_validated(input, bytes)
     }
 
     /// Reserve capacity for a batch of up to `bytes` metered bytes to be submitted.
@@ -1361,9 +1439,9 @@ impl AppendSession {
     /// Immediately abort the session without waiting for unacknowledged batches.
     ///
     /// Equivalent to dropping the session early while keeping the handle alive (for example, when
-    /// the handle is shared behind an `Arc`). Already-sent unacknowledged batches fail with
-    /// [`AbortedError`], and unsent batches fail with [`SessionClosedError`]. Calling `abort()`
-    /// after the session has already closed is a no-op.
+    /// the handle is shared behind an `Arc`). Batches that may have been appended fail with
+    /// [`AbortedError`], and other pending batches fail with [`SessionClosedError`]. Calling
+    /// `abort()` after the session has already closed is a no-op.
     pub fn abort(&self) {
         self.core.abort_explicit();
     }
@@ -1455,6 +1533,48 @@ struct PermitWaiter {
     granted: oneshot::Sender<()>,
 }
 
+/// Deferred wakeups produced while mutating [`PermitsState`] under an outer lock, so caller
+/// `Waker`s run strictly after both `accounting` and `permits` locks are released.
+#[must_use]
+struct PermitWakes {
+    inner: Option<Arc<StdMutex<PermitsState>>>,
+    granted: Vec<(usize, oneshot::Sender<()>)>,
+    dropped_waiters: Vec<PermitWaiter>,
+    head_notify: Option<Arc<Notify>>,
+}
+
+impl PermitWakes {
+    fn empty() -> Self {
+        Self {
+            inner: None,
+            granted: Vec::new(),
+            dropped_waiters: Vec::new(),
+            head_notify: None,
+        }
+    }
+
+    fn wake(mut self) {
+        drop(std::mem::take(&mut self.dropped_waiters));
+        let mut refunds = Vec::new();
+        for (bytes, tx) in self.granted.drain(..) {
+            if tx.send(()).is_err() {
+                refunds.push(bytes);
+            }
+        }
+        if let Some(notify) = self.head_notify.take() {
+            notify.notify_one();
+        }
+        if !refunds.is_empty()
+            && let Some(inner) = self.inner.take()
+        {
+            for bytes in refunds {
+                let wakes = { inner.lock().unwrap().release_deferred(bytes, &inner) };
+                wakes.wake();
+            }
+        }
+    }
+}
+
 struct PermitsState {
     available_batches: Option<usize>,
     total_bytes: usize,
@@ -1479,51 +1599,62 @@ impl PermitsState {
         self.available_bytes -= bytes;
     }
 
-    fn notify_head_waiter_changed(&self) {
-        if let Some(ref notify) = self.head_waiter_notify {
-            notify.notify_one();
-        }
-    }
-
-    fn close(&mut self) {
+    fn close_deferred(&mut self) -> PermitWakes {
         if self.closed {
-            return;
+            return PermitWakes::empty();
         }
         self.closed = true;
         self.available_bytes = self.total_bytes;
-        self.waiters.clear();
+        let dropped_waiters = self.waiters.drain(..).collect();
+        PermitWakes {
+            inner: None,
+            granted: Vec::new(),
+            dropped_waiters,
+            head_notify: None,
+        }
     }
 
-    fn release(&mut self, bytes: usize) {
+    fn release_deferred(
+        &mut self,
+        bytes: usize,
+        inner: &Arc<StdMutex<PermitsState>>,
+    ) -> PermitWakes {
         if self.closed {
-            return;
+            return PermitWakes::empty();
         }
         if let Some(c) = self.available_batches.as_mut() {
             *c += 1;
         }
         self.available_bytes += bytes;
         let head_before = self.waiters.front().map(|w| w.id);
-        self.grant_next_from(head_before);
+        self.grant_next_from(head_before, inner)
     }
 
-    fn grant_next_from(&mut self, head_before: Option<u64>) {
+    fn grant_next_from(
+        &mut self,
+        head_before: Option<u64>,
+        inner: &Arc<StdMutex<PermitsState>>,
+    ) -> PermitWakes {
+        let mut granted = Vec::new();
         while let Some(front) = self.waiters.front() {
             if !self.can_satisfy(front.bytes) {
                 break;
             }
             let waiter = self.waiters.pop_front().expect("checked front");
             self.take(waiter.bytes);
-            if waiter.granted.send(()).is_err() {
-                // Waiter was dropped concurrently; immediately refund and continue FIFO granting.
-                if let Some(c) = self.available_batches.as_mut() {
-                    *c += 1;
-                }
-                self.available_bytes += waiter.bytes;
-            }
+            granted.push((waiter.bytes, waiter.granted));
         }
         let head_after = self.waiters.front().map(|w| w.id);
-        if head_after != head_before && head_after.is_some() {
-            self.notify_head_waiter_changed();
+        let head_notify = if head_after != head_before && head_after.is_some() {
+            self.head_waiter_notify.clone()
+        } else {
+            None
+        };
+        PermitWakes {
+            inner: (!granted.is_empty()).then(|| inner.clone()),
+            granted,
+            dropped_waiters: Vec::new(),
+            head_notify,
         }
     }
 }
@@ -1571,15 +1702,32 @@ impl AppendPermit {
         if new_bytes < self.bytes {
             let excess = self.bytes - new_bytes;
             self.bytes = new_bytes;
-            let mut state = self.inner.lock().unwrap();
-            if state.closed {
-                self.bytes = 0;
-                return;
-            }
-            state.available_bytes += excess;
-            let head_before = state.waiters.front().map(|w| w.id);
-            state.grant_next_from(head_before);
+            let wakes = {
+                let mut state = self.inner.lock().unwrap();
+                if state.closed {
+                    self.bytes = 0;
+                    return;
+                }
+                state.available_bytes += excess;
+                let head_before = state.waiters.front().map(|w| w.id);
+                state.grant_next_from(head_before, &self.inner)
+            };
+            wakes.wake();
         }
+    }
+
+    /// Release this permit under an outer lock (`accounting`), returning deferred wakeups to fire
+    /// after all locks are dropped.
+    fn release_deferred(mut self) -> PermitWakes {
+        let bytes = std::mem::take(&mut self.bytes);
+        let has_batch_slot = std::mem::take(&mut self.has_batch_slot);
+        if bytes == 0 && !has_batch_slot {
+            return PermitWakes::empty();
+        }
+        self.inner
+            .lock()
+            .unwrap()
+            .release_deferred(bytes, &self.inner)
     }
 
     /// Merge another byte-only permit from the same pool into `self` without acquiring the mutex.
@@ -1599,8 +1747,11 @@ impl Drop for AppendPermit {
         if self.bytes == 0 && !self.has_batch_slot {
             return;
         }
-        let mut state = self.inner.lock().unwrap();
-        state.release(self.bytes);
+        let wakes = {
+            let mut state = self.inner.lock().unwrap();
+            state.release_deferred(self.bytes, &self.inner)
+        };
+        wakes.wake();
     }
 }
 
@@ -1635,7 +1786,12 @@ impl AppendPermits {
     /// Close this permit pool, immediately zeroing `in_flight_bytes()` and turning drops of any
     /// still-held [`AppendPermit`]s into no-ops (`A8`, `A9`).
     pub(crate) fn close(&self) {
-        self.inner.lock().unwrap().close();
+        let wakes = self.close_deferred();
+        wakes.wake();
+    }
+
+    fn close_deferred(&self) -> PermitWakes {
+        self.inner.lock().unwrap().close_deferred()
     }
 
     pub(crate) fn in_flight_bytes(&self) -> usize {
@@ -1660,7 +1816,7 @@ impl AppendPermits {
     /// Acquire capacity FIFO. Returns `None` if the permit pool closed while waiting.
     pub(crate) async fn acquire(&self, bytes: usize) -> Option<AppendPermit> {
         struct AcquireGuard<'a> {
-            inner: &'a StdMutex<PermitsState>,
+            inner: &'a Arc<StdMutex<PermitsState>>,
             id: u64,
             bytes: usize,
             rx: oneshot::Receiver<()>,
@@ -1672,22 +1828,27 @@ impl AppendPermits {
                 if self.acquired {
                     return;
                 }
-                let mut state = self.inner.lock().unwrap();
-                if state.closed {
-                    return;
-                }
-                if let Some(pos) = state.waiters.iter().position(|w| w.id == self.id) {
-                    let old_head = state.waiters.front().map(|w| w.id);
-                    state.waiters.remove(pos);
-                    state.grant_next_from(old_head);
-                } else if self.rx.try_recv().is_ok() {
-                    // Grant raced with cancellation; refund immediately.
-                    state.release(self.bytes);
-                }
+                let wakes = {
+                    let mut state = self.inner.lock().unwrap();
+                    if state.closed {
+                        return;
+                    }
+                    if let Some(pos) = state.waiters.iter().position(|w| w.id == self.id) {
+                        let old_head = state.waiters.front().map(|w| w.id);
+                        state.waiters.remove(pos);
+                        state.grant_next_from(old_head, self.inner)
+                    } else if self.rx.try_recv().is_ok() {
+                        // Grant raced with cancellation; refund immediately.
+                        state.release_deferred(self.bytes, self.inner)
+                    } else {
+                        PermitWakes::empty()
+                    }
+                };
+                wakes.wake();
             }
         }
 
-        let (has_batch_slot, mut guard) = {
+        let (has_batch_slot, mut guard, head_notify) = {
             let mut state = self.inner.lock().unwrap();
             if state.closed {
                 return None;
@@ -1710,9 +1871,9 @@ impl AppendPermits {
                 bytes,
                 granted: tx,
             });
-            if was_empty {
-                state.notify_head_waiter_changed();
-            }
+            let head_notify = was_empty
+                .then(|| state.head_waiter_notify.clone())
+                .flatten();
             (
                 has_batch_slot,
                 AcquireGuard {
@@ -1722,8 +1883,12 @@ impl AppendPermits {
                     rx,
                     acquired: false,
                 },
+                head_notify,
             )
         };
+        if let Some(notify) = head_notify {
+            notify.notify_one();
+        }
 
         (&mut guard.rx).await.ok()?;
         guard.acquired = true;
@@ -1741,26 +1906,36 @@ struct BatchMeta {
     match_seq_num: Option<u64>,
 }
 
-pub(crate) type RecordAckTx =
-    oneshot::Sender<Result<crate::producer::RecordAck, AppendSessionError>>;
+pub(crate) type RecordAckTx = TicketSender<crate::producer::RecordAck>;
 
-/// Batch outcome forwarded from an owned [`AppendSessionCore`] to [`Producer`](crate::producer::Producer).
-///
-/// - `Ok(new_acked)`: records were already committed to the shared [`FrontendAccounting`], their
-///   permit released, and their tickets dispatched under the shared lock.
-/// - `Err((err, ack_txs))`: batch failed or aborted; producer seals first and then dispatches `err`
-///   in submission order (`A6`, `A8`).
-pub(crate) type ProducerBatchOutcome = Result<u64, (AppendSessionError, Vec<RecordAckTx>)>;
+enum TicketWakes {
+    One(oneshot::Sender<()>),
+    Many(Vec<oneshot::Sender<()>>),
+}
+
+impl TicketWakes {
+    fn wake_all(self) {
+        match self {
+            Self::One(tx) => {
+                let _ = tx.send(());
+            }
+            Self::Many(txs) => {
+                for tx in txs {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+}
 
 enum BatchSettlement {
     Session {
-        ack_tx: oneshot::Sender<Result<AppendAck, AppendSessionError>>,
+        ack_tx: TicketSender<AppendAck>,
         permit: Option<AppendPermit>,
     },
     Producer {
         ack_txs: Vec<RecordAckTx>,
         permit: AppendPermit,
-        done_tx: oneshot::Sender<ProducerBatchOutcome>,
     },
 }
 
@@ -1772,23 +1947,27 @@ impl BatchSettlement {
         }
     }
 
-    fn settle_ok(self, ack: AppendAck, new_acked: u64) {
+    /// Release permit capacity and publish ack outcomes atomically under `accounting` without
+    /// invoking caller wakers; caller fires the returned wakes after releasing `accounting`.
+    fn publish_ok(self, ack: AppendAck) -> (TicketWakes, PermitWakes) {
         match self {
             Self::Session { ack_tx, permit } => {
-                drop(permit);
-                let _ = ack_tx.send(Ok(ack));
+                let permit_wakes = permit
+                    .map(AppendPermit::release_deferred)
+                    .unwrap_or_else(PermitWakes::empty);
+                (TicketWakes::One(ack_tx.publish(Ok(ack))), permit_wakes)
             }
-            Self::Producer {
-                ack_txs,
-                permit,
-                done_tx,
-            } => {
-                drop(permit);
-                for (offset, ack_tx) in ack_txs.into_iter().enumerate() {
-                    let seq_num = ack.start.seq_num + offset as u64;
-                    let _ = ack_tx.send(Ok(crate::producer::RecordAck::new(seq_num, ack.clone())));
-                }
-                let _ = done_tx.send(Ok(new_acked));
+            Self::Producer { ack_txs, permit } => {
+                let permit_wakes = permit.release_deferred();
+                let wakes = ack_txs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(offset, ack_tx)| {
+                        let seq_num = ack.start.seq_num + offset as u64;
+                        ack_tx.publish(Ok(crate::producer::RecordAck::new(seq_num, ack.clone())))
+                    })
+                    .collect();
+                (TicketWakes::Many(wakes), permit_wakes)
             }
         }
     }
@@ -1797,15 +1976,13 @@ impl BatchSettlement {
         match self {
             Self::Session { ack_tx, permit } => {
                 drop(permit);
-                let _ = ack_tx.send(Err(err));
+                ack_tx.send(Err(err));
             }
-            Self::Producer {
-                ack_txs,
-                permit,
-                done_tx,
-            } => {
+            Self::Producer { ack_txs, permit } => {
                 drop(permit);
-                let _ = done_tx.send(Err((err, ack_txs)));
+                for ack_tx in ack_txs {
+                    ack_tx.send(Err(err.clone()));
+                }
             }
         }
     }
@@ -2073,6 +2250,7 @@ struct AppendSessionTask {
     frontend: Arc<SessionFrontend<InflightAppend>>,
     state: SessionState,
     _finish_guard: FinishOnDrop,
+    _client_close_reg: Option<ClientCloseRegistration>,
 }
 
 impl AppendSessionTask {
@@ -2338,9 +2516,9 @@ impl AppendSessionTask {
     }
 
     /// Apply an already-validated ack atomically under `accounting -> permits` (`A8a`, `A8c`,
-    /// `A9`), rejecting any ack after `abort()`, recording `T6a` reconnect advice before ticket
-    /// settlement, and dispatching the ticket(s) before releasing `accounting` or waking flushes
-    /// (`A7`).
+    /// `A9`), rejecting any ack after `abort()` / `S2::close()`, recording `T6a` reconnect advice
+    /// before ticket settlement, publishing ticket outcomes before releasing `accounting`, and
+    /// waking callers strictly outside locks (`A7`).
     fn apply_validated_ack(
         &mut self,
         ack: AppendAck,
@@ -2355,9 +2533,8 @@ impl AppendSessionTask {
             .expect("inflight front checked during validation")
             .settlement
             .ack_count();
-        let Some(new_acked) = self
-            .frontend
-            .try_settle_ack(ack_count, ack.clone(), |new_acked| {
+        let Some((new_acked, close_complete, (ticket_wakes, permit_wakes))) =
+            self.frontend.try_settle_ack(ack_count, ack.clone(), || {
                 let InflightAppend { settlement, .. } = self
                     .state
                     .inflight_appends
@@ -2376,16 +2553,21 @@ impl AppendSessionTask {
                     attempt.start_draining_for_reconnect();
                 }
 
-                // Release the permit and dispatch ticket(s) BEFORE releasing `accounting` or
-                // waking flushes so `ticket.try_ack()` is ready both when `flush()` returns
-                // (`A7`, `A9`) and if a concurrent `abort()` linearizes right after this
-                // commit (`A8c`).
-                settlement.settle_ok(ack, new_acked);
+                // Publish ticket outcomes and release permit capacity BEFORE releasing `accounting`
+                // so `ticket.try_ack()` and A9 counters flip atomically (`A7`, `A8c`, `A9`), while
+                // deferring caller wakers until after the lock is dropped.
+                settlement.publish_ok(ack)
             })
         else {
             return Err(self.frontend.abort_handle().reason());
         };
 
+        ticket_wakes.wake_all();
+        permit_wakes.wake();
+        if close_complete {
+            debug_assert!(self.state.inflight_appends.is_empty());
+            self.state.closing = true;
+        }
         self.state.pending_flushes.resolve_through(new_acked);
         if self.state.inflight_appends.is_empty() && !self.state.closing {
             self.state.drain_ready_commands_when_empty(new_acked);
@@ -2902,7 +3084,7 @@ mod tests {
 
         use super::{
             BatchMeta, BatchSettlement, FrontendAccounting, InflightAppend, SessionAbort,
-            SessionFrontend, validate_proto_ack,
+            SessionFrontend, SubmitTicket, ticket_channel, validate_proto_ack,
         };
         use crate::{batching::MatchSeqState, types::AppendAck};
 
@@ -2932,10 +3114,11 @@ mod tests {
                         timestamp: 12,
                     },
                 },
-                |_| {},
+                || {},
             )
             .expect("not aborted");
-        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = ticket_channel();
+        let mut ticket = SubmitTicket::from_frontend(ack_rx, &frontend);
         let inflight = VecDeque::from([InflightAppend {
             frame: Bytes::new(),
             meta: BatchMeta {
@@ -2997,6 +3180,6 @@ mod tests {
         ));
 
         assert_eq!(inflight.len(), 1);
-        assert!(ack_rx.try_recv().is_err());
+        assert!(ticket.try_ack().is_none());
     }
 }

@@ -185,8 +185,7 @@ impl S2 {
     pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let base = self
             .base
-            .with_retry(retry)
-            .map_err(|e| init_error(e, "S2::with_retry"))?;
+            .with_retry(retry, OpScope::account("S2::with_retry", true))?;
         Ok(Self { base, ..self })
     }
 
@@ -673,14 +672,7 @@ impl S2Basin {
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
     pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
-        if let Err(err) = retry.validate() {
-            return Err(self
-                .client
-                .basin_scope("S2Basin::with_retry", true)
-                .context(1)
-                .format_validation(err));
-        }
-        let client = self.client.with_retry(retry)?;
+        let client = self.client.with_retry(retry, "S2Basin::with_retry", None)?;
         Ok(Self { client })
     }
 
@@ -899,14 +891,9 @@ impl S2Stream {
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
     pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
-        if let Err(err) = retry.validate() {
-            return Err(self
-                .client
-                .stream_scope("S2Stream::with_retry", &self.name, true)
-                .context(1)
-                .format_validation(err));
-        }
-        let client = self.client.with_retry(retry)?;
+        let client = self
+            .client
+            .with_retry(retry, "S2Stream::with_retry", Some(&self.name))?;
         Ok(Self { client, ..self })
     }
 
@@ -917,13 +904,13 @@ impl S2Stream {
         }
     }
 
-    fn ensure_open(&self, op: &'static str, read_only: bool) -> Result<(), ClientClosedError> {
+    fn ensure_open(&self, op: &'static str) -> Result<(), ClientClosedError> {
         if self.client.is_closed() {
             return Err(ClientClosedError::new_with_context(ErrorContext::stream(
                 op,
                 self.client.name.as_ref(),
                 self.name.as_ref(),
-                read_only,
+                false,
             )));
         }
         Ok(())
@@ -983,7 +970,7 @@ impl S2Stream {
         input
             .validate_for_write()
             .map_err(|e| scope.context(1).format_validation(e))?;
-        self.ensure_open("append", false)?;
+        self.ensure_open("append")?;
         let expected_records = input.records().len() as u64;
         let expected_match_seq = input.match_seq_num();
         let proto_input = input.into_proto();
@@ -1066,7 +1053,7 @@ impl S2Stream {
         config
             .validate()
             .map_err(|e| scope.context(1).format_validation(e))?;
-        self.ensure_open("append_session", false)?;
+        self.ensure_open("append_session")?;
         Ok(AppendSession::new(
             self.client.clone(),
             self.name.clone(),
@@ -1090,7 +1077,7 @@ impl S2Stream {
         config
             .validate()
             .map_err(|e| scope.context(1).format_validation(e))?;
-        self.ensure_open("producer", false)?;
+        self.ensure_open("producer")?;
         Ok(Producer::new(
             self.client.clone(),
             self.name.clone(),
