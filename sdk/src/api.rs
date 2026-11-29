@@ -550,6 +550,9 @@ impl<'a> UnaryCall<'a> {
     }
 
     async fn send_raw_inner<E: TransportError>(self) -> Result<(UnaryResponse, u32), E> {
+        let request = self
+            .request
+            .map_err(|e| E::from_http(e, self.scope.context(1)))?;
         if self.client.is_closed() {
             return Err(ClientClosedError::new_with_context(self.scope.context(1)).into());
         }
@@ -557,9 +560,8 @@ impl<'a> UnaryCall<'a> {
         // Compress the unary request body once before the retry loop so retries clone O(1)
         // `Bytes` without re-compressing.
         let compression = self.client.compression();
-        let request = self
-            .request
-            .and_then(|req| req.compress(compression))
+        let request = request
+            .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
         struct StopOnDrop<'a>(Option<&'a SendGate>);

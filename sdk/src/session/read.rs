@@ -21,8 +21,8 @@ use crate::{
     api::{BasinClient, Streaming},
     cancel::{CancellationToken, ShutdownWait},
     error::{
-        AbortedError, ConnectionLostError, ErrorContext, ProtocolError, ReadSessionError,
-        SessionClosedError, TimeoutError, TransportError, ValidationError,
+        AbortedError, ClientClosedError, ConnectionLostError, ErrorContext, ProtocolError,
+        ReadSessionError, SessionClosedError, TimeoutError, TransportError, ValidationError,
     },
     reconnect::AdvisedReconnects,
     retry::RetryBackoff,
@@ -690,6 +690,9 @@ impl ReadSessionCore {
         input
             .validate_for_session()
             .map_err(|e| context.format_validation(e))?;
+        if client.is_closed() {
+            return Err(ClientClosedError::new_with_context(context).into());
+        }
         let shutdown = client.shutdown_token();
         let retry_backoff = RetryBackoff::from_config(&client.base().retry_config());
         let refreshes_tokens = client.base().refreshes_tokens();

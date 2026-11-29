@@ -752,22 +752,28 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         ),
         Err(ReadSessionError::ClientClosed(_))
     ));
-    // C12: closed-client check takes precedence over input/option validation for management and
-    // session openers, whereas unary `append()` validates stateless A2 inputs before C12 (`A2`).
+    // C12: stateless input/option validation precedes `ClientClosedError` uniformly across all
+    // client and handle methods (`A2`, `C2`, `C9`, `D4`, `D5`, `R2`).
     assert!(matches!(
         s2.issue_access_token(
             IssueAccessTokenInput::new("tok".parse().unwrap(), AccessTokenScope::default())
                 .with_expires_at(Timestamp::MIN)
         )
         .await,
-        Err(RequestError::ClientClosed(_))
+        Err(RequestError::Validation(_))
     ));
     let invalid_fence_record = AppendRecord::new(vec![b'x'; 37])
         .unwrap()
         .with_headers([Header::new("", "fence")])
         .unwrap();
     assert!(matches!(
-        stream.append(invalid_fence_record).await,
+        stream.append(invalid_fence_record.clone()).await,
+        Err(AppendError::Validation(_))
+    ));
+    assert!(matches!(
+        stream
+            .append_with_stream_config(invalid_fence_record, s2_sdk::types::StreamConfig::new())
+            .await,
         Err(AppendError::Validation(_))
     ));
     let overflow_match_seq = sample_append_input().with_match_seq_num(u64::MAX);
@@ -780,23 +786,34 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
             ReadInput::new(ReadStart::TAIL).with_count(0),
             ReadSessionConfig::default()
         ),
-        Err(ReadSessionError::ClientClosed(_))
+        Err(ReadSessionError::Validation(_))
     ));
     assert!(matches!(
         stream.read_batch_session(
             ReadInput::new(ReadStart::TAIL).with_bytes(0),
             ReadSessionConfig::default()
         ),
-        Err(ReadSessionError::ClientClosed(_))
+        Err(ReadSessionError::Validation(_))
     ));
     assert!(matches!(
         stream.append_session(AppendSessionConfig::new().with_max_unacked_bytes(0)),
-        Err(AppendSessionError::ClientClosed(_))
+        Err(AppendSessionError::Validation(_))
     ));
     assert!(matches!(
         stream.producer(ProducerConfig::new().with_max_batch_records(0)),
-        Err(AppendSessionError::ClientClosed(_))
+        Err(AppendSessionError::Validation(_))
     ));
+    assert!(
+        s2.clone()
+            .with_retry(RetryConfig::new().with_max_attempts(0))
+            .is_err()
+    );
+    assert!(
+        stream
+            .clone()
+            .with_retry(RetryConfig::new().with_max_attempts(0))
+            .is_err()
+    );
 
     // Dropping S2 without calling close() keeps sessions alive.
     let ack_server = MockH2Server::start(|_conn_id, req, respond| async move {

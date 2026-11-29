@@ -403,12 +403,12 @@ impl S2 {
         input: IssueAccessTokenInput,
     ) -> Result<String, RequestError> {
         let scope = OpScope::account("issue_access_token", false);
-        if self.base.is_closed() {
-            return Err(ClientClosedError::new_with_context(scope.context(1)).into());
-        }
         let req = input
             .try_into_api()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        if self.base.is_closed() {
+            return Err(ClientClosedError::new_with_context(scope.context(1)).into());
+        }
         let response: api::access::IssueAccessTokenResponse = self
             .base
             .unary(self.post("/v1/access-tokens").json(&req).build(), scope)
@@ -1050,8 +1050,8 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`AppendSessionError::Validation`] if `config` is invalid.
+    /// Returns [`AppendSessionError::Validation`] if `config` is invalid, or
+    /// [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called.
     ///
     /// # Panics
     ///
@@ -1060,13 +1060,13 @@ impl S2Stream {
         &self,
         config: AppendSessionConfig,
     ) -> Result<AppendSession, AppendSessionError> {
-        self.ensure_open("append_session", false)?;
         let scope = self
             .client
             .stream_scope("append_session", &self.name, false);
         config
             .validate()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        self.ensure_open("append_session", false)?;
         Ok(AppendSession::new(
             self.client.clone(),
             self.name.clone(),
@@ -1079,18 +1079,18 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`AppendSessionError::Validation`] if `config` is invalid.
+    /// Returns [`AppendSessionError::Validation`] if `config` is invalid, or
+    /// [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called.
     ///
     /// # Panics
     ///
     /// Panics if called outside the context of a Tokio runtime.
     pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendSessionError> {
-        self.ensure_open("producer", false)?;
         let scope = self.client.stream_scope("producer", &self.name, false);
         config
             .validate()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        self.ensure_open("producer", false)?;
         Ok(Producer::new(
             self.client.clone(),
             self.name.clone(),
@@ -1109,15 +1109,14 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`.
+    /// Returns [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadSessionError::ClientClosed`] if [`S2::close`] has
+    /// already been called.
     pub fn read_session(
         &self,
         input: impl Into<ReadInput>,
         config: ReadSessionConfig,
     ) -> Result<ReadSession, ReadSessionError> {
-        self.ensure_open("read_session", true)?;
         let input = input.into();
         let headers = self.headers(input.stream_config());
         ReadSession::open(
@@ -1138,15 +1137,14 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`.
+    /// Returns [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadSessionError::ClientClosed`] if [`S2::close`] has
+    /// already been called.
     pub fn read_batch_session(
         &self,
         input: impl Into<ReadInput>,
         config: ReadSessionConfig,
     ) -> Result<ReadBatchSession, ReadSessionError> {
-        self.ensure_open("read_batch_session", true)?;
         let input = input.into();
         let headers = self.headers(input.stream_config());
         ReadBatchSession::open(
