@@ -20,6 +20,14 @@ use tokio::{net::TcpListener, sync::mpsc};
 
 use crate::support::*;
 
+const STEP_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn step_timeout<F: Future>(label: &str, what: &str, fut: F) -> F::Output {
+    tokio::time::timeout(STEP_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: timed out waiting for {what}"))
+}
+
 #[derive(Deserialize)]
 struct AppendStateFile {
     cases: Vec<AppendStateCase>,
@@ -51,40 +59,33 @@ struct AppendStateCase {
     #[serde(default)]
     fencing_token: Option<String>,
     #[serde(default)]
-    match_seq_num: Option<String>,
+    match_seq_num: Option<U64Str>,
     steps: Vec<StepOrBranch>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StepOrBranch {
-    Branch {
-        if_representable: Vec<AppendStateStep>,
-        #[allow(dead_code)]
-        otherwise: Vec<AppendStateStep>,
-    },
+    Branch(Conditional<Vec<AppendStateStep>>),
     Step(Box<AppendStateStep>),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PosSpec {
-    seq_num: String,
-    timestamp: String,
+    seq_num: U64Str,
+    timestamp: U64Str,
 }
 
 impl PosSpec {
     fn to_pos(&self) -> StreamPosition {
-        StreamPosition::new(
-            self.seq_num.parse().unwrap(),
-            self.timestamp.parse().unwrap(),
-        )
+        StreamPosition::new(self.seq_num.0, self.timestamp.0)
     }
 
     fn to_proto(&self) -> ProtoStreamPosition {
         ProtoStreamPosition {
-            seq_num: self.seq_num.parse().unwrap(),
-            timestamp: self.timestamp.parse().unwrap(),
+            seq_num: self.seq_num.0,
+            timestamp: self.timestamp.0,
         }
     }
 }
@@ -106,7 +107,7 @@ impl AckSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordAckExpect {
-    seq_num: String,
+    seq_num: U64Str,
     #[serde(default)]
     batch: Option<AckSpec>,
 }
@@ -116,7 +117,7 @@ struct RecordAckExpect {
 struct RecordSpec {
     body_len: usize,
     #[serde(default)]
-    timestamp: Option<String>,
+    timestamp: Option<U64Str>,
 }
 
 #[derive(Deserialize)]
@@ -162,7 +163,7 @@ struct ErrorExpect {
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
-    assignable_seq_num: Option<String>,
+    assignable_seq_num: Option<U64Str>,
     #[serde(default)]
     current_fencing_token: Option<String>,
     #[serde(default)]
@@ -222,9 +223,9 @@ enum AppendStateStep {
         #[serde(default)]
         body_len: Option<usize>,
         #[serde(default)]
-        timestamp: Option<String>,
+        timestamp: Option<U64Str>,
         #[serde(default)]
-        match_seq_num: Option<String>,
+        match_seq_num: Option<U64Str>,
         #[serde(default)]
         fencing_token: Option<String>,
         expect: SubmitExpect,
@@ -242,7 +243,7 @@ enum AppendStateStep {
     ExpectSend {
         record_count: usize,
         #[serde(default)]
-        match_seq_num: Option<String>,
+        match_seq_num: Option<U64Str>,
         #[serde(default)]
         fencing_token: Option<String>,
     },
@@ -304,6 +305,7 @@ struct IncomingRequest {
 }
 
 struct ActiveAttempt {
+    conn_id: usize,
     s2s: Option<S2sResponder>,
     body: h2::RecvStream,
     buf: BytesMut,
@@ -328,24 +330,6 @@ enum TicketOutcome {
 type PendingSubmitFuture = Pin<Box<dyn Future<Output = Result<Ticket, AppendSessionError>> + Send>>;
 type PendingOpFuture = Pin<Box<dyn Future<Output = Result<(), AppendSessionError>> + Send>>;
 
-fn error_type_name(err: &AppendSessionError) -> &'static str {
-    match err {
-        AppendSessionError::Server(_) => "ServerError",
-        AppendSessionError::SeqNumMismatch(_) => "SeqNumMismatchError",
-        AppendSessionError::FencingTokenMismatch(_) => "FencingTokenMismatchError",
-        AppendSessionError::IndefiniteAppend(_) => "IndefiniteAppendError",
-        AppendSessionError::SessionClosed(_) => "SessionClosedError",
-        AppendSessionError::Validation(_) => "ValidationError",
-        AppendSessionError::Connect(_) => "ConnectError",
-        AppendSessionError::ConnectionLost(_) => "ConnectionLostError",
-        AppendSessionError::Timeout(_) => "TimeoutError",
-        AppendSessionError::Protocol(_) => "ProtocolError",
-        AppendSessionError::ClientClosed(_) => "ClientClosedError",
-        AppendSessionError::Aborted(_) => "AbortedError",
-        _ => "UnknownError",
-    }
-}
-
 fn s2_error_type_name(err: &S2Error) -> &'static str {
     match err {
         S2Error::Server(_) => "ServerError",
@@ -362,6 +346,10 @@ fn s2_error_type_name(err: &S2Error) -> &'static str {
         S2Error::Aborted(_) => "AbortedError",
         _ => "UnknownError",
     }
+}
+
+fn error_type_name(err: &AppendSessionError) -> &'static str {
+    s2_error_type_name(&S2Error::from(err.clone()))
 }
 
 fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
@@ -413,10 +401,9 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
                     "{label}: status on {err:?}"
                 );
             }
-            if let Some(seq) = &exp.assignable_seq_num {
+            if let Some(seq) = exp.assignable_seq_num {
                 assert_eq!(
-                    e.assignable_seq_num,
-                    seq.parse::<u64>().unwrap(),
+                    e.assignable_seq_num, seq.0,
                     "{label}: assignable_seq_num on {err:?}"
                 );
             }
@@ -557,120 +544,128 @@ fn assert_op_result(label: &str, res: Result<(), AppendSessionError>, exp: &Awai
     }
 }
 
-async fn run_append_state_case(case: &AppendStateCase) {
-    let case_label = format!("[{}][{}] {}", case.rule, case.mode, case.name);
+struct AppendStateRunner {
+    case_label: String,
+    mock_server: Option<MockH2Server>,
+    req_rx: mpsc::UnboundedReceiver<IncomingRequest>,
+    handle: AppendHandle,
+    active: Option<ActiveAttempt>,
+    prev_conn_id: Option<usize>,
+    pending_submits: HashMap<String, PendingSubmitFuture>,
+    tickets: HashMap<String, Ticket>,
+    pending_ops: HashMap<String, PendingOpFuture>,
+}
 
-    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<IncomingRequest>();
-    let (_mock_server, endpoint_url) = if case.connect_error {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        (None, format!("http://{addr}"))
-    } else {
-        let server = MockH2Server::start(move |conn_id, req, respond| {
-            let req_tx = req_tx.clone();
-            async move {
-                let attempt_header = header_str(&req, "s2-attempt").map(str::to_owned);
-                let _ = req_tx.send(IncomingRequest {
-                    conn_id,
-                    attempt_header,
-                    body: req.into_body(),
-                    respond,
-                });
+impl AppendStateRunner {
+    async fn new(case: &AppendStateCase) -> Self {
+        let case_label = format!("[{}][{}] {}", case.rule, case.mode, case.name);
+        let (req_tx, req_rx) = mpsc::unbounded_channel::<IncomingRequest>();
+        let (mock_server, endpoint_url) = if case.connect_error {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            (None, format!("http://{addr}"))
+        } else {
+            let server = MockH2Server::start(move |conn_id, req, respond| {
+                let req_tx = req_tx.clone();
+                async move {
+                    let attempt_header = header_str(&req, "s2-attempt").map(str::to_owned);
+                    let _ = req_tx.send(IncomingRequest {
+                        conn_id,
+                        attempt_header,
+                        body: req.into_body(),
+                        respond,
+                    });
+                }
+            })
+            .await;
+            let url = server.endpoint_url();
+            (Some(server), url)
+        };
+
+        let mut retry = fast_retry_config(case.max_attempts.unwrap_or(3));
+        if let Some(policy) = &case.append_retry_policy {
+            retry = retry.with_append_retry_policy(match policy.as_str() {
+                "all" => AppendRetryPolicy::All,
+                "no_side_effects" => AppendRetryPolicy::NoSideEffects,
+                other => panic!("{case_label}: unknown append_retry_policy {other:?}"),
+            });
+        }
+
+        let endpoints = S2Endpoints::for_endpoint(endpoint_url).expect("valid endpoints");
+        let client = S2::new(
+            S2Config::new("test-token")
+                .with_endpoints(endpoints)
+                .with_retry(retry),
+        )
+        .expect("valid S2 client");
+        let (basin_name, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin_name).stream(stream_name);
+
+        let handle = match case.mode.as_str() {
+            "session" => {
+                let mut cfg = AppendSessionConfig::new();
+                if let Some(b) = case.max_unacked_bytes {
+                    cfg = cfg.with_max_unacked_bytes(b);
+                }
+                if let Some(n) = case.max_unacked_batches {
+                    cfg = cfg.with_max_unacked_batches(n);
+                }
+                AppendHandle::Session(Arc::new(
+                    stream
+                        .append_session(cfg)
+                        .unwrap_or_else(|e| panic!("{case_label}: open session failed: {e:?}")),
+                ))
             }
-        })
-        .await;
-        let url = server.endpoint_url();
-        (Some(server), url)
-    };
+            "producer" => {
+                let mut cfg = ProducerConfig::new().with_linger(Duration::from_secs(60));
+                if let Some(b) = case.max_unacked_bytes {
+                    cfg = cfg.with_max_unacked_bytes(b);
+                }
+                if let Some(b) = case.max_batch_bytes {
+                    cfg = cfg.with_max_batch_bytes(b);
+                }
+                if let Some(n) = case.max_batch_records {
+                    cfg = cfg.with_max_batch_records(n);
+                }
+                if let Some(ft) = &case.fencing_token {
+                    cfg = cfg.with_fencing_token(ft.parse::<FencingToken>().unwrap());
+                }
+                if let Some(seq) = case.match_seq_num {
+                    cfg = cfg.with_match_seq_num(seq.0);
+                }
+                AppendHandle::Producer(Arc::new(
+                    stream
+                        .producer(cfg)
+                        .unwrap_or_else(|e| panic!("{case_label}: open producer failed: {e:?}")),
+                ))
+            }
+            other => panic!("{case_label}: unknown mode {other:?}"),
+        };
 
-    let mut retry = fast_retry_config(case.max_attempts.unwrap_or(3));
-    if let Some(policy) = &case.append_retry_policy {
-        retry = retry.with_append_retry_policy(match policy.as_str() {
-            "all" => AppendRetryPolicy::All,
-            "no_side_effects" => AppendRetryPolicy::NoSideEffects,
-            other => panic!("{case_label}: unknown append_retry_policy {other:?}"),
-        });
+        Self {
+            case_label,
+            mock_server,
+            req_rx,
+            handle,
+            active: None,
+            prev_conn_id: None,
+            pending_submits: HashMap::new(),
+            tickets: HashMap::new(),
+            pending_ops: HashMap::new(),
+        }
     }
 
-    let endpoints = S2Endpoints::for_endpoint(endpoint_url).expect("valid endpoints");
-    let client = S2::new(
-        S2Config::new("test-token")
-            .with_endpoints(endpoints)
-            .with_retry(retry),
-    )
-    .expect("valid S2 client");
-    let (basin_name, stream_name) = test_basin_and_stream();
-    let stream = client.basin(basin_name).stream(stream_name);
-
-    let handle = match case.mode.as_str() {
-        "session" => {
-            let mut cfg = AppendSessionConfig::new();
-            if let Some(b) = case.max_unacked_bytes {
-                cfg = cfg.with_max_unacked_bytes(b);
-            }
-            if let Some(n) = case.max_unacked_batches {
-                cfg = cfg.with_max_unacked_batches(n);
-            }
-            AppendHandle::Session(Arc::new(
-                stream
-                    .append_session(cfg)
-                    .unwrap_or_else(|e| panic!("{case_label}: open session failed: {e:?}")),
-            ))
-        }
-        "producer" => {
-            let mut cfg = ProducerConfig::new().with_linger(Duration::from_secs(60));
-            if let Some(b) = case.max_unacked_bytes {
-                cfg = cfg.with_max_unacked_bytes(b);
-            }
-            if let Some(b) = case.max_batch_bytes {
-                cfg = cfg.with_max_batch_bytes(b);
-            }
-            if let Some(n) = case.max_batch_records {
-                cfg = cfg.with_max_batch_records(n);
-            }
-            if let Some(ft) = &case.fencing_token {
-                cfg = cfg.with_fencing_token(ft.parse::<FencingToken>().unwrap());
-            }
-            if let Some(seq) = &case.match_seq_num {
-                cfg = cfg.with_match_seq_num(seq.parse::<u64>().unwrap());
-            }
-            AppendHandle::Producer(Arc::new(
-                stream
-                    .producer(cfg)
-                    .unwrap_or_else(|e| panic!("{case_label}: open producer failed: {e:?}")),
-            ))
-        }
-        other => panic!("{case_label}: unknown mode {other:?}"),
-    };
-
-    // Flatten conditional step branches (all 64-bit u64 values in append_state.json are
-    // representable in Rust).
-    let mut flat_steps: Vec<&AppendStateStep> = Vec::new();
-    for item in &case.steps {
-        match item {
-            StepOrBranch::Step(s) => flat_steps.push(s.as_ref()),
-            StepOrBranch::Branch {
-                if_representable, ..
-            } => {
-                flat_steps.extend(if_representable.iter());
-            }
-        }
+    fn active_mut(&mut self, label: &str, op: &str) -> &mut ActiveAttempt {
+        self.active
+            .as_mut()
+            .unwrap_or_else(|| panic!("{label}: {op} with no active attempt"))
     }
 
-    let mut active: Option<ActiveAttempt> = None;
-    let mut prev_conn_id: Option<usize> = None;
-    let mut pending_submits: HashMap<String, PendingSubmitFuture> = HashMap::new();
-    let mut tickets: HashMap<String, Ticket> = HashMap::new();
-    let mut pending_ops: HashMap<String, PendingOpFuture> = HashMap::new();
-
-    for (step_idx, step) in flat_steps.into_iter().enumerate() {
-        let label = format!("{case_label} (step {step_idx})");
-
+    async fn run_step(&mut self, step_idx: usize, step: &AppendStateStep) {
+        let label = format!("{} (step {step_idx})", self.case_label);
         match step {
-            AppendStateStep::Check { expect } => {
-                assert_state(&label, &handle, expect);
-            }
+            AppendStateStep::Check { expect } => assert_state(&label, &self.handle, expect),
             AppendStateStep::Submit {
                 id,
                 records,
@@ -680,107 +675,21 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 fencing_token,
                 expect,
             } => {
-                let built: Result<PendingSubmitFuture, AppendSessionError> = match &handle {
-                    AppendHandle::Session(sess) => {
-                        let rec_specs = records
-                            .as_ref()
-                            .unwrap_or_else(|| panic!("{label}: session submit requires records"));
-                        let build_batch = || -> Result<AppendInput, AppendSessionError> {
-                            let mut recs = Vec::with_capacity(rec_specs.len());
-                            for r in rec_specs {
-                                let mut rec = AppendRecord::new(vec![0u8; r.body_len])?;
-                                if let Some(ts) = &r.timestamp {
-                                    rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
-                                }
-                                recs.push(rec);
-                            }
-                            let batch = AppendRecordBatch::try_from_iter(recs)?;
-                            let mut input = AppendInput::new(batch);
-                            if let Some(seq) = match_seq_num {
-                                input = input.with_match_seq_num(seq.parse::<u64>().unwrap());
-                            }
-                            if let Some(ft) = fencing_token {
-                                input = input.with_fencing_token(ft.parse::<FencingToken>()?);
-                            }
-                            Ok(input)
-                        };
-                        build_batch().map(|input| {
-                            let sess = sess.clone();
-                            Box::pin(async move { sess.submit(input).await.map(Ticket::Batch) })
-                                as PendingSubmitFuture
-                        })
-                    }
-                    AppendHandle::Producer(prod) => {
-                        let len = body_len.unwrap_or_else(|| {
-                            panic!("{label}: producer submit requires body_len")
-                        });
-                        let build_rec = || -> Result<AppendRecord, AppendSessionError> {
-                            let mut rec = AppendRecord::new(vec![0u8; len])?;
-                            if let Some(ts) = timestamp {
-                                rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
-                            }
-                            Ok(rec)
-                        };
-                        build_rec().map(|rec| {
-                            let prod = prod.clone();
-                            Box::pin(async move { prod.submit(rec).await.map(Ticket::Record) })
-                                as PendingSubmitFuture
-                        })
-                    }
-                };
-
-                match (built, expect) {
-                    (Err(err), SubmitExpect::Error { error }) => {
-                        assert_error(&label, &err, error);
-                    }
-                    (Err(err), _) => {
-                        panic!("{label}: unexpected local validation error {err:?}");
-                    }
-                    (Ok(mut fut), SubmitExpect::Status(status)) if status == "pending" => {
-                        assert!(
-                            futures_util::poll!(fut.as_mut()).is_pending(),
-                            "{label}: expected submit {id:?} to be pending"
-                        );
-                        pending_submits.insert(id.clone(), fut);
-                    }
-                    (Ok(mut fut), SubmitExpect::Status(status)) if status == "accepted" => {
-                        let res = match futures_util::poll!(fut.as_mut()) {
-                            std::task::Poll::Ready(r) => r,
-                            std::task::Poll::Pending => {
-                                tokio::time::timeout(Duration::from_secs(3), fut)
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        panic!("{label}: timed out waiting for submit {id:?}")
-                                    })
-                            }
-                        };
-                        let ticket = res.unwrap_or_else(|e| {
-                            panic!("{label}: expected submit {id:?} accepted, got {e:?}")
-                        });
-                        tickets.insert(id.clone(), ticket);
-                    }
-                    (Ok(fut), SubmitExpect::Error { error }) => {
-                        let err = tokio::time::timeout(Duration::from_secs(3), fut)
-                            .await
-                            .unwrap_or_else(|_| {
-                                panic!("{label}: timed out waiting for submit {id:?} error")
-                            })
-                            .err()
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "{label}: expected submit {id:?} error {}, got Ok",
-                                    error.kind
-                                )
-                            });
-                        assert_error(&label, &err, error);
-                    }
-                    (Ok(_), SubmitExpect::Status(other)) => {
-                        panic!("{label}: unexpected submit expect status {other:?}");
-                    }
-                }
+                self.step_submit(
+                    &label,
+                    id,
+                    records.as_deref(),
+                    *body_len,
+                    *timestamp,
+                    *match_seq_num,
+                    fencing_token.as_deref(),
+                    expect,
+                )
+                .await;
             }
             AppendStateStep::CancelSubmit { id } => {
-                let fut = pending_submits
+                let fut = self
+                    .pending_submits
                     .remove(id)
                     .unwrap_or_else(|| panic!("{label}: no pending submit {id:?} to cancel"));
                 drop(fut);
@@ -790,108 +699,30 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 new_connection,
                 response,
             } => {
-                let req = tokio::time::timeout(Duration::from_secs(3), req_rx.recv())
-                    .await
-                    .unwrap_or_else(|_| {
-                        panic!("{label}: timed out waiting for HTTP request (attempt {attempt})")
-                    })
-                    .unwrap_or_else(|| panic!("{label}: request channel closed"));
-                assert_eq!(
-                    req.attempt_header.as_deref(),
-                    Some(attempt.to_string().as_str()),
-                    "{label}: s2-attempt header mismatch"
-                );
-                if *new_connection {
-                    let prev = prev_conn_id
-                        .unwrap_or_else(|| panic!("{label}: new_connection with no prior conn"));
-                    assert_ne!(
-                        req.conn_id, prev,
-                        "{label}: expected new HTTP/2 connection (prev conn_id={prev})"
-                    );
-                }
-                prev_conn_id = Some(req.conn_id);
-
-                if let Some(resp) = response {
-                    let body = build_error_body(
-                        resp.status,
-                        resp.code.as_deref(),
-                        resp.message.as_deref(),
-                        resp.assignable_seq_num.as_deref(),
-                        resp.current_fencing_token.as_deref(),
-                    );
-                    send_json(req.respond, resp.status, body);
-                    active = None;
-                } else {
-                    let s2s = S2sResponder::open(req.respond)
-                        .unwrap_or_else(|| panic!("{label}: failed to open 200 s2s response"));
-                    active = Some(ActiveAttempt {
-                        s2s: Some(s2s),
-                        body: req.body,
-                        buf: BytesMut::new(),
-                        server_ended_response: false,
-                    });
-                }
+                self.step_expect_request(&label, *attempt, *new_connection, response.as_ref())
+                    .await;
             }
             AppendStateStep::ExpectSend {
                 record_count,
                 match_seq_num,
                 fencing_token,
             } => {
-                let cur = active
-                    .as_mut()
-                    .unwrap_or_else(|| panic!("{label}: expect_send with no active attempt"));
-                let input = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    read_append_input(&mut cur.body, &mut cur.buf),
-                )
-                .await
-                .unwrap_or_else(|_| panic!("{label}: timed out waiting for AppendInput"))
-                .unwrap_or_else(|| panic!("{label}: request stream ended before AppendInput"));
-                assert_eq!(
-                    input.records.len(),
+                self.step_expect_send(
+                    &label,
                     *record_count,
-                    "{label}: sent record_count mismatch"
-                );
-                let expected_seq = match_seq_num.as_deref().map(|s| s.parse::<u64>().unwrap());
-                assert_eq!(
-                    input.match_seq_num, expected_seq,
-                    "{label}: sent match_seq_num mismatch"
-                );
-                assert_eq!(
-                    input.fencing_token.as_deref(),
+                    *match_seq_num,
                     fencing_token.as_deref(),
-                    "{label}: sent fencing_token mismatch"
-                );
+                )
+                .await;
             }
-            AppendStateStep::ExpectAttemptClosed => {
-                let mut cur = active.take().unwrap_or_else(|| {
-                    panic!("{label}: expect_attempt_closed with no active attempt")
-                });
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    // Request body direction must close or reset (`T10`).
-                    while let Some(Ok(chunk)) = cur.body.data().await {
-                        let _ = cur.body.flow_control().release_capacity(chunk.len());
-                    }
-                    // If server left response open (e.g. malformed frame or unsolicited ack),
-                    // client must also cancel/reset the response stream (`T10`).
-                    if !cur.server_ended_response
-                        && let Some(mut s2s) = cur.s2s.take()
-                    {
-                        let _ = s2s.wait_reset().await;
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("{label}: timed out waiting for attempt to close"));
-            }
+            AppendStateStep::ExpectAttemptClosed => self.step_expect_attempt_closed(&label).await,
             AppendStateStep::SendAck {
                 start,
                 end,
                 tail,
                 reconnect_advised,
             } => {
-                let cur = active
-                    .as_mut()
-                    .unwrap_or_else(|| panic!("{label}: send_ack with no active attempt"));
+                let cur = self.active_mut(&label, "send_ack");
                 let payload = ProtoAppendAck {
                     start: Some(start.to_proto()),
                     end: Some(end.to_proto()),
@@ -910,9 +741,7 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 assignable_seq_num,
                 current_fencing_token,
             } => {
-                let cur = active
-                    .as_mut()
-                    .unwrap_or_else(|| panic!("{label}: send_error with no active attempt"));
+                let cur = self.active_mut(&label, "send_error");
                 let body = build_error_body(
                     *status,
                     code.as_deref(),
@@ -927,17 +756,12 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 cur.server_ended_response = true;
             }
             AppendStateStep::SendCleanEnd => {
-                let cur = active
-                    .as_mut()
-                    .unwrap_or_else(|| panic!("{label}: send_clean_end with no active attempt"));
+                let cur = self.active_mut(&label, "send_clean_end");
                 cur.s2s.take().expect("s2s response still open").send_eof();
                 cur.server_ended_response = true;
             }
             AppendStateStep::SendTruncatedEnd => {
-                let cur = active.as_mut().unwrap_or_else(|| {
-                    panic!("{label}: send_truncated_end with no active attempt")
-                });
-                // Truncated 2-byte S2S frame length prefix + END_STREAM (`T9`).
+                let cur = self.active_mut(&label, "send_truncated_end");
                 cur.s2s
                     .take()
                     .expect("s2s response still open")
@@ -945,24 +769,22 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 cur.server_ended_response = true;
             }
             AppendStateStep::SendMalformedFrame => {
-                let cur = active.as_mut().unwrap_or_else(|| {
-                    panic!("{label}: send_malformed_frame with no active attempt")
-                });
-                // Complete regular S2S frame carrying invalid protobuf bytes without END_STREAM.
+                let cur = self.active_mut(&label, "send_malformed_frame");
                 cur.s2s
                     .as_mut()
                     .expect("s2s response still open")
                     .send_regular(&[0xff, 0xff], false, false);
             }
             AppendStateStep::Disconnect => {
-                let cur = active
-                    .as_mut()
-                    .unwrap_or_else(|| panic!("{label}: disconnect with no active attempt"));
-                cur.s2s
-                    .take()
-                    .expect("s2s response still open")
-                    .reset(h2::Reason::INTERNAL_ERROR);
+                let cur = self.active_mut(&label, "disconnect");
+                let conn_id = cur.conn_id;
+                cur.s2s = None;
                 cur.server_ended_response = true;
+                // Abrupt TCP drop without GOAWAY or RST_STREAM (`vectors/README.md`).
+                self.mock_server
+                    .as_ref()
+                    .expect("mock server active")
+                    .disconnect_connection(conn_id);
             }
             AppendStateStep::Flush {
                 id,
@@ -970,36 +792,8 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 expect,
                 state,
             } => {
-                let mut fut: PendingOpFuture = match &handle {
-                    AppendHandle::Session(s) => {
-                        let s = s.clone();
-                        Box::pin(async move { s.flush().await })
-                    }
-                    AppendHandle::Producer(p) => {
-                        let p = p.clone();
-                        Box::pin(async move { p.flush().await })
-                    }
-                };
-                if *pending {
-                    match futures_util::poll!(fut.as_mut()) {
-                        std::task::Poll::Pending => {
-                            pending_ops.insert(id.clone(), fut);
-                        }
-                        std::task::Poll::Ready(res) => {
-                            pending_ops.insert(id.clone(), Box::pin(std::future::ready(res)));
-                        }
-                    }
-                } else {
-                    let res = tokio::time::timeout(Duration::from_secs(3), fut)
-                        .await
-                        .unwrap_or_else(|_| panic!("{label}: timed out waiting for flush {id:?}"));
-                    if let Some(exp) = expect {
-                        assert_op_result(&label, res, exp);
-                    }
-                }
-                if let Some(st) = state {
-                    assert_state(&label, &handle, st);
-                }
+                self.step_session_op(&label, false, id, *pending, expect.as_ref(), state.as_ref())
+                    .await;
             }
             AppendStateStep::Close {
                 id,
@@ -1007,129 +801,365 @@ async fn run_append_state_case(case: &AppendStateCase) {
                 expect,
                 state,
             } => {
-                let mut fut: PendingOpFuture = match &handle {
-                    AppendHandle::Session(s) => {
-                        let s = s.clone();
-                        Box::pin(async move { s.close().await })
-                    }
-                    AppendHandle::Producer(p) => {
-                        let p = p.clone();
-                        Box::pin(async move { p.close().await })
-                    }
-                };
-                if *pending {
-                    match futures_util::poll!(fut.as_mut()) {
-                        std::task::Poll::Pending => {
-                            pending_ops.insert(id.clone(), fut);
-                        }
-                        std::task::Poll::Ready(res) => {
-                            pending_ops.insert(id.clone(), Box::pin(std::future::ready(res)));
-                        }
-                    }
-                } else {
-                    let res = tokio::time::timeout(Duration::from_secs(3), fut)
-                        .await
-                        .unwrap_or_else(|_| panic!("{label}: timed out waiting for close {id:?}"));
-                    if let Some(exp) = expect {
-                        assert_op_result(&label, res, exp);
-                    }
-                }
-                if let Some(st) = state {
-                    assert_state(&label, &handle, st);
-                }
+                self.step_session_op(&label, true, id, *pending, expect.as_ref(), state.as_ref())
+                    .await;
             }
-            AppendStateStep::Abort => match &handle {
+            AppendStateStep::Abort => match &self.handle {
                 AppendHandle::Session(s) => s.abort(),
                 AppendHandle::Producer(p) => p.abort(),
             },
             AppendStateStep::Await { id, expect, state } => {
-                if let Some(fut) = pending_submits.remove(id) {
-                    let res = tokio::time::timeout(Duration::from_secs(3), fut)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("{label}: timed out awaiting pending submit {id:?}")
-                        });
-                    match expect {
-                        AwaitExpect::Status(s) if s == "accepted" => {
-                            let ticket = res.unwrap_or_else(|e| {
-                                panic!("{label}: expected {id:?} accepted, got {e:?}")
-                            });
-                            tickets.insert(id.clone(), ticket);
-                        }
-                        AwaitExpect::Error { error } => {
-                            let err = res.err().unwrap_or_else(|| {
-                                panic!("{label}: expected {id:?} error {}, got Ok", error.kind)
-                            });
-                            assert_error(&label, &err, error);
-                        }
-                        _ => panic!("{label}: unexpected await expect for pending submit {id:?}"),
-                    }
-                } else if let Some(ticket) = tickets.remove(id) {
-                    let outcome = tokio::time::timeout(Duration::from_secs(3), async move {
-                        match ticket {
-                            Ticket::Batch(t) => TicketOutcome::Batch(t.await),
-                            Ticket::Record(t) => TicketOutcome::Record(t.await),
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|_| panic!("{label}: timed out awaiting ticket {id:?}"));
-
-                    match (outcome, expect) {
-                        (TicketOutcome::Batch(Ok(ack)), AwaitExpect::Ack { ack: exp_ack }) => {
-                            assert_eq!(ack, exp_ack.to_ack(), "{label}: batch ack mismatch");
-                        }
-                        (TicketOutcome::Record(Ok(ack)), AwaitExpect::RecordAck { record_ack }) => {
-                            assert_eq!(
-                                ack.seq_num,
-                                record_ack.seq_num.parse::<u64>().unwrap(),
-                                "{label}: record ack seq_num mismatch"
-                            );
-                            if let Some(exp_batch) = &record_ack.batch {
-                                assert_eq!(
-                                    ack.batch,
-                                    exp_batch.to_ack(),
-                                    "{label}: record ack batch mismatch"
-                                );
-                            }
-                        }
-                        (TicketOutcome::Batch(Err(err)), AwaitExpect::Error { error })
-                        | (TicketOutcome::Record(Err(err)), AwaitExpect::Error { error }) => {
-                            assert_error(&label, &err, error);
-                        }
-                        (TicketOutcome::Batch(res), _) => {
-                            panic!("{label}: unexpected batch ticket outcome {res:?}");
-                        }
-                        (TicketOutcome::Record(res), _) => {
-                            panic!("{label}: unexpected record ticket outcome {res:?}");
-                        }
-                    }
-                } else if let Some(fut) = pending_ops.remove(id) {
-                    let res = tokio::time::timeout(Duration::from_secs(3), fut)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("{label}: timed out awaiting pending op {id:?}")
-                        });
-                    assert_op_result(&label, res, expect);
-                } else {
-                    panic!("{label}: unknown await id {id:?}");
-                }
-
-                if let Some(st) = state {
-                    assert_state(&label, &handle, st);
-                }
+                self.step_await(&label, id, expect, state.as_ref()).await;
             }
         }
     }
 
-    assert!(
-        req_rx.try_recv().is_err(),
-        "{case_label}: SDK opened an unexpected extra HTTP request"
-    );
-    drop(pending_submits);
-    drop(pending_ops);
-    drop(tickets);
-    drop(handle);
-    drop(active);
+    #[allow(clippy::too_many_arguments)]
+    async fn step_submit(
+        &mut self,
+        label: &str,
+        id: &str,
+        records: Option<&[RecordSpec]>,
+        body_len: Option<usize>,
+        timestamp: Option<U64Str>,
+        match_seq_num: Option<U64Str>,
+        fencing_token: Option<&str>,
+        expect: &SubmitExpect,
+    ) {
+        let built: Result<PendingSubmitFuture, AppendSessionError> = match &self.handle {
+            AppendHandle::Session(sess) => {
+                let rec_specs =
+                    records.unwrap_or_else(|| panic!("{label}: session submit requires records"));
+                let build_batch = || -> Result<AppendInput, AppendSessionError> {
+                    let mut recs = Vec::with_capacity(rec_specs.len());
+                    for r in rec_specs {
+                        let mut rec = AppendRecord::new(vec![0u8; r.body_len])?;
+                        if let Some(ts) = r.timestamp {
+                            rec = rec.with_timestamp(ts.0);
+                        }
+                        recs.push(rec);
+                    }
+                    let batch = AppendRecordBatch::try_from_iter(recs)?;
+                    let mut input = AppendInput::new(batch);
+                    if let Some(seq) = match_seq_num {
+                        input = input.with_match_seq_num(seq.0);
+                    }
+                    if let Some(ft) = fencing_token {
+                        input = input.with_fencing_token(ft.parse::<FencingToken>()?);
+                    }
+                    Ok(input)
+                };
+                build_batch().map(|input| {
+                    let sess = sess.clone();
+                    Box::pin(async move { sess.submit(input).await.map(Ticket::Batch) })
+                        as PendingSubmitFuture
+                })
+            }
+            AppendHandle::Producer(prod) => {
+                let len = body_len
+                    .unwrap_or_else(|| panic!("{label}: producer submit requires body_len"));
+                let build_rec = || -> Result<AppendRecord, AppendSessionError> {
+                    let mut rec = AppendRecord::new(vec![0u8; len])?;
+                    if let Some(ts) = timestamp {
+                        rec = rec.with_timestamp(ts.0);
+                    }
+                    Ok(rec)
+                };
+                build_rec().map(|rec| {
+                    let prod = prod.clone();
+                    Box::pin(async move { prod.submit(rec).await.map(Ticket::Record) })
+                        as PendingSubmitFuture
+                })
+            }
+        };
+
+        match (built, expect) {
+            (Err(err), SubmitExpect::Error { error }) => assert_error(label, &err, error),
+            (Err(err), _) => panic!("{label}: unexpected local validation error {err:?}"),
+            (Ok(mut fut), SubmitExpect::Status(status)) if status == "pending" => {
+                assert!(
+                    futures_util::poll!(fut.as_mut()).is_pending(),
+                    "{label}: expected submit {id:?} to be pending"
+                );
+                self.pending_submits.insert(id.to_owned(), fut);
+            }
+            (Ok(mut fut), SubmitExpect::Status(status)) if status == "accepted" => {
+                let res = match futures_util::poll!(fut.as_mut()) {
+                    std::task::Poll::Ready(r) => r,
+                    std::task::Poll::Pending => {
+                        step_timeout(label, &format!("submit {id:?}"), fut).await
+                    }
+                };
+                let ticket = res.unwrap_or_else(|e| {
+                    panic!("{label}: expected submit {id:?} accepted, got {e:?}")
+                });
+                self.tickets.insert(id.to_owned(), ticket);
+            }
+            (Ok(fut), SubmitExpect::Error { error }) => {
+                let err = step_timeout(label, &format!("submit {id:?} error"), fut)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{label}: expected submit {id:?} error {}, got Ok",
+                            error.kind
+                        )
+                    });
+                assert_error(label, &err, error);
+            }
+            (Ok(_), SubmitExpect::Status(other)) => {
+                panic!("{label}: unexpected submit expect status {other:?}");
+            }
+        }
+    }
+
+    async fn step_expect_request(
+        &mut self,
+        label: &str,
+        attempt: u32,
+        new_connection: bool,
+        response: Option<&ErrorResponseSpec>,
+    ) {
+        let req = step_timeout(
+            label,
+            &format!("HTTP request (attempt {attempt})"),
+            self.req_rx.recv(),
+        )
+        .await
+        .unwrap_or_else(|| panic!("{label}: request channel closed"));
+        assert_eq!(
+            req.attempt_header.as_deref(),
+            Some(attempt.to_string().as_str()),
+            "{label}: s2-attempt header mismatch"
+        );
+        if new_connection {
+            let prev = self
+                .prev_conn_id
+                .unwrap_or_else(|| panic!("{label}: new_connection with no prior conn"));
+            assert_ne!(
+                req.conn_id, prev,
+                "{label}: expected new HTTP/2 connection (prev conn_id={prev})"
+            );
+        }
+        self.prev_conn_id = Some(req.conn_id);
+
+        if let Some(resp) = response {
+            let body = build_error_body(
+                resp.status,
+                resp.code.as_deref(),
+                resp.message.as_deref(),
+                resp.assignable_seq_num.as_deref(),
+                resp.current_fencing_token.as_deref(),
+            );
+            send_json(req.respond, resp.status, body);
+            self.active = None;
+        } else {
+            let s2s = S2sResponder::open(req.respond)
+                .unwrap_or_else(|| panic!("{label}: failed to open 200 s2s response"));
+            self.active = Some(ActiveAttempt {
+                conn_id: req.conn_id,
+                s2s: Some(s2s),
+                body: req.body,
+                buf: BytesMut::new(),
+                server_ended_response: false,
+            });
+        }
+    }
+
+    async fn step_expect_send(
+        &mut self,
+        label: &str,
+        record_count: usize,
+        match_seq_num: Option<U64Str>,
+        fencing_token: Option<&str>,
+    ) {
+        let cur = self.active_mut(label, "expect_send");
+        let input = step_timeout(
+            label,
+            "AppendInput",
+            read_append_input(&mut cur.body, &mut cur.buf),
+        )
+        .await
+        .unwrap_or_else(|| panic!("{label}: request stream ended before AppendInput"));
+        assert_eq!(
+            input.records.len(),
+            record_count,
+            "{label}: sent record_count mismatch"
+        );
+        assert_eq!(
+            input.match_seq_num,
+            match_seq_num.map(|s| s.0),
+            "{label}: sent match_seq_num mismatch"
+        );
+        assert_eq!(
+            input.fencing_token.as_deref(),
+            fencing_token,
+            "{label}: sent fencing_token mismatch"
+        );
+    }
+
+    async fn step_expect_attempt_closed(&mut self, label: &str) {
+        let mut cur = self
+            .active
+            .take()
+            .unwrap_or_else(|| panic!("{label}: expect_attempt_closed with no active attempt"));
+        step_timeout(label, "attempt to close", async {
+            while let Some(Ok(chunk)) = cur.body.data().await {
+                let _ = cur.body.flow_control().release_capacity(chunk.len());
+            }
+            if !cur.server_ended_response
+                && let Some(mut s2s) = cur.s2s.take()
+            {
+                let _ = s2s.wait_reset().await;
+            }
+        })
+        .await;
+    }
+
+    async fn step_session_op(
+        &mut self,
+        label: &str,
+        is_close: bool,
+        id: &str,
+        pending: bool,
+        expect: Option<&AwaitExpect>,
+        state: Option<&StateExpect>,
+    ) {
+        let op_name = if is_close { "close" } else { "flush" };
+        let mut fut: PendingOpFuture = match (&self.handle, is_close) {
+            (AppendHandle::Session(s), false) => {
+                let s = s.clone();
+                Box::pin(async move { s.flush().await })
+            }
+            (AppendHandle::Producer(p), false) => {
+                let p = p.clone();
+                Box::pin(async move { p.flush().await })
+            }
+            (AppendHandle::Session(s), true) => {
+                let s = s.clone();
+                Box::pin(async move { s.close().await })
+            }
+            (AppendHandle::Producer(p), true) => {
+                let p = p.clone();
+                Box::pin(async move { p.close().await })
+            }
+        };
+
+        if pending {
+            // Assert `Pending` so premature completion of a pending flush/close fails immediately.
+            assert!(
+                futures_util::poll!(fut.as_mut()).is_pending(),
+                "{label}: expected {op_name} {id:?} to remain pending on first poll"
+            );
+            self.pending_ops.insert(id.to_owned(), fut);
+        } else {
+            let res = step_timeout(label, &format!("{op_name} {id:?}"), fut).await;
+            if let Some(exp) = expect {
+                assert_op_result(label, res, exp);
+            }
+        }
+        if let Some(st) = state {
+            assert_state(label, &self.handle, st);
+        }
+    }
+
+    async fn step_await(
+        &mut self,
+        label: &str,
+        id: &str,
+        expect: &AwaitExpect,
+        state: Option<&StateExpect>,
+    ) {
+        if let Some(fut) = self.pending_submits.remove(id) {
+            let res = step_timeout(label, &format!("pending submit {id:?}"), fut).await;
+            match expect {
+                AwaitExpect::Status(s) if s == "accepted" => {
+                    let ticket = res
+                        .unwrap_or_else(|e| panic!("{label}: expected {id:?} accepted, got {e:?}"));
+                    self.tickets.insert(id.to_owned(), ticket);
+                }
+                AwaitExpect::Error { error } => {
+                    let err = res.err().unwrap_or_else(|| {
+                        panic!("{label}: expected {id:?} error {}, got Ok", error.kind)
+                    });
+                    assert_error(label, &err, error);
+                }
+                _ => panic!("{label}: unexpected await expect for pending submit {id:?}"),
+            }
+        } else if let Some(ticket) = self.tickets.remove(id) {
+            let outcome = step_timeout(label, &format!("ticket {id:?}"), async move {
+                match ticket {
+                    Ticket::Batch(t) => TicketOutcome::Batch(t.await),
+                    Ticket::Record(t) => TicketOutcome::Record(t.await),
+                }
+            })
+            .await;
+
+            match (outcome, expect) {
+                (TicketOutcome::Batch(Ok(ack)), AwaitExpect::Ack { ack: exp_ack }) => {
+                    assert_eq!(ack, exp_ack.to_ack(), "{label}: batch ack mismatch");
+                }
+                (TicketOutcome::Record(Ok(ack)), AwaitExpect::RecordAck { record_ack }) => {
+                    assert_eq!(
+                        ack.seq_num, record_ack.seq_num.0,
+                        "{label}: record ack seq_num mismatch"
+                    );
+                    if let Some(exp_batch) = &record_ack.batch {
+                        assert_eq!(
+                            ack.batch,
+                            exp_batch.to_ack(),
+                            "{label}: record ack batch mismatch"
+                        );
+                    }
+                }
+                (TicketOutcome::Batch(Err(err)), AwaitExpect::Error { error })
+                | (TicketOutcome::Record(Err(err)), AwaitExpect::Error { error }) => {
+                    assert_error(label, &err, error);
+                }
+                (TicketOutcome::Batch(res), _) => {
+                    panic!("{label}: unexpected batch ticket outcome {res:?}");
+                }
+                (TicketOutcome::Record(res), _) => {
+                    panic!("{label}: unexpected record ticket outcome {res:?}");
+                }
+            }
+        } else if let Some(fut) = self.pending_ops.remove(id) {
+            let res = step_timeout(label, &format!("pending op {id:?}"), fut).await;
+            assert_op_result(label, res, expect);
+        } else {
+            panic!("{label}: unknown await id {id:?}");
+        }
+
+        if let Some(st) = state {
+            assert_state(label, &self.handle, st);
+        }
+    }
+
+    fn finish(mut self) {
+        assert!(
+            self.req_rx.try_recv().is_err(),
+            "{}: SDK opened an unexpected extra HTTP request",
+            self.case_label
+        );
+    }
+}
+
+async fn run_append_state_case(case: &AppendStateCase) {
+    let mut runner = AppendStateRunner::new(case).await;
+    let mut flat_steps: Vec<&AppendStateStep> = Vec::new();
+    for item in &case.steps {
+        match item {
+            StepOrBranch::Step(s) => flat_steps.push(s.as_ref()),
+            StepOrBranch::Branch(branch) => {
+                // All 64-bit u64 values in append_state.json are representable in Rust.
+                flat_steps.extend(branch.resolve(true).iter());
+            }
+        }
+    }
+    for (step_idx, step) in flat_steps.into_iter().enumerate() {
+        runner.run_step(step_idx, step).await;
+    }
+    runner.finish();
 }
 
 // spec: r1 A1, A2, A3, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9a, A9b, A9c, A9d, A9e, E5,

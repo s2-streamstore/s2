@@ -72,12 +72,31 @@ pub struct MockH2Server {
     addr: SocketAddr,
     connection_count: Arc<AtomicUsize>,
     request_count: Arc<AtomicUsize>,
+    connections: Arc<Mutex<BTreeMap<usize, tokio::task::AbortHandle>>>,
     task: JoinHandle<()>,
 }
 
 impl MockH2Server {
     /// Start a mock HTTP/2 server with a custom per-request handler.
     pub async fn start<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(usize, Request<h2::RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::start_configured(None, handler).await
+    }
+
+    /// Start a mock HTTP/2 server with an explicit `SETTINGS_INITIAL_WINDOW_SIZE` (for testing
+    /// flow-control-blocked uploads and incremental `WINDOW_UPDATE` progress).
+    pub async fn start_with_initial_window<F, Fut>(initial_window_size: u32, handler: F) -> Self
+    where
+        F: Fn(usize, Request<h2::RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::start_configured(Some(initial_window_size), handler).await
+    }
+
+    async fn start_configured<F, Fut>(initial_window_size: Option<u32>, handler: F) -> Self
     where
         F: Fn(usize, Request<h2::RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -90,9 +109,11 @@ impl MockH2Server {
         let addr = listener.local_addr().expect("listener local_addr");
         let connection_count = Arc::new(AtomicUsize::new(0));
         let request_count = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(Mutex::new(BTreeMap::new()));
 
         let conn_counter = connection_count.clone();
         let req_counter = request_count.clone();
+        let conns_map = connections.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else {
@@ -102,8 +123,14 @@ impl MockH2Server {
                 let conn_id = conn_counter.fetch_add(1, Ordering::SeqCst);
                 let handler = handler.clone();
                 let req_counter = req_counter.clone();
-                tokio::spawn(async move {
-                    let Ok(mut conn) = h2::server::handshake(socket).await else {
+                let conns_cleanup = conns_map.clone();
+                let conn_handle = tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    if let Some(win) = initial_window_size {
+                        builder.initial_window_size(win);
+                    }
+                    let Ok(mut conn) = builder.handshake(socket).await else {
+                        conns_cleanup.lock().unwrap().remove(&conn_id);
                         return;
                     };
                     while let Some(Ok((req, respond))) = conn.accept().await {
@@ -113,7 +140,12 @@ impl MockH2Server {
                             handler(conn_id, req, respond).await;
                         });
                     }
+                    conns_cleanup.lock().unwrap().remove(&conn_id);
                 });
+                conns_map
+                    .lock()
+                    .unwrap()
+                    .insert(conn_id, conn_handle.abort_handle());
             }
         });
 
@@ -121,7 +153,16 @@ impl MockH2Server {
             addr,
             connection_count,
             request_count,
+            connections,
             task,
+        }
+    }
+
+    /// Abruptly drop the underlying TCP connection for `conn_id` without sending `GOAWAY` or
+    /// `RST_STREAM` (exercises real TCP-EOF / connection-break handling).
+    pub fn disconnect_connection(&self, conn_id: usize) {
+        if let Some(handle) = self.connections.lock().unwrap().remove(&conn_id) {
+            handle.abort();
         }
     }
 
@@ -196,6 +237,9 @@ impl MockH2Server {
 impl Drop for MockH2Server {
     fn drop(&mut self) {
         self.task.abort();
+        for handle in self.connections.lock().unwrap().values() {
+            handle.abort();
+        }
     }
 }
 
@@ -622,4 +666,128 @@ pub fn encode_hex(bytes: &[u8]) -> String {
         write!(out, "{b:02x}").unwrap();
     }
     out
+}
+
+/// Shared representation of vector entries that branch on `if_representable` / `otherwise` (`D4`).
+///
+/// Rust's `u64` covers the full `0..=2^64 - 1` API range, so `resolve_u64` checks `all_u64`
+/// (whether every input integer is representable as `u64` without overflow).
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Conditional<T> {
+    Branch { if_representable: T, otherwise: T },
+    Direct(T),
+}
+
+impl<T> Conditional<T> {
+    pub fn resolve(&self, representable: bool) -> &T {
+        match self {
+            Self::Branch {
+                if_representable,
+                otherwise,
+            } => {
+                if representable {
+                    if_representable
+                } else {
+                    otherwise
+                }
+            }
+            Self::Direct(v) => v,
+        }
+    }
+}
+
+/// Deserializes a decimal-string-encoded `u64` from shared conformance vector JSON files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct U64Str(pub u64);
+
+impl<'de> Deserialize<'de> for U64Str {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<u64>().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Mock HTTP/2 server that acks every unary or session `AppendInput` starting at its
+/// `match_seq_num` (default `0`).
+pub async fn start_echo_match_seq_append_server() -> MockH2Server {
+    MockH2Server::start(|_conn_id, req, respond| async move {
+        if header_str(&req, "content-type") == Some("s2s/proto") {
+            let Some(mut s2s) = S2sResponder::open(respond) else {
+                return;
+            };
+            let mut body = req.into_body();
+            let mut buf = BytesMut::new();
+            while let Some(input) = read_append_input(&mut body, &mut buf).await {
+                let start = input.match_seq_num.unwrap_or(0);
+                let end = start + input.records.len() as u64;
+                s2s.send_ack(start, end, false, false);
+            }
+            s2s.send_eof();
+        } else {
+            let mut body = req.into_body();
+            let raw = drain_body(&mut body).await;
+            let input = s2_api::v1::stream::proto::AppendInput::decode(raw)
+                .expect("valid unary AppendInput");
+            let start = input.match_seq_num.unwrap_or(0);
+            let end = start + input.records.len() as u64;
+            send_proto(respond, proto_append_ack(start, end));
+        }
+    })
+    .await
+}
+
+/// Assert that unary `append()` and `AppendSession::submit()` both accept a valid `AppendInput`
+/// (returning the expected `match_seq_num` ack range) or both reject an invalid `AppendInput`
+/// with `ValidationError` before sending any HTTP request (`A2`).
+pub async fn assert_append_input_validation(
+    server: &MockH2Server,
+    stream: &S2Stream,
+    label: &str,
+    input: AppendInput,
+    expect_valid: bool,
+) {
+    let expected_start = input.match_seq_num().unwrap_or(0);
+    let expected_end = expected_start.wrapping_add(input.records().len() as u64);
+    let reqs_before = server.request_count();
+
+    let unary_res = stream.append(input.clone()).await;
+    if expect_valid {
+        let ack = unary_res.unwrap_or_else(|e| panic!("{label}: unary expected valid, got {e:?}"));
+        assert_eq!(ack.start.seq_num, expected_start, "{label}");
+        assert_eq!(ack.end.seq_num, expected_end, "{label}");
+
+        let session = stream.append_session(Default::default()).unwrap();
+        let ticket = session
+            .submit(input)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: session expected valid, got {e:?}"));
+        let session_ack = ticket.await.unwrap();
+        assert_eq!(session_ack.start.seq_num, expected_start, "{label}");
+        assert_eq!(session_ack.end.seq_num, expected_end, "{label}");
+        session.close().await.unwrap();
+    } else {
+        assert!(
+            matches!(unary_res, Err(s2_sdk::error::AppendError::Validation(_))),
+            "{label}: unary expected ValidationError, got {unary_res:?}"
+        );
+        let session = stream.append_session(Default::default()).unwrap();
+        let session_res = session.submit(input).await;
+        assert!(
+            matches!(
+                session_res,
+                Err(s2_sdk::error::AppendSessionError::Validation(_))
+            ),
+            "{label}: session expected ValidationError, got {session_res:?}"
+        );
+        assert_eq!(
+            server.request_count(),
+            reqs_before,
+            "{label}: invalid batch must not send any HTTP request"
+        );
+        session.close().await.unwrap();
+    }
 }
