@@ -86,19 +86,8 @@ impl MatchSeqState {
         }
     }
 
-    pub(crate) fn check_available(self) -> Result<(), ValidationError> {
-        if matches!(self, Self::Exhausted) {
-            Err(ValidationError(
-                "match_seq_num overflow: batch end sequence number exceeds u64::MAX".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
     /// Claim the sequence number for the next record and advance state (`A5`).
     pub(crate) fn claim_next(&mut self) -> Result<Option<u64>, ValidationError> {
-        self.check_available()?;
         match *self {
             Self::Unset => Ok(None),
             Self::Next(n) => {
@@ -110,7 +99,9 @@ impl MatchSeqState {
                 };
                 Ok(Some(n))
             }
-            Self::Exhausted => unreachable!("checked above"),
+            Self::Exhausted => Err(ValidationError(
+                "match_seq_num overflow: batch end sequence number exceeds u64::MAX".into(),
+            )),
         }
     }
 }

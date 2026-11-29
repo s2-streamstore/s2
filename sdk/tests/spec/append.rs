@@ -2263,11 +2263,7 @@ async fn producer_and_append_session_progress_accessors() {
                         hold_gate.notified().await;
                     }
                     if fail_next.load(Ordering::SeqCst) {
-                        s2s.send_terminal(
-                            412,
-                            r#"{"code":"fencing_token_mismatch","expected_fencing_token":"other"}"#
-                                .as_bytes(),
-                        );
+                        s2s.send_terminal(412, br#"{"fencing_token_mismatch":"other"}"#);
                         return;
                     }
                     let start = next_seq;
@@ -4672,4 +4668,66 @@ async fn spec_t6a_t10_half_closed_append_stream_resets_on_early_response_end() {
         0,
         "T10: no queued request DATA may leave after append attempt ends"
     );
+}
+
+// spec: r1 A4c, A8c, E6
+#[tokio::test]
+async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
+    let batch_received = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let batch_received = batch_received.clone();
+        move |_conn_id, req, respond| {
+            let batch_received = batch_received.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_one_s2s_frame(&mut body, &mut buf, true)
+                    .await
+                    .is_some()
+                {
+                    batch_received.notify_one();
+                    let _ = s2s.wait_reset().await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let session = server
+        .stream(no_retry_config())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let ticket = session.submit(sample_append_input()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+        .await
+        .expect("server must receive batch");
+
+    // Start graceful `close()` (putting lifecycle into `Closing { failure: None }`), then abort
+    // synchronously BEFORE `close()` settles. A subsequent `reserve()`/`submit()` must wait for
+    // the aborted outcome and return `SessionClosed(Some(Aborted))` rather than
+    // `SessionClosed(None)`.
+    let mut close_fut = Box::pin(session.close());
+    assert!(futures_util::poll!(close_fut.as_mut()).is_pending());
+    session.abort();
+
+    let reserve_err = session
+        .reserve(64)
+        .await
+        .expect_err("reserve after close() + abort() must fail");
+    assert!(
+        matches!(
+            reserve_err,
+            AppendSessionError::SessionClosed(ref c)
+                if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))
+        ),
+        "A4c/E6: reserve after close() + abort() must surface Aborted cause, got {reserve_err:?}"
+    );
+    assert!(matches!(
+        close_fut.await,
+        Err(AppendSessionError::Aborted(_))
+    ));
+    assert!(matches!(ticket.await, Err(AppendSessionError::Aborted(_))));
 }

@@ -382,25 +382,34 @@ impl BaseClient {
         }
     }
 
+    async fn authorize_for_send<E: TransportError>(
+        &self,
+        request: &mut client::Request,
+        make_context: impl Fn() -> ErrorContext,
+    ) -> Result<Option<String>, E> {
+        if self.refreshes_tokens() {
+            tokio::select! {
+                biased;
+                _ = self.inner.shutdown.cancelled() => {
+                    Err(AbortedError::new_with_context("client closed", make_context()).into())
+                }
+                res = self.authorize::<E>(request, &make_context) => res,
+            }
+        } else if self.is_closed() {
+            Err(AbortedError::new_with_context("client closed", make_context()).into())
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn init_streaming_authorized<E: TransportError>(
         &self,
         mut request: client::Request,
         context: ErrorContext,
     ) -> Result<(StreamingResponse, Option<String>), E> {
-        let access_token = if self.refreshes_tokens() {
-            tokio::select! {
-                biased;
-                _ = self.inner.shutdown.cancelled() => {
-                    return Err(AbortedError::new_with_context("client closed", context).into());
-                }
-                res = self.authorize::<E>(&mut request, || context.clone()) => res?,
-            }
-        } else {
-            if self.is_closed() {
-                return Err(AbortedError::new_with_context("client closed", context).into());
-            }
-            None
-        };
+        let access_token = self
+            .authorize_for_send::<E>(&mut request, || context.clone())
+            .await?;
         let response = self
             .inner
             .client
@@ -416,24 +425,9 @@ impl BaseClient {
         scope: OpScope<'_>,
         attempts: u32,
     ) -> Result<(UnaryResponse, Option<String>), E> {
-        let access_token = if self.refreshes_tokens() {
-            tokio::select! {
-                biased;
-                _ = self.inner.shutdown.cancelled() => {
-                    return Err(AbortedError::new_with_context("client closed", scope.context(attempts)).into());
-                }
-                res = self.authorize::<E>(&mut request, || scope.context(attempts)) => res?,
-            }
-        } else {
-            if self.is_closed() {
-                return Err(AbortedError::new_with_context(
-                    "client closed",
-                    scope.context(attempts),
-                )
-                .into());
-            }
-            None
-        };
+        let access_token = self
+            .authorize_for_send::<E>(&mut request, || scope.context(attempts))
+            .await?;
         let response = self
             .inner
             .client
@@ -565,8 +559,8 @@ impl<'a> UnaryCall<'a> {
 
         // Track whether any body bytes left the SDK for non-read-only unary requests so pre-send
         // `ConnectionLostError` is classified as definite (`E3`) and `no_side_effects` retries
-        // remain safe (`T2c`). The body is driven inline in `execute_unary_with`, so no frame can
-        // be sent after `send_attempt` returns or is dropped (`T10`).
+        // remain safe (`T2c`). The body is driven inline in `execute_unary_on_stream`, so no frame
+        // can be sent after `send_attempt` returns or is dropped (`T10`).
         let track_sent = !self.scope.read_only && request.has_non_empty_body();
 
         let mut retry_backoff = RetryBackoff::from_config(&self.client.retry_config());
