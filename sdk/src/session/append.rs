@@ -2842,7 +2842,7 @@ mod tests {
         let valid_ack = proto::AppendAck {
             start: pos(5, 10),
             end: pos(6, 10),
-            tail: pos(6, 12),
+            tail: pos(7, 12),
         };
         assert!(matches!(
             validate_proto_ack(valid_ack, &inflight, &frontend, 0),
@@ -2866,7 +2866,7 @@ mod tests {
         let regressing_tail_ts = proto::AppendAck {
             start: pos(5, 10),
             end: pos(6, 10),
-            tail: pos(6, 11),
+            tail: pos(7, 11),
         };
         assert!(matches!(
             validate_proto_ack(regressing_tail_ts, &inflight, &frontend, 1),
@@ -2877,7 +2877,7 @@ mod tests {
         let wrong_match = proto::AppendAck {
             start: pos(6, 10),
             end: pos(7, 10),
-            tail: pos(7, 12),
+            tail: pos(8, 12),
         };
         assert!(matches!(
             validate_proto_ack(wrong_match, &inflight, &frontend, 1),

@@ -60,14 +60,7 @@ struct AppendStateCase {
     fencing_token: Option<String>,
     #[serde(default)]
     match_seq_num: Option<U64Str>,
-    steps: Vec<StepOrBranch>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StepOrBranch {
-    Branch(Conditional<Vec<AppendStateStep>>),
-    Step(Box<AppendStateStep>),
+    steps: Conditional<Vec<AppendStateStep>>,
 }
 
 #[derive(Deserialize)]
@@ -1171,17 +1164,8 @@ impl AppendStateRunner {
 
 async fn run_append_state_case(case: &AppendStateCase) {
     let mut runner = AppendStateRunner::new(case).await;
-    let mut flat_steps: Vec<&AppendStateStep> = Vec::new();
-    for item in &case.steps {
-        match item {
-            StepOrBranch::Step(s) => flat_steps.push(s.as_ref()),
-            StepOrBranch::Branch(branch) => {
-                // All 64-bit u64 values in append_state.json are representable in Rust.
-                flat_steps.extend(branch.resolve(true).iter());
-            }
-        }
-    }
-    for (step_idx, step) in flat_steps.into_iter().enumerate() {
+    // All 64-bit u64 values in append_state.json are representable in Rust.
+    for (step_idx, step) in case.steps.resolve(true).iter().enumerate() {
         runner.run_step(step_idx, step).await;
     }
     runner.finish();

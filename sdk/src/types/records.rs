@@ -801,7 +801,14 @@ impl AppendAck {
                 self.tail.seq_num, self.end.seq_num
             )));
         }
-        if self.tail.timestamp < self.end.timestamp {
+        if self.tail.seq_num == self.end.seq_num {
+            if self.tail.timestamp != self.end.timestamp {
+                return Err(ProtocolError::new(format!(
+                    "append ack tail.timestamp ({}) must equal end.timestamp ({}) when tail.seq_num equals end.seq_num ({})",
+                    self.tail.timestamp, self.end.timestamp, self.end.seq_num
+                )));
+            }
+        } else if self.tail.timestamp < self.end.timestamp {
             return Err(ProtocolError::new(format!(
                 "append ack tail.timestamp ({}) is less than end.timestamp ({})",
                 self.tail.timestamp, self.end.timestamp
