@@ -978,12 +978,14 @@ impl S2Stream {
     ) -> Result<AppendAck, AppendError> {
         use prost::Message as _;
 
-        self.ensure_open("append", false)?;
         let scope = self.client.stream_scope("append", &self.name, false);
+        // Stateless A2 input validation precedes the closed-client check (`A2`, `C12`).
         input
             .validate_for_write()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        self.ensure_open("append", false)?;
         let expected_records = input.records().len() as u64;
+        let expected_match_seq = input.match_seq_num();
         let proto_input = input.into_proto();
         let headers = self.headers(stream_config);
         let req = self
@@ -1004,8 +1006,10 @@ impl S2Stream {
             .append_retry_policy()
             .send_proto::<_, AppendError>()
             .await?;
-        Ok(AppendAck::try_from_proto(ack, expected_records)
-            .map_err(|e| e.with_context(&scope.context(attempts)))?)
+        Ok(
+            AppendAck::try_from_proto(ack, expected_records, expected_match_seq)
+                .map_err(|e| e.with_context(&scope.context(attempts)))?,
+        )
     }
 
     /// Read records.

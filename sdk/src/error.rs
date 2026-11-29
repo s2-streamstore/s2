@@ -2557,12 +2557,19 @@ mod tests {
                 .has_error_code(ErrorCode::StreamNotFound)
         );
 
-        // 4. AppendSessionError 3-layer IndefiniteAppend(SessionClosed(IndefiniteAppend(412))).
+        // 4. AppendSessionError 2-layer SessionClosed(IndefiniteAppend(412)) (`E5`: SDK produces
+        // at most 2 layers and never wraps SessionClosedError) plus synthetic deep unwrap check.
         let inner_indef = AppendSessionError::IndefiniteAppend(IndefiniteAppendError::new(
             AppendSessionError::SeqNumMismatch(SeqNumMismatchError::new(42)),
         ));
         let mid_closed =
             AppendSessionError::SessionClosed(SessionClosedError::new(Some(inner_indef)));
+        assert!(mid_closed.has_no_side_effects());
+        assert!(!mid_closed.is_retryable());
+        assert!(matches!(
+            mid_closed.root_cause(),
+            AppendSessionError::SeqNumMismatch(e) if e.assignable_seq_num == 42
+        ));
         let three_layer =
             AppendSessionError::IndefiniteAppend(IndefiniteAppendError::new(mid_closed));
         assert!(!three_layer.has_no_side_effects());

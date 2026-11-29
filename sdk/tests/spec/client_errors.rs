@@ -752,7 +752,8 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         ),
         Err(ReadSessionError::ClientClosed(_))
     ));
-    // C12: closed-client check takes precedence over input/option validation.
+    // C12: closed-client check takes precedence over input/option validation for management and
+    // session openers, whereas unary `append()` validates stateless A2 inputs before C12 (`A2`).
     assert!(matches!(
         s2.issue_access_token(
             IssueAccessTokenInput::new("tok".parse().unwrap(), AccessTokenScope::default())
@@ -767,7 +768,12 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .unwrap();
     assert!(matches!(
         stream.append(invalid_fence_record).await,
-        Err(AppendError::ClientClosed(_))
+        Err(AppendError::Validation(_))
+    ));
+    let overflow_match_seq = sample_append_input().with_match_seq_num(u64::MAX);
+    assert!(matches!(
+        stream.append(overflow_match_seq).await,
+        Err(AppendError::Validation(_))
     ));
     assert!(matches!(
         stream.read_session(

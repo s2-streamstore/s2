@@ -273,11 +273,24 @@ fn append_ack_from_proto_requires_all_positions() {
             tail: pos(10),
         },
         3,
+        Some(5),
     )
     .unwrap();
     assert_eq!(
         (ack.start.seq_num, ack.end.seq_num, ack.tail.seq_num),
         (5, 8, 10)
+    );
+    assert!(
+        AppendAck::try_from_proto(
+            api::stream::proto::AppendAck {
+                start: pos(5),
+                end: pos(8),
+                tail: pos(10),
+            },
+            3,
+            Some(6),
+        )
+        .is_err()
     );
 
     for (raw, count) in [
@@ -322,7 +335,7 @@ fn append_ack_from_proto_requires_all_positions() {
             2,
         ),
     ] {
-        assert!(AppendAck::try_from_proto(raw, count).is_err());
+        assert!(AppendAck::try_from_proto(raw, count, None).is_err());
     }
 }
 

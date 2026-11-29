@@ -506,7 +506,7 @@ async fn spec_a5_producer_match_seq_overflow() {
     assert_eq!(*wire_match_seq.lock().unwrap(), Some(u64::MAX - 1));
 }
 
-// spec: r1 A5a
+// spec: r1 A5, A5a
 #[tokio::test]
 async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
     // 1. Lost-wakeup / multi-task reserve() race: Task X acquires a 600 KiB permit first (nothing
@@ -542,112 +542,182 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
     prod_race.close().await.unwrap();
     assert_eq!(ticket_y.await.unwrap().seq_num, 1);
 
-    // 2. Narrowed A5a (steady backpressure): When Batch 1 (300 KiB) IS in flight (unacked),
-    //    buffering Record 2 (600 KiB) while Task Y blocks in reserve(500 KiB) MUST NOT cut the
-    //    partial batch prematurely (Batch 1's ack will free capacity). Once Batch 1 acks, 424 KiB
-    //    is still < 500 KiB and now no other batch is unacked — A5a cuts Batch 2 immediately
-    //    without waiting for the 1-hour linger!
-    let batch_received = Arc::new(AtomicUsize::new(0));
-    let batch1_seen = Arc::new(tokio::sync::Notify::new());
-    let allow_batch1_ack = Arc::new(tokio::sync::Notify::new());
-    let batch2_seen = Arc::new(tokio::sync::Notify::new());
-    let steady_server = MockH2Server::start({
-        let batch_received = batch_received.clone();
-        let batch1_seen = batch1_seen.clone();
-        let allow_batch1_ack = allow_batch1_ack.clone();
-        let batch2_seen = batch2_seen.clone();
-        move |_conn_id, req, respond| {
-            let batch_received = batch_received.clone();
-            let batch1_seen = batch1_seen.clone();
-            let allow_batch1_ack = allow_batch1_ack.clone();
-            let batch2_seen = batch2_seen.clone();
-            async move {
-                let Some(mut s2s) = S2sResponder::open(respond) else {
-                    return;
-                };
-                let mut body = req.into_body();
-                let mut buf = BytesMut::new();
-                let mut seq = 0u64;
-                while read_one_s2s_frame(&mut body, &mut buf, true)
-                    .await
-                    .is_some()
-                {
-                    let n = batch_received.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
-                        batch1_seen.notify_one();
-                        allow_batch1_ack.notified().await;
-                    } else if n == 2 {
-                        batch2_seen.notify_one();
+    // 2. Unified A5 lookahead-full vs coalescing while another batch is in flight: Use a decoupled
+    //    reader/ack server so incoming frames are observed immediately even while Batch 1's ack is
+    //    gated.
+    let make_decoupled_server = || async {
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let allow_ack = Arc::new(tokio::sync::Notify::new());
+        let server = MockH2Server::start({
+            let allow_ack = allow_ack.clone();
+            move |_conn_id, req, respond| {
+                let frame_tx = frame_tx.clone();
+                let allow_ack = allow_ack.clone();
+                async move {
+                    let Some(mut s2s) = S2sResponder::open(respond) else {
+                        return;
+                    };
+                    let mut body = req.into_body();
+                    let mut buf = BytesMut::new();
+                    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+                    let ack_task = tokio::spawn(async move {
+                        let mut seq = 0u64;
+                        let mut first = true;
+                        while let Some(count) = ack_rx.recv().await {
+                            if first {
+                                first = false;
+                                allow_ack.notified().await;
+                            }
+                            s2s.send_ack(seq, seq + count, false, false);
+                            seq += count;
+                        }
+                        s2s.send_eof();
+                    });
+                    while let Some(input) = read_append_input(&mut body, &mut buf).await {
+                        let count = input.records.len();
+                        let _ = frame_tx.send(count);
+                        let _ = ack_tx.send(count as u64);
                     }
-                    s2s.send_ack(seq, seq + 1, false, false);
-                    seq += 1;
+                    drop(ack_tx);
+                    let _ = ack_task.await;
                 }
-                s2s.send_eof();
             }
-        }
-    })
-    .await;
+        })
+        .await;
+        (server, frame_rx, allow_ack)
+    };
 
-    let prod_steady = Arc::new(
-        steady_server
-            .stream(no_retry_config())
-            .producer(
-                ProducerConfig::new()
-                    .with_max_unacked_bytes(1024 * 1024)
-                    .with_max_batch_bytes(1024 * 1024)
-                    .with_linger(Duration::from_secs(3600)),
-            )
-            .unwrap(),
-    );
-
-    // Flush Batch 1 (300 KiB) so it is in flight and unacked.
-    let t1 = prod_steady
-        .submit(AppendRecord::new(vec![b'a'; 300 * 1024]).unwrap())
-        .await
-        .unwrap();
-    let flush1 = tokio::spawn({
-        let prod_steady = prod_steady.clone();
-        async move { prod_steady.flush().await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), batch1_seen.notified())
-        .await
-        .expect("Batch 1 must reach server");
-
-    // Buffer Record 2 (600 KiB) in the partial batch and block Task Y on reserve(500 KiB).
-    let t2 = prod_steady
-        .submit(AppendRecord::new(vec![b'b'; 600 * 1024]).unwrap())
-        .await
-        .unwrap();
-    let mut reserve_y = Box::pin(prod_steady.reserve(500 * 1024));
-    assert!(futures_util::poll!(reserve_y.as_mut()).is_pending());
-
-    // Give the producer task a chance to react: Batch 2 MUST NOT be cut while Batch 1 is in flight!
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), batch2_seen.notified())
+    // 2a. Lookahead-full (`A5`): Batch 1 (300 KiB) in flight, Record 2 (600 KiB) in partial batch,
+    //     head waiter wants 500 KiB (`600 + 500 > 1024 KiB`): partial batch CANNOT fit the head
+    //     waiter, so it cuts and sends immediately even while Batch 1 is still in flight!
+    {
+        let (server, mut frame_rx, allow_batch1_ack) = make_decoupled_server().await;
+        let prod = Arc::new(
+            server
+                .stream(no_retry_config())
+                .producer(
+                    ProducerConfig::new()
+                        .with_max_unacked_bytes(1024 * 1024)
+                        .with_max_batch_bytes(1024 * 1024)
+                        .with_linger(Duration::from_secs(3600)),
+                )
+                .unwrap(),
+        );
+        let t1 = prod
+            .submit(AppendRecord::new(vec![b'a'; 300 * 1024]).unwrap())
             .await
-            .is_err(),
-        "A5a: must not cut partial batch while another batch is still in flight"
-    );
-    assert_eq!(batch_received.load(Ordering::SeqCst), 1);
+            .unwrap();
+        let flush1 = tokio::spawn({
+            let prod = prod.clone();
+            async move { prod.flush().await }
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), frame_rx.recv())
+                .await
+                .expect("Batch 1 must reach server"),
+            Some(1)
+        );
 
-    // Ack Batch 1 -> now no other batch is unacked while partial Batch 2 alone blocks reserve_y!
-    allow_batch1_ack.notify_one();
-    flush1.await.unwrap().unwrap();
-    assert_eq!(t1.await.unwrap().seq_num, 0);
+        let t2 = prod
+            .submit(AppendRecord::new(vec![b'b'; 600 * 1024]).unwrap())
+            .await
+            .unwrap();
+        let mut reserve_y = Box::pin(prod.reserve(500 * 1024));
+        assert!(futures_util::poll!(reserve_y.as_mut()).is_pending());
 
-    tokio::time::timeout(Duration::from_secs(2), batch2_seen.notified())
-        .await
-        .expect("A5a: partial batch must flush immediately once no other batch is unacked");
-    let permit_y = tokio::time::timeout(Duration::from_secs(2), reserve_y)
-        .await
-        .expect("A5a: waiting reserve must unblock after partial batch acks")
-        .unwrap();
-    assert_eq!(t2.await.unwrap().seq_num, 1);
-    drop(permit_y);
-    prod_steady.close().await.unwrap();
+        // Batch 2 cuts immediately via A5 lookahead-full BEFORE Batch 1 acks!
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), frame_rx.recv())
+                .await
+                .expect("A5: lookahead-full must cut partial batch immediately"),
+            Some(1)
+        );
+
+        allow_batch1_ack.notify_one();
+        flush1.await.unwrap().unwrap();
+        assert_eq!(t1.await.unwrap().seq_num, 0);
+        assert_eq!(t2.await.unwrap().seq_num, 1);
+        let permit_y = tokio::time::timeout(Duration::from_secs(2), reserve_y)
+            .await
+            .expect("waiting reserve must unblock after acks")
+            .unwrap();
+        drop(permit_y);
+        prod.close().await.unwrap();
+    }
+
+    // 2b. Coalescing when head waiter CAN fit (`A5`): Batch 1 (300 KiB) in flight, Record 2
+    //     (400 KiB) in partial batch, head waiter wants 500 KiB (`400 + 500 <= 1024 KiB`): partial
+    //     batch MUST NOT cut while Batch 1 is in flight; once Batch 1 acks, Record 3 coalesces
+    //     with Record 2 into a single 2-record batch!
+    {
+        let (server, mut frame_rx, allow_batch1_ack) = make_decoupled_server().await;
+        let prod = Arc::new(
+            server
+                .stream(no_retry_config())
+                .producer(
+                    ProducerConfig::new()
+                        .with_max_unacked_bytes(1024 * 1024)
+                        .with_max_batch_bytes(1024 * 1024)
+                        .with_linger(Duration::from_secs(3600)),
+                )
+                .unwrap(),
+        );
+        let t1 = prod
+            .submit(AppendRecord::new(vec![b'a'; 300 * 1024]).unwrap())
+            .await
+            .unwrap();
+        let flush1 = tokio::spawn({
+            let prod = prod.clone();
+            async move { prod.flush().await }
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), frame_rx.recv())
+                .await
+                .expect("Batch 1 must reach server"),
+            Some(1)
+        );
+
+        let t2 = prod
+            .submit(AppendRecord::new(vec![b'b'; 400 * 1024]).unwrap())
+            .await
+            .unwrap();
+        let mut reserve_y = Box::pin(prod.reserve(500 * 1024));
+        assert!(futures_util::poll!(reserve_y.as_mut()).is_pending());
+
+        // 400 + 500 = 900 KiB <= 1024 KiB -> MUST NOT cut while Batch 1 is in flight.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), frame_rx.recv())
+                .await
+                .is_err(),
+            "A5: must not cut partial batch when head waiter still fits"
+        );
+
+        allow_batch1_ack.notify_one();
+        flush1.await.unwrap().unwrap();
+        assert_eq!(t1.await.unwrap().seq_num, 0);
+
+        let permit_y = tokio::time::timeout(Duration::from_secs(2), reserve_y)
+            .await
+            .expect("reserve must unblock after Batch 1 acks")
+            .unwrap();
+        let t3 = permit_y
+            .submit(AppendRecord::new(vec![b'c'; 500 * 1024 - 8]).unwrap())
+            .unwrap();
+        prod.flush().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), frame_rx.recv())
+                .await
+                .expect("coalesced batch must reach server"),
+            Some(2),
+            "A5: Record 2 and Record 3 must coalesce into a single 2-record batch"
+        );
+        assert_eq!(t2.await.unwrap().seq_num, 1);
+        assert_eq!(t3.await.unwrap().seq_num, 2);
+        prod.close().await.unwrap();
+    }
 }
 
-// spec: r1 A6, A6a, A6b, A6c, A6d, A8, A8b, A9, E5c, T10
+// spec: r1 A6, A6a, A6b, A6c, A8, A8b, E5, E5c, T10
 #[tokio::test]
 async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() {
     // Helper: runs the exact 3-batch scenario (A=40 KiB, B=40 KiB, C=1 KiB) where A and B fill
@@ -812,7 +882,7 @@ async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() 
 
     // Row 4: Connection lost and retried; A and B resent; server rejects A with 412 ->
     //   A = Indefinite(412)
-    //   B = Indefinite(SessionClosed(Indefinite(412)))
+    //   B = Indefinite(412) (strict 2-layer max: SessionClosedError is never wrapped, E5/A6a)
     //   C = SessionClosed(Indefinite(412))
     //   close() = Indefinite(412)
     let (ea, eb, ec, eclose) = run_scenario(Scenario::RetryThen412).await;
@@ -831,15 +901,7 @@ async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() 
         matches!(
             eb,
             AppendSessionError::IndefiniteAppend(ref w)
-                if matches!(
-                    w.final_attempt_error(),
-                    AppendSessionError::SessionClosed(c)
-                        if matches!(
-                            c.failure(),
-                            Some(AppendSessionError::IndefiniteAppend(inner))
-                                if matches!(inner.final_attempt_error(), AppendSessionError::SeqNumMismatch(_))
-                        )
-                )
+                if matches!(w.final_attempt_error(), AppendSessionError::SeqNumMismatch(_))
         ),
         "Row 4 B: {eb:?}"
     );
@@ -859,8 +921,8 @@ async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() 
         matches!(eclose, AppendSessionError::IndefiniteAppend(ref w) if matches!(w.final_attempt_error(), AppendSessionError::SeqNumMismatch(_))),
         "Row 4 close: {eclose:?}"
     );
-    // E5c: root_cause() unwraps 1-, 2-, and 3-layer wrappers uniformly while E5a keeps
-    // outer server_error() hidden.
+    // E5c: root_cause() unwraps 1- and 2-layer wrappers uniformly while E5a keeps outer
+    // server_error() hidden.
     for (label, err) in [
         ("Row 4 A", &ea),
         ("Row 4 B", &eb),
@@ -898,7 +960,60 @@ async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() 
         "{eclose:?}"
     );
 
-    // T10 + A6d: Ack received before terminal error takes effect first, and Producer preserves
+    // Row 8 (`A6a`): Attempt 1 fails with `server_draining` (definite); aborted during backoff
+    // before Attempt 2 -> A, B, C ALL receive SessionClosed(Aborted), close() receives Aborted!
+    {
+        let draining_sent = Arc::new(tokio::sync::Notify::new());
+        let draining_server = MockH2Server::start({
+            let draining_sent = draining_sent.clone();
+            move |_conn_id, req, respond| {
+                let draining_sent = draining_sent.clone();
+                async move {
+                    let Some(mut s2s) = S2sResponder::open(respond) else {
+                        return;
+                    };
+                    let mut body = req.into_body();
+                    let mut buf = BytesMut::new();
+                    let _ = read_append_input(&mut body, &mut buf).await;
+                    s2s.send_terminal(503, br#"{"code":"server_draining","message":"draining"}"#);
+                    draining_sent.notify_one();
+                }
+            }
+        })
+        .await;
+        let retry = RetryConfig::new()
+            .with_max_attempts(3)
+            .with_min_base_delay(Duration::from_secs(10))
+            .with_max_base_delay(Duration::from_secs(10));
+        let sess = draining_server
+            .stream(retry)
+            .append_session(AppendSessionConfig::new())
+            .unwrap();
+        let ta = sess.submit(sample_append_input()).await.unwrap();
+        let tb = sess.submit(sample_append_input()).await.unwrap();
+        draining_sent.notified().await;
+        // Wait briefly so Attempt 1 enters the 10s retry backoff sleep before aborting.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sess.abort();
+
+        let ea = ta.await.unwrap_err();
+        let eb = tb.await.unwrap_err();
+        let eclose = sess.close().await.unwrap_err();
+        assert!(
+            matches!(ea, AppendSessionError::SessionClosed(ref c) if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))),
+            "Row 8 A must be SessionClosed(Aborted), got {ea:?}"
+        );
+        assert!(
+            matches!(eb, AppendSessionError::SessionClosed(ref c) if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))),
+            "Row 8 B must be SessionClosed(Aborted), got {eb:?}"
+        );
+        assert!(
+            matches!(eclose, AppendSessionError::Aborted(_)),
+            "Row 8 close must be Aborted, got {eclose:?}"
+        );
+    }
+
+    // T10 + A6c: Ack received before terminal error takes effect first, and Producer preserves
     // exact AppendSession outcomes without overriding them.
     let t10_server = MockH2Server::start(|_conn_id, req, respond| async move {
         let Some(mut s2s) = S2sResponder::open(respond) else {
@@ -2105,7 +2220,7 @@ async fn spec_a8c_explicit_abort_append_session_and_producer() {
         .expect("Producer::abort() after clean close() must be a no-op");
 }
 
-// spec: r1 A10, A10a, A10b, A10c
+// spec: r1 A9, A9a, A9b, A9c, A9d, A9e
 #[tokio::test]
 async fn producer_and_append_session_progress_accessors() {
     use std::sync::atomic::AtomicBool;
@@ -2168,9 +2283,11 @@ async fn producer_and_append_session_progress_accessors() {
     let prod = stream
         .producer(ProducerConfig::new().with_linger(Duration::from_secs(10)))
         .unwrap();
+    assert!(prod.is_open());
     assert_eq!(prod.unacked_bytes(), 0);
     assert_eq!(prod.unacked_records(), 0);
     assert_eq!(prod.acked_records(), 0);
+    assert_eq!(prod.last_ack(), None);
 
     let r1 = AppendRecord::new("alpha").unwrap();
     let r2 = AppendRecord::new("beta-2").unwrap();
@@ -2178,16 +2295,21 @@ async fn producer_and_append_session_progress_accessors() {
 
     let t1 = prod.submit(r1).await.unwrap();
     let t2 = prod.submit(r2).await.unwrap();
+    assert!(prod.is_open());
     assert_eq!(prod.unacked_bytes(), expected_bytes);
     assert_eq!(prod.unacked_records(), 2);
     assert_eq!(prod.acked_records(), 0);
+    assert_eq!(prod.last_ack(), None);
 
     prod.flush().await.unwrap();
+    assert!(prod.is_open());
     assert_eq!(prod.unacked_bytes(), 0);
     assert_eq!(prod.unacked_records(), 0);
     assert_eq!(prod.acked_records(), 2);
-    assert_eq!(t1.await.unwrap().seq_num, 0);
+    let ack1 = t1.await.unwrap();
+    assert_eq!(ack1.seq_num, 0);
     assert_eq!(t2.await.unwrap().seq_num, 1);
+    assert_eq!(prod.last_ack(), Some(ack1.batch));
 
     // Single record acked via concurrent flush/ticket completes promptly without waiting out the
     // 10s linger and updates counters before ticket resolves.
@@ -2267,8 +2389,11 @@ async fn producer_and_append_session_progress_accessors() {
     // 2. AppendSession: submit -> ack -> terminal failure -> abort.
     hold_acks.store(true, Ordering::SeqCst);
     let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+    assert!(sess.is_open());
     assert_eq!(sess.unacked_bytes(), 0);
     assert_eq!(sess.unacked_batches(), 0);
+    assert_eq!(sess.acked_batches(), 0);
+    assert_eq!(sess.last_ack(), None);
 
     let b1 = AppendInput::new(
         AppendRecordBatch::try_from_iter([AppendRecord::new("batch-1").unwrap()]).unwrap(),
@@ -2288,11 +2413,15 @@ async fn producer_and_append_session_progress_accessors() {
     hold_acks.store(false, Ordering::SeqCst);
     hold_gate.notify_waiters();
     let _ = st1.await.unwrap();
-    let _ = st2.await.unwrap();
+    let ack2 = st2.await.unwrap();
+    assert!(sess.is_open());
     assert_eq!(sess.unacked_batches(), 0);
     assert_eq!(sess.unacked_bytes(), 0);
+    assert_eq!(sess.acked_batches(), 2);
+    assert_eq!(sess.last_ack(), Some(ack2.clone()));
 
-    // Terminal failure on AppendSession settles counters to 0.
+    // Terminal failure on AppendSession settles counters to 0 while retaining acked_batches and
+    // last_ack.
     fail_next.store(true, Ordering::SeqCst);
     let sf1 = sess
         .submit(AppendRecord::new("sess-fail-1").unwrap())
@@ -2305,8 +2434,11 @@ async fn producer_and_append_session_progress_accessors() {
     assert!(sess.close().await.is_err());
     assert!(sf1.await.is_err());
     assert!(sf2.await.is_err());
+    assert!(!sess.is_open());
     assert_eq!(sess.unacked_batches(), 0);
     assert_eq!(sess.unacked_bytes(), 0);
+    assert_eq!(sess.acked_batches(), 2);
+    assert_eq!(sess.last_ack(), Some(ack2));
 
     // Abort on AppendSession settles counters to 0.
     fail_next.store(false, Ordering::SeqCst);
@@ -2331,7 +2463,7 @@ async fn producer_and_append_session_progress_accessors() {
     hold_gate.notify_waiters();
 }
 
-// spec: r1 A1, A6, A8b, A9
+// spec: r1 A1, A6, A8b, A9, T9
 #[tokio::test]
 async fn regression_unsent_batch_cannot_be_acked_and_producer_wakes_on_session_failure() {
     // 1. A1/A6: While batch 1 is flow-control blocked so batch 2 stays buffered in the local body
@@ -2383,14 +2515,20 @@ async fn regression_unsent_batch_cannot_be_acked_and_producer_wakes_on_session_f
         "expected session failure to be ProtocolError, got {close_err:?}"
     );
 
-    // 2. A8b/A9: Producer with an idle open session and a lingering record settles immediately (not
-    //    waiting out the 10s linger) when the owned session receives a permanent error.
+    // 2. T9 Row 1 + A8b/A9: On an idle open owned session while Producer holds a lingering record,
+    //    a non-decode terminal error (e.g. 403) closes only the idle attempt without failing the
+    //    Producer, whereas a decode/protocol error (`ProtocolError`) fails the owned session and
+    //    immediately wakes and settles the Producer without waiting out the 10s linger.
     let fail_gate = Arc::new(tokio::sync::Notify::new());
+    let attempt_num = Arc::new(AtomicUsize::new(0));
     let perm_err_server = MockH2Server::start({
         let fail_gate = fail_gate.clone();
+        let attempt_num = attempt_num.clone();
         move |_conn_id, req, respond| {
             let fail_gate = fail_gate.clone();
+            let attempt_num = attempt_num.clone();
             async move {
+                let n = attempt_num.fetch_add(1, Ordering::SeqCst);
                 let mut body = req.into_body();
                 let mut buf = BytesMut::new();
                 let Some(mut s2s) = S2sResponder::open(respond) else {
@@ -2400,11 +2538,18 @@ async fn regression_unsent_batch_cannot_be_acked_and_producer_wakes_on_session_f
                     .await
                     .is_some()
                 {
-                    s2s.send_ack(0, 1, false, false);
+                    s2s.send_ack(n as u64, (n + 1) as u64, false, false);
                 }
-                // Wait until the producer holds a lingering record, then emit permanent 403.
                 fail_gate.notified().await;
-                s2s.send_terminal(403, br#"{"code":"permission_denied","message":"revoked"}"#);
+                if n == 0 {
+                    // Attempt 1 (idle): non-decode 403 is ignored per T9 Row 1.
+                    s2s.send_terminal(403, br#"{"code":"permission_denied","message":"revoked"}"#);
+                } else {
+                    // Attempt 2 (idle): undecodable regular frame fails immediately with
+                    // ProtocolError.
+                    s2s.send_regular(&[0xff, 0xff], false, false);
+                    let _ = s2s.wait_reset().await;
+                }
             }
         }
     })
@@ -2421,28 +2566,452 @@ async fn regression_unsent_batch_cannot_be_acked_and_producer_wakes_on_session_f
     prod.flush().await.unwrap();
     assert_eq!(p1.await.unwrap().seq_num, 0);
 
-    // Submit a second record that stays lingering in `partial_batch` while `pending_batch_acks` is
-    // empty, then fail the open append session with permanent 403.
+    // 2a. Idle 403 on owned session closes only the idle attempt; lingering record flushes cleanly
+    //     on a lazily reopened attempt (`T9` Row 1, `A3`).
     let p2 = prod
+        .submit(AppendRecord::new("survives-idle-403").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(prod.unacked_records(), 1);
+    fail_gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(prod.is_open());
+    prod.flush().await.unwrap();
+    assert_eq!(p2.await.unwrap().seq_num, 1);
+
+    // 2b. Idle malformed frame (`ProtocolError`) on owned session propagates immediately to a
+    //     lingering Producer record without waiting out the 10s linger (`A8b`, `A9`, `T9`).
+    let p3 = prod
         .submit(AppendRecord::new("lingering").unwrap())
         .await
         .unwrap();
     assert_eq!(prod.unacked_records(), 1);
     fail_gate.notify_one();
 
-    let p2_err = tokio::time::timeout(Duration::from_secs(2), p2)
+    let p3_err = tokio::time::timeout(Duration::from_secs(2), p3)
         .await
         .expect("producer must wake immediately on owned session failure without waiting out 10s linger")
         .unwrap_err();
     assert!(
-        matches!(p2_err, AppendSessionError::SessionClosed(_)),
-        "lingering record must fail with SessionClosedError, got {p2_err:?}"
+        matches!(
+            p3_err,
+            AppendSessionError::SessionClosed(ref c)
+                if matches!(c.failure(), Some(AppendSessionError::Protocol(_)))
+        ),
+        "lingering record must fail with SessionClosedError(ProtocolError), got {p3_err:?}"
     );
-    let prod_close_err = prod.close().await.unwrap_err();
-    assert!(
-        matches!(prod_close_err, AppendSessionError::Server(ref e) if e.status == 403),
-        "producer close must surface 403, got {prod_close_err:?}"
-    );
+    assert!(!prod.is_open());
     assert_eq!(prod.unacked_records(), 0);
     assert_eq!(prod.unacked_bytes(), 0);
+    assert_eq!(prod.acked_records(), 2);
+    let prod_close_err = prod.close().await.unwrap_err();
+    assert!(
+        matches!(prod_close_err, AppendSessionError::Protocol(_)),
+        "producer close must surface ProtocolError, got {prod_close_err:?}"
+    );
+}
+
+// spec: r1 A3, C13c, T10
+#[tokio::test]
+async fn spec_a3_c13c_idle_append_request_closes_after_90s_and_reopens_lazily() {
+    let seen_attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let first_req_closed = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let seen_attempts = seen_attempts.clone();
+        let first_req_closed = first_req_closed.clone();
+        move |_conn_id, req, respond| {
+            let seen_attempts = seen_attempts.clone();
+            let first_req_closed = first_req_closed.clone();
+            async move {
+                let hdr = header_str(&req, "s2-attempt").unwrap_or("").to_owned();
+                let idx = {
+                    let mut g = seen_attempts.lock().unwrap();
+                    g.push(hdr);
+                    g.len()
+                };
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                while read_append_input(&mut body, &mut buf).await.is_some() {
+                    let seq = (idx - 1) as u64;
+                    s2s.send_ack(seq, seq + 1, false, false);
+                }
+                if idx == 1 {
+                    let _ = s2s.wait_reset().await;
+                    first_req_closed.notify_one();
+                }
+            }
+        }
+    })
+    .await;
+
+    let sess = server
+        .stream(no_retry_config())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+
+    let ack1 = sess
+        .submit(sample_append_input())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(ack1.start.seq_num, 0);
+    assert!(sess.is_open());
+
+    // Advance virtual time to the 90 s idle append request timeout (`A3`, `C13c`).
+    advance_virtual_time(Duration::from_secs(90)).await;
+    tokio::time::timeout(Duration::from_secs(2), first_req_closed.notified())
+        .await
+        .expect("idle active append request must close after 90 s");
+    assert!(sess.is_open());
+    assert_eq!(sess.acked_batches(), 1);
+    assert_eq!(sess.last_ack(), Some(ack1));
+
+    // Next batch lazily reopens a new request with `s2-attempt: 1`.
+    let ack2 = sess
+        .submit(sample_append_input())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(ack2.start.seq_num, 1);
+    assert_eq!(sess.acked_batches(), 2);
+    assert_eq!(*seen_attempts.lock().unwrap(), vec!["1", "1"]);
+    sess.close().await.unwrap();
+}
+
+// spec: r1 A4, A8a, A8c, A9, A9a, A9e
+#[tokio::test]
+async fn spec_a8_a9_held_permits_zero_unacked_bytes_on_close_and_do_not_keep_session_open() {
+    let server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        let mut body = req.into_body();
+        let mut buf = BytesMut::new();
+        while read_append_input(&mut body, &mut buf).await.is_some() {
+            // Leave unacked so drop-aborts tests observe AbortedError immediately.
+            std::future::pending::<()>().await;
+        }
+        let _ = s2s.wait_reset().await;
+    })
+    .await;
+    let stream = server.stream(no_retry_config());
+
+    // 1. AppendSession: close() never waits for unsubmitted permits, zeroes unacked_bytes
+    //    immediately, rejects permit.submit() with SessionClosedError, and makes drop a no-op.
+    {
+        let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+        let p1 = sess.reserve(1024).await.unwrap();
+        let p2 = sess.reserve(2048).await.unwrap();
+        assert!(sess.is_open());
+        assert_eq!(sess.unacked_bytes(), 3072);
+        assert_eq!(sess.unacked_batches(), 0);
+
+        tokio::time::timeout(Duration::from_secs(1), sess.close())
+            .await
+            .expect("close must not wait on held permits")
+            .unwrap();
+        assert!(!sess.is_open());
+        assert_eq!(sess.unacked_bytes(), 0);
+        assert_eq!(sess.unacked_batches(), 0);
+
+        let err = p1.submit(sample_append_input()).unwrap_err();
+        assert!(
+            matches!(err, AppendSessionError::SessionClosed(ref c) if c.failure().is_none()),
+            "expected clean SessionClosedError, got {err:?}"
+        );
+        drop(p2);
+        assert_eq!(sess.unacked_bytes(), 0);
+    }
+
+    // 2. Producer: identical permit behavior on close().
+    {
+        let prod = stream.producer(ProducerConfig::new()).unwrap();
+        let p1 = prod.reserve(512).await.unwrap();
+        let p2 = prod.reserve(1024).await.unwrap();
+        assert!(prod.is_open());
+        assert_eq!(prod.unacked_bytes(), 1536);
+        assert_eq!(prod.unacked_records(), 0);
+
+        tokio::time::timeout(Duration::from_secs(1), prod.close())
+            .await
+            .expect("close must not wait on held permits")
+            .unwrap();
+        assert!(!prod.is_open());
+        assert_eq!(prod.unacked_bytes(), 0);
+        assert_eq!(prod.unacked_records(), 0);
+
+        let err = p1.submit(AppendRecord::new("hi").unwrap()).unwrap_err();
+        assert!(
+            matches!(err, AppendSessionError::SessionClosed(ref c) if c.failure().is_none()),
+            "expected clean SessionClosedError, got {err:?}"
+        );
+        drop(p2);
+        assert_eq!(prod.unacked_bytes(), 0);
+    }
+
+    // 3. Languages (Ending a session): permits and tickets do NOT keep AppendSession or Producer
+    //    open when the handle is dropped.
+    {
+        let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+        let held_permit = sess.reserve(64).await.unwrap();
+        let ticket = sess.submit(sample_append_input()).await.unwrap();
+        drop(sess);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), ticket)
+            .await
+            .expect("dropping session must abort even while permit and ticket are alive")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppendSessionError::Aborted(_) | AppendSessionError::SessionClosed(_)
+            ),
+            "expected abort/closed error on drop, got {err:?}"
+        );
+        let permit_err = held_permit.submit(sample_append_input()).unwrap_err();
+        assert!(
+            matches!(permit_err, AppendSessionError::SessionClosed(_)),
+            "permit after session drop must fail with SessionClosedError, got {permit_err:?}"
+        );
+    }
+
+    {
+        let prod = stream
+            .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
+            .unwrap();
+        let held_permit = prod.reserve(64).await.unwrap();
+        let ticket = prod.submit(AppendRecord::new("x").unwrap()).await.unwrap();
+        drop(prod);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), ticket)
+            .await
+            .expect("dropping producer must abort even while permit and ticket are alive")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppendSessionError::SessionClosed(ref c)
+                    if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))
+            ),
+            "lingering record on producer drop must fail with SessionClosed(Aborted), got {err:?}"
+        );
+        let permit_err = held_permit
+            .submit(AppendRecord::new("y").unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(permit_err, AppendSessionError::SessionClosed(_)),
+            "permit after producer drop must fail with SessionClosedError, got {permit_err:?}"
+        );
+    }
+}
+
+// spec: r1 A2, A2e, A4a, A4c, A5
+#[tokio::test]
+async fn spec_a2_a4a_a5_producer_a2e_checked_at_acceptance_after_closed_and_unblocks_waiters() {
+    let allow_ack = Arc::new(tokio::sync::Notify::new());
+    let first_seen = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let allow_ack = allow_ack.clone();
+        let first_seen = first_seen.clone();
+        move |_conn_id, req, respond| {
+            let allow_ack = allow_ack.clone();
+            let first_seen = first_seen.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if let Some(input) = read_append_input(&mut body, &mut buf).await {
+                    let start = input.match_seq_num.unwrap();
+                    let end = start + input.records.len() as u64;
+                    first_seen.notify_one();
+                    allow_ack.notified().await;
+                    s2s.send_ack(start, end, false, false);
+                }
+                let _ = s2s.wait_reset().await;
+            }
+        }
+    })
+    .await;
+
+    let prod = server
+        .stream(no_retry_config())
+        .producer(
+            ProducerConfig::new()
+                .with_max_unacked_bytes(1024 * 1024)
+                .with_max_batch_bytes(1024 * 1024)
+                .with_linger(Duration::from_secs(60))
+                .with_match_seq_num(u64::MAX - 1),
+        )
+        .unwrap();
+
+    // r0 reaches end == u64::MAX so A5 cuts and submits it immediately.
+    let t0 = prod
+        .submit(AppendRecord::new(vec![b'a'; 600 * 1024]).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), first_seen.notified())
+        .await
+        .expect("r0 must cut immediately on end == u64::MAX");
+
+    // r1 (600 KiB) and r2 (200 KiB) wait in FIFO order for capacity.
+    let mut sub1 = Box::pin(prod.submit(AppendRecord::new(vec![b'b'; 600 * 1024]).unwrap()));
+    assert!(futures_util::poll!(sub1.as_mut()).is_pending());
+    let mut sub2 = Box::pin(prod.submit(AppendRecord::new(vec![b'c'; 200 * 1024]).unwrap()));
+    assert!(futures_util::poll!(sub2.as_mut()).is_pending());
+
+    // Ack r0: r1 wakes, fails A2e at acceptance, releases permit -> r2 immediately wakes and also
+    // fails A2e without closing the producer!
+    allow_ack.notify_one();
+    assert_eq!(t0.await.unwrap().seq_num, u64::MAX - 1);
+    assert!(matches!(
+        sub1.await.unwrap_err(),
+        AppendSessionError::Validation(_)
+    ));
+    assert!(matches!(
+        sub2.await.unwrap_err(),
+        AppendSessionError::Validation(_)
+    ));
+    assert!(prod.is_open());
+    assert_eq!(prod.unacked_bytes(), 0);
+    assert_eq!(prod.acked_records(), 1);
+
+    // Close producer -> now closed check takes precedence over stateful A2e (`A2`, `A4c`)!
+    prod.close().await.unwrap();
+    let err_closed = prod
+        .submit(AppendRecord::new("valid-size").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_closed, AppendSessionError::SessionClosed(ref c) if c.failure().is_none()),
+        "closed check must precede stateful A2e on Producer, got {err_closed:?}"
+    );
+
+    // Stateless A2 validation (record > max_batch_bytes) still precedes closed check (`A2`)!
+    let prod_small = server
+        .stream(no_retry_config())
+        .producer(ProducerConfig::new().with_max_batch_bytes(32))
+        .unwrap();
+    prod_small.close().await.unwrap();
+    let err_stateless = prod_small
+        .submit(AppendRecord::new(vec![b'z'; 64]).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_stateless, AppendSessionError::Validation(_)),
+        "stateless A2 must precede closed check on Producer, got {err_stateless:?}"
+    );
+}
+
+// spec: r1 A7, T8
+#[tokio::test]
+async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
+    let allow_ack = Arc::new(tokio::sync::Notify::new());
+    let server = gated_ack_s2s_server(allow_ack.clone(), None).await;
+    let sess = server
+        .stream(no_retry_config())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+
+    // Unsubmitted held permit must NOT block flush().
+    let held = sess.reserve(128).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), sess.flush())
+        .await
+        .expect("empty flush must not wait on unsubmitted permit")
+        .unwrap();
+
+    let t1 = sess.submit(sample_append_input()).await.unwrap();
+    let mut canceled_flush = Box::pin(sess.flush());
+    assert!(futures_util::poll!(canceled_flush.as_mut()).is_pending());
+    // Dropping flush() cancels only the wait; session stays open and batch continues draining.
+    drop(canceled_flush);
+    assert!(sess.is_open());
+
+    let mut second_flush = Box::pin(sess.flush());
+    assert!(futures_util::poll!(second_flush.as_mut()).is_pending());
+    allow_ack.notify_one();
+    second_flush.await.unwrap();
+    assert_eq!(t1.await.unwrap().end.seq_num, 1);
+    assert_eq!(sess.acked_batches(), 1);
+
+    drop(held);
+    sess.close().await.unwrap();
+}
+
+// spec: r1 C2
+#[test]
+fn spec_c2_public_config_validate_methods() {
+    use s2_sdk::{
+        batching::BatcherConfig,
+        types::{Http2Config, S2Config},
+    };
+
+    assert!(S2Config::new("token").validate().is_ok());
+    assert!(S2Config::new("").validate().is_err());
+    assert!(
+        S2Config::new("token")
+            .with_request_timeout(Duration::ZERO)
+            .validate()
+            .is_err()
+    );
+
+    assert!(RetryConfig::new().validate().is_ok());
+    assert!(RetryConfig::new().with_max_attempts(0).validate().is_err());
+    assert!(
+        RetryConfig::new()
+            .with_min_base_delay(Duration::from_secs(2))
+            .with_max_base_delay(Duration::from_secs(1))
+            .validate()
+            .is_err()
+    );
+
+    assert!(Http2Config::new().validate().is_ok());
+    assert!(
+        Http2Config::new()
+            .with_max_concurrent_requests(0)
+            .validate()
+            .is_err()
+    );
+
+    assert!(AppendSessionConfig::new().validate().is_ok());
+    assert!(
+        AppendSessionConfig::new()
+            .with_max_unacked_bytes(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        AppendSessionConfig::new()
+            .with_max_unacked_batches(0)
+            .validate()
+            .is_err()
+    );
+
+    assert!(ProducerConfig::new().validate().is_ok());
+    assert!(
+        ProducerConfig::new()
+            .with_max_batch_records(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        ProducerConfig::new()
+            .with_max_batch_bytes(7)
+            .validate()
+            .is_err()
+    );
+
+    assert!(BatcherConfig::new().validate().is_ok());
+    assert!(
+        BatcherConfig::new()
+            .with_max_batch_records(1001)
+            .validate()
+            .is_err()
+    );
 }

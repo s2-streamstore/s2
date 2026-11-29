@@ -86,12 +86,8 @@ impl MatchSeqState {
         }
     }
 
-    pub(crate) fn is_exhausted(self) -> bool {
-        matches!(self, Self::Exhausted)
-    }
-
     pub(crate) fn check_available(self) -> Result<(), ValidationError> {
-        if self.is_exhausted() {
+        if matches!(self, Self::Exhausted) {
             Err(ValidationError(
                 "match_seq_num overflow: batch end sequence number exceeds u64::MAX".into(),
             ))
@@ -229,7 +225,13 @@ impl BatcherConfig {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+    /// Validate this batcher configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `max_batch_records`, `max_batch_bytes`, or `fencing_token`
+    /// is out of range.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         validate_max_batch_records(self.max_batch_records)?;
         validate_max_batch_bytes(self.max_batch_bytes)?;
         if let Some(ref token) = self.fencing_token {
@@ -555,7 +557,11 @@ impl BatchAccumulator {
     }
 
     pub(crate) fn is_full(&self) -> bool {
-        self.records.len() >= self.max_batch_records || self.metered_bytes >= self.max_batch_bytes
+        self.records.len() >= self.max_batch_records
+            || self.max_batch_bytes.saturating_sub(self.metered_bytes) < RECORD_BATCH_MIN.bytes
+            || self
+                .batch_match_seq
+                .is_some_and(|start| start.saturating_add(self.records.len() as u64) == u64::MAX)
     }
 
     pub(crate) fn would_overflow(&self, record_bytes: usize) -> bool {
@@ -624,14 +630,10 @@ impl Linger {
         self.duration.is_zero()
     }
 
-    pub(crate) fn arm_from(&mut self, started_at: Instant) {
-        if !self.duration.is_zero() {
-            self.deadline = started_at.checked_add(self.duration);
-        }
-    }
-
     pub(crate) fn arm_now(&mut self) {
-        self.arm_from(Instant::now());
+        if !self.duration.is_zero() {
+            self.deadline = Instant::now().checked_add(self.duration);
+        }
     }
 
     pub(crate) fn disarm(&mut self) {
@@ -680,7 +682,7 @@ struct BatcherCore {
     config: BatcherConfig,
     acc: BatchAccumulator,
     match_seq: MatchSeqState,
-    overflowed_record: Option<(AppendRecord, usize, Instant)>,
+    overflowed_record: Option<(AppendRecord, usize)>,
     linger: Linger,
     exhausted: bool,
     terminated: bool,
@@ -745,8 +747,9 @@ impl BatcherCore {
         }
 
         // Seed from a previously overflowed record before polling the input again.
+        // Its linger starts now, once the emitted batch has been consumed (`A5b`).
         if self.acc.is_empty()
-            && let Some((record, record_bytes, arrived_at)) = self.overflowed_record.take()
+            && let Some((record, record_bytes)) = self.overflowed_record.take()
         {
             if let Err(err) = self.push_record(record, record_bytes) {
                 return self.fail(TryBatchError::Validation(err));
@@ -754,7 +757,7 @@ impl BatcherCore {
             if self.acc.is_full() {
                 return Poll::Ready(Some(Ok(self.take_batch())));
             }
-            self.linger.arm_from(arrived_at);
+            self.linger.arm_now();
         }
 
         loop {
@@ -778,12 +781,8 @@ impl BatcherCore {
                         return self.fail(TryBatchError::Validation(err));
                     }
 
-                    // Flush any valid pending batch before either overflowing batch limits or
-                    // triggering a `match_seq_num` overflow error (`A5b`).
-                    if !self.acc.is_empty()
-                        && (self.acc.would_overflow(record_bytes) || self.match_seq.is_exhausted())
-                    {
-                        self.overflowed_record = Some((record, record_bytes, Instant::now()));
+                    if !self.acc.is_empty() && self.acc.would_overflow(record_bytes) {
+                        self.overflowed_record = Some((record, record_bytes));
                         return Poll::Ready(Some(Ok(self.take_batch())));
                     }
 
@@ -1073,5 +1072,77 @@ mod tests {
             let err = try_batch_iter([Err::<AppendRecord, _>("boom")], bad).unwrap_err();
             assert_matches!(err, TryBatchError::Validation(_));
         }
+    }
+
+    // spec: r1 A5, A5b
+    #[tokio::test(start_paused = true)]
+    async fn batcher_emits_immediately_when_fewer_than_8_bytes_or_max_seq_reached()
+    -> Result<(), ValidationError> {
+        // 1. Fewer than 8 bytes remaining in max_batch_bytes -> full immediately without linger.
+        let r1 = AppendRecord::new("abcdef")?; // 14 metered bytes
+        let stream = futures_util::stream::iter([r1]).chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            stream,
+            BatcherConfig::new()
+                .with_max_batch_bytes(21) // 21 - 14 = 7 < 8
+                .with_linger(Duration::from_secs(60)),
+        )?;
+        let batch = tokio::time::timeout(Duration::from_millis(1), batcher.next())
+            .await
+            .expect("must emit immediately without waiting for linger")
+            .unwrap()?;
+        assert_eq!(batch.records().len(), 1);
+
+        // 2. Reaching end == u64::MAX -> full immediately without waiting for linger.
+        let r2 = AppendRecord::new("a")?;
+        let stream = futures_util::stream::iter([r2]).chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            stream,
+            BatcherConfig::new()
+                .with_match_seq_num(u64::MAX - 1)
+                .with_linger(Duration::from_secs(60)),
+        )?;
+        let batch = tokio::time::timeout(Duration::from_millis(1), batcher.next())
+            .await
+            .expect("must emit immediately at max seq without waiting for linger")
+            .unwrap()?;
+        assert_eq!(batch.records().len(), 1);
+        assert_eq!(batch.match_seq_num(), Some(u64::MAX - 1));
+        Ok(())
+    }
+
+    // spec: r1 A5b
+    #[tokio::test(start_paused = true)]
+    async fn batcher_overflow_record_starts_fresh_linger_after_emitted_batch_consumed()
+    -> Result<(), ValidationError> {
+        // Each record is 14 bytes; max_batch_bytes = 25 leaves 11 >= 8 bytes after one record
+        // (not full on its own), while r2 (14 bytes) overflows r1 (14 + 14 = 28 > 25).
+        let r1 = AppendRecord::new("abcdef")?;
+        let r2 = AppendRecord::new("ghijkl")?;
+        let stream = futures_util::stream::iter([r1, r2]).chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            stream,
+            BatcherConfig::new()
+                .with_max_batch_bytes(25)
+                .with_linger(Duration::from_millis(50)),
+        )?;
+
+        let first = batcher.next().await.unwrap()?;
+        assert_eq!(first.records().len(), 1);
+
+        // Wait 100ms BEFORE polling for the next batch: r2's linger must NOT start until the
+        // consumer polls again after consuming `first` (`A5b`).
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let next_fut = batcher.next();
+        tokio::pin!(next_fut);
+        assert!(futures_util::poll!(next_fut.as_mut()).is_pending());
+
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(futures_util::poll!(next_fut.as_mut()).is_pending());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let second = next_fut.await.unwrap()?;
+        assert_eq!(second.records().len(), 1);
+        Ok(())
     }
 }

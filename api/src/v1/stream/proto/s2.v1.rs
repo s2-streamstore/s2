@@ -43,6 +43,7 @@ pub struct AppendInput {
     #[prost(message, repeated, tag = "1")]
     pub records: ::prost::alloc::vec::Vec<AppendRecord>,
     /// Enforce that the sequence number issued to the first record matches.
+    /// When set, `start.seq_num` in the resulting `AppendAck` equals `match_seq_num`.
     #[prost(uint64, optional, tag = "2")]
     pub match_seq_num: ::core::option::Option<u64>,
     /// Enforce a fencing token which must have been previously set by a `fence` command record.
@@ -56,11 +57,11 @@ pub struct AppendAck {
     #[prost(message, optional, tag = "1")]
     pub start: ::core::option::Option<StreamPosition>,
     /// Sequence number of the last record that was appended + 1, and timestamp of the last record that was appended.
-    /// The difference between `end.seq_num` and `start.seq_num` will be the number of records appended.
+    /// `end.seq_num` equals `start.seq_num` plus the number of records appended, and `end.timestamp >= start.timestamp` (equal when appending one record).
     #[prost(message, optional, tag = "2")]
     pub end: ::core::option::Option<StreamPosition>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record on the stream.
-    /// This can be greater than the `end` position in case of concurrent appends.
+    /// `tail.seq_num >= end.seq_num` and `tail.timestamp >= end.timestamp`; `tail` can be greater than `end` in case of concurrent appends.
     #[prost(message, optional, tag = "3")]
     pub tail: ::core::option::Option<StreamPosition>,
 }

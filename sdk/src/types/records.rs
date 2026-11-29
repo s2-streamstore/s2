@@ -632,6 +632,16 @@ impl AppendInput {
     }
 
     pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+        if let Some(match_seq_num) = self.match_seq_num
+            && match_seq_num
+                .checked_add(self.records.len() as u64)
+                .is_none()
+        {
+            return Err(ValidationError(format!(
+                "match_seq_num ({match_seq_num}) + record count ({}) exceeds u64::MAX",
+                self.records.len()
+            )));
+        }
         if let Some(token) = &self.fencing_token {
             token.validate()?;
         }
@@ -725,6 +735,7 @@ impl AppendAck {
     pub(crate) fn try_from_proto(
         value: api::stream::proto::AppendAck,
         expected_records: u64,
+        match_seq_num: Option<u64>,
     ) -> Result<Self, ProtocolError> {
         let start = StreamPosition::from_proto(
             value
@@ -742,19 +753,86 @@ impl AppendAck {
                 .ok_or_else(|| ProtocolError::new("append ack missing tail position"))?,
         );
         let ack = Self { start, end, tail };
-        ack.validate_record_count(expected_records)?;
+        ack.validate(expected_records, match_seq_num)?;
         Ok(ack)
     }
 
-    pub(crate) fn validate_record_count(&self, expected_records: u64) -> Result<(), ProtocolError> {
-        let Some(num_acked_records) = self.end.seq_num.checked_sub(self.start.seq_num) else {
-            return Err(ProtocolError::new(
-                "ack end seq_num should be greater than or equal to start seq_num",
-            ));
-        };
-        if num_acked_records != expected_records {
+    pub(crate) fn validate(
+        &self,
+        expected_records: u64,
+        match_seq_num: Option<u64>,
+    ) -> Result<(), ProtocolError> {
+        let Some(expected_end_seq) = self.start.seq_num.checked_add(expected_records) else {
             return Err(ProtocolError::new(format!(
-                "acked record count {num_acked_records} does not match submitted batch size {expected_records}"
+                "append ack start.seq_num ({}) + record count ({expected_records}) overflows u64",
+                self.start.seq_num
+            )));
+        };
+        if self.end.seq_num != expected_end_seq {
+            return Err(ProtocolError::new(format!(
+                "append ack end.seq_num ({}) does not equal start.seq_num ({}) + record count ({expected_records})",
+                self.end.seq_num, self.start.seq_num
+            )));
+        }
+        if let Some(expected_start) = match_seq_num
+            && self.start.seq_num != expected_start
+        {
+            return Err(ProtocolError::new(format!(
+                "append ack start.seq_num ({}) does not match expected match_seq_num ({expected_start})",
+                self.start.seq_num
+            )));
+        }
+        if expected_records == 1 {
+            if self.end.timestamp != self.start.timestamp {
+                return Err(ProtocolError::new(format!(
+                    "single-record append ack end.timestamp ({}) must equal start.timestamp ({})",
+                    self.end.timestamp, self.start.timestamp
+                )));
+            }
+        } else if self.end.timestamp < self.start.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack end.timestamp ({}) is less than start.timestamp ({})",
+                self.end.timestamp, self.start.timestamp
+            )));
+        }
+        if self.tail.seq_num < self.end.seq_num {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.seq_num ({}) is less than end.seq_num ({})",
+                self.tail.seq_num, self.end.seq_num
+            )));
+        }
+        if self.tail.timestamp < self.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) is less than end.timestamp ({})",
+                self.tail.timestamp, self.end.timestamp
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_monotonic(&self, prev: &Self) -> Result<(), ProtocolError> {
+        if self.start.seq_num < prev.end.seq_num {
+            return Err(ProtocolError::new(format!(
+                "append ack start.seq_num ({}) precedes previous ack end.seq_num ({})",
+                self.start.seq_num, prev.end.seq_num
+            )));
+        }
+        if self.start.timestamp < prev.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack start.timestamp ({}) regresses below previous ack end.timestamp ({})",
+                self.start.timestamp, prev.end.timestamp
+            )));
+        }
+        if self.tail.seq_num < prev.tail.seq_num {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.seq_num ({}) regresses below previous ack tail.seq_num ({})",
+                self.tail.seq_num, prev.tail.seq_num
+            )));
+        }
+        if self.tail.timestamp < prev.tail.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) regresses below previous ack tail.timestamp ({})",
+                self.tail.timestamp, prev.tail.timestamp
             )));
         }
         Ok(())
