@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     future::Future,
     io::{Read as _, Write as _},
@@ -33,7 +34,6 @@ use tower_service::Service;
 
 use crate::{
     cancel::CancellationToken,
-    send_gate::SendGate,
     types::{Compression, Http2Config},
 };
 
@@ -118,7 +118,7 @@ enum BodyInner {
     Empty,
     Full {
         bytes: Bytes,
-        gate: Option<SendGate>,
+        sent: Option<Arc<AtomicBool>>,
     },
     Bidi,
 }
@@ -134,22 +134,22 @@ impl Body {
         Self(BodyInner::Bidi)
     }
 
-    fn gated(self, gate: SendGate) -> Self {
+    fn with_sent_flag(self, sent: Arc<AtomicBool>) -> Self {
         match self.0 {
             BodyInner::Full { bytes, .. } => {
                 debug_assert!(
                     !bytes.is_empty(),
-                    "gated body should be non-empty so SendGate can observe frames"
+                    "sent flag should only be attached to non-empty unary bodies"
                 );
                 Self(BodyInner::Full {
                     bytes,
-                    gate: Some(gate),
+                    sent: Some(sent),
                 })
             }
             other => {
                 debug_assert!(
                     false,
-                    "gated body is only used for non-empty unary full bodies"
+                    "sent flag is only used for non-empty unary full bodies"
                 );
                 Self(other)
             }
@@ -175,7 +175,7 @@ impl From<Vec<u8>> for Body {
     fn from(data: Vec<u8>) -> Self {
         Self(BodyInner::Full {
             bytes: Bytes::from(data),
-            gate: None,
+            sent: None,
         })
     }
 }
@@ -197,9 +197,9 @@ impl Request {
         matches!(&self.body.0, BodyInner::Full { bytes, .. } if !bytes.is_empty())
     }
 
-    pub(crate) fn with_gated_body(self, gate: SendGate) -> Self {
+    pub(crate) fn with_sent_flag(self, sent: Arc<AtomicBool>) -> Self {
         Self {
-            body: self.body.gated(gate),
+            body: self.body.with_sent_flag(sent),
             ..self
         }
     }
@@ -222,7 +222,7 @@ impl Request {
             BodyInner::Empty => Body::empty(),
             BodyInner::Full { bytes, .. } => Body(BodyInner::Full {
                 bytes: bytes.clone(),
-                gate: None,
+                sent: None,
             }),
             BodyInner::Bidi => return None,
         };
@@ -463,15 +463,33 @@ fn is_dead_connection_h2_error(err: &h2::Error) -> bool {
     !err.is_reset()
 }
 
+/// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
+/// bytes. Cancel-safe across `tokio::select!`.
+async fn h2_next_capacity(
+    send: &mut h2::SendStream<Bytes>,
+    want: usize,
+) -> Result<Option<usize>, h2::Error> {
+    let cap = send.capacity();
+    if cap > 0 {
+        return Ok(Some(cap));
+    }
+    send.reserve_capacity(want);
+    let cap = send.capacity();
+    if cap > 0 {
+        return Ok(Some(cap));
+    }
+    std::future::poll_fn(|cx| send.poll_capacity(cx))
+        .await
+        .transpose()
+}
+
 /// Flow-controlled HTTP/2 request send stream owned directly by a bidirectional streaming attempt.
 ///
-/// Tracks capacity at the actual HTTP/2 send window boundary (`T7c`, `Terms: Sent`) and sends
-/// `RST_STREAM(CANCEL)` immediately on [`reset`](Self::reset) or drop unless gracefully closed
-/// (`T10`, `C13a`).
+/// Tracks capacity at the actual HTTP/2 send window boundary (`T7c`, `Terms: Sent`). Dropping both
+/// directions while open causes `h2` to emit `RST_STREAM(CANCEL)` automatically (`T10`, `C13a`).
 pub(crate) struct H2SendStream {
     inner: h2::SendStream<Bytes>,
     _permit: Arc<RequestPermit>,
-    closed: bool,
 }
 
 impl H2SendStream {
@@ -479,28 +497,13 @@ impl H2SendStream {
         Self {
             inner,
             _permit: permit,
-            closed: false,
         }
     }
 
     /// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
     /// bytes. Cancel-safe across `tokio::select!`.
     pub(crate) async fn next_capacity(&mut self, want: usize) -> Result<Option<usize>, h2::Error> {
-        if self.closed {
-            return Ok(None);
-        }
-        let cap = self.inner.capacity();
-        if cap > 0 {
-            return Ok(Some(cap));
-        }
-        self.inner.reserve_capacity(want);
-        let cap = self.inner.capacity();
-        if cap > 0 {
-            return Ok(Some(cap));
-        }
-        std::future::poll_fn(|cx| self.inner.poll_capacity(cx))
-            .await
-            .transpose()
+        h2_next_capacity(&mut self.inner, want).await
     }
 
     /// Send a DATA frame whose length fits within the capacity returned by [`next_capacity`].
@@ -510,52 +513,42 @@ impl H2SendStream {
 
     /// Half-close the request stream with an empty `END_STREAM` frame (`T6a`), releasing any
     /// unused reserved capacity back to the connection.
-    pub(crate) fn close_gracefully(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            self.inner.reserve_capacity(0);
-            let _ = self.inner.send_data(Bytes::new(), true);
-        }
-    }
-
-    /// Immediately reset the HTTP/2 stream with `RST_STREAM(CANCEL)` (`T10`).
-    pub(crate) fn reset(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            self.inner.send_reset(h2::Reason::CANCEL);
-        }
+    pub(crate) fn close_gracefully(mut self) {
+        self.inner.reserve_capacity(0);
+        let _ = self.inner.send_data(Bytes::new(), true);
     }
 }
 
-impl Drop for H2SendStream {
-    fn drop(&mut self) {
-        if !self.closed {
-            self.inner.send_reset(h2::Reason::CANCEL);
-        }
-    }
-}
-
-fn h2_recv_into_stream(
+fn h2_data_stream<P: Borrow<RequestPermit>>(
     mut recv: h2::RecvStream,
-    permit: Arc<RequestPermit>,
-    retire_handle: RetireHandle,
-) -> impl Stream<Item = Result<Bytes, HttpError>> {
+    permit: P,
+) -> impl Stream<Item = Result<Bytes, h2::Error>> {
     futures_util::stream::poll_fn(move |cx| match recv.poll_data(cx) {
         Poll::Pending => Poll::Pending,
         Poll::Ready(None) => Poll::Ready(None),
         Poll::Ready(Some(Ok(chunk))) => {
-            permit.record_read();
+            permit.borrow().touch_activity();
             if !chunk.is_empty() {
                 let _ = recv.flow_control().release_capacity(chunk.len());
             }
             Poll::Ready(Some(Ok(chunk)))
         }
-        Poll::Ready(Some(Err(err))) => {
+        Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+    })
+}
+
+fn h2_recv_into_stream(
+    recv: h2::RecvStream,
+    permit: Arc<RequestPermit>,
+    retire_handle: RetireHandle,
+) -> impl Stream<Item = Result<Bytes, HttpError>> {
+    h2_data_stream(recv, permit).map(move |item| {
+        item.map_err(|err| {
             if is_dead_connection_h2_error(&err) {
                 retire_handle.retire();
             }
-            Poll::Ready(Some(Err(HttpError::Transport(err))))
-        }
+            HttpError::Transport(err)
+        })
     })
 }
 
@@ -563,7 +556,7 @@ pub(crate) struct StreamingResponse {
     status: StatusCode,
     headers: HeaderMap,
     recv: h2::RecvStream,
-    send: Option<h2::SendStream<Bytes>>,
+    send: Option<H2SendStream>,
     permit: Arc<RequestPermit>,
     retire_handle: RetireHandle,
     deadline: Option<Instant>,
@@ -579,12 +572,14 @@ impl StreamingResponse {
         retire_handle: RetireHandle,
         deadline: Option<Instant>,
     ) -> Self {
+        let permit = Arc::new(permit);
+        let send = send.map(|s| H2SendStream::new(s, permit.clone()));
         Self {
             status,
             headers,
             recv,
             send,
-            permit: Arc::new(permit),
+            permit,
             retire_handle,
             deadline,
         }
@@ -605,16 +600,15 @@ impl StreamingResponse {
             status,
             headers,
             recv,
-            mut send,
+            send,
             permit,
             retire_handle,
             deadline,
         } = self;
-        if let Some(ref mut send_stream) = send {
-            // Half-close cleanly so we can read the full non-2xx error body without resetting
-            // both directions prematurely.
-            send_stream.reserve_capacity(0);
-            let _ = send_stream.send_data(Bytes::new(), true);
+        if let Some(send_stream) = send {
+            // Bidi requests carry no `Content-Length` and send no bytes before 200; half-close
+            // cleanly so we can read the full non-2xx error body without resetting the stream.
+            send_stream.close_gracefully();
         }
         let bytes = collect_and_decompress_error_body(
             status,
@@ -625,8 +619,6 @@ impl StreamingResponse {
             &permit,
         )
         .await;
-        drop(send);
-        drop(permit);
         (bytes, retire_handle)
     }
 
@@ -659,10 +651,7 @@ impl StreamingResponse {
             retire_handle,
             ..
         } = self;
-        let send_stream = H2SendStream::new(
-            send.expect("bidi streaming response must carry an h2::SendStream"),
-            permit.clone(),
-        );
+        let send_stream = send.expect("bidi streaming response must carry an H2SendStream");
         let recv_stream = h2_recv_into_stream(recv, permit, retire_handle.clone());
         (recv_stream, send_stream, retire_handle)
     }
@@ -727,24 +716,12 @@ where
 }
 
 async fn collect_h2_recv_body(
-    mut recv: h2::RecvStream,
+    recv: h2::RecvStream,
     limit: usize,
     deadline: Option<Instant>,
     permit: &RequestPermit,
 ) -> Result<Bytes, CollectBodyError<h2::Error>> {
-    let stream = futures_util::stream::poll_fn(move |cx| match recv.poll_data(cx) {
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(None) => Poll::Ready(None),
-        Poll::Ready(Some(Ok(chunk))) => {
-            permit.record_read();
-            if !chunk.is_empty() {
-                let _ = recv.flow_control().release_capacity(chunk.len());
-            }
-            Poll::Ready(Some(Ok(chunk)))
-        }
-        Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
-    });
-    collect_bounded_stream(stream, limit, deadline).await
+    collect_bounded_stream(h2_data_stream(recv, permit), limit, deadline).await
 }
 
 async fn collect_and_decompress_error_body(
@@ -991,9 +968,8 @@ fn build_http_request(
 ) -> Result<http::Request<()>, HttpError> {
     if let Some(len) = content_length
         && !headers.contains_key(CONTENT_LENGTH)
-        && let Ok(val) = HeaderValue::from_str(&len.to_string())
     {
-        headers.insert(CONTENT_LENGTH, val);
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
     }
 
     let mut builder = http::Request::builder()
@@ -1236,7 +1212,7 @@ fn decompress_body(
     Ok(bytes)
 }
 
-/// Lock-free tracker of the most recent response activity (`HEADERS`/`DATA`) on a pooled HTTP/2
+/// Lock-free tracker of the most recent response or activation activity on a pooled HTTP/2
 /// connection for `C13b` keep-alive PING scheduling.
 struct ReadActivity {
     base: Instant,
@@ -1251,7 +1227,7 @@ impl ReadActivity {
         }
     }
 
-    fn record(&self) {
+    fn touch(&self) {
         let elapsed_ms = Instant::now()
             .saturating_duration_since(self.base)
             .as_millis()
@@ -1269,22 +1245,33 @@ struct PermitState {
     idle_since: Option<Instant>,
 }
 
-struct RequestPermit {
-    state: Arc<Mutex<PermitState>>,
-    activity: Arc<ReadActivity>,
+struct ConnShared {
+    permits: Mutex<PermitState>,
+    activity: ReadActivity,
+    active_notify: Notify,
+    peer_max_streams: AtomicUsize,
+    closed: AtomicBool,
     reaper_notify: Arc<Notify>,
 }
 
+impl ConnShared {
+    fn has_active_requests(&self) -> bool {
+        self.permits.lock().unwrap().active_requests > 0
+    }
+}
+
+struct RequestPermit(Arc<ConnShared>);
+
 impl RequestPermit {
-    fn record_read(&self) {
-        self.activity.record();
+    fn touch_activity(&self) {
+        self.0.activity.touch();
     }
 }
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
         let became_idle = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.0.permits.lock().unwrap();
             state.active_requests = state.active_requests.saturating_sub(1);
             if state.active_requests == 0 {
                 state.idle_since = Some(Instant::now());
@@ -1294,7 +1281,7 @@ impl Drop for RequestPermit {
             }
         };
         if became_idle {
-            self.reaper_notify.notify_one();
+            self.0.reaper_notify.notify_one();
         }
     }
 }
@@ -1322,12 +1309,7 @@ enum ConnectionState {
 struct PooledConnection {
     id: ConnectionId,
     max_concurrent_requests: usize,
-    peer_max_streams: Arc<AtomicUsize>,
-    closed: Arc<AtomicBool>,
-    state: Arc<Mutex<PermitState>>,
-    activity: Arc<ReadActivity>,
-    active_notify: Arc<Notify>,
-    reaper_notify: Arc<Notify>,
+    shared: Arc<ConnShared>,
     conn: ConnectionState,
 }
 
@@ -1338,26 +1320,23 @@ impl PooledConnection {
         rx: watch::Receiver<DialOutcome>,
         reaper_notify: Arc<Notify>,
     ) -> (Self, RequestPermit) {
-        let state = Arc::new(Mutex::new(PermitState {
-            active_requests: 1,
-            idle_since: None,
-        }));
-        let activity = Arc::new(ReadActivity::new());
-        let permit = RequestPermit {
-            state: state.clone(),
-            activity: activity.clone(),
-            reaper_notify: reaper_notify.clone(),
-        };
+        let shared = Arc::new(ConnShared {
+            permits: Mutex::new(PermitState {
+                active_requests: 1,
+                idle_since: None,
+            }),
+            activity: ReadActivity::new(),
+            active_notify: Notify::new(),
+            peer_max_streams: AtomicUsize::new(usize::MAX),
+            closed: AtomicBool::new(false),
+            reaper_notify,
+        });
+        let permit = RequestPermit(shared.clone());
         (
             Self {
                 id,
                 max_concurrent_requests,
-                peer_max_streams: Arc::new(AtomicUsize::new(usize::MAX)),
-                closed: Arc::new(AtomicBool::new(false)),
-                state,
-                activity,
-                active_notify: Arc::new(Notify::new()),
-                reaper_notify,
+                shared,
                 conn: ConnectionState::Connecting(rx),
             },
             permit,
@@ -1365,7 +1344,7 @@ impl PooledConnection {
     }
 
     fn is_live(&self) -> bool {
-        if self.closed.load(Ordering::Acquire) {
+        if self.shared.closed.load(Ordering::Acquire) {
             return false;
         }
         match &self.conn {
@@ -1380,10 +1359,10 @@ impl PooledConnection {
 
     fn try_acquire_permit(&self) -> Option<RequestPermit> {
         let became_active = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.shared.permits.lock().unwrap();
             let effective_limit = self
                 .max_concurrent_requests
-                .min(self.peer_max_streams.load(Ordering::Relaxed));
+                .min(self.shared.peer_max_streams.load(Ordering::Relaxed));
             if state.active_requests >= effective_limit {
                 return None;
             }
@@ -1393,18 +1372,14 @@ impl PooledConnection {
             was_idle
         };
         if became_active {
-            self.activity.record();
-            self.active_notify.notify_one();
+            self.shared.activity.touch();
+            self.shared.active_notify.notify_one();
         }
-        Some(RequestPermit {
-            state: self.state.clone(),
-            activity: self.activity.clone(),
-            reaper_notify: self.reaper_notify.clone(),
-        })
+        Some(RequestPermit(self.shared.clone()))
     }
 
     fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
-        let state = self.state.lock().unwrap();
+        let state = self.shared.permits.lock().unwrap();
         if state.active_requests == 0 {
             state.idle_since.map(|since| since + idle_timeout)
         } else {
@@ -1564,37 +1539,20 @@ where
             rx.clone(),
             self.reaper_notify.clone(),
         );
-        let peer_max_streams = pooled.peer_max_streams.clone();
-        let closed = pooled.closed.clone();
-        let permit_state = pooled.state.clone();
-        let activity = pooled.activity.clone();
-        let active_notify = pooled.active_notify.clone();
+        let shared = pooled.shared.clone();
         state.connections.push(pooled);
         drop(state);
 
-        self.spawn_connection(
-            id,
-            tx,
-            peer_max_streams,
-            closed,
-            permit_state,
-            activity,
-            active_notify,
-        );
+        self.spawn_connection(id, tx, shared);
 
         Some(Checkout::Connecting { id, rx, permit })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_connection(
         self: &Arc<Self>,
         id: ConnectionId,
         tx: watch::Sender<DialOutcome>,
-        peer_max_streams: Arc<AtomicUsize>,
-        closed: Arc<AtomicBool>,
-        permit_state: Arc<Mutex<PermitState>>,
-        activity: Arc<ReadActivity>,
-        active_notify: Arc<Notify>,
+        shared: Arc<ConnShared>,
     ) {
         let weak_pool = Arc::downgrade(self);
         let connector = self.connector.clone();
@@ -1608,11 +1566,11 @@ where
             struct RemoveOnDrop<C: Connect> {
                 pool: Weak<HostPool<C>>,
                 id: ConnectionId,
-                closed: Arc<AtomicBool>,
+                shared: Arc<ConnShared>,
             }
             impl<C: Connect> Drop for RemoveOnDrop<C> {
                 fn drop(&mut self) {
-                    self.closed.store(true, Ordering::Release);
+                    self.shared.closed.store(true, Ordering::Release);
                     if let Some(pool) = self.pool.upgrade() {
                         pool.remove(self.id);
                     }
@@ -1621,10 +1579,10 @@ where
             let _remove_guard = RemoveOnDrop {
                 pool: weak_pool.clone(),
                 id,
-                closed,
+                shared: shared.clone(),
             };
 
-            let (sender, mut conn) = match dial_http2(
+            let (sender, conn) = match dial_http2(
                 connector,
                 origin_uri,
                 connection_timeout,
@@ -1650,7 +1608,9 @@ where
                 }
             };
 
-            peer_max_streams.store(conn.max_concurrent_send_streams(), Ordering::Relaxed);
+            shared
+                .peer_max_streams
+                .store(conn.max_concurrent_send_streams(), Ordering::Relaxed);
             if let Some(pool) = weak_pool.upgrade() {
                 pool.promote_ready(id, sender.clone());
             }
@@ -1660,120 +1620,7 @@ where
             // or connection retirement.
             drop(tx);
 
-            let mut ping_pong = conn.ping_pong().expect("h2 connection provides ping_pong");
-
-            enum KeepAliveState {
-                Idle,
-                WaitingForInterval,
-                WaitingForPong,
-            }
-
-            let has_active = |state: &Mutex<PermitState>| state.lock().unwrap().active_requests > 0;
-
-            let mut ka_interval = pin!(tokio::time::sleep(Duration::ZERO));
-            let mut ka_timeout = pin!(tokio::time::sleep(Duration::ZERO));
-            let mut ka_state = if has_active(&permit_state) {
-                ka_interval
-                    .as_mut()
-                    .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
-                KeepAliveState::WaitingForInterval
-            } else {
-                KeepAliveState::Idle
-            };
-
-            // Drive the HTTP/2 connection and C13b keep-alive PINGs until all handles close,
-            // a PING times out, an error occurs, or client shutdown fires (`C12`).
-            let mut conn = pin!(conn);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break,
-                    _ = &mut ka_interval, if matches!(ka_state, KeepAliveState::WaitingForInterval) => {
-                        if !has_active(&permit_state) {
-                            ka_state = KeepAliveState::Idle;
-                            continue;
-                        }
-                        let now = Instant::now();
-                        let next_ping_at = activity.last_read_at() + KEEP_ALIVE_INTERVAL;
-                        if next_ping_at > now {
-                            ka_interval.as_mut().reset(next_ping_at);
-                            continue;
-                        }
-                        if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
-                            tracing::debug!(
-                                origin = %origin,
-                                connection = id.0,
-                                err = %format_error_chain(&err),
-                                "failed to send HTTP/2 keep-alive PING"
-                            );
-                            break;
-                        }
-                        ka_timeout.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
-                        ka_state = KeepAliveState::WaitingForPong;
-                    }
-                    res = std::future::poll_fn(|cx| {
-                        let poll = conn.as_mut().poll(cx);
-                        peer_max_streams.store(
-                            conn.max_concurrent_send_streams(),
-                            Ordering::Relaxed,
-                        );
-                        poll
-                    }) => {
-                        if let Err(err) = res {
-                            tracing::debug!(
-                                origin = %origin,
-                                connection = id.0,
-                                err = %format_error_chain(&err),
-                                "HTTP/2 connection closed"
-                            );
-                        }
-                        break;
-                    }
-                    res = std::future::poll_fn(|cx| ping_pong.poll_pong(cx)),
-                        if matches!(ka_state, KeepAliveState::WaitingForPong) =>
-                    {
-                        match res {
-                            Ok(_) => {
-                                if has_active(&permit_state) {
-                                    ka_interval
-                                        .as_mut()
-                                        .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
-                                    ka_state = KeepAliveState::WaitingForInterval;
-                                } else {
-                                    ka_state = KeepAliveState::Idle;
-                                }
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    origin = %origin,
-                                    connection = id.0,
-                                    err = %format_error_chain(&err),
-                                    "HTTP/2 keep-alive PING failed"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    // C13b: check PING timeout after `conn` and `poll_pong` so an already-arrived
-                    // PONG always wins over the 10 s timeout.
-                    _ = &mut ka_timeout, if matches!(ka_state, KeepAliveState::WaitingForPong) => {
-                        tracing::debug!(
-                            origin = %origin,
-                            connection = id.0,
-                            "HTTP/2 keep-alive PING timed out; closing connection"
-                        );
-                        break;
-                    }
-                    _ = active_notify.notified(), if matches!(ka_state, KeepAliveState::Idle) => {
-                        if has_active(&permit_state) {
-                            ka_interval
-                                .as_mut()
-                                .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
-                            ka_state = KeepAliveState::WaitingForInterval;
-                        }
-                    }
-                }
-            }
+            drive_connection(conn, &origin, id, &shared, &shutdown).await;
         });
     }
 
@@ -1833,6 +1680,133 @@ where
             true
         } else {
             false
+        }
+    }
+}
+
+/// Drive an established HTTP/2 connection and its `C13b` keep-alive PING loop until all handles
+/// close, a PING times out, a transport error occurs, or client shutdown fires (`C12`).
+async fn drive_connection<T>(
+    mut conn: h2::client::Connection<T, Bytes>,
+    origin: &str,
+    id: ConnectionId,
+    shared: &ConnShared,
+    shutdown: &CancellationToken,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut ping_pong = conn.ping_pong().expect("h2 connection provides ping_pong");
+
+    enum KeepAliveState {
+        Idle,
+        WaitingForInterval,
+        WaitingForPong,
+    }
+
+    let mut ka_sleep = pin!(tokio::time::sleep(Duration::ZERO));
+    let mut ka_state = if shared.has_active_requests() {
+        ka_sleep
+            .as_mut()
+            .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
+        KeepAliveState::WaitingForInterval
+    } else {
+        KeepAliveState::Idle
+    };
+
+    let mut conn = pin!(conn);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = std::future::poll_fn(|cx| {
+                let poll = conn.as_mut().poll(cx);
+                shared.peer_max_streams.store(
+                    conn.max_concurrent_send_streams(),
+                    Ordering::Relaxed,
+                );
+                poll
+            }) => {
+                if let Err(err) = res {
+                    tracing::debug!(
+                        origin = %origin,
+                        connection = id.0,
+                        err = %format_error_chain(&err),
+                        "HTTP/2 connection closed"
+                    );
+                }
+                break;
+            }
+            res = std::future::poll_fn(|cx| ping_pong.poll_pong(cx)),
+                if matches!(ka_state, KeepAliveState::WaitingForPong) =>
+            {
+                match res {
+                    Ok(_) => {
+                        if shared.has_active_requests() {
+                            ka_sleep
+                                .as_mut()
+                                .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
+                            ka_state = KeepAliveState::WaitingForInterval;
+                        } else {
+                            ka_state = KeepAliveState::Idle;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            origin = %origin,
+                            connection = id.0,
+                            err = %format_error_chain(&err),
+                            "HTTP/2 keep-alive PING failed"
+                        );
+                        break;
+                    }
+                }
+            }
+            // C13b: placed after `conn` and `poll_pong` so an already-arrived PONG always wins
+            // over the 10 s timeout.
+            _ = &mut ka_sleep, if !matches!(ka_state, KeepAliveState::Idle) => {
+                match ka_state {
+                    KeepAliveState::Idle => {}
+                    KeepAliveState::WaitingForInterval => {
+                        if !shared.has_active_requests() {
+                            ka_state = KeepAliveState::Idle;
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let next_ping_at = shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL;
+                        if next_ping_at > now {
+                            ka_sleep.as_mut().reset(next_ping_at);
+                            continue;
+                        }
+                        if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
+                            tracing::debug!(
+                                origin = %origin,
+                                connection = id.0,
+                                err = %format_error_chain(&err),
+                                "failed to send HTTP/2 keep-alive PING"
+                            );
+                            break;
+                        }
+                        ka_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
+                        ka_state = KeepAliveState::WaitingForPong;
+                    }
+                    KeepAliveState::WaitingForPong => {
+                        tracing::debug!(
+                            origin = %origin,
+                            connection = id.0,
+                            "HTTP/2 keep-alive PING timed out; closing connection"
+                        );
+                        break;
+                    }
+                }
+            }
+            _ = shared.active_notify.notified(), if matches!(ka_state, KeepAliveState::Idle) => {
+                if shared.has_active_requests() {
+                    ka_sleep
+                        .as_mut()
+                        .reset(Instant::now() + KEEP_ALIVE_INTERVAL);
+                    ka_state = KeepAliveState::WaitingForInterval;
+                }
+            }
         }
     }
 }
@@ -2196,42 +2170,23 @@ fn reap_idle_connections<C: Connect>(
 async fn drive_full_body(
     send_stream: &mut h2::SendStream<Bytes>,
     remaining: &mut Bytes,
-    gate: Option<&SendGate>,
-) -> Result<(), Option<h2::Error>> {
+    sent: Option<&AtomicBool>,
+) {
     while !remaining.is_empty() {
         let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
-        let cap = {
-            let cap = send_stream.capacity();
-            if cap > 0 {
-                Some(Ok(cap))
-            } else {
-                send_stream.reserve_capacity(want);
-                let cap = send_stream.capacity();
-                if cap > 0 {
-                    Some(Ok(cap))
-                } else {
-                    std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await
-                }
-            }
+        let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
+            return;
         };
-        match cap {
-            Some(Ok(cap)) => {
-                if let Some(gate) = gate
-                    && !gate.try_mark_sent()
-                {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                    return Err(None);
-                }
-                let take = remaining.len().min(cap);
-                let chunk = remaining.split_to(take);
-                let eos = remaining.is_empty();
-                send_stream.send_data(chunk, eos).map_err(Some)?;
-            }
-            Some(Err(err)) => return Err(Some(err)),
-            None => return Err(None),
+        let take = remaining.len().min(cap);
+        let chunk = remaining.split_to(take);
+        let eos = remaining.is_empty();
+        if send_stream.send_data(chunk, eos).is_err() {
+            return;
+        }
+        if let Some(flag) = sent {
+            flag.store(true, Ordering::Release);
         }
     }
-    Ok(())
 }
 
 async fn execute_unary_with(
@@ -2245,9 +2200,9 @@ async fn execute_unary_with(
         deadline,
     } = checked_out;
 
-    let (mut remaining, gate) = match request.body.0 {
+    let (mut remaining, sent) = match request.body.0 {
         BodyInner::Empty => (Bytes::new(), None),
-        BodyInner::Full { bytes, gate } => (bytes, gate),
+        BodyInner::Full { bytes, sent } => (bytes, sent),
         BodyInner::Bidi => {
             return Err(HttpError::RequestBuild(
                 "bidirectional body cannot be used for unary requests".into(),
@@ -2277,7 +2232,7 @@ async fn execute_unary_with(
         loop {
             tokio::select! {
                 res = &mut resp_fut => return res,
-                _ = drive_full_body(&mut send_stream, &mut remaining, gate.as_ref()), if !body_done => {
+                () = drive_full_body(&mut send_stream, &mut remaining, sent.as_deref()), if !body_done => {
                     body_done = true;
                 }
             }
@@ -2288,9 +2243,6 @@ async fn execute_unary_with(
         Some(dl) => match timeout_at(dl, send_phase).await {
             Ok(res) => res,
             Err(_) => {
-                if !body_done {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                }
                 retire_handle.retire();
                 return Err(HttpError::Timeout);
             }
@@ -2298,16 +2250,13 @@ async fn execute_unary_with(
         None => send_phase.await,
     }
     .map_err(|err| {
-        if !body_done {
-            send_stream.send_reset(h2::Reason::CANCEL);
-        }
         if is_dead_connection_h2_error(&err) {
             retire_handle.retire();
         }
         HttpError::Transport(err)
     })?;
 
-    permit.record_read();
+    permit.touch_activity();
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
         let collect = async {
@@ -2320,7 +2269,7 @@ async fn execute_unary_with(
             loop {
                 tokio::select! {
                     res = &mut collect_fut => return res,
-                    _ = drive_full_body(&mut send_stream, &mut remaining, gate.as_ref()), if !body_done => {
+                    () = drive_full_body(&mut send_stream, &mut remaining, sent.as_deref()), if !body_done => {
                         body_done = true;
                     }
                 }
@@ -2334,22 +2283,11 @@ async fn execute_unary_with(
         };
         let bytes = collect_res.map_err(|err| match err {
             CollectBodyError::Timeout => {
-                if !body_done {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                }
                 retire_handle.retire();
                 HttpError::Timeout
             }
-            CollectBodyError::TooLarge => {
-                if !body_done {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                }
-                HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES)
-            }
+            CollectBodyError::TooLarge => HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES),
             CollectBodyError::Transport(h2_err) => {
-                if !body_done {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                }
                 if is_dead_connection_h2_error(&h2_err) {
                     retire_handle.retire();
                 }
@@ -2358,13 +2296,11 @@ async fn execute_unary_with(
         })?;
         decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES)?
     } else {
-        if !body_done {
-            send_stream.reserve_capacity(0);
-            let _ = send_stream.send_data(Bytes::new(), true);
-        }
-        // Non-2xx headers already received (`E2`): preserve HTTP status even if collecting
-        // or decompressing the error body stalls or fails.
-        collect_and_decompress_error_body(
+        // Non-2xx headers already received (`E2`): stop uploading without sending a short
+        // `END_STREAM` (which would violate `Content-Length` under RFC 9113 §8.1.1 and cause the
+        // peer to `RST_STREAM(PROTOCOL_ERROR)` before we finish reading the error body). Dropping
+        // `send_stream` after collection lets `h2` reset any unfinished send half cleanly.
+        let bytes = collect_and_decompress_error_body(
             parts.status,
             &parts.headers,
             recv,
@@ -2372,7 +2308,9 @@ async fn execute_unary_with(
             &retire_handle,
             &permit,
         )
-        .await
+        .await;
+        drop(send_stream);
+        bytes
     };
 
     Ok(UnaryResponse {
@@ -2405,21 +2343,17 @@ async fn init_streaming_with(
     };
     let http_request = build_http_request(request.method, &request.uri, request.headers, None)?;
 
-    let (resp_fut, mut send_stream) =
-        sender.send_request(http_request, !is_bidi).map_err(|err| {
-            if is_dead_connection_h2_error(&err) {
-                retire_handle.retire();
-            }
-            HttpError::Transport(err)
-        })?;
+    let (resp_fut, send_stream) = sender.send_request(http_request, !is_bidi).map_err(|err| {
+        if is_dead_connection_h2_error(&err) {
+            retire_handle.retire();
+        }
+        HttpError::Transport(err)
+    })?;
 
     let response = match deadline {
         Some(dl) => match timeout_at(dl, resp_fut).await {
             Ok(res) => res,
             Err(_) => {
-                if is_bidi {
-                    send_stream.send_reset(h2::Reason::CANCEL);
-                }
                 retire_handle.retire();
                 return Err(HttpError::Timeout);
             }
@@ -2427,16 +2361,13 @@ async fn init_streaming_with(
         None => resp_fut.await,
     }
     .map_err(|err| {
-        if is_bidi {
-            send_stream.send_reset(h2::Reason::CANCEL);
-        }
         if is_dead_connection_h2_error(&err) {
             retire_handle.retire();
         }
         HttpError::Transport(err)
     })?;
 
-    permit.record_read();
+    permit.touch_activity();
     let (parts, recv) = response.into_parts();
     Ok(StreamingResponse::new(
         parts.status,
@@ -3277,7 +3208,7 @@ mod tests {
                             .unwrap()
                             .connections
                             .first()
-                            .map(|c| c.peer_max_streams.load(Ordering::Relaxed))
+                            .map(|c| c.shared.peer_max_streams.load(Ordering::Relaxed))
                     })
                 };
                 if observed == Some(1) {
@@ -3307,7 +3238,7 @@ mod tests {
                             .unwrap()
                             .connections
                             .first()
-                            .map(|c| c.state.lock().unwrap().active_requests)
+                            .map(|c| c.shared.permits.lock().unwrap().active_requests)
                     })
                 };
                 if active == Some(1) {

@@ -317,6 +317,41 @@ enum AppendHandle {
     Producer(Arc<Producer>),
 }
 
+struct HandleState {
+    is_open: bool,
+    unacked_bytes: usize,
+    unacked_batches: Option<usize>,
+    acked_batches: Option<u64>,
+    unacked_records: Option<usize>,
+    acked_records: Option<u64>,
+    last_ack: Option<AppendAck>,
+}
+
+impl AppendHandle {
+    fn state(&self) -> HandleState {
+        match self {
+            Self::Session(s) => HandleState {
+                is_open: s.is_open(),
+                unacked_bytes: s.unacked_bytes(),
+                unacked_batches: Some(s.unacked_batches()),
+                acked_batches: Some(s.acked_batches()),
+                unacked_records: None,
+                acked_records: None,
+                last_ack: s.last_ack(),
+            },
+            Self::Producer(p) => HandleState {
+                is_open: p.is_open(),
+                unacked_bytes: p.unacked_bytes(),
+                unacked_batches: None,
+                acked_batches: None,
+                unacked_records: Some(p.unacked_records()),
+                acked_records: Some(p.acked_records()),
+                last_ack: p.last_ack(),
+            },
+        }
+    }
+}
+
 enum Ticket {
     Batch(BatchSubmitTicket),
     Record(RecordSubmitTicket),
@@ -469,39 +504,29 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
 }
 
 fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
-    let expected_last_ack = exp.last_ack.as_ref().map(AckSpec::to_ack);
-    match handle {
-        AppendHandle::Session(s) => {
-            assert_eq!(s.is_open(), exp.is_open, "{label}: is_open");
-            assert_eq!(
-                s.unacked_bytes(),
-                exp.unacked_bytes,
-                "{label}: unacked_bytes"
-            );
-            if let Some(ub) = exp.unacked_batches {
-                assert_eq!(s.unacked_batches(), ub, "{label}: unacked_batches");
-            }
-            if let Some(ab) = exp.acked_batches {
-                assert_eq!(s.acked_batches(), ab, "{label}: acked_batches");
-            }
-            assert_eq!(s.last_ack(), expected_last_ack, "{label}: last_ack");
-        }
-        AppendHandle::Producer(p) => {
-            assert_eq!(p.is_open(), exp.is_open, "{label}: is_open");
-            assert_eq!(
-                p.unacked_bytes(),
-                exp.unacked_bytes,
-                "{label}: unacked_bytes"
-            );
-            if let Some(ur) = exp.unacked_records {
-                assert_eq!(p.unacked_records(), ur, "{label}: unacked_records");
-            }
-            if let Some(ar) = exp.acked_records {
-                assert_eq!(p.acked_records(), ar, "{label}: acked_records");
-            }
-            assert_eq!(p.last_ack(), expected_last_ack, "{label}: last_ack");
-        }
+    let state = handle.state();
+    assert_eq!(state.is_open, exp.is_open, "{label}: is_open");
+    assert_eq!(
+        state.unacked_bytes, exp.unacked_bytes,
+        "{label}: unacked_bytes"
+    );
+    if let (Some(actual), Some(expected)) = (state.unacked_batches, exp.unacked_batches) {
+        assert_eq!(actual, expected, "{label}: unacked_batches");
     }
+    if let (Some(actual), Some(expected)) = (state.acked_batches, exp.acked_batches) {
+        assert_eq!(actual, expected, "{label}: acked_batches");
+    }
+    if let (Some(actual), Some(expected)) = (state.unacked_records, exp.unacked_records) {
+        assert_eq!(actual, expected, "{label}: unacked_records");
+    }
+    if let (Some(actual), Some(expected)) = (state.acked_records, exp.acked_records) {
+        assert_eq!(actual, expected, "{label}: acked_records");
+    }
+    assert_eq!(
+        state.last_ack,
+        exp.last_ack.as_ref().map(AckSpec::to_ack),
+        "{label}: last_ack"
+    );
 }
 
 fn build_error_body(

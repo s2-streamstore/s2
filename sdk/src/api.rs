@@ -1,8 +1,8 @@
 use std::{
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -36,7 +36,6 @@ use crate::{
         ErrorContext, OpScope, ProtocolError, ReadSessionError, TransportError, ValidationError,
     },
     retry::RetryBackoff,
-    send_gate::SendGate,
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -564,19 +563,11 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        struct StopOnDrop<'a>(Option<&'a SendGate>);
-        impl Drop for StopOnDrop<'_> {
-            fn drop(&mut self) {
-                if let Some(gate) = self.0 {
-                    gate.stop();
-                }
-            }
-        }
-
-        // Gate any non-read-only unary request with a non-empty body so pre-send
-        // `ConnectionLostError` is accurately classified as definite (`E3`) and ended attempts
-        // cannot transmit bytes after error/cancellation (`T10`).
-        let gate_body = !self.scope.read_only && request.has_non_empty_body();
+        // Track whether any body bytes left the SDK for non-read-only unary requests so pre-send
+        // `ConnectionLostError` is classified as definite (`E3`) and `no_side_effects` retries
+        // remain safe (`T2c`). The body is driven inline in `execute_unary_with`, so no frame can
+        // be sent after `send_attempt` returns or is dropped (`T10`).
+        let track_sent = !self.scope.read_only && request.has_non_empty_body();
 
         let mut retry_backoff = RetryBackoff::from_config(&self.client.retry_config());
         let mut prior_uncertainty = false;
@@ -584,9 +575,7 @@ impl<'a> UnaryCall<'a> {
 
         loop {
             let attempts = retry_backoff.attempt_number();
-            // Fresh per-attempt gate so an ended/timed-out attempt cannot send frames after
-            // error classification or taint the next attempt (`T10`).
-            let send_gate = gate_body.then(SendGate::new);
+            let sent_flag = track_sent.then(|| Arc::new(AtomicBool::new(false)));
 
             let attempt_request = {
                 let mut r = if retry_backoff.is_exhausted() {
@@ -600,18 +589,16 @@ impl<'a> UnaryCall<'a> {
                 };
                 r.headers_mut()
                     .insert(S2_ATTEMPT, attempt_header_value(attempts));
-                if let Some(ref gate) = send_gate {
-                    r = r.with_gated_body(gate.clone());
+                if let Some(ref flag) = sent_flag {
+                    r = r.with_sent_flag(flag.clone());
                 }
                 r
             };
 
-            let response = {
-                let _stop_on_drop = StopOnDrop(send_gate.as_ref());
-                self.client
-                    .send_attempt::<E>(attempt_request, self.scope, attempts)
-                    .await
-            };
+            let response = self
+                .client
+                .send_attempt::<E>(attempt_request, self.scope, attempts)
+                .await;
 
             let (err, retry_after, access_token) = match response {
                 Ok((mut resp, access_token)) => {
@@ -636,17 +623,17 @@ impl<'a> UnaryCall<'a> {
                 Err(err) => (err, None, None),
             };
 
-            // Atomically seal the send gate before checking unsent/retry predicates so a parked
-            // hyper body task cannot emit frames after this point (`T10`, `Terms: Sent`).
-            let unsent = send_gate.as_ref().is_some_and(SendGate::stop);
-            let err = err.mark_unsent_connection_lost(unsent);
+            let was_sent = sent_flag
+                .as_ref()
+                .is_none_or(|flag| flag.load(Ordering::Acquire));
+            let err = err.mark_unsent_connection_lost(!was_sent);
 
             self.client
                 .invalidate_access_token_if_rejected(&err, access_token.as_deref());
             let is_retryable = err.is_retryable_or_auth_refresh(self.client.refreshes_tokens());
 
             if is_retryable
-                && is_safe_to_retry(&err, self.retry_safety, send_gate.as_ref())
+                && is_safe_to_retry(&err, self.retry_safety, was_sent)
                 && let Some(backoff) = retry_backoff.next()
             {
                 let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
@@ -659,7 +646,7 @@ impl<'a> UnaryCall<'a> {
                     "retrying request"
                 );
                 if matches!(self.retry_safety, RetrySafety::Append(_))
-                    && attempt_may_have_side_effects(&err, send_gate.as_ref())
+                    && attempt_may_have_side_effects(&err, was_sent)
                 {
                     prior_uncertainty = true;
                 }
@@ -750,15 +737,11 @@ impl<'a> UnaryCall<'a> {
     }
 }
 
-fn attempt_may_have_side_effects<E: TransportError>(err: &E, send_gate: Option<&SendGate>) -> bool {
-    !err.has_no_side_effects() && send_gate.is_none_or(SendGate::was_sent)
+fn attempt_may_have_side_effects<E: TransportError>(err: &E, was_sent: bool) -> bool {
+    !err.has_no_side_effects() && was_sent
 }
 
-fn is_safe_to_retry<E: TransportError>(
-    err: &E,
-    safety: RetrySafety,
-    send_gate: Option<&SendGate>,
-) -> bool {
+fn is_safe_to_retry<E: TransportError>(err: &E, safety: RetrySafety, was_sent: bool) -> bool {
     match safety {
         RetrySafety::All | RetrySafety::Append(AppendRetryPolicy::All) => true,
         RetrySafety::DefiniteOnly => {
@@ -767,7 +750,7 @@ fn is_safe_to_retry<E: TransportError>(
             err.has_no_side_effects()
         }
         RetrySafety::Append(AppendRetryPolicy::NoSideEffects) => {
-            !attempt_may_have_side_effects(err, send_gate)
+            !attempt_may_have_side_effects(err, was_sent)
         }
     }
 }
@@ -924,7 +907,7 @@ impl BasinClient {
 
     fn decode_s2s_stream<T, E, S>(
         &self,
-        mut bytes_stream: S,
+        bytes_stream: S,
         retire_handle: client::RetireHandle,
         access_token: Option<String>,
         ctx: ErrorContext,
@@ -932,7 +915,7 @@ impl BasinClient {
     where
         T: Message + Default + 'static,
         E: TransportError + Send + 'static,
-        S: Stream<Item = Result<bytes::Bytes, client::HttpError>> + Unpin + Send + 'static,
+        S: Stream<Item = Result<bytes::Bytes, client::HttpError>> + Send + 'static,
     {
         let stream_retire = retire_handle.clone();
         let auth_client = self.base.clone();
@@ -944,6 +927,7 @@ impl BasinClient {
         let mut decoder = FrameDecoder;
 
         let stream = Box::pin(try_stream! {
+            let mut bytes_stream = pin!(bytes_stream);
             while let Some(chunk) = bytes_stream.next().await {
                 let mut remaining = chunk.map_err(|e| E::from_http(e, ctx.clone()))?;
                 if !remaining.is_empty() {
@@ -1053,8 +1037,7 @@ impl BasinClient {
             .init_s2s_response::<AppendSessionError>(builder, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, send_stream, retire_handle) = response.into_bidi_stream();
-        let streaming =
-            self.decode_s2s_stream(Box::pin(bytes_stream), retire_handle, access_token, ctx);
+        let streaming = self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx);
         Ok((streaming, send_stream))
     }
 
@@ -1076,7 +1059,7 @@ impl BasinClient {
             .init_s2s_response::<ReadSessionError>(builder, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, retire_handle) = response.into_stream();
-        Ok(self.decode_s2s_stream(Box::pin(bytes_stream), retire_handle, access_token, ctx))
+        Ok(self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx))
     }
 }
 
@@ -1501,43 +1484,37 @@ mod tests {
     fn safe_to_retry_matrix() {
         let indefinite = append_server_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         let definite = append_server_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-        let gate = SendGate::new();
 
-        assert!(is_safe_to_retry(&indefinite, RetrySafety::All, None));
+        assert!(is_safe_to_retry(&indefinite, RetrySafety::All, true));
         assert!(is_safe_to_retry(
             &indefinite,
             RetrySafety::Append(AppendRetryPolicy::All),
-            None
+            true
         ));
         // Unsent body: safe under Append(NoSideEffects), still unsafe under DefiniteOnly.
         assert!(is_safe_to_retry(
             &indefinite,
             RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
-            Some(&gate)
+            false
         ));
         assert!(!is_safe_to_retry(
             &indefinite,
             RetrySafety::DefiniteOnly,
-            Some(&gate)
+            false
         ));
 
         // Sent body: only definite errors remain safe.
-        assert!(gate.try_mark_sent());
         assert!(!is_safe_to_retry(
             &indefinite,
             RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
-            Some(&gate)
+            true
         ));
         assert!(is_safe_to_retry(
             &definite,
             RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
-            Some(&gate)
+            true
         ));
-        assert!(is_safe_to_retry(
-            &definite,
-            RetrySafety::DefiniteOnly,
-            Some(&gate)
-        ));
+        assert!(is_safe_to_retry(&definite, RetrySafety::DefiniteOnly, true));
     }
 
     #[cfg(feature = "_hidden")]

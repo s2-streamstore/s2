@@ -202,7 +202,6 @@ mod api;
 mod cancel;
 mod client;
 mod reconnect;
-mod send_gate;
 mod session;
 
 pub mod batching;

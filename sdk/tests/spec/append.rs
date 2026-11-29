@@ -3939,3 +3939,82 @@ async fn spec_a6_a8a_producer_final_ack_close_propagates_owned_session_failure()
     assert_eq!(prod.acked_records(), 1);
     assert!(prod.last_ack().is_some());
 }
+
+// spec: r1 E2, E4e
+#[tokio::test]
+async fn spec_e2_early_unary_error_during_partial_upload_preserves_error_body() {
+    let post_conn_id = Arc::new(Mutex::new(None::<usize>));
+    let get_conn_id = Arc::new(Mutex::new(None::<usize>));
+    let server = MockH2Server::start_with_initial_window(1024, {
+        let post_conn_id = post_conn_id.clone();
+        let get_conn_id = get_conn_id.clone();
+        move |conn_id, req, mut respond| {
+            let post_conn_id = post_conn_id.clone();
+            let get_conn_id = get_conn_id.clone();
+            async move {
+                if req.method() == http::Method::POST {
+                    *post_conn_id.lock().unwrap() = Some(conn_id);
+                    let mut body = req.into_body();
+                    // Read only the first flow-control-bounded chunk without releasing capacity so
+                    // the 32 KiB unary upload is still in progress (`!body_done`).
+                    let first = body
+                        .data()
+                        .await
+                        .expect("expected initial upload chunk")
+                        .expect("initial upload chunk must not error");
+                    assert!(!first.is_empty());
+                    assert!(
+                        !body.is_end_stream(),
+                        "upload must remain incomplete when early error headers are sent"
+                    );
+
+                    // Send 412 headers first, pause briefly so any client-side premature empty
+                    // END_STREAM (violating Content-Length per RFC 9113 §8.1.1) would trigger an
+                    // h2 server PROTOCOL_ERROR reset before the JSON error body is sent.
+                    let resp = http::Response::builder()
+                        .status(412)
+                        .header("content-type", "application/json")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond
+                        .send_response(resp, false)
+                        .expect("send 412 headers");
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    send.send_data(
+                        bytes::Bytes::from_static(br#"{"seq_num_mismatch":12345}"#),
+                        true,
+                    )
+                    .expect("early 412 error body must not be killed by PROTOCOL_ERROR reset");
+                } else {
+                    *get_conn_id.lock().unwrap() = Some(conn_id);
+                    send_tail_json(respond, 200, 99, 1000);
+                }
+            }
+        }
+    })
+    .await;
+
+    let stream = server.stream(no_retry_config());
+    let err = stream
+        .append(sized_append_input(32 * 1024))
+        .await
+        .expect_err("early 412 response must fail unary append");
+    match err {
+        AppendError::SeqNumMismatch(e) => {
+            assert_eq!(e.assignable_seq_num, 12345);
+        }
+        other => panic!("expected SeqNumMismatch(12345), got {other:?}"),
+    }
+
+    let tail = stream
+        .check_tail()
+        .await
+        .expect("subsequent request on same HTTP/2 connection must succeed");
+    assert_eq!(tail.seq_num, 99);
+    assert_eq!(
+        *post_conn_id.lock().unwrap(),
+        *get_conn_id.lock().unwrap(),
+        "subsequent check_tail should reuse the healthy HTTP/2 connection"
+    );
+    assert_eq!(server.connection_count(), 1);
+}
