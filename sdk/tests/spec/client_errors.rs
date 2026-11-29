@@ -1471,14 +1471,14 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
     //    connection and the SDK MUST classify it as ConnectionLostError (not TimeoutError).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let saw_headers = Arc::new(tokio::sync::Notify::new());
+    let (saw_headers_tx, saw_headers_rx) = tokio::sync::oneshot::channel::<()>();
     let saw_ping = Arc::new(tokio::sync::Notify::new());
     let saw_ping_count = Arc::new(AtomicUsize::new(0));
     let raw_server = tokio::spawn({
-        let saw_headers = saw_headers.clone();
         let saw_ping = saw_ping.clone();
         let saw_ping_count = saw_ping_count.clone();
         async move {
+            let mut saw_headers_tx = Some(saw_headers_tx);
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
@@ -1527,8 +1527,11 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
                         let _ = sock.flush().await;
                     }
                 } else if frame_type == 0x06 && (flags & 0x01) != 0 {
-                    if headers_seen && payload.as_slice() == b"sync1234" {
-                        saw_headers.notify_waiters();
+                    if headers_seen
+                        && payload.as_slice() == b"sync1234"
+                        && let Some(tx) = saw_headers_tx.take()
+                    {
+                        let _ = tx.send(());
                     }
                 } else if frame_type == 0x06 && (flags & 0x01) == 0 {
                     // Observed client HTTP/2 keep-alive PING; intentionally do NOT ACK!
@@ -1551,9 +1554,10 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
 
     let call = tokio::spawn(async move { ping_stream.check_tail().await });
     // Wait until the real HTTP/2 handshake + request HEADERS actually arrive on the socket!
-    tokio::time::timeout(Duration::from_secs(3), saw_headers.notified())
+    tokio::time::timeout(Duration::from_secs(3), saw_headers_rx)
         .await
-        .expect("client must complete HTTP/2 handshake and send HEADERS");
+        .expect("client must complete HTTP/2 handshake and send HEADERS")
+        .unwrap();
 
     // Advance Tokio's clock past hyper's 20s keep-alive PING interval (C13b), then resume so
     // real TCP I/O delivers the PING frame without auto-advance interference.
@@ -2651,15 +2655,15 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let burst_synced = Arc::new(tokio::sync::Notify::new());
+    let (burst_synced_tx, burst_synced_rx) = tokio::sync::oneshot::channel::<()>();
     let saw_ping = Arc::new(tokio::sync::Notify::new());
     let saw_ping_count = Arc::new(AtomicUsize::new(0));
 
     let raw_server = tokio::spawn({
-        let burst_synced = burst_synced.clone();
         let saw_ping = saw_ping.clone();
         let saw_ping_count = saw_ping_count.clone();
         async move {
+            let mut burst_synced_tx = Some(burst_synced_tx);
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
@@ -2728,8 +2732,10 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
                     let _ = sock.write_all(&ping).await;
                     let _ = sock.flush().await;
                 } else if frame_type == 0x06 && (flags & 0x01) != 0 {
-                    if payload.as_slice() == b"brstsync" {
-                        burst_synced.notify_waiters();
+                    if payload.as_slice() == b"brstsync"
+                        && let Some(tx) = burst_synced_tx.take()
+                    {
+                        let _ = tx.send(());
                     }
                 } else if frame_type == 0x06 && (flags & 0x01) == 0 {
                     // Client keep-alive PING arrived!
@@ -2758,9 +2764,10 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
     // Pull record 0 so the HTTP/2 request opens and all 3 DATA frames arrive in h2's buffer.
     let r0 = rs.next().await.unwrap().unwrap();
     assert_eq!(r0.seq_num, 0);
-    tokio::time::timeout(Duration::from_secs(3), burst_synced.notified())
+    tokio::time::timeout(Duration::from_secs(3), burst_synced_rx)
         .await
-        .expect("client must read all 3 burst DATA frames and ACK sync PING");
+        .expect("client must read all 3 burst DATA frames and ACK sync PING")
+        .unwrap();
 
     // Wire is now completely silent. Advance 15s, dequeue buffered record 1 (must NOT postpone
     // keep-alive!), then advance 7s more (22s total wire silence, only 7s since dequeue).
@@ -2781,72 +2788,192 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
     raw_server.abort();
 }
 
+// spec: r1 C13b
+#[tokio::test]
+async fn spec_c13b_partial_h2_frame_dribble_does_not_postpone_keepalive_ping() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (headers_synced_tx, headers_synced_rx) = tokio::sync::oneshot::channel::<()>();
+    let dribble_trigger = Arc::new(tokio::sync::Notify::new());
+    let (dribble_sent_tx, dribble_sent_rx) = tokio::sync::oneshot::channel::<()>();
+    let saw_ping = Arc::new(tokio::sync::Notify::new());
+    let saw_ping_count = Arc::new(AtomicUsize::new(0));
+
+    let raw_server = tokio::spawn({
+        let dribble_trigger = dribble_trigger.clone();
+        let saw_ping = saw_ping.clone();
+        let saw_ping_count = saw_ping_count.clone();
+        async move {
+            let mut headers_synced_tx = Some(headers_synced_tx);
+            let mut dribble_sent_tx = Some(dribble_sent_tx);
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0u8; 24];
+            if sock.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            // Empty server SETTINGS.
+            let _ = sock
+                .write_all(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .await;
+            let _ = sock.flush().await;
+
+            let (mut read_half, mut write_half) = sock.into_split();
+            let mut hdr = [0u8; 9];
+            let mut stream_id_seen = None;
+            while read_half.read_exact(&mut hdr).await.is_ok() {
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let frame_type = hdr[3];
+                let flags = hdr[4];
+                let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                let mut payload = vec![0u8; len];
+                if len > 0 && read_half.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frame_type == 0x04 && (flags & 0x01) == 0 {
+                    let _ = write_half
+                        .write_all(&[0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00])
+                        .await;
+                    let _ = write_half.flush().await;
+                } else if frame_type == 0x01 && stream_id_seen.is_none() {
+                    stream_id_seen = Some(stream_id);
+                    let sid = stream_id.to_be_bytes();
+                    let headers_frame = [
+                        0x00, 0x00, 0x01, // length = 1
+                        0x01, // HEADERS
+                        0x04, // END_HEADERS
+                        sid[0], sid[1], sid[2], sid[3], 0x88, // :status: 200
+                    ];
+                    let _ = write_half.write_all(&headers_frame).await;
+                    let mut ping = [0u8; 17];
+                    ping[2] = 8;
+                    ping[3] = 0x06;
+                    ping[9..17].copy_from_slice(b"drblsync");
+                    let _ = write_half.write_all(&ping).await;
+                    let _ = write_half.flush().await;
+                } else if frame_type == 0x06
+                    && (flags & 0x01) != 0
+                    && payload.as_slice() == b"drblsync"
+                    && let Some(tx) = headers_synced_tx.take()
+                {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+            let Some(stream_id) = stream_id_seen else {
+                return;
+            };
+            let dribble_task = tokio::spawn(async move {
+                dribble_trigger.notified().await;
+                let sid = stream_id.to_be_bytes();
+                // Send a 9-byte DATA frame header claiming 100 payload bytes + 1 byte of payload
+                // (incomplete HTTP/2 frame — must NOT postpone keep-alive PING!).
+                let partial_data = [
+                    0x00, 0x00, 0x64, // length = 100
+                    0x00, // DATA
+                    0x00, // flags
+                    sid[0], sid[1], sid[2], sid[3], 0xaa, // 1 of 100 bytes
+                ];
+                let _ = write_half.write_all(&partial_data).await;
+                let _ = write_half.flush().await;
+                if let Some(tx) = dribble_sent_tx.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+            });
+
+            while read_half.read_exact(&mut hdr).await.is_ok() {
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let frame_type = hdr[3];
+                let flags = hdr[4];
+                let mut payload = vec![0u8; len];
+                if len > 0 && read_half.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frame_type == 0x06 && (flags & 0x01) == 0 {
+                    saw_ping_count.fetch_add(1, Ordering::SeqCst);
+                    saw_ping.notify_waiters();
+                }
+            }
+            dribble_task.abort();
+        }
+    });
+
+    let client = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(S2Endpoints::for_endpoint(format!("http://{addr}")).unwrap())
+            .with_request_timeout(Duration::from_secs(120))
+            .with_retry(no_retry_config()),
+    )
+    .unwrap();
+    let stream = client.basin(basin_name).stream(stream_name);
+    let call = tokio::spawn(async move { stream.check_tail().await });
+
+    tokio::time::timeout(Duration::from_secs(3), headers_synced_rx)
+        .await
+        .expect("client must read initial 200 HEADERS and ACK sync PING")
+        .unwrap();
+
+    // Advance 15s, then trickle an incomplete HTTP/2 DATA frame (header + 1/100 payload bytes)
+    // and let the client read those bytes off the socket.
+    advance_virtual_time(Duration::from_secs(15)).await;
+    dribble_trigger.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), dribble_sent_rx)
+        .await
+        .expect("server must write partial DATA frame")
+        .unwrap();
+    // Brief real-time yield so the client socket drains the partial frame before advancing clock.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Advance 7s more (22s since last complete frame, only 7s since the partial-frame dribble).
+    // The keep-alive PING MUST fire without being postponed by the incomplete frame.
+    advance_virtual_time(Duration::from_secs(7)).await;
+    if saw_ping_count.load(Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(3), saw_ping.notified())
+            .await
+            .expect(
+                "C13b: partial HTTP/2 frame dribble must not postpone keep-alive PING past 20s",
+            );
+    }
+    assert!(saw_ping_count.load(Ordering::SeqCst) >= 1);
+
+    // Advance past the 10s PING timeout and verify ConnectionLostError.
+    advance_virtual_time(Duration::from_secs(11)).await;
+    let err = tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("keep-alive PING timeout must fail active request promptly")
+        .unwrap()
+        .expect_err("keep-alive PING timeout must fail active request");
+    assert!(
+        matches!(err, ReadError::ConnectionLost(_)),
+        "expected ConnectionLostError, got {err:?}"
+    );
+    client.close();
+    raw_server.abort();
+}
+
 // spec: r1 C12
 #[tokio::test]
 async fn spec_c12_close_synchronously_closes_live_and_handshaking_sockets() {
     use std::io::Read as _;
 
-    // 1. Live HTTP/2 connection: verify `S2::close()` synchronously closes the underlying TCP
-    //    socket before returning, even on a current-thread runtime with zero subsequent polls.
-    {
+    async fn assert_sync_close_tears_down_socket(scheme: &str) {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = std_listener.local_addr().unwrap();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_byte_tx, first_byte_rx) = tokio::sync::oneshot::channel::<()>();
         let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
-        // Run the peer socket on a dedicated OS thread so we can check TCP EOF synchronously
-        // right after `client.close()` without yielding to the current-thread Tokio runtime.
+        // Run the peer socket on a dedicated OS thread so we can check TCP EOF synchronously right
+        // after `client.close()` without yielding to the current-thread Tokio runtime. Waiting for
+        // at least 1 client byte (HTTP/2 connection preface or TLS ClientHello) deterministically
+        // proves the socket is registered in `CloseRegistry` without relying on sleeps.
         let server_thread = std::thread::spawn(move || {
             let (mut sock, _) = std_listener.accept().unwrap();
-            let _ = accepted_tx.send(());
-            let mut buf = [0u8; 256];
-            loop {
-                match sock.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        let _ = eof_tx.send(());
-                        break;
-                    }
-                    Ok(_) => {}
-                }
-            }
-        });
-
-        let client = S2::new(
-            S2Config::new("test-token")
-                .with_endpoints(S2Endpoints::for_endpoint(format!("http://{addr}")).unwrap())
-                .with_retry(no_retry_config()),
-        )
-        .unwrap();
-        let (basin_name, stream_name) = test_basin_and_stream();
-        let stream = client.basin(basin_name).stream(stream_name);
-        let req = tokio::spawn(async move { stream.check_tail().await });
-        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
-            .await
-            .expect("client must open TCP socket")
-            .unwrap();
-        // Give the client task a brief moment to register the connected TCP stream in
-        // `CloseRegistry` before calling synchronous `close()`.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        // Synchronous `close()` — DO NOT yield to Tokio before checking `eof_rx`!
-        client.close();
-        eof_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("C12: S2::close() must synchronously close live TCP socket before returning");
-
-        let _ = req.await;
-        let _ = server_thread.join();
-    }
-
-    // 2. Stalled TLS handshake: verify `S2::close()` synchronously closes the underlying TCP socket
-    //    before returning while TLS is still waiting for ServerHello.
-    {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = std_listener.local_addr().unwrap();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
-        let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
-        let server_thread = std::thread::spawn(move || {
-            let (mut sock, _) = std_listener.accept().unwrap();
-            let _ = accepted_tx.send(());
+            let mut first_byte_tx = Some(first_byte_tx);
             let mut buf = [0u8; 512];
             loop {
                 match sock.read(&mut buf) {
@@ -2854,37 +2981,47 @@ async fn spec_c12_close_synchronously_closes_live_and_handshaking_sockets() {
                         let _ = eof_tx.send(());
                         break;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if let Some(tx) = first_byte_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                 }
             }
         });
 
-        let client = S2::new(
-            S2Config::new("test-token")
-                .with_endpoints(S2Endpoints::for_endpoint(format!("https://{addr}")).unwrap())
-                .with_insecure_skip_cert_verification(true)
-                .with_connection_timeout(Duration::from_secs(30))
-                .with_retry(no_retry_config()),
-        )
-        .unwrap();
+        let mut cfg = S2Config::new("test-token")
+            .with_endpoints(S2Endpoints::for_endpoint(format!("{scheme}://{addr}")).unwrap())
+            .with_connection_timeout(Duration::from_secs(30))
+            .with_retry(no_retry_config());
+        if scheme == "https" {
+            cfg = cfg.with_insecure_skip_cert_verification(true);
+        }
+        let client = S2::new(cfg).unwrap();
         let (basin_name, stream_name) = test_basin_and_stream();
         let stream = client.basin(basin_name).stream(stream_name);
         let req = tokio::spawn(async move { stream.check_tail().await });
-        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        tokio::time::timeout(Duration::from_secs(2), first_byte_rx)
             .await
-            .expect("client must open TLS TCP socket")
+            .unwrap_or_else(|_| panic!("client must send initial {scheme} handshake bytes"))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         // Synchronous `close()` — DO NOT yield to Tokio before checking `eof_rx`!
         client.close();
-        eof_rx.recv_timeout(Duration::from_secs(1)).expect(
-            "C12: S2::close() must synchronously close handshaking TLS TCP socket before returning",
-        );
+        eof_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|_| {
+                panic!("C12: S2::close() must synchronously close {scheme} socket before returning")
+            });
 
         let _ = req.await;
         let _ = server_thread.join();
     }
+
+    // 1. Live HTTP/2 connection (preface sent on registered ManagedIo).
+    assert_sync_close_tears_down_socket("http").await;
+    // 2. Stalled TLS handshake (ClientHello sent inside registered CloseableFuture).
+    assert_sync_close_tears_down_socket("https").await;
 }
 
 // spec: r1 E3, T9

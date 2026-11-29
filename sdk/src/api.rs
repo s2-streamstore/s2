@@ -194,26 +194,20 @@ impl BaseClient {
         // masked by missing TLS providers or native CA errors.
         let (default_headers, provider) = Self::prepare(config)?;
         let shutdown = CancellationToken::new();
-        let close_registry = client::CloseRegistry::default();
         if config.endpoints.scheme == http::uri::Scheme::HTTP {
-            let connector = client::default_http_connector(
-                Some(config.connection_timeout),
-                close_registry.clone(),
-            );
+            let connector = client::default_http_connector(Some(config.connection_timeout));
             Ok(Self::from_parts(
                 config,
                 default_headers,
                 provider,
                 connector,
                 shutdown,
-                close_registry,
             ))
         } else {
             let connector = client::default_connector(
                 Some(config.connection_timeout),
                 config.insecure_skip_cert_verification,
                 config.rustls_crypto_provider.clone(),
-                close_registry.clone(),
             )
             .map_err(|e| ValidationError(format!("failed to initialize TLS connector: {e}")))?;
             Ok(Self::from_parts(
@@ -222,7 +216,6 @@ impl BaseClient {
                 provider,
                 connector,
                 shutdown,
-                close_registry,
             ))
         }
     }
@@ -242,7 +235,6 @@ impl BaseClient {
             provider,
             connector,
             CancellationToken::new(),
-            client::CloseRegistry::default(),
         ))
     }
 
@@ -279,9 +271,8 @@ impl BaseClient {
         access_token_provider: PreparedTokenProvider,
         connector: C,
         shutdown: CancellationToken,
-        close_registry: client::CloseRegistry,
     ) -> Self {
-        let pool = client::Pool::new_with_close_registry(
+        let pool = client::Pool::new(
             connector,
             config.connection_timeout,
             config.http2,
@@ -290,7 +281,6 @@ impl BaseClient {
             // without falsely signalling `S2::close()` to a finished session that already
             // released its `BasinClient`.
             shutdown.child_token(),
-            close_registry,
         );
         #[cfg(not(feature = "_hidden"))]
         let _ = access_token_provider;

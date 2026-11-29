@@ -4183,6 +4183,54 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_immediately_after_owned_sessio
         prod.close().await,
         Err(AppendSessionError::SeqNumMismatch(ref e)) if e.assignable_seq_num == 42
     ));
+
+    // Also verify the pre-finish window: when a lingering record and a held permit exist and the
+    // owned session publishes 412, `unacked_records()` and `unacked_bytes()` must immediately
+    // drop to 0 the instant `!prod.is_open()` is observed (even before calling `submit` or
+    // awaiting `t0`/`close`).
+    let prod2 = server
+        .stream(no_retry_config())
+        .producer(
+            ProducerConfig::new()
+                .with_linger(Duration::from_secs(60))
+                .with_max_batch_records(1),
+        )
+        .unwrap();
+    let held_permit2 = prod2.reserve(64).await.unwrap();
+    let t0_2 = prod2
+        .submit(AppendRecord::new("r0").unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while prod2.is_open() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("producer must close once owned session fails");
+    assert_eq!(
+        prod2.unacked_records(),
+        0,
+        "A9: unacked_records must immediately drop to 0 once !prod.is_open() on owned failure"
+    );
+    assert_eq!(
+        prod2.unacked_bytes(),
+        0,
+        "A9: unacked_bytes must immediately drop to 0 once !prod.is_open() on owned failure"
+    );
+    let permit_err2 = held_permit2
+        .submit(AppendRecord::new("r1").unwrap())
+        .expect_err("held permit must reject immediately after owned failure");
+    assert!(matches!(
+        permit_err2,
+        AppendSessionError::SessionClosed(ref c)
+            if matches!(c.failure(), Some(AppendSessionError::SeqNumMismatch(e)) if e.assignable_seq_num == 42)
+    ));
+    let _ = t0_2.await;
+    assert!(matches!(
+        prod2.close().await,
+        Err(AppendSessionError::SeqNumMismatch(ref e)) if e.assignable_seq_num == 42
+    ));
 }
 
 // spec: r1 E2, E4e, T10
@@ -4201,9 +4249,13 @@ async fn spec_t10_early_complete_412_does_not_leak_queued_unary_data_after_retur
             let server_done = server_done.clone();
             let post_return_data_bytes = post_return_data_bytes.clone();
             async move {
+                if req.method() == http::Method::GET {
+                    send_tail_json(respond, 200, 0, 0);
+                    return;
+                }
                 let mut body = req.into_body();
                 // Immediately send a complete 412 response (END_STREAM) while stream send window
-                // is 0 so no request DATA has left.
+                // is 0 (already applied by the warm-up GET) so no request DATA has left.
                 let resp = http::Response::builder()
                     .status(412)
                     .header("content-type", "application/json")
@@ -4234,6 +4286,9 @@ async fn spec_t10_early_complete_412_does_not_leak_queued_unary_data_after_retur
     .await;
 
     let stream = server.stream(no_retry_config());
+    // Warm up the HTTP/2 connection so the server's `SETTINGS_INITIAL_WINDOW_SIZE = 0` is applied
+    // before the unary POST starts streaming its body.
+    stream.check_tail().await.unwrap();
     let err = stream
         .append(sized_append_input(1024))
         .await
@@ -4335,12 +4390,35 @@ async fn spec_e7_append_abort_after_retry_includes_attempt_count() {
         .stream(fast_retry_config(3))
         .append_session(AppendSessionConfig::new())
         .unwrap();
+    let held_permit = session.reserve(64).await.unwrap();
     let ticket = session.submit(sample_append_input()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), second_attempt_seen.notified())
         .await
         .expect("attempt 2 must open and receive the retried batch");
 
     session.abort();
+    // Synchronous submit via a held permit BEFORE `close().await` must also preserve attempt
+    // count in the wrapped AbortedError cause (`E7`).
+    let permit_err = held_permit
+        .submit(sample_append_input())
+        .expect_err("held permit must reject immediately after abort()");
+    match &permit_err {
+        AppendSessionError::SessionClosed(closed) => {
+            let cause = closed
+                .failure()
+                .expect("aborted session with pending work must populate failure cause");
+            assert!(
+                matches!(cause, AppendSessionError::Aborted(_)),
+                "expected AbortedError cause, got {cause:?}"
+            );
+            assert!(
+                cause.to_string().contains("after 2 attempts"),
+                "E7: synchronous SessionClosed(Aborted) after retry must include attempt count, got: {cause}"
+            );
+        }
+        other => panic!("expected SessionClosed, got {other:?}"),
+    }
+
     let close_err = session
         .close()
         .await
@@ -4354,4 +4432,244 @@ async fn spec_e7_append_abort_after_retry_includes_attempt_count() {
         "E7: abort error message after retry must include attempt count, got: {close_err}"
     );
     let _ = ticket.await;
+}
+
+// spec: r1 C12, A8c, A9
+#[tokio::test]
+async fn spec_c12_a8c_a9_client_close_immediately_zeroes_unacked_counters_without_yielding() {
+    let batch_received = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let batch_received = batch_received.clone();
+        move |_conn_id, req, respond| {
+            let batch_received = batch_received.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_one_s2s_frame(&mut body, &mut buf, true)
+                    .await
+                    .is_some()
+                {
+                    batch_received.notify_one();
+                    let _ = s2s.wait_reset().await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let client = server.client(no_retry_config());
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let stream = client.basin(basin_name).stream(stream_name);
+
+    let session = stream.append_session(AppendSessionConfig::new()).unwrap();
+    let sess_permit = session.reserve(128).await.unwrap();
+    let sess_ticket = session.submit(sample_append_input()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+        .await
+        .expect("server must receive batch");
+
+    let producer = stream
+        .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
+        .unwrap();
+    let prod_permit = producer.reserve(128).await.unwrap();
+    let prod_ticket = producer
+        .submit(AppendRecord::new("lingering").unwrap())
+        .await
+        .unwrap();
+
+    assert!(session.unacked_batches() > 0 && session.unacked_bytes() > 0);
+    assert!(producer.unacked_records() > 0 && producer.unacked_bytes() > 0);
+
+    // Synchronously close the parent client and assert A9 counters drop to 0 immediately WITHOUT
+    // yielding to any background task on this current-thread runtime.
+    client.close();
+    assert!(!session.is_open());
+    assert_eq!(session.unacked_batches(), 0);
+    assert_eq!(session.unacked_bytes(), 0);
+    assert!(!producer.is_open());
+    assert_eq!(producer.unacked_records(), 0);
+    assert_eq!(producer.unacked_bytes(), 0);
+
+    // Held permits must immediately reject with SessionClosed(Aborted("client closed")).
+    assert!(matches!(
+        sess_permit.submit(sample_append_input()),
+        Err(AppendSessionError::SessionClosed(ref c))
+            if matches!(c.failure(), Some(AppendSessionError::Aborted(a)) if a.to_string().contains("client closed"))
+    ));
+    assert!(matches!(
+        prod_permit.submit(AppendRecord::new("after").unwrap()),
+        Err(AppendSessionError::SessionClosed(ref c))
+            if matches!(c.failure(), Some(AppendSessionError::Aborted(a)) if a.to_string().contains("client closed"))
+    ));
+
+    assert!(matches!(
+        session.close().await,
+        Err(AppendSessionError::Aborted(ref a)) if a.to_string().contains("client closed")
+    ));
+    assert!(matches!(
+        producer.close().await,
+        Err(AppendSessionError::Aborted(ref a)) if a.to_string().contains("client closed")
+    ));
+    assert!(sess_ticket.await.is_err());
+    assert!(prod_ticket.await.is_err());
+}
+
+// spec: r1 T10
+#[tokio::test]
+async fn spec_t10_early_complete_2xx_does_not_leak_queued_unary_data_after_return() {
+    let client_returned = Arc::new(tokio::sync::Notify::new());
+    let server_done = Arc::new(tokio::sync::Notify::new());
+    let post_return_data_bytes = Arc::new(AtomicUsize::new(0));
+
+    let server = MockH2Server::start_with_initial_window(0, {
+        let client_returned = client_returned.clone();
+        let server_done = server_done.clone();
+        let post_return_data_bytes = post_return_data_bytes.clone();
+        move |_conn_id, req, mut respond| {
+            let client_returned = client_returned.clone();
+            let server_done = server_done.clone();
+            let post_return_data_bytes = post_return_data_bytes.clone();
+            async move {
+                if req.method() == http::Method::GET {
+                    send_tail_json(respond, 200, 0, 0);
+                    return;
+                }
+                let mut body = req.into_body();
+                // Immediately send a complete 200 OK protobuf AppendAck (END_STREAM) while stream
+                // send window is 0 (already applied by the warm-up GET) so request DATA could not
+                // leave before response completion.
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/protobuf")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).expect("send 200");
+                send.send_data(bytes::Bytes::from(proto_append_ack(0, 1)), true)
+                    .expect("send 200 ack body");
+
+                // After client returns Ok(ack), grant window credit and ensure ResetOnDrop cleared
+                // the stream so zero request DATA leaks out post-return.
+                client_returned.notified().await;
+                let _ = body.flow_control().release_capacity(65_536);
+                let mut total = 0usize;
+                while let Ok(Some(Ok(chunk))) =
+                    tokio::time::timeout(Duration::from_millis(50), body.data()).await
+                {
+                    total += chunk.len();
+                }
+                post_return_data_bytes.store(total, Ordering::SeqCst);
+                server_done.notify_one();
+            }
+        }
+    })
+    .await;
+
+    let stream = server.stream(no_retry_config());
+    // Warm up the HTTP/2 connection so the server's `SETTINGS_INITIAL_WINDOW_SIZE = 0` is applied
+    // before the unary POST starts streaming its body.
+    stream.check_tail().await.unwrap();
+    let ack = stream
+        .append(sized_append_input(1024))
+        .await
+        .expect("early 200 OK unary append must succeed");
+    assert_eq!(ack.start.seq_num, 0);
+    assert_eq!(ack.end.seq_num, 1);
+
+    client_returned.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), server_done.notified())
+        .await
+        .expect("server must finish observing stream");
+    assert_eq!(
+        post_return_data_bytes.load(Ordering::SeqCst),
+        0,
+        "T10: no unary request DATA may be transmitted after 2xx response return"
+    );
+}
+
+// spec: r1 T6a, T10
+#[tokio::test]
+async fn spec_t6a_t10_half_closed_append_stream_resets_on_early_response_end() {
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let client_closed = Arc::new(tokio::sync::Notify::new());
+    let server_done = Arc::new(tokio::sync::Notify::new());
+    let leaked_after_close = Arc::new(AtomicUsize::new(0));
+
+    // Use a 256-byte stream window so batch 0 fits, and once batch 1 starts sending (partially
+    // written) its remaining bytes cannot leave without more window credit.
+    let server = MockH2Server::start_with_initial_window(256, {
+        let attempt_counter = attempt_counter.clone();
+        let client_closed = client_closed.clone();
+        let server_done = server_done.clone();
+        let leaked_after_close = leaked_after_close.clone();
+        move |_conn_id, req, respond| {
+            let attempt_counter = attempt_counter.clone();
+            let client_closed = client_closed.clone();
+            let server_done = server_done.clone();
+            let leaked_after_close = leaked_after_close.clone();
+            async move {
+                let n = attempt_counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(n, 0);
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                // Read batch 0 without releasing capacity so the remaining stream window is small.
+                let frame0 = read_one_s2s_frame(&mut body, &mut buf, false)
+                    .await
+                    .expect("batch 0");
+                let _ = frame0;
+                // Wait for batch 1's first chunk to arrive (so batch 1 is partially written).
+                let first_chunk_b1 = body
+                    .data()
+                    .await
+                    .expect("batch 1 first chunk")
+                    .expect("no error");
+                assert!(!first_chunk_b1.is_empty());
+
+                // Send ack(0) with reconnect_advised=true (`T6a`): client marks draining, keeps
+                // writing batch 1, and once batch 1 finishes calls `close_gracefully()`, keeping
+                // `ResetOnDrop` alive! Immediately fail the response with terminal 412 while
+                // holding back window credit.
+                s2s.send_ack(0, 1, false, true);
+                s2s.send_terminal(412, br#"{"seq_num_mismatch":99}"#);
+
+                client_closed.notified().await;
+                let _ = body.flow_control().release_capacity(65_536);
+                let mut extra = 0usize;
+                while let Ok(Some(Ok(chunk))) =
+                    tokio::time::timeout(Duration::from_millis(50), body.data()).await
+                {
+                    extra += chunk.len();
+                }
+                leaked_after_close.store(extra, Ordering::SeqCst);
+                server_done.notify_one();
+            }
+        }
+    })
+    .await;
+
+    let session = server
+        .stream(no_retry_config())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let t0 = session.submit(sample_append_input()).await.unwrap();
+    let t1 = session.submit(sized_append_input(1024)).await.unwrap();
+
+    assert_eq!(t0.await.unwrap().end.seq_num, 1);
+    assert!(t1.await.is_err());
+    assert!(session.close().await.is_err());
+
+    client_closed.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), server_done.notified())
+        .await
+        .expect("server must finish observing stream");
+    assert_eq!(
+        leaked_after_close.load(Ordering::SeqCst),
+        0,
+        "T10: no queued request DATA may leave after append attempt ends"
+    );
 }

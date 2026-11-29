@@ -305,7 +305,7 @@ impl Producer {
             "producer",
             abort.child(),
         );
-        let (frontend, cmd_rx) = SessionFrontend::new_with_owned(
+        let (frontend, cmd_rx) = SessionFrontend::new(
             MatchSeqState::from_option(config.match_seq_num),
             abort,
             Some(permits),
@@ -359,12 +359,7 @@ impl Producer {
             Err(AppendSessionError::SessionClosed(_))
                 if self.shared.frontend.is_terminally_closing() =>
             {
-                let _ = self.shared.frontend.lifecycle().wait_closed().await;
-                Err(self
-                    .shared
-                    .frontend
-                    .lifecycle()
-                    .session_closed_err(self.shared.frontend.context()))
+                Err(self.shared.frontend.wait_closed_session_err().await)
             }
             Err(err) => Err(err),
         }
@@ -567,11 +562,9 @@ impl RecordSubmitPermit {
     }
 }
 
-type SettledBatchOutcome = (Result<AppendAck, AppendSessionError>, PendingBatchAck);
-
 enum RunExit {
-    Clean(Option<Box<SettledBatchOutcome>>),
-    Terminate(Option<Box<SettledBatchOutcome>>),
+    Clean,
+    Terminate,
     Aborted(&'static str),
 }
 
@@ -611,7 +604,7 @@ impl ProducerTask {
     }
 
     /// Take the current partial batch and submit it to the owned session.
-    /// Returns `Err(RunExit::Terminate(None))` if the owned session has already closed/failed
+    /// Returns `Err(RunExit::Terminate)` if the owned session has already closed/failed
     /// (stashing the batch's tickets in `orphaned_acks` so `finish` settles them in order).
     fn try_cut_and_submit(&mut self) -> Result<(), RunExit> {
         self.linger.disarm();
@@ -630,7 +623,7 @@ impl ProducerTask {
             Err(_) => {
                 drop(permit);
                 self.orphaned_acks.extend(ack_txs);
-                Err(RunExit::Terminate(None))
+                Err(RunExit::Terminate)
             }
         }
     }
@@ -660,17 +653,20 @@ impl ProducerTask {
         batch_ack: Result<AppendAck, AppendSessionError>,
         closing: bool,
     ) -> Result<(), RunExit> {
+        let Ok(ack) = batch_ack else {
+            // Leave the fused front ticket in `pending_batch_acks` so `finish` drains every
+            // remaining batch uniformly in submission order.
+            return Err(RunExit::Terminate);
+        };
+        if closing && self.partial_batch.is_empty() && self.pending_batch_acks.len() == 1 {
+            // Leave the final fused ticket in `pending_batch_acks` so `finish` commits it only
+            // after the owned session closes (`A8a`, `A9`).
+            return Err(RunExit::Clean);
+        }
         let pending = self
             .pending_batch_acks
             .pop_front()
             .expect("pending_batch_acks was non-empty");
-        let ack = match batch_ack {
-            Ok(ack) => ack,
-            Err(err) => return Err(RunExit::Terminate(Some(Box::new((Err(err), pending))))),
-        };
-        if closing && self.partial_batch.is_empty() && self.pending_batch_acks.is_empty() {
-            return Err(RunExit::Clean(Some(Box::new((Ok(ack), pending)))));
-        }
         let count = pending.ack_txs.len();
         // Release permit and commit `(unacked_bytes, unacked_records, acked_records, last_ack)`
         // atomically BEFORE waking tickets or flushes (`A9`).
@@ -741,7 +737,7 @@ impl ProducerTask {
     async fn run(mut self) {
         let _finish_guard = FinishOnDrop::from_frontend(&self.shared.frontend);
         let exit = match self.drive().await {
-            Ok(()) => RunExit::Clean(None),
+            Ok(()) => RunExit::Clean,
             Err(exit) => exit,
         };
         self.finish(exit).await;
@@ -786,7 +782,7 @@ impl ProducerTask {
                 // example, a record is lingering in `partial_batch`), wake and settle immediately
                 // rather than waiting out `linger`.
                 _ = session_closing_fut.as_mut(), if !closing => {
-                    return Err(RunExit::Terminate(None));
+                    return Err(RunExit::Terminate);
                 }
 
                 // Drain already-accepted commands BEFORE firing `linger.wait()` so records
@@ -822,46 +818,35 @@ impl ProducerTask {
         // `submit()` can sneak in during teardown (`A3b`, `A4c`, `A8b`).
         self.shared.frontend.close_gate();
 
-        let (first_outcome, abort_reason) = match exit {
-            RunExit::Clean(first) => (first, None),
-            RunExit::Terminate(first) => {
+        let abort_reason = match exit {
+            RunExit::Clean => None,
+            RunExit::Terminate => {
                 let abort = self.shared.frontend.abort_handle();
-                (first, abort.is_cancelled().then(|| abort.reason()))
+                abort.is_cancelled().then(|| abort.reason())
             }
-            RunExit::Aborted(reason) => (None, Some(reason)),
+            RunExit::Aborted(reason) => Some(reason),
         };
 
         // Wait for the owned session to settle first; its abort token is a child of ours, and
         // `close().await` guarantees every submitted batch ticket is already ready (`A8a`).
         let session_close_res = self.session.close().await;
 
-        let mut settled_batches = Vec::with_capacity(
-            self.pending_batch_acks.len() + usize::from(first_outcome.is_some()),
-        );
-        let mut record_one = |batch_ack: Result<AppendAck, AppendSessionError>,
-                              ack_txs: Vec<RecordAckTx>,
-                              permit: AppendPermit| {
-            let count = ack_txs.len();
-            if let Ok(ref ack) = batch_ack {
-                self.shared
-                    .frontend
-                    .commit_ack(count, ack.clone(), Some(permit));
-            } else {
-                drop(permit);
-            }
-            settled_batches.push((batch_ack, ack_txs));
-        };
-        if let Some(first) = first_outcome {
-            let (batch_ack, pending) = *first;
-            record_one(batch_ack, pending.ack_txs, pending.permit);
-        }
+        let mut settled_batches = Vec::with_capacity(self.pending_batch_acks.len());
         while let Some(PendingBatchAck {
             ticket,
             ack_txs,
             permit,
         }) = self.pending_batch_acks.pop_front()
         {
-            record_one(ticket.await, ack_txs, permit);
+            let batch_ack = ticket.await;
+            if let Ok(ref ack) = batch_ack {
+                self.shared
+                    .frontend
+                    .commit_ack(ack_txs.len(), ack.clone(), Some(permit));
+            } else {
+                drop(permit);
+            }
+            settled_batches.push((batch_ack, ack_txs));
         }
 
         let (queued_cmds, session_failure, ()) =
