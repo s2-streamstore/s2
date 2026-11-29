@@ -1493,8 +1493,12 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
                 .await;
             let _ = sock.flush().await;
 
-            // Read incoming frames: ACK client SETTINGS, signal HEADERS, ignore PING!
+            // Read incoming frames: ACK client SETTINGS, sync handshake via server PING/PONG
+            // once HEADERS arrive so no unread handshake bytes remain in the kernel socket when
+            // the test advances virtual time, then ignore client keep-alive PINGs!
             let mut hdr = [0u8; 9];
+            let mut headers_seen = false;
+            let mut sync_ping_sent = false;
             while sock.read_exact(&mut hdr).await.is_ok() {
                 let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
                 let frame_type = hdr[3];
@@ -1510,7 +1514,22 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
                         .await;
                     let _ = sock.flush().await;
                 } else if frame_type == 0x01 {
-                    saw_headers.notify_waiters();
+                    headers_seen = true;
+                    if !sync_ping_sent {
+                        sync_ping_sent = true;
+                        // Send a server PING so receiving the client's PONG proves the client's
+                        // `ManagedIo` has already read all handshake bytes off the wire.
+                        let mut ping = [0u8; 17];
+                        ping[2] = 8; // length = 8
+                        ping[3] = 0x06; // PING
+                        ping[9..17].copy_from_slice(b"sync1234");
+                        let _ = sock.write_all(&ping).await;
+                        let _ = sock.flush().await;
+                    }
+                } else if frame_type == 0x06 && (flags & 0x01) != 0 {
+                    if headers_seen && payload.as_slice() == b"sync1234" {
+                        saw_headers.notify_waiters();
+                    }
                 } else if frame_type == 0x06 && (flags & 0x01) == 0 {
                     // Observed client HTTP/2 keep-alive PING; intentionally do NOT ACK!
                     saw_ping_count.fetch_add(1, Ordering::SeqCst);
@@ -2621,4 +2640,293 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
         Err(ReadError::ClientClosed(_))
     ));
     hold_read_gate.notify_waiters();
+}
+
+// spec: r1 C13b
+#[tokio::test]
+async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let burst_synced = Arc::new(tokio::sync::Notify::new());
+    let saw_ping = Arc::new(tokio::sync::Notify::new());
+    let saw_ping_count = Arc::new(AtomicUsize::new(0));
+
+    let raw_server = tokio::spawn({
+        let burst_synced = burst_synced.clone();
+        let saw_ping = saw_ping.clone();
+        let saw_ping_count = saw_ping_count.clone();
+        async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut preface = [0u8; 24];
+            if sock.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            // Empty server SETTINGS.
+            let _ = sock
+                .write_all(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
+                .await;
+            let _ = sock.flush().await;
+
+            let mut hdr = [0u8; 9];
+            let mut sent_burst = false;
+            while sock.read_exact(&mut hdr).await.is_ok() {
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let frame_type = hdr[3];
+                let flags = hdr[4];
+                let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                let mut payload = vec![0u8; len];
+                if len > 0 && sock.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frame_type == 0x04 && (flags & 0x01) == 0 {
+                    let _ = sock
+                        .write_all(&[0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00])
+                        .await;
+                    let _ = sock.flush().await;
+                } else if frame_type == 0x01 && !sent_burst {
+                    sent_burst = true;
+                    // HPACK-encoded `:status: 200` (0x88) with END_HEADERS (0x04).
+                    let sid = stream_id.to_be_bytes();
+                    let headers_frame = [
+                        0x00, 0x00, 0x01, // length = 1
+                        0x01, // HEADERS
+                        0x04, // END_HEADERS
+                        sid[0], sid[1], sid[2], sid[3], 0x88, // :status: 200
+                    ];
+                    let _ = sock.write_all(&headers_frame).await;
+
+                    // Send 3 separate DATA frames carrying 3 s2s ReadBatch records so h2 buffers
+                    // all 3 chunks up front, followed by a server PING to confirm the client's
+                    // `ManagedIo` has finished reading all 3 frames off the wire.
+                    for seq in 0u64..3 {
+                        let s2s_frame = encode_s2s_regular_frame(&proto_read_batch(seq, 3), false);
+                        let flen = s2s_frame.len();
+                        let data_hdr = [
+                            ((flen >> 16) & 0xff) as u8,
+                            ((flen >> 8) & 0xff) as u8,
+                            (flen & 0xff) as u8,
+                            0x00, // DATA
+                            0x00, // flags
+                            sid[0],
+                            sid[1],
+                            sid[2],
+                            sid[3],
+                        ];
+                        let _ = sock.write_all(&data_hdr).await;
+                        let _ = sock.write_all(&s2s_frame).await;
+                    }
+                    let mut ping = [0u8; 17];
+                    ping[2] = 8;
+                    ping[3] = 0x06;
+                    ping[9..17].copy_from_slice(b"brstsync");
+                    let _ = sock.write_all(&ping).await;
+                    let _ = sock.flush().await;
+                } else if frame_type == 0x06 && (flags & 0x01) != 0 {
+                    if payload.as_slice() == b"brstsync" {
+                        burst_synced.notify_waiters();
+                    }
+                } else if frame_type == 0x06 && (flags & 0x01) == 0 {
+                    // Client keep-alive PING arrived!
+                    saw_ping_count.fetch_add(1, Ordering::SeqCst);
+                    saw_ping.notify_waiters();
+                }
+            }
+        }
+    });
+
+    let client = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(S2Endpoints::for_endpoint(format!("http://{addr}")).unwrap())
+            .with_request_timeout(Duration::from_secs(120))
+            .with_retry(no_retry_config()),
+    )
+    .unwrap();
+    let stream = client.basin(basin_name).stream(stream_name);
+    let mut rs = stream
+        .read_session(
+            ReadInput::new(ReadStart::SeqNum(0)),
+            ReadSessionConfig::default(),
+        )
+        .unwrap();
+
+    // Pull record 0 so the HTTP/2 request opens and all 3 DATA frames arrive in h2's buffer.
+    let r0 = rs.next().await.unwrap().unwrap();
+    assert_eq!(r0.seq_num, 0);
+    tokio::time::timeout(Duration::from_secs(3), burst_synced.notified())
+        .await
+        .expect("client must read all 3 burst DATA frames and ACK sync PING");
+
+    // Wire is now completely silent. Advance 15s, dequeue buffered record 1 (must NOT postpone
+    // keep-alive!), then advance 7s more (22s total wire silence, only 7s since dequeue).
+    advance_virtual_time(Duration::from_secs(15)).await;
+    let r1 = rs.next().await.unwrap().unwrap();
+    assert_eq!(r1.seq_num, 1);
+
+    advance_virtual_time(Duration::from_secs(7)).await;
+    if saw_ping_count.load(Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(3), saw_ping.notified())
+            .await
+            .expect("C13b: draining buffered DATA must not postpone keep-alive PING past 20s");
+    }
+    assert!(saw_ping_count.load(Ordering::SeqCst) >= 1);
+
+    drop(rs);
+    client.close();
+    raw_server.abort();
+}
+
+// spec: r1 C12
+#[tokio::test]
+async fn spec_c12_close_synchronously_closes_live_and_handshaking_sockets() {
+    use std::io::Read as _;
+
+    // 1. Live HTTP/2 connection: verify `S2::close()` synchronously closes the underlying TCP
+    //    socket before returning, even on a current-thread runtime with zero subsequent polls.
+    {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+        // Run the peer socket on a dedicated OS thread so we can check TCP EOF synchronously
+        // right after `client.close()` without yielding to the current-thread Tokio runtime.
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = std_listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 256];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let client = S2::new(
+            S2Config::new("test-token")
+                .with_endpoints(S2Endpoints::for_endpoint(format!("http://{addr}")).unwrap())
+                .with_retry(no_retry_config()),
+        )
+        .unwrap();
+        let (basin_name, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin_name).stream(stream_name);
+        let req = tokio::spawn(async move { stream.check_tail().await });
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("client must open TCP socket")
+            .unwrap();
+        // Give the client task a brief moment to register the connected TCP stream in
+        // `CloseRegistry` before calling synchronous `close()`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Synchronous `close()` — DO NOT yield to Tokio before checking `eof_rx`!
+        client.close();
+        eof_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("C12: S2::close() must synchronously close live TCP socket before returning");
+
+        let _ = req.await;
+        let _ = server_thread.join();
+    }
+
+    // 2. Stalled TLS handshake: verify `S2::close()` synchronously closes the underlying TCP socket
+    //    before returning while TLS is still waiting for ServerHello.
+    {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = std_listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 512];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let client = S2::new(
+            S2Config::new("test-token")
+                .with_endpoints(S2Endpoints::for_endpoint(format!("https://{addr}")).unwrap())
+                .with_insecure_skip_cert_verification(true)
+                .with_connection_timeout(Duration::from_secs(30))
+                .with_retry(no_retry_config()),
+        )
+        .unwrap();
+        let (basin_name, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin_name).stream(stream_name);
+        let req = tokio::spawn(async move { stream.check_tail().await });
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("client must open TLS TCP socket")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Synchronous `close()` — DO NOT yield to Tokio before checking `eof_rx`!
+        client.close();
+        eof_rx.recv_timeout(Duration::from_secs(1)).expect(
+            "C12: S2::close() must synchronously close handshaking TLS TCP socket before returning",
+        );
+
+        let _ = req.await;
+        let _ = server_thread.join();
+    }
+}
+
+// spec: r1 E3, T9
+#[tokio::test]
+async fn spec_s2s_non_200_2xx_handshake_fails_with_protocol_error() {
+    let server = MockH2Server::start(|_conn_id, _req, mut respond| async move {
+        let resp = http::Response::builder().status(204).body(()).unwrap();
+        let _ = respond.send_response(resp, true);
+    })
+    .await;
+    let stream = server.stream(no_retry_config());
+
+    // Bounded ReadSession (count=1) receiving 204 No Content must fail with ProtocolError,
+    // NOT report a clean empty stop.
+    let mut rs = stream
+        .read_session(
+            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
+            ReadSessionConfig::default(),
+        )
+        .unwrap();
+    let err = rs
+        .next()
+        .await
+        .expect("204 handshake must yield an error, not clean end")
+        .expect_err("204 handshake must fail ReadSession");
+    assert!(
+        matches!(err, ReadSessionError::Protocol(_)),
+        "expected ProtocolError on 204 read session handshake, got {err:?}"
+    );
+
+    // AppendSession receiving 204 No Content must also fail with ProtocolError.
+    let sess = stream
+        .append_session(AppendSessionConfig::default())
+        .unwrap();
+    let ticket = sess.submit(sample_append_input()).await.unwrap();
+    let err = sess
+        .close()
+        .await
+        .expect_err("204 handshake must fail AppendSession");
+    assert!(
+        matches!(err, AppendSessionError::Protocol(_)),
+        "expected ProtocolError on 204 append session handshake, got {err:?}"
+    );
+    assert!(ticket.await.is_err());
 }

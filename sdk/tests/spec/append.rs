@@ -3862,6 +3862,29 @@ async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
             "records accepted within linger window must coalesce"
         );
     }
+
+    // Delayed wakeup after acceptance: both records accepted BEFORE record 1's linger deadline,
+    // then the task wakes AFTER the deadline has already elapsed. Because `cmd_rx` is drained
+    // ahead of `linger.wait()`, record 2 reaches `linger.elapsed_at(accepted_at)` and still
+    // coalesces with record 1 into one batch (`A5`, `A5a`).
+    batch_sizes.lock().unwrap().clear();
+    {
+        let prod = server
+            .stream(no_retry_config())
+            .producer(ProducerConfig::new().with_linger(Duration::from_millis(35)))
+            .unwrap();
+        let t1 = prod.submit(AppendRecord::new("e").unwrap()).await.unwrap();
+        let t2 = prod.submit(AppendRecord::new("f").unwrap()).await.unwrap();
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(t1.await.unwrap().seq_num, 0);
+        assert_eq!(t2.await.unwrap().seq_num, 1);
+        prod.close().await.unwrap();
+        assert_eq!(
+            *batch_sizes.lock().unwrap(),
+            vec![2],
+            "records accepted within the same linger window must coalesce even when the producer task wakes late"
+        );
+    }
 }
 
 // spec: r1 A3b, A6, A8a, A8b
@@ -4017,4 +4040,318 @@ async fn spec_e2_early_unary_error_during_partial_upload_preserves_error_body() 
         "subsequent check_tail should reuse the healthy HTTP/2 connection"
     );
     assert_eq!(server.connection_count(), 1);
+}
+
+// spec: r1 A8c, A9, T10
+#[tokio::test]
+async fn spec_a8c_t10_late_ack_after_sync_abort_cannot_turn_abort_into_success() {
+    let batch_received = Arc::new(tokio::sync::Notify::new());
+    let send_late_ack = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let batch_received = batch_received.clone();
+        let send_late_ack = send_late_ack.clone();
+        move |_conn_id, req, respond| {
+            let batch_received = batch_received.clone();
+            let send_late_ack = send_late_ack.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_one_s2s_frame(&mut body, &mut buf, true)
+                    .await
+                    .is_some()
+                {
+                    batch_received.notify_one();
+                    send_late_ack.notified().await;
+                    // Send an ack AFTER `abort()` has already returned on the caller.
+                    s2s.send_ack(0, 1, false, false);
+                    let _ = s2s.wait_reset().await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let session = server
+        .stream(no_retry_config())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let ticket = session.submit(sample_append_input()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+        .await
+        .expect("server must receive batch 0");
+
+    // Synchronously abort and immediately check A9 counters without yielding.
+    session.abort();
+    assert!(!session.is_open(), "abort() must immediately close is_open");
+    assert_eq!(
+        session.unacked_batches(),
+        0,
+        "abort() must immediately zero unacked_batches"
+    );
+    assert_eq!(
+        session.unacked_bytes(),
+        0,
+        "abort() must immediately zero unacked_bytes"
+    );
+
+    // Release the late ack AFTER `abort()` already returned.
+    send_late_ack.notify_one();
+
+    let ticket_err = ticket
+        .await
+        .expect_err("ack arriving after abort() must not resolve Ok");
+    assert!(
+        matches!(ticket_err, AppendSessionError::Aborted(_)),
+        "expected AbortedError on sent batch after abort, got {ticket_err:?}"
+    );
+    let close_err = session
+        .close()
+        .await
+        .expect_err("aborted session with pending batch must fail close() with AbortedError");
+    assert!(
+        matches!(close_err, AppendSessionError::Aborted(_)),
+        "expected AbortedError from close(), got {close_err:?}"
+    );
+    assert_eq!(session.acked_batches(), 0);
+    assert_eq!(session.last_ack(), None);
+}
+
+// spec: r1 A3b, A4c, A8b, A9
+#[tokio::test]
+async fn spec_a3b_a4c_a8b_producer_rejects_submit_immediately_after_owned_session_failure() {
+    let server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        let mut body = req.into_body();
+        let mut buf = BytesMut::new();
+        if read_one_s2s_frame(&mut body, &mut buf, true)
+            .await
+            .is_some()
+        {
+            s2s.send_terminal(412, br#"{"seq_num_mismatch":42}"#);
+        }
+    })
+    .await;
+
+    let prod = server
+        .stream(no_retry_config())
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+    let held_permit = prod.reserve(64).await.unwrap();
+    let t0 = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+    let err0 = t0.await.expect_err("r0 must fail with 412");
+    assert!(
+        matches!(err0, AppendSessionError::SeqNumMismatch(ref e) if e.assignable_seq_num == 42),
+        "expected SeqNumMismatch(42), got {err0:?}"
+    );
+
+    // Held permit submit must immediately reject with SessionClosed(SeqNumMismatch(42)) and
+    // leave A9 unacked counters at 0.
+    let permit_err = held_permit
+        .submit(AppendRecord::new("r1").unwrap())
+        .expect_err("permit.submit after owned session failure must fail");
+    assert!(
+        matches!(
+            permit_err,
+            AppendSessionError::SessionClosed(ref c)
+                if matches!(c.failure(), Some(AppendSessionError::SeqNumMismatch(e)) if e.assignable_seq_num == 42)
+        ),
+        "expected SessionClosed(SeqNumMismatch(42)), got {permit_err:?}"
+    );
+    assert!(!prod.is_open());
+    assert_eq!(prod.unacked_bytes(), 0);
+    assert_eq!(prod.unacked_records(), 0);
+
+    // Fresh async submit must also reject immediately without returning a ticket.
+    let submit_err = prod
+        .submit(AppendRecord::new("r2").unwrap())
+        .await
+        .expect_err("submit after owned session failure must fail");
+    assert!(
+        matches!(
+            submit_err,
+            AppendSessionError::SessionClosed(ref c)
+                if matches!(c.failure(), Some(AppendSessionError::SeqNumMismatch(e)) if e.assignable_seq_num == 42)
+        ),
+        "expected SessionClosed(SeqNumMismatch(42)), got {submit_err:?}"
+    );
+    assert!(matches!(
+        prod.close().await,
+        Err(AppendSessionError::SeqNumMismatch(ref e)) if e.assignable_seq_num == 42
+    ));
+}
+
+// spec: r1 E2, E4e, T10
+#[tokio::test]
+async fn spec_t10_early_complete_412_does_not_leak_queued_unary_data_after_return() {
+    let client_returned = Arc::new(tokio::sync::Notify::new());
+    let server_done = Arc::new(tokio::sync::Notify::new());
+    let post_return_data_bytes = Arc::new(AtomicUsize::new(0));
+
+    let server = MockH2Server::start_with_initial_window(0, {
+        let client_returned = client_returned.clone();
+        let server_done = server_done.clone();
+        let post_return_data_bytes = post_return_data_bytes.clone();
+        move |_conn_id, req, mut respond| {
+            let client_returned = client_returned.clone();
+            let server_done = server_done.clone();
+            let post_return_data_bytes = post_return_data_bytes.clone();
+            async move {
+                let mut body = req.into_body();
+                // Immediately send a complete 412 response (END_STREAM) while stream send window
+                // is 0 so no request DATA has left.
+                let resp = http::Response::builder()
+                    .status(412)
+                    .header("content-type", "application/json")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).expect("send 412");
+                send.send_data(
+                    bytes::Bytes::from_static(br#"{"seq_num_mismatch":77}"#),
+                    true,
+                )
+                .expect("send 412 body");
+
+                // Wait until the client has returned Err(SeqNumMismatch), then grant send window
+                // credit to verify ResetOnDrop cancelled the stream so no request DATA leaks out.
+                client_returned.notified().await;
+                let _ = body.flow_control().release_capacity(65_536);
+                let mut total = 0usize;
+                while let Ok(Some(Ok(chunk))) =
+                    tokio::time::timeout(Duration::from_millis(50), body.data()).await
+                {
+                    total += chunk.len();
+                }
+                post_return_data_bytes.store(total, Ordering::SeqCst);
+                server_done.notify_one();
+            }
+        }
+    })
+    .await;
+
+    let stream = server.stream(no_retry_config());
+    let err = stream
+        .append(sized_append_input(1024))
+        .await
+        .expect_err("early 412 must fail unary append");
+    assert!(
+        matches!(err, AppendError::SeqNumMismatch(ref e) if e.assignable_seq_num == 77),
+        "expected SeqNumMismatch(77), got {err:?}"
+    );
+
+    client_returned.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), server_done.notified())
+        .await
+        .expect("server must finish observing stream");
+    assert_eq!(
+        post_return_data_bytes.load(Ordering::SeqCst),
+        0,
+        "T10: no unary request DATA may be transmitted after error return"
+    );
+}
+
+// spec: r1 A7, A9
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_a7_a9_flush_returns_only_after_ticket_try_ack_is_ready() {
+    let server = auto_ack_s2s_server().await;
+    let stream = server.stream(no_retry_config());
+
+    let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+    for i in 0..40u64 {
+        let mut ticket = sess.submit(sample_append_input()).await.unwrap();
+        sess.flush().await.unwrap();
+        let ack = ticket
+            .try_ack()
+            .unwrap_or_else(|| panic!("iter {i}: AppendSession ticket.try_ack() must be Some immediately after flush()"))
+            .expect("iter ack must succeed");
+        assert_eq!(ack.start.seq_num, i);
+        assert_eq!(sess.acked_batches(), i + 1);
+        assert_eq!(sess.unacked_batches(), 0);
+        assert_eq!(sess.unacked_bytes(), 0);
+    }
+    sess.close().await.unwrap();
+
+    let prod = stream
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+    for i in 0..40u64 {
+        let mut ticket = prod.submit(AppendRecord::new("x").unwrap()).await.unwrap();
+        prod.flush().await.unwrap();
+        let ack = ticket
+            .try_ack()
+            .unwrap_or_else(|| {
+                panic!("iter {i}: Producer ticket.try_ack() must be Some immediately after flush()")
+            })
+            .expect("iter record ack must succeed");
+        assert_eq!(ack.seq_num, i);
+        assert_eq!(prod.acked_records(), i + 1);
+        assert_eq!(prod.unacked_records(), 0);
+        assert_eq!(prod.unacked_bytes(), 0);
+    }
+    prod.close().await.unwrap();
+}
+
+// spec: r1 E7, A8c
+#[tokio::test]
+async fn spec_e7_append_abort_after_retry_includes_attempt_count() {
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let second_attempt_seen = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let attempt_counter = attempt_counter.clone();
+        let second_attempt_seen = second_attempt_seen.clone();
+        move |_conn_id, req, respond| {
+            let attempt_counter = attempt_counter.clone();
+            let second_attempt_seen = second_attempt_seen.clone();
+            async move {
+                let n = attempt_counter.fetch_add(1, Ordering::SeqCst);
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_one_s2s_frame(&mut body, &mut buf, true)
+                    .await
+                    .is_some()
+                {
+                    if n == 0 {
+                        // Fail attempt 1 with a retryable ConnectionLostError.
+                        s2s.reset(h2::Reason::INTERNAL_ERROR);
+                    } else {
+                        // Hold attempt 2 open until caller aborts.
+                        second_attempt_seen.notify_one();
+                        let _ = s2s.wait_reset().await;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let session = server
+        .stream(fast_retry_config(3))
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let ticket = session.submit(sample_append_input()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), second_attempt_seen.notified())
+        .await
+        .expect("attempt 2 must open and receive the retried batch");
+
+    session.abort();
+    let close_err = session
+        .close()
+        .await
+        .expect_err("aborting on attempt 2 must fail close with AbortedError");
+    assert!(
+        matches!(close_err, AppendSessionError::Aborted(_)),
+        "expected AbortedError, got {close_err:?}"
+    );
+    assert!(
+        close_err.to_string().contains("after 2 attempts"),
+        "E7: abort error message after retry must include attempt count, got: {close_err}"
+    );
+    let _ = ticket.await;
 }

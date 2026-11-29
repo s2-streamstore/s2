@@ -1,14 +1,13 @@
 use std::{
-    borrow::Borrow,
     collections::HashMap,
     future::Future,
     io::{Read as _, Write as _},
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex, OnceLock, RwLock as StdRwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -23,10 +22,15 @@ use http::{
 };
 use hyper::rt::{Read as HyperRead, Write as HyperWrite};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
+use hyper_util::{
+    client::legacy::connect::{Connected, Connection as HyperConnection, HttpConnector},
+    rt::TokioIo,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Notify, watch},
+    task::AbortHandle,
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -506,6 +510,11 @@ impl H2SendStream {
         h2_next_capacity(&mut self.inner, want).await
     }
 
+    /// Current available HTTP/2 send window capacity assigned to this stream.
+    pub(crate) fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
     /// Send a DATA frame whose length fits within the capacity returned by [`next_capacity`].
     pub(crate) fn send_data(&mut self, data: Bytes) -> Result<(), h2::Error> {
         self.inner.send_data(data, false)
@@ -517,17 +526,18 @@ impl H2SendStream {
         self.inner.reserve_capacity(0);
         let _ = self.inner.send_data(Bytes::new(), true);
     }
+
+    /// Explicitly cancel the stream (`T10`), clearing any unsent DATA queued inside `h2`.
+    pub(crate) fn reset(mut self) {
+        self.inner.send_reset(h2::Reason::CANCEL);
+    }
 }
 
-fn h2_data_stream<P: Borrow<RequestPermit>>(
-    mut recv: h2::RecvStream,
-    permit: P,
-) -> impl Stream<Item = Result<Bytes, h2::Error>> {
+fn h2_data_stream(mut recv: h2::RecvStream) -> impl Stream<Item = Result<Bytes, h2::Error>> {
     futures_util::stream::poll_fn(move |cx| match recv.poll_data(cx) {
         Poll::Pending => Poll::Pending,
         Poll::Ready(None) => Poll::Ready(None),
         Poll::Ready(Some(Ok(chunk))) => {
-            permit.borrow().touch_activity();
             if !chunk.is_empty() {
                 let _ = recv.flow_control().release_capacity(chunk.len());
             }
@@ -542,7 +552,8 @@ fn h2_recv_into_stream(
     permit: Arc<RequestPermit>,
     retire_handle: RetireHandle,
 ) -> impl Stream<Item = Result<Bytes, HttpError>> {
-    h2_data_stream(recv, permit).map(move |item| {
+    h2_data_stream(recv).map(move |item| {
+        let _ = &permit;
         item.map_err(|err| {
             if is_dead_connection_h2_error(&err) {
                 retire_handle.retire();
@@ -601,7 +612,7 @@ impl StreamingResponse {
             headers,
             recv,
             send,
-            permit,
+            permit: _permit,
             retire_handle,
             deadline,
         } = self;
@@ -610,15 +621,9 @@ impl StreamingResponse {
             // cleanly so we can read the full non-2xx error body without resetting the stream.
             send_stream.close_gracefully();
         }
-        let bytes = collect_and_decompress_error_body(
-            status,
-            &headers,
-            recv,
-            deadline,
-            &retire_handle,
-            &permit,
-        )
-        .await;
+        let bytes =
+            collect_and_decompress_error_body(status, &headers, recv, deadline, &retire_handle)
+                .await;
         (bytes, retire_handle)
     }
 
@@ -719,9 +724,8 @@ async fn collect_h2_recv_body(
     recv: h2::RecvStream,
     limit: usize,
     deadline: Option<Instant>,
-    permit: &RequestPermit,
 ) -> Result<Bytes, CollectBodyError<h2::Error>> {
-    collect_bounded_stream(h2_data_stream(recv, permit), limit, deadline).await
+    collect_bounded_stream(h2_data_stream(recv), limit, deadline).await
 }
 
 async fn collect_and_decompress_error_body(
@@ -730,9 +734,8 @@ async fn collect_and_decompress_error_body(
     recv: h2::RecvStream,
     deadline: Option<Instant>,
     retire_handle: &RetireHandle,
-    permit: &RequestPermit,
 ) -> Bytes {
-    let bytes = match collect_h2_recv_body(recv, MAX_ERROR_RESPONSE_BYTES, deadline, permit).await {
+    let bytes = match collect_h2_recv_body(recv, MAX_ERROR_RESPONSE_BYTES, deadline).await {
         Ok(bytes) => bytes,
         Err(CollectBodyError::Timeout) => {
             // Dropping `recv` resets the HTTP/2 stream; retiring the connection prevents
@@ -784,27 +787,347 @@ pub(crate) trait RequestExecutor: Send + Sync {
     fn close(&self) {}
 }
 
-pub(crate) fn default_http_connector(connect_timeout: Option<Duration>) -> HttpConnector {
+trait ForceClose: Send + Sync {
+    fn force_close(&self);
+}
+
+impl ForceClose for AbortHandle {
+    fn force_close(&self) {
+        self.abort();
+    }
+}
+
+struct IoSlot<T> {
+    io: Mutex<Option<T>>,
+}
+
+impl<T> IoSlot<T> {
+    fn new(io: T) -> Self {
+        Self {
+            io: Mutex::new(Some(io)),
+        }
+    }
+}
+
+impl<T: Send> ForceClose for IoSlot<T> {
+    fn force_close(&self) {
+        // Take under lock and drop outside lock so socket teardown never blocks the registry.
+        let io = self.io.lock().unwrap().take();
+        drop(io);
+    }
+}
+
+#[derive(Default)]
+struct CloseRegistryState {
+    closed: bool,
+    next_id: u64,
+    handles: HashMap<u64, Arc<dyn ForceClose>>,
+}
+
+/// Tracks active/handshaking transport streams and dial tasks so synchronous `S2::close()` (`C12`)
+/// tears down open sockets immediately before returning—even on a current-thread runtime.
+#[derive(Clone, Default)]
+pub(crate) struct CloseRegistry {
+    inner: Arc<Mutex<CloseRegistryState>>,
+}
+
+impl CloseRegistry {
+    fn register(&self, handle: Arc<dyn ForceClose>) -> Option<u64> {
+        let mut state = self.inner.lock().unwrap();
+        if state.closed {
+            drop(state);
+            handle.force_close();
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        state.handles.insert(id, handle);
+        Some(id)
+    }
+
+    fn unregister(&self, id: u64) {
+        self.inner.lock().unwrap().handles.remove(&id);
+    }
+
+    fn close_all(&self) {
+        let handles: Vec<Arc<dyn ForceClose>> = {
+            let mut state = self.inner.lock().unwrap();
+            state.closed = true;
+            state.handles.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            handle.force_close();
+        }
+    }
+}
+
+fn client_closed_io_err() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "client closed")
+}
+
+/// `hyper::rt` I/O wrapper registered in [`CloseRegistry`] so synchronous `S2::close()` closes
+/// underlying TCP sockets even during a stalled TLS handshake (`C12`).
+pub(crate) struct CloseableHyperIo<T> {
+    slot: Arc<IoSlot<T>>,
+    registry: CloseRegistry,
+    reg_id: Option<u64>,
+}
+
+impl<T: Send + 'static> CloseableHyperIo<T> {
+    fn new(io: T, registry: CloseRegistry) -> Self {
+        let slot = Arc::new(IoSlot::new(io));
+        let reg_id = registry.register(slot.clone());
+        Self {
+            slot,
+            registry,
+            reg_id,
+        }
+    }
+}
+
+impl<T> Drop for CloseableHyperIo<T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.reg_id.take() {
+            self.registry.unregister(id);
+        }
+    }
+}
+
+impl<T: HyperRead + Unpin> HyperRead for CloseableHyperIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_read(cx, buf),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+}
+
+impl<T: HyperWrite + Unpin> HyperWrite for CloseableHyperIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_write(cx, buf),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_flush(cx),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_shutdown(cx),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.slot
+            .io
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(HyperWrite::is_write_vectored)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+}
+
+impl<T: HyperConnection> HyperConnection for CloseableHyperIo<T> {
+    fn connected(&self) -> Connected {
+        match self.slot.io.lock().unwrap().as_ref() {
+            Some(io) => io.connected(),
+            None => Connected::new(),
+        }
+    }
+}
+
+/// Wraps a `hyper`-compatible connector so every established TCP stream is tracked in
+/// [`CloseRegistry`] before TLS/HTTP2 handshakes begin (`C12`).
+#[derive(Clone)]
+pub(crate) struct TrackedHyperConnector<C> {
+    inner: C,
+    registry: CloseRegistry,
+}
+
+impl<C> TrackedHyperConnector<C> {
+    fn new(inner: C, registry: CloseRegistry) -> Self {
+        Self { inner, registry }
+    }
+}
+
+impl<C> Service<Uri> for TrackedHyperConnector<C>
+where
+    C: Connect,
+{
+    type Response = CloseableHyperIo<C::Io>;
+    type Error = C::Err;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let fut = self.inner.call(dst);
+        let registry = self.registry.clone();
+        Box::pin(async move { Ok(CloseableHyperIo::new(fut.await?, registry)) })
+    }
+}
+
+/// `tokio::io` wrapper placed directly beneath `h2::client::Connection` to:
+/// 1. Synchronously drop live transport streams on `S2::close()` (`C12`), and
+/// 2. Record `ReadActivity` only when real inbound wire bytes arrive (`C13b`), so draining
+///    already-buffered `DATA` frames on a blackholed socket never postpones keep-alive `PING`s.
+struct ManagedIo<T> {
+    slot: Arc<IoSlot<T>>,
+    shared: Arc<ConnShared>,
+    registry: CloseRegistry,
+    reg_id: Option<u64>,
+}
+
+impl<T: Send + 'static> ManagedIo<T> {
+    fn new(io: T, shared: Arc<ConnShared>, registry: CloseRegistry) -> Self {
+        let slot = Arc::new(IoSlot::new(io));
+        let reg_id = registry.register(slot.clone());
+        Self {
+            slot,
+            shared,
+            registry,
+            reg_id,
+        }
+    }
+}
+
+impl<T> Drop for ManagedIo<T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.reg_id.take() {
+            self.registry.unregister(id);
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ManagedIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        let Some(io) = guard.as_mut() else {
+            return Poll::Ready(Err(client_closed_io_err()));
+        };
+        let before = buf.filled().len();
+        let res = Pin::new(io).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.shared.activity.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ManagedIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_write(cx, buf),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_flush(cx),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_shutdown(cx),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.slot
+            .io
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self.slot.io.lock().unwrap();
+        match guard.as_mut() {
+            Some(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            None => Poll::Ready(Err(client_closed_io_err())),
+        }
+    }
+}
+
+pub(crate) fn default_http_connector(
+    connect_timeout: Option<Duration>,
+    close_registry: CloseRegistry,
+) -> TrackedHyperConnector<HttpConnector> {
     let mut connector = HttpConnector::new();
     connector.enforce_http(true);
     connector.set_nodelay(true);
     if let Some(timeout) = connect_timeout {
         connector.set_connect_timeout(Some(timeout));
     }
-    connector
+    TrackedHyperConnector::new(connector, close_registry)
 }
 
 pub(crate) fn default_connector(
     connect_timeout: Option<Duration>,
     insecure_skip_cert_verification: bool,
     rustls_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
-) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
+    close_registry: CloseRegistry,
+) -> Result<HttpsConnector<TrackedHyperConnector<HttpConnector>>, std::io::Error> {
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
     connector.set_nodelay(true);
     if let Some(timeout) = connect_timeout {
         connector.set_connect_timeout(Some(timeout));
     }
+    let connector = TrackedHyperConnector::new(connector, close_registry);
     let rustls_crypto_provider = resolve_rustls_crypto_provider(rustls_crypto_provider)?;
 
     if insecure_skip_cert_verification {
@@ -829,8 +1152,8 @@ pub(crate) fn default_connector(
 
 fn build_https_connector_with_roots(
     rustls_crypto_provider: Arc<rustls::crypto::CryptoProvider>,
-    connector: HttpConnector,
-) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
+    connector: TrackedHyperConnector<HttpConnector>,
+) -> Result<HttpsConnector<TrackedHyperConnector<HttpConnector>>, std::io::Error> {
     #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
     let builder = match HttpsConnectorBuilder::new()
         .with_provider_and_native_roots(rustls_crypto_provider.clone())
@@ -1246,10 +1569,12 @@ struct PermitState {
 }
 
 struct ConnShared {
+    max_concurrent_requests: usize,
     permits: Mutex<PermitState>,
     activity: ReadActivity,
     active_notify: Notify,
     peer_max_streams: AtomicUsize,
+    limit_notify: Notify,
     closed: AtomicBool,
     reaper_notify: Arc<Notify>,
 }
@@ -1258,20 +1583,69 @@ impl ConnShared {
     fn has_active_requests(&self) -> bool {
         self.permits.lock().unwrap().active_requests > 0
     }
+
+    fn effective_limit(&self) -> usize {
+        self.max_concurrent_requests
+            .min(self.peer_max_streams.load(Ordering::Acquire))
+    }
+
+    fn update_peer_max_streams(&self, new_max: usize) {
+        let prev = self.peer_max_streams.swap(new_max, Ordering::AcqRel);
+        if new_max < prev {
+            self.limit_notify.notify_waiters();
+        }
+    }
 }
 
-struct RequestPermit(Arc<ConnShared>);
+struct RequestPermit {
+    shared: Arc<ConnShared>,
+    released: bool,
+}
 
 impl RequestPermit {
-    fn touch_activity(&self) {
-        self.0.activity.touch();
+    fn new(shared: Arc<ConnShared>) -> Self {
+        Self {
+            shared,
+            released: false,
+        }
+    }
+
+    /// Atomically release this permit if the connection's active count now exceeds its
+    /// peer-clamped concurrent stream limit (`C13a`), returning `true` so only excess callers
+    /// spill over to another connection.
+    fn try_release_if_over_limit(&mut self) -> bool {
+        if self.released {
+            return true;
+        }
+        let limit = self.shared.effective_limit();
+        let became_idle = {
+            let mut state = self.shared.permits.lock().unwrap();
+            if state.active_requests <= limit {
+                return false;
+            }
+            state.active_requests = state.active_requests.saturating_sub(1);
+            self.released = true;
+            if state.active_requests == 0 {
+                state.idle_since = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if became_idle {
+            self.shared.reaper_notify.notify_one();
+        }
+        true
     }
 }
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         let became_idle = {
-            let mut state = self.0.permits.lock().unwrap();
+            let mut state = self.shared.permits.lock().unwrap();
             state.active_requests = state.active_requests.saturating_sub(1);
             if state.active_requests == 0 {
                 state.idle_since = Some(Instant::now());
@@ -1281,7 +1655,7 @@ impl Drop for RequestPermit {
             }
         };
         if became_idle {
-            self.0.reaper_notify.notify_one();
+            self.shared.reaper_notify.notify_one();
         }
     }
 }
@@ -1308,7 +1682,6 @@ enum ConnectionState {
 
 struct PooledConnection {
     id: ConnectionId,
-    max_concurrent_requests: usize,
     shared: Arc<ConnShared>,
     conn: ConnectionState,
 }
@@ -1321,6 +1694,7 @@ impl PooledConnection {
         reaper_notify: Arc<Notify>,
     ) -> (Self, RequestPermit) {
         let shared = Arc::new(ConnShared {
+            max_concurrent_requests,
             permits: Mutex::new(PermitState {
                 active_requests: 1,
                 idle_since: None,
@@ -1328,14 +1702,14 @@ impl PooledConnection {
             activity: ReadActivity::new(),
             active_notify: Notify::new(),
             peer_max_streams: AtomicUsize::new(usize::MAX),
+            limit_notify: Notify::new(),
             closed: AtomicBool::new(false),
             reaper_notify,
         });
-        let permit = RequestPermit(shared.clone());
+        let permit = RequestPermit::new(shared.clone());
         (
             Self {
                 id,
-                max_concurrent_requests,
                 shared,
                 conn: ConnectionState::Connecting(rx),
             },
@@ -1360,9 +1734,7 @@ impl PooledConnection {
     fn try_acquire_permit(&self) -> Option<RequestPermit> {
         let became_active = {
             let mut state = self.shared.permits.lock().unwrap();
-            let effective_limit = self
-                .max_concurrent_requests
-                .min(self.shared.peer_max_streams.load(Ordering::Relaxed));
+            let effective_limit = self.shared.effective_limit();
             if state.active_requests >= effective_limit {
                 return None;
             }
@@ -1375,7 +1747,7 @@ impl PooledConnection {
             self.shared.activity.touch();
             self.shared.active_notify.notify_one();
         }
-        Some(RequestPermit(self.shared.clone()))
+        Some(RequestPermit::new(self.shared.clone()))
     }
 
     fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
@@ -1421,6 +1793,7 @@ struct HostPool<C> {
     state: StdRwLock<HostPoolState>,
     connector: C,
     shutdown: CancellationToken,
+    close_registry: CloseRegistry,
     reaper_notify: Arc<Notify>,
 }
 
@@ -1452,27 +1825,20 @@ impl<C> HostPool<C>
 where
     C: Connect,
 {
-    fn new(
-        origin: String,
-        origin_uri: Uri,
-        connector: C,
-        connection_timeout: Duration,
-        http2: Http2Config,
-        shutdown: CancellationToken,
-        reaper_notify: Arc<Notify>,
-    ) -> Self {
+    fn new(origin: String, origin_uri: Uri, pool: &Pool<C>) -> Self {
         Self {
             origin,
             origin_uri,
-            connection_timeout,
-            http2,
+            connection_timeout: pool.connection_timeout,
+            http2: pool.http2,
             state: StdRwLock::new(HostPoolState {
                 connections: Vec::new(),
                 detached: false,
             }),
-            connector,
-            shutdown,
-            reaper_notify,
+            connector: pool.connector.clone(),
+            shutdown: pool.shutdown.clone(),
+            close_registry: pool.close_registry.clone(),
+            reaper_notify: pool.reaper_notify.clone(),
         }
     }
 
@@ -1561,16 +1927,25 @@ where
         let connection_timeout = self.connection_timeout;
         let http2 = self.http2;
         let shutdown = self.shutdown.clone();
+        let close_registry = self.close_registry.clone();
+        let task_reg = Arc::new(OnceLock::<u64>::new());
+        let task_reg_drop = task_reg.clone();
+        let shared_for_reg = shared.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             struct RemoveOnDrop<C: Connect> {
                 pool: Weak<HostPool<C>>,
                 id: ConnectionId,
                 shared: Arc<ConnShared>,
+                close_registry: CloseRegistry,
+                task_reg: Arc<OnceLock<u64>>,
             }
             impl<C: Connect> Drop for RemoveOnDrop<C> {
                 fn drop(&mut self) {
                     self.shared.closed.store(true, Ordering::Release);
+                    if let Some(&reg_id) = self.task_reg.get() {
+                        self.close_registry.unregister(reg_id);
+                    }
                     if let Some(pool) = self.pool.upgrade() {
                         pool.remove(self.id);
                     }
@@ -1580,6 +1955,8 @@ where
                 pool: weak_pool.clone(),
                 id,
                 shared: shared.clone(),
+                close_registry: close_registry.clone(),
+                task_reg: task_reg_drop,
             };
 
             let (sender, conn) = match dial_http2(
@@ -1588,6 +1965,8 @@ where
                 connection_timeout,
                 http2,
                 shutdown.clone(),
+                shared.clone(),
+                close_registry,
             )
             .await
             {
@@ -1608,9 +1987,7 @@ where
                 }
             };
 
-            shared
-                .peer_max_streams
-                .store(conn.max_concurrent_send_streams(), Ordering::Relaxed);
+            shared.update_peer_max_streams(conn.max_concurrent_send_streams());
             if let Some(pool) = weak_pool.upgrade() {
                 pool.promote_ready(id, sender.clone());
             }
@@ -1622,6 +1999,14 @@ where
 
             drive_connection(conn, &origin, id, &shared, &shutdown).await;
         });
+
+        if let Some(reg_id) = self
+            .close_registry
+            .register(Arc::new(handle.abort_handle()))
+            && (task_reg.set(reg_id).is_err() || shared_for_reg.closed.load(Ordering::Acquire))
+        {
+            self.close_registry.unregister(reg_id);
+        }
     }
 
     fn promote_ready(&self, id: ConnectionId, sender: H2SendRequest) {
@@ -1720,10 +2105,7 @@ async fn drive_connection<T>(
             _ = shutdown.cancelled() => break,
             res = std::future::poll_fn(|cx| {
                 let poll = conn.as_mut().poll(cx);
-                shared.peer_max_streams.store(
-                    conn.max_concurrent_send_streams(),
-                    Ordering::Relaxed,
-                );
+                shared.update_peer_max_streams(conn.max_concurrent_send_streams());
                 poll
             }) => {
                 if let Err(err) = res {
@@ -1846,7 +2228,15 @@ async fn dial_http2<C: Connect>(
     connection_timeout: Duration,
     http2_config: Http2Config,
     shutdown: CancellationToken,
-) -> Result<(H2SendRequest, h2::client::Connection<TokioIo<C::Io>, Bytes>), DialError> {
+    shared: Arc<ConnShared>,
+    close_registry: CloseRegistry,
+) -> Result<
+    (
+        H2SendRequest,
+        h2::client::Connection<ManagedIo<TokioIo<C::Io>>, Bytes>,
+    ),
+    DialError,
+> {
     let dial = async {
         futures_util::future::poll_fn(|cx| connector.poll_ready(cx))
             .await
@@ -1855,6 +2245,7 @@ async fn dial_http2<C: Connect>(
             .call(origin_uri)
             .await
             .map_err(|e| format_error_chain(e.into().as_ref()))?;
+        let managed = ManagedIo::new(TokioIo::new(io), shared, close_registry);
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
         let mut builder = h2::client::Builder::new();
         builder
@@ -1862,7 +2253,7 @@ async fn dial_http2<C: Connect>(
             .initial_connection_window_size(conn_window)
             .enable_push(false);
         builder
-            .handshake::<_, Bytes>(TokioIo::new(io))
+            .handshake::<_, Bytes>(managed)
             .await
             .map_err(|e| format_error_chain(&e))
     };
@@ -1917,6 +2308,7 @@ pub(crate) struct Pool<C> {
     hosts: Arc<StdRwLock<PoolHosts<C>>>,
     connector: C,
     shutdown: CancellationToken,
+    close_registry: CloseRegistry,
     reaper_notify: Arc<Notify>,
     reaper: OnceLock<AbortOnDropHandle<()>>,
 }
@@ -1926,6 +2318,7 @@ impl<C> Drop for Pool<C> {
         // Cancel any in-flight dials or live connection tasks if the last client/handle is
         // dropped without calling `S2::close()`.
         self.shutdown.cancel();
+        self.close_registry.close_all();
     }
 }
 
@@ -1933,11 +2326,28 @@ impl<C> Pool<C>
 where
     C: Connect,
 {
+    #[cfg(test)]
     pub(crate) fn new(
         connector: C,
         connection_timeout: Duration,
         http2: Http2Config,
         shutdown: CancellationToken,
+    ) -> Self {
+        Self::new_with_close_registry(
+            connector,
+            connection_timeout,
+            http2,
+            shutdown,
+            CloseRegistry::default(),
+        )
+    }
+
+    pub(crate) fn new_with_close_registry(
+        connector: C,
+        connection_timeout: Duration,
+        http2: Http2Config,
+        shutdown: CancellationToken,
+        close_registry: CloseRegistry,
     ) -> Self {
         let hosts = Arc::new(StdRwLock::new(PoolHosts {
             closed: false,
@@ -1950,6 +2360,7 @@ where
             hosts,
             connector,
             shutdown,
+            close_registry,
             reaper_notify: Arc::new(Notify::new()),
             reaper: OnceLock::new(),
         }
@@ -2013,15 +2424,7 @@ where
                 let origin_uri = origin
                     .parse::<Uri>()
                     .unwrap_or_else(|_| fallback_uri.clone());
-                Arc::new(HostPool::new(
-                    origin.to_owned(),
-                    origin_uri,
-                    self.connector.clone(),
-                    self.connection_timeout,
-                    self.http2,
-                    self.shutdown.clone(),
-                    self.reaper_notify.clone(),
-                ))
+                Arc::new(HostPool::new(origin.to_owned(), origin_uri, self))
             })
             .clone())
     }
@@ -2052,12 +2455,24 @@ where
         uri: &Uri,
         request_timeout: Option<Duration>,
     ) -> Result<CheckedOutSender, HttpError> {
+        self.checkout_ready_from(None, uri, request_timeout).await
+    }
+
+    async fn checkout_ready_from(
+        &self,
+        mut initial: Option<(Arc<HostPool<C>>, Checkout)>,
+        uri: &Uri,
+        request_timeout: Option<Duration>,
+    ) -> Result<CheckedOutSender, HttpError> {
         loop {
             if self.shutdown.is_cancelled() {
                 return Err(HttpError::Closed);
             }
-            let (pool, checkout) = self.checkout_for_origin(uri)?;
-            let (id, mut sender, permit, reused) = match checkout {
+            let (pool, checkout) = match initial.take() {
+                Some(existing) => existing,
+                None => self.checkout_for_origin(uri)?,
+            };
+            let (id, mut sender, mut permit, reused) = match checkout {
                 Checkout::Ready { id, sender, permit } => (id, sender, permit, true),
                 Checkout::Connecting { id, mut rx, permit } => {
                     let sender = match wait_for_dial(&mut rx, &self.shutdown).await {
@@ -2071,17 +2486,44 @@ where
                 }
             };
 
+            let shared = permit.shared.clone();
             let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
-            let ready_fut = std::future::poll_fn(|cx| sender.poll_ready(cx));
-            let ready_res = match deadline {
-                Some(dl) => match timeout_at(dl, ready_fut).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        pool.retire(id);
-                        return Err(HttpError::Timeout);
+            let ready_res = loop {
+                // C13a: register before checking the peer-clamped limit so a concurrent
+                // `SETTINGS_MAX_CONCURRENT_STREAMS` reduction cannot miss this waiter; excess
+                // callers yield their permit and immediately spill over to another connection.
+                let mut limit_notified = pin!(shared.limit_notify.notified());
+                limit_notified.as_mut().enable();
+                if permit.try_release_if_over_limit() {
+                    break None;
+                }
+
+                let ready_fut = std::future::poll_fn(|cx| sender.poll_ready(cx));
+                let step = async {
+                    tokio::select! {
+                        biased;
+                        res = ready_fut => Some(res),
+                        () = limit_notified.as_mut() => None,
                     }
-                },
-                None => ready_fut.await,
+                };
+                match deadline {
+                    Some(dl) => match timeout_at(dl, step).await {
+                        Ok(Some(res)) => break Some(res),
+                        Ok(None) => continue,
+                        Err(_) => {
+                            pool.retire(id);
+                            return Err(HttpError::Timeout);
+                        }
+                    },
+                    None => match step.await {
+                        Some(res) => break Some(res),
+                        None => continue,
+                    },
+                }
+            };
+
+            let Some(ready_res) = ready_res else {
+                continue;
             };
 
             match ready_res {
@@ -2167,6 +2609,32 @@ fn reap_idle_connections<C: Connect>(
     next_deadline
 }
 
+/// Explicitly sends `RST_STREAM(CANCEL)` on drop unless disarmed on a completed 2xx response.
+///
+/// In `h2 0.4.21`, dropping `SendStream` skips implicit reset once `state.is_closed()`, even if
+/// outbound `DATA` frames are still buffered in `Prioritize`; explicit `send_reset(CANCEL)`
+/// clears queued frames whenever the send queue is non-empty and is a no-op once closed and
+/// flushed (`T10`).
+struct ResetOnDrop(Option<h2::SendStream<Bytes>>);
+
+impl ResetOnDrop {
+    fn stream_mut(&mut self) -> &mut h2::SendStream<Bytes> {
+        self.0.as_mut().expect("send stream still held")
+    }
+
+    fn disarm(mut self) {
+        let _ = self.0.take();
+    }
+}
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut send) = self.0.take() {
+            send.send_reset(h2::Reason::CANCEL);
+        }
+    }
+}
+
 async fn drive_full_body(
     send_stream: &mut h2::SendStream<Bytes>,
     remaining: &mut Bytes,
@@ -2177,7 +2645,11 @@ async fn drive_full_body(
         let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
             return;
         };
-        let take = remaining.len().min(cap);
+        let avail = cap.min(send_stream.capacity());
+        if avail == 0 {
+            continue;
+        }
+        let take = remaining.len().min(avail);
         let chunk = remaining.split_to(take);
         let eos = remaining.is_empty();
         if send_stream.send_data(chunk, eos).is_err() {
@@ -2195,7 +2667,7 @@ async fn execute_unary_with(
 ) -> Result<UnaryResponse, HttpError> {
     let CheckedOutSender {
         mut sender,
-        permit,
+        permit: _permit,
         retire_handle,
         deadline,
     } = checked_out;
@@ -2218,21 +2690,24 @@ async fn execute_unary_with(
         content_length,
     )?;
 
-    let (mut resp_fut, mut send_stream) = sender
-        .send_request(http_request, end_of_stream)
-        .map_err(|err| {
-            if is_dead_connection_h2_error(&err) {
-                retire_handle.retire();
-            }
-            HttpError::Transport(err)
-        })?;
+    let (mut resp_fut, send_stream) =
+        sender
+            .send_request(http_request, end_of_stream)
+            .map_err(|err| {
+                if is_dead_connection_h2_error(&err) {
+                    retire_handle.retire();
+                }
+                HttpError::Transport(err)
+            })?;
+    let mut send_stream = ResetOnDrop(Some(send_stream));
 
     let mut body_done = end_of_stream;
     let send_phase = async {
         loop {
             tokio::select! {
+                biased;
                 res = &mut resp_fut => return res,
-                () = drive_full_body(&mut send_stream, &mut remaining, sent.as_deref()), if !body_done => {
+                () = drive_full_body(send_stream.stream_mut(), &mut remaining, sent.as_deref()), if !body_done => {
                     body_done = true;
                 }
             }
@@ -2256,20 +2731,15 @@ async fn execute_unary_with(
         HttpError::Transport(err)
     })?;
 
-    permit.touch_activity();
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
         let collect = async {
-            let mut collect_fut = pin!(collect_h2_recv_body(
-                recv,
-                MAX_RESPONSE_BYTES,
-                None,
-                &permit
-            ));
+            let mut collect_fut = pin!(collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None));
             loop {
                 tokio::select! {
+                    biased;
                     res = &mut collect_fut => return res,
-                    () = drive_full_body(&mut send_stream, &mut remaining, sent.as_deref()), if !body_done => {
+                    () = drive_full_body(send_stream.stream_mut(), &mut remaining, sent.as_deref()), if !body_done => {
                         body_done = true;
                     }
                 }
@@ -2294,19 +2764,22 @@ async fn execute_unary_with(
                 HttpError::Transport(h2_err)
             }
         })?;
+        if body_done {
+            send_stream.disarm();
+        }
         decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES)?
     } else {
         // Non-2xx headers already received (`E2`): stop uploading without sending a short
         // `END_STREAM` (which would violate `Content-Length` under RFC 9113 §8.1.1 and cause the
         // peer to `RST_STREAM(PROTOCOL_ERROR)` before we finish reading the error body). Dropping
-        // `send_stream` after collection lets `h2` reset any unfinished send half cleanly.
+        // `ResetOnDrop` after collection sends `RST_STREAM(CANCEL)` to both tear down any
+        // unfinished send half and clear any buffered outbound `DATA` (`T10`).
         let bytes = collect_and_decompress_error_body(
             parts.status,
             &parts.headers,
             recv,
             deadline,
             &retire_handle,
-            &permit,
         )
         .await;
         drop(send_stream);
@@ -2367,7 +2840,6 @@ async fn init_streaming_with(
         HttpError::Transport(err)
     })?;
 
-    permit.touch_activity();
     let (parts, recv) = response.into_parts();
     Ok(StreamingResponse::new(
         parts.status,
@@ -2403,6 +2875,9 @@ where
         for pool in pools {
             pool.clear_and_detach();
         }
+        // C12: synchronously tear down all live/handshaking sockets and abort dial tasks before
+        // `S2::close()` returns.
+        self.close_registry.close_all();
     }
 }
 
@@ -2667,7 +3142,12 @@ mod tests {
     #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     #[test]
     fn default_connector_accepts_explicit_crypto_provider_for_insecure_tls() {
-        let connector = default_connector(None, true, Some(test_rustls_crypto_provider()));
+        let connector = default_connector(
+            None,
+            true,
+            Some(test_rustls_crypto_provider()),
+            CloseRegistry::default(),
+        );
         assert!(connector.is_ok());
     }
 
@@ -2677,7 +3157,12 @@ mod tests {
     ))]
     #[test]
     fn default_connector_builds_verified_tls_connector() {
-        let connector = default_connector(None, false, Some(test_rustls_crypto_provider()));
+        let connector = default_connector(
+            None,
+            false,
+            Some(test_rustls_crypto_provider()),
+            CloseRegistry::default(),
+        );
         assert!(connector.is_ok());
     }
 
@@ -2688,9 +3173,14 @@ mod tests {
     ))]
     #[test]
     fn default_connector_errors_without_any_root_store_feature() {
-        let err = default_connector(None, false, Some(test_rustls_crypto_provider()))
-            .err()
-            .unwrap();
+        let err = default_connector(
+            None,
+            false,
+            Some(test_rustls_crypto_provider()),
+            CloseRegistry::default(),
+        )
+        .err()
+        .unwrap();
         assert!(
             err.to_string()
                 .contains("no TLS root certificates configured"),
@@ -3260,6 +3750,99 @@ mod tests {
         assert_eq!(connector.dials.load(Ordering::SeqCst), 2);
 
         stalled_task.abort();
+        pool.close();
+    }
+
+    // spec: r1 C13a
+    #[tokio::test]
+    async fn cold_pool_spills_over_when_peer_advertises_lower_max_concurrent_streams() {
+        let mut connector = DuplexH2Connector::new();
+        connector.max_concurrent_streams = Some(1);
+        connector.dial_delay = Duration::from_millis(20);
+        let pool = Arc::new(test_pool_with(
+            connector.clone(),
+            Http2Config::new().with_max_concurrent_requests(50),
+        ));
+
+        // Two requests both acquire permits on the same cold `Connecting` entry before the peer
+        // advertises `SETTINGS_MAX_CONCURRENT_STREAMS = 1`.
+        let stall_uri: Uri = "http://localhost:8080/stall-headers".parse().unwrap();
+        let ok_uri: Uri = "http://localhost:8080/test".parse().unwrap();
+        let (host1, c1) = pool.checkout_for_origin(&stall_uri).unwrap();
+        let (host2, c2) = pool.checkout_for_origin(&ok_uri).unwrap();
+        let id1 = match &c1 {
+            Checkout::Connecting { id, .. } => *id,
+            Checkout::Ready { .. } => panic!("expected cold Connecting entry for req1"),
+        };
+        let id2 = match &c2 {
+            Checkout::Connecting { id, .. } => *id,
+            Checkout::Ready { .. } => panic!("expected shared Connecting entry for req2"),
+        };
+        assert_eq!(
+            id1, id2,
+            "both cold requests must share conn 1 while dialing"
+        );
+
+        // Request 1 finishes dialing and occupies the single stream on conn 1.
+        let p1 = pool.clone();
+        let stall_uri_task = stall_uri.clone();
+        let req1 = tokio::spawn(async move {
+            let checked = p1
+                .checkout_ready_from(
+                    Some((host1, c1)),
+                    &stall_uri_task,
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .unwrap();
+            let req = RequestBuilder::get(stall_uri_task).build().unwrap();
+            let _ = execute_unary_with(checked, req).await;
+        });
+
+        // Wait until the connection driver publishes peer_max_streams == 1.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let observed = {
+                    let hosts = pool.hosts.read().unwrap();
+                    hosts.map.get(TEST_ORIGIN).and_then(|host| {
+                        host.state
+                            .read()
+                            .unwrap()
+                            .connections
+                            .first()
+                            .map(|c| c.shared.peer_max_streams.load(Ordering::Acquire))
+                    })
+                };
+                if observed == Some(1) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection driver should publish peer SETTINGS_MAX_CONCURRENT_STREAMS=1");
+
+        // Request 2 (which already held permit #2 on conn 1 from the cold Connecting checkout)
+        // must yield its excess permit and spill over to a 2nd connection instead of blocking
+        // behind request 1 inside h2.
+        let checked2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.checkout_ready_from(Some((host2, c2)), &ok_uri, Some(Duration::from_secs(2))),
+        )
+        .await
+        .expect("excess cold-pool caller must spill over promptly")
+        .expect("excess cold-pool caller must acquire a ready sender");
+        let resp2 = execute_unary_with(checked2, RequestBuilder::get(ok_uri).build().unwrap())
+            .await
+            .expect("spilled-over request must succeed");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(
+            connector.dials.load(Ordering::SeqCst),
+            2,
+            "excess cold-pool caller must spill over to a second connection"
+        );
+
+        req1.abort();
         pool.close();
     }
 

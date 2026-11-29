@@ -305,10 +305,11 @@ impl Producer {
             "producer",
             abort.child(),
         );
-        let (frontend, cmd_rx) = SessionFrontend::new(
+        let (frontend, cmd_rx) = SessionFrontend::new_with_owned(
             MatchSeqState::from_option(config.match_seq_num),
             abort,
             Some(permits),
+            Some(session.lifecycle().clone()),
             context,
         );
         let shared = Arc::new(ProducerShared {
@@ -353,7 +354,20 @@ impl Producer {
         validate_record_size(bytes, self.shared.max_batch_bytes)
             .map_err(|e| self.shared.frontend.context().format_validation(e))?;
         let permit = self.reserve(bytes).await?;
-        permit.submit_validated(record, bytes)
+        match permit.submit_validated(record, bytes) {
+            Ok(ticket) => Ok(ticket),
+            Err(AppendSessionError::SessionClosed(_))
+                if self.shared.frontend.is_terminally_closing() =>
+            {
+                let _ = self.shared.frontend.lifecycle().wait_closed().await;
+                Err(self
+                    .shared
+                    .frontend
+                    .lifecycle()
+                    .session_closed_err(self.shared.frontend.context()))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.
@@ -658,11 +672,16 @@ impl ProducerTask {
             return Err(RunExit::Clean(Some(Box::new((Ok(ack), pending)))));
         }
         let count = pending.ack_txs.len();
-        // Release permit and commit `(acked_count, last_ack)` atomically BEFORE waking tickets or
-        // flushes (`A9`).
-        drop(pending.permit);
-        let new_acked = self.shared.frontend.settle_ack(count, ack.clone());
+        // Release permit and commit `(unacked_bytes, unacked_records, acked_records, last_ack)`
+        // atomically BEFORE waking tickets or flushes (`A9`).
+        let new_acked = self
+            .shared
+            .frontend
+            .commit_ack(count, ack.clone(), Some(pending.permit));
+        // Dispatch tickets BEFORE advancing `settled_tickets_through` or waking flushes so
+        // `ticket.try_ack()` is always ready once `flush()` returns (`A7`, `A9`).
         dispatch_acks(Ok(ack), pending.ack_txs);
+        self.shared.frontend.mark_tickets_settled(new_acked);
         self.pending_flushes.resolve_through(new_acked);
         self.cut_if_full()
     }
@@ -699,9 +718,9 @@ impl ProducerTask {
                 }
             }
             Command::Flush(flush) => {
-                let acked = self.shared.frontend.acked_count();
-                let needs_cut = flush.target_id > acked;
-                self.pending_flushes.push(flush, acked);
+                let settled = self.shared.frontend.settled_tickets_through();
+                let needs_cut = flush.target_id > settled;
+                self.pending_flushes.push(flush, settled);
                 if needs_cut && !self.partial_batch.is_empty() {
                     self.try_cut_and_submit()?;
                 }
@@ -770,12 +789,15 @@ impl ProducerTask {
                     return Err(RunExit::Terminate(None));
                 }
 
-                _ = self.linger.wait(), if linger_active => {
-                    self.try_cut_and_submit()?;
-                }
-
+                // Drain already-accepted commands BEFORE firing `linger.wait()` so records
+                // accepted within the same positive linger window reach `linger.elapsed_at(...)`
+                // and coalesce even if the producer task woke late (`A5`, `A5a`).
                 Some(cmd) = self.cmd_rx.recv() => {
                     self.handle_command(cmd, &mut closing)?;
+                }
+
+                _ = self.linger.wait(), if linger_active => {
+                    self.try_cut_and_submit()?;
                 }
 
                 // When `linger == 0`, coalesce any immediately-queued commands above, then submit
@@ -796,6 +818,10 @@ impl ProducerTask {
     /// Unified producer settlement for clean close, session failure, and abort (`A6`, `A6a`,
     /// `A7`, `A8`, `A9`).
     async fn finish(mut self, exit: RunExit) {
+        // Close the acceptance gate immediately before awaiting the owned session so no new
+        // `submit()` can sneak in during teardown (`A3b`, `A4c`, `A8b`).
+        self.shared.frontend.close_gate();
+
         let (first_outcome, abort_reason) = match exit {
             RunExit::Clean(first) => (first, None),
             RunExit::Terminate(first) => {
@@ -816,9 +842,12 @@ impl ProducerTask {
                               ack_txs: Vec<RecordAckTx>,
                               permit: AppendPermit| {
             let count = ack_txs.len();
-            drop(permit);
             if let Ok(ref ack) = batch_ack {
-                self.shared.frontend.settle_ack(count, ack.clone());
+                self.shared
+                    .frontend
+                    .commit_ack(count, ack.clone(), Some(permit));
+            } else {
+                drop(permit);
             }
             settled_batches.push((batch_ack, ack_txs));
         };
@@ -872,7 +901,7 @@ impl ProducerTask {
             .session_closed_err(session_failure.clone());
         let orphaned_acks = std::mem::take(&mut self.orphaned_acks);
         let partial_acks = self.partial_batch.drain_acks();
-        let acked = self.shared.frontend.acked_count();
+        let settled = self.shared.frontend.settled_tickets_through();
 
         let mut queued_submit_acks = Vec::new();
         for cmd in queued_cmds {
@@ -881,7 +910,7 @@ impl ProducerTask {
                     drop(sub.permit);
                     queued_submit_acks.push(sub.ack_tx);
                 }
-                Command::Flush(flush) => self.pending_flushes.push(flush, acked),
+                Command::Flush(flush) => self.pending_flushes.push(flush, settled),
                 Command::Close => {}
             }
         }
