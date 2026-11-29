@@ -717,7 +717,7 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
     }
 }
 
-// spec: r1 A6, A6a, A6b, A6c, A8, A8b, E5, E5c, T10
+// spec: r1 A6, A6a, A6b, A8, A8b, E5, E5c, T10
 #[tokio::test]
 async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() {
     // Helper: runs the exact 3-batch scenario (A=40 KiB, B=40 KiB, C=1 KiB) where A and B fill
@@ -1013,7 +1013,7 @@ async fn spec_a6_a9_outcome_table_all_five_scenarios_and_producer_passthrough() 
         );
     }
 
-    // T10 + A6c: Ack received before terminal error takes effect first, and Producer preserves
+    // T10 + A6: Ack received before terminal error takes effect first, and Producer preserves
     // exact AppendSession outcomes without overriding them.
     let t10_server = MockH2Server::start(|_conn_id, req, respond| async move {
         let Some(mut s2s) = S2sResponder::open(respond) else {
@@ -3864,9 +3864,9 @@ async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
     }
 }
 
-// spec: r1 A3b, A6c, A8a, A8b
+// spec: r1 A3b, A6, A8a, A8b
 #[tokio::test]
-async fn spec_a6c_a8a_producer_final_ack_close_propagates_owned_session_failure() {
+async fn spec_a6_a8a_producer_final_ack_close_propagates_owned_session_failure() {
     let first_seen = Arc::new(tokio::sync::Notify::new());
     let release_frames = Arc::new(tokio::sync::Notify::new());
     let reset_seen = Arc::new(tokio::sync::Notify::new());
@@ -3931,7 +3931,7 @@ async fn spec_a6c_a8a_producer_final_ack_close_propagates_owned_session_failure(
         matches!(close_err, AppendSessionError::Protocol(_)),
         "expected ProtocolError from owned session close, got {close_err:?}"
     );
-    // A6c: the already-acknowledged final record must still resolve Ok(RecordAck).
+    // A6: the already-acknowledged final record must still resolve Ok(RecordAck).
     let rec_ack = ticket
         .await
         .expect("acknowledged final record must preserve Ok(RecordAck)");

@@ -739,7 +739,7 @@ impl ProducerTask {
         outcomes
     }
 
-    /// Final unified settlement (`A6a`, `A6c`, `A7`, `A8`, `A9`):
+    /// Final unified settlement (`A6`, `A6a`, `A7`, `A8`, `A9`):
     /// 1. Under `gate`, drain any late commands, close permits, zero `unacked_records`, and publish
     ///    lifecycle closing/failure so waking `submit()`/`reserve()` never sees positive unacked
     ///    counters.
@@ -854,7 +854,7 @@ impl ProducerTask {
             tokio::select! {
                 biased;
 
-                // Deliver completed batch outcomes strictly in submission order (A6c, A7).
+                // Deliver completed batch outcomes strictly in submission order (A6, A7).
                 batch_ack = async {
                     (&mut self
                         .pending_batch_acks
@@ -974,7 +974,7 @@ impl ProducerTask {
 
     async fn finish_clean(mut self, final_ack: Option<(AppendAck, PendingBatchAck)>) {
         // Propagate the actual owned-session close result (`A3b`, `A8b`) while preserving the
-        // successful final batch ack (`A6c`).
+        // successful final batch ack (`A6`).
         let session_close_res = self.session.close().await;
         let settled = self
             .collect_pending_batch_outcomes(final_ack.map(|(ack, p)| (Ok(ack), p)))
@@ -984,14 +984,14 @@ impl ProducerTask {
     }
 
     /// Settle all remaining batches using exact outcomes from the owned append session
-    /// (`A6c`, `A8`, `A9`), then fail any records still being batched or queued with
+    /// (`A6`, `A8`, `A9`), then fail any records still being batched or queued with
     /// `SessionClosedError` (`A6a`).
     async fn terminate(
         mut self,
         first_outcome: Option<(Result<AppendAck, AppendSessionError>, PendingBatchAck)>,
     ) {
         // Drain every remaining batch already submitted to the owned session so every record
-        // receives the exact outcome reported by AppendSession strictly in submission order (A6c).
+        // receives the exact outcome reported by AppendSession strictly in submission order (A6).
         let settled = self.collect_pending_batch_outcomes(first_outcome).await;
 
         // Obtain the owned session's exact failure (`A8`). If the owned session had nothing in
