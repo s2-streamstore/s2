@@ -3940,7 +3940,7 @@ async fn spec_a6_a8a_producer_final_ack_close_propagates_owned_session_failure()
     assert!(prod.last_ack().is_some());
 }
 
-// spec: r1 E2, E4e
+// spec: r1 E2, E4e, T10
 #[tokio::test]
 async fn spec_e2_early_unary_error_during_partial_upload_preserves_error_body() {
     let post_conn_id = Arc::new(Mutex::new(None::<usize>));
