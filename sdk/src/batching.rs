@@ -631,8 +631,12 @@ impl Linger {
     }
 
     pub(crate) fn arm_now(&mut self) {
+        self.arm_at(Instant::now());
+    }
+
+    pub(crate) fn arm_at(&mut self, arrived_at: Instant) {
         if !self.duration.is_zero() {
-            self.deadline = Instant::now().checked_add(self.duration);
+            self.deadline = arrived_at.checked_add(self.duration);
         }
     }
 
@@ -641,7 +645,11 @@ impl Linger {
     }
 
     pub(crate) fn elapsed(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.elapsed_at(Instant::now())
+    }
+
+    pub(crate) fn elapsed_at(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|d| now >= d)
     }
 
     fn ensure_sleep(&mut self) -> Option<Pin<&mut Sleep>> {

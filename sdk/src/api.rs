@@ -682,7 +682,7 @@ impl<'a> UnaryCall<'a> {
                     retries_exhausted = retry_backoff.is_exhausted(),
                     "not retrying request"
                 );
-                return Err(err.with_prior_uncertainty(prior_uncertainty));
+                return Err(err.wrap_if_may_have_been_appended(prior_uncertainty));
             }
         }
     }
@@ -882,15 +882,14 @@ impl BasinClient {
         self.base.unary(request, scope)
     }
 
-    async fn open_s2s<T, E>(
+    async fn init_s2s_response<E>(
         &self,
         builder: client::RequestBuilder,
         headers: &StreamHeaders,
         attempt: u32,
         ctx: ErrorContext,
-    ) -> Result<Streaming<T, E>, E>
+    ) -> Result<(client::StreamingResponse, Option<String>), E>
     where
-        T: Message + Default + 'static,
         E: TransportError + Send + 'static,
     {
         let mut request = builder
@@ -918,7 +917,21 @@ impl BasinClient {
             return Err(error);
         }
 
-        let (mut bytes_stream, retire_handle) = response.into_stream();
+        Ok((response, access_token))
+    }
+
+    fn decode_s2s_stream<T, E, S>(
+        &self,
+        mut bytes_stream: S,
+        retire_handle: client::RetireHandle,
+        access_token: Option<String>,
+        ctx: ErrorContext,
+    ) -> Streaming<T, E>
+    where
+        T: Message + Default + 'static,
+        E: TransportError + Send + 'static,
+        S: Stream<Item = Result<bytes::Bytes, client::HttpError>> + Unpin + Send + 'static,
+    {
         let stream_retire = retire_handle.clone();
         let auth_client = self.base.clone();
         let chunks_received = Arc::new(AtomicU64::new(0));
@@ -1008,31 +1021,39 @@ impl BasinClient {
                 )))?;
             }
         });
-        Ok(Streaming {
+        Streaming {
             stream,
             retire_handle,
             chunks_received,
-        })
+        }
     }
 
-    pub(crate) async fn append_session<I>(
+    pub(crate) async fn append_session(
         &self,
         op: &'static str,
         name: &StreamName,
-        encoded_chunks: I,
         headers: &StreamHeaders,
         attempt: u32,
-    ) -> Result<Streaming<AppendAck, AppendSessionError>, AppendSessionError>
-    where
-        I: Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static,
-    {
+    ) -> Result<
+        (
+            Streaming<AppendAck, AppendSessionError>,
+            client::H2SendStream,
+        ),
+        AppendSessionError,
+    > {
         // Keep attempts at 1 here; the session task owns retry accounting across budget resets
         // (`T5a`) and attaches the real attempt count when settling an error (`E7`).
         let ctx = self.stream_scope(op, name, false).context(1);
         let builder = self
             .post(stream_records_path(name))
-            .body(client::Body::wrap_stream(encoded_chunks));
-        self.open_s2s(builder, headers, attempt, ctx).await
+            .body(client::Body::bidi());
+        let (response, access_token) = self
+            .init_s2s_response::<AppendSessionError>(builder, headers, attempt, ctx.clone())
+            .await?;
+        let (bytes_stream, send_stream, retire_handle) = response.into_bidi_stream();
+        let streaming =
+            self.decode_s2s_stream(Box::pin(bytes_stream), retire_handle, access_token, ctx);
+        Ok((streaming, send_stream))
     }
 
     pub(crate) async fn read_session(
@@ -1049,7 +1070,11 @@ impl BasinClient {
             .get(stream_records_path(name))
             .query(&start)
             .query(&end);
-        self.open_s2s(builder, headers, attempt, ctx).await
+        let (response, access_token) = self
+            .init_s2s_response::<ReadSessionError>(builder, headers, attempt, ctx.clone())
+            .await?;
+        let (bytes_stream, retire_handle) = response.into_stream();
+        Ok(self.decode_s2s_stream(Box::pin(bytes_stream), retire_handle, access_token, ctx))
     }
 }
 
@@ -1314,13 +1339,7 @@ mod tests {
         );
         assert!(
             basin
-                .append_session(
-                    "append_session",
-                    &stream,
-                    futures_util::stream::empty(),
-                    &stream_headers,
-                    1,
-                )
+                .append_session("append_session", &stream, &stream_headers, 1)
                 .await
                 .is_err()
         );

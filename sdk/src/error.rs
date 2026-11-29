@@ -2221,7 +2221,7 @@ pub(crate) trait TransportError:
             .is_some_and(ServerError::should_retire_connection)
     }
 
-    fn with_prior_uncertainty(self, _prior_uncertainty: bool) -> Self {
+    fn wrap_if_may_have_been_appended(self, _may_have_been_appended: bool) -> Self {
         self
     }
 }
@@ -2324,8 +2324,8 @@ macro_rules! impl_transport_error {
         }
     };
     (@prior true) => {
-        fn with_prior_uncertainty(self, prior_uncertainty: bool) -> Self {
-            if prior_uncertainty && self.has_no_side_effects() {
+        fn wrap_if_may_have_been_appended(self, may_have_been_appended: bool) -> Self {
+            if may_have_been_appended && self.has_no_side_effects() {
                 Self::IndefiniteAppend(IndefiniteAppendError::new(self))
             } else {
                 self
@@ -2376,13 +2376,9 @@ pub(crate) fn classify_http_error<E: TransportError>(
         client::HttpError::Closed => {
             AbortedError::new_with_context("client closed", context).into()
         }
-        client::HttpError::Transport(hyper_err) => {
-            let detail = client::format_error_chain(&hyper_err);
-            if hyper_err.is_parse() {
-                return ProtocolError::new_with_context(detail, context).into();
-            }
-            let refused = find_source_err::<h2::Error>(&hyper_err)
-                .is_some_and(|e| e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM));
+        client::HttpError::Transport(h2_err) => {
+            let detail = client::format_error_chain(&h2_err);
+            let refused = h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM);
             ConnectionLostError::new_with_context(detail, refused, context).into()
         }
         client::HttpError::RequestBuild(message) => {
@@ -2404,19 +2400,6 @@ pub(crate) fn classify_http_error<E: TransportError>(
             ProtocolError::new_with_context(format!("response decode: {error}"), context).into()
         }
     }
-}
-
-pub(crate) fn find_source_err<'a, T: std::error::Error + 'static>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a T> {
-    let mut source = err.source();
-    while let Some(err) = source {
-        if let Some(err) = err.downcast_ref::<T>() {
-            return Some(err);
-        }
-        source = err.source();
-    }
-    None
 }
 
 #[cfg(test)]
@@ -2469,7 +2452,7 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             Some("rate_limited"),
         ))
-        .with_prior_uncertainty(true);
+        .wrap_if_may_have_been_appended(true);
         assert!(matches!(wrapped, AppendError::IndefiniteAppend(_)));
         assert!(wrapped.is_retryable());
         assert!(!wrapped.has_no_side_effects());
@@ -2627,57 +2610,35 @@ mod tests {
         assert!(s2_err.has_no_side_effects());
     }
 
-    // spec: r1 E3, T9
+    // spec: r1 E3, E4, T9
     #[tokio::test]
-    async fn hyper_dispatch_gone_maps_to_connection_lost_not_protocol() {
-        #[derive(Clone, Default)]
-        struct DropRequestTaskExecutor(Arc<std::sync::atomic::AtomicUsize>);
-        impl<F> hyper::rt::Executor<F> for DropRequestTaskExecutor
-        where
-            F: std::future::Future + Send + 'static,
-            F::Output: Send + 'static,
-        {
-            fn execute(&self, fut: F) {
-                // Allow hyper's initial h2 connection task to run, then drop the per-request
-                // task to simulate runtime teardown / dispatch drop (`User::DispatchGone`).
-                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    tokio::spawn(fut);
-                } else {
-                    drop(fut);
-                }
-            }
-        }
-
+    async fn h2_transport_errors_map_to_connection_lost_with_refused_side_effects() {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
-            let _conn = h2::server::handshake(server_io).await;
-            std::future::pending::<()>().await;
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(Ok((_, mut respond))) = conn.accept().await {
+                respond.send_reset(h2::Reason::REFUSED_STREAM);
+            }
+            // Keep connection alive briefly so client observes the stream reset.
+            let _ = conn.accept().await;
         });
-        let (mut sender, mut conn) = hyper::client::conn::http2::handshake(
-            DropRequestTaskExecutor::default(),
-            hyper_util::rt::TokioIo::new(client_io),
-        )
-        .await
-        .unwrap();
+        let (sender, conn) = h2::client::handshake(client_io).await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut sender = sender.ready().await.unwrap();
         let req = http::Request::builder()
             .uri("http://localhost/test")
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .version(http::Version::HTTP_2)
+            .body(())
             .unwrap();
-        let resp_fut = sender.send_request(req);
-        let hyper_err = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            tokio::select! {
-                res = resp_fut => res.unwrap_err(),
-                res = &mut conn => panic!("conn exited before request errored: {res:?}"),
-            }
-        })
-        .await
-        .expect("hyper_dispatch_gone test timed out");
-        assert!(
-            hyper_err.is_user(),
-            "expected hyper User::DispatchGone (`is_user() == true`), got {hyper_err:?}"
-        );
+        let (resp_fut, _send) = sender.send_request(req, true).unwrap();
+        let h2_err = tokio::time::timeout(std::time::Duration::from_secs(2), resp_fut)
+            .await
+            .expect("h2 refused stream test timed out")
+            .unwrap_err();
         let classified = classify_http_error::<RequestError>(
-            client::HttpError::Transport(hyper_err),
+            client::HttpError::Transport(h2_err),
             ErrorContext::default(),
         );
         assert!(
@@ -2685,7 +2646,9 @@ mod tests {
             "expected ConnectionLostError, got {classified:?}"
         );
         assert!(classified.is_retryable());
+        assert!(classified.has_no_side_effects());
         server_task.abort();
+        conn_task.abort();
     }
 
     #[test]
