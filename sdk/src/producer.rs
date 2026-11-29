@@ -18,9 +18,10 @@ use crate::{
     },
     error::{AbortedError, AppendSessionError, ErrorContext, ValidationError},
     session::{
-        AppendPermit, AppendPermits, AppendSessionCore, BatchSubmitTicket, Command, FinishOnDrop,
-        FlushQueue, SessionAbort, SessionFrontend, StreamHeaders, SubmitTicket,
-        define_submit_ticket, validate_max_unacked_bytes, validate_reserve_bytes,
+        AppendPermit, AppendPermits, AppendSessionCore, Command, FinishOnDrop, FlushQueue,
+        FrontendAccounting, ProducerBatchOutcome, RecordAckTx, SessionAbort, SessionFrontend,
+        StreamHeaders, SubmitTicket, define_submit_ticket, validate_max_unacked_bytes,
+        validate_reserve_bytes,
     },
     types::{
         AppendAck, AppendInput, AppendRecord, BasinName, FencingToken, ONE_MIB, RECORD_BATCH_MAX,
@@ -30,8 +31,6 @@ use crate::{
 
 const EXPLICIT_ABORT_MSG: &str = "producer aborted";
 const DROPPED_ABORT_MSG: &str = "producer dropped without calling close";
-
-type RecordAckTx = oneshot::Sender<Result<RecordAck, AppendSessionError>>;
 
 define_submit_ticket! {
     /// A [`Future`] that resolves to a [`RecordAck`] once the record is appended.
@@ -247,7 +246,7 @@ struct ProducerShared {
     basin: BasinName,
     stream: StreamName,
     max_batch_bytes: usize,
-    frontend: Arc<SessionFrontend<ProducerSubmit, MatchSeqState>>,
+    frontend: Arc<SessionFrontend<ProducerSubmit>>,
     head_waiter_notify: Arc<Notify>,
 }
 
@@ -291,22 +290,23 @@ impl Producer {
             EXPLICIT_ABORT_MSG,
             DROPPED_ABORT_MSG,
         );
+        let accounting = FrontendAccounting::new(MatchSeqState::from_option(config.match_seq_num));
         let head_waiter_notify = Arc::new(Notify::new());
         let permits = AppendPermits::new_with_notify(
             None,
             config.max_unacked_bytes,
             Some(head_waiter_notify.clone()),
         );
-        let session = AppendSessionCore::new_with_abort(
+        let session = AppendSessionCore::new_owned(
             client,
             stream.clone(),
             headers,
-            None,
             "producer",
-            abort.child(),
+            abort.clone(),
+            accounting.clone(),
         );
         let (frontend, cmd_rx) = SessionFrontend::new(
-            MatchSeqState::from_option(config.match_seq_num),
+            accounting,
             abort,
             Some(permits),
             Some(session.lifecycle().clone()),
@@ -354,15 +354,10 @@ impl Producer {
         validate_record_size(bytes, self.shared.max_batch_bytes)
             .map_err(|e| self.shared.frontend.context().format_validation(e))?;
         let permit = self.reserve(bytes).await?;
-        match permit.submit_validated(record, bytes) {
-            Ok(ticket) => Ok(ticket),
-            Err(AppendSessionError::SessionClosed(_))
-                if self.shared.frontend.is_terminally_closing() =>
-            {
-                Err(self.shared.frontend.wait_closed_session_err().await)
-            }
-            Err(err) => Err(err),
-        }
+        self.shared
+            .frontend
+            .finish_submit(permit.submit_validated(record, bytes))
+            .await
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.
@@ -568,9 +563,11 @@ struct ProducerTask {
     linger: Linger,
     cmd_rx: mpsc::UnboundedReceiver<Command<ProducerSubmit>>,
     partial_batch: PartialBatch,
-    pending_batch_acks: VecDeque<PendingBatchAck>,
+    pending_batches: VecDeque<oneshot::Receiver<ProducerBatchOutcome>>,
+    failed_batches: Vec<(AppendSessionError, Vec<RecordAckTx>)>,
     pending_flushes: FlushQueue,
     orphaned_acks: Vec<RecordAckTx>,
+    _finish_guard: FinishOnDrop,
 }
 
 impl ProducerTask {
@@ -585,15 +582,18 @@ impl ProducerTask {
             config.max_batch_bytes,
             config.fencing_token,
         );
+        let finish_guard = FinishOnDrop::from_frontend(&shared.frontend);
         Self {
             shared,
             session,
             linger: Linger::new(config.linger),
             cmd_rx,
             partial_batch,
-            pending_batch_acks: VecDeque::new(),
+            pending_batches: VecDeque::new(),
+            failed_batches: Vec::new(),
             pending_flushes: FlushQueue::default(),
             orphaned_acks: Vec::new(),
+            _finish_guard: finish_guard,
         }
     }
 
@@ -605,16 +605,12 @@ impl ProducerTask {
         let Some((input, ack_txs, permit)) = self.partial_batch.take() else {
             return ControlFlow::Continue(());
         };
-        match self.session.submit(input, None) {
-            Ok(ticket) => {
-                self.pending_batch_acks.push_back(PendingBatchAck {
-                    ticket,
-                    ack_txs,
-                    permit,
-                });
+        match self.session.submit_producer_batch(input, ack_txs, permit) {
+            Ok(done_rx) => {
+                self.pending_batches.push_back(done_rx);
                 ControlFlow::Continue(())
             }
-            Err(_) => {
+            Err((ack_txs, permit)) => {
                 drop(permit);
                 self.orphaned_acks.extend(ack_txs);
                 ControlFlow::Break(())
@@ -640,39 +636,6 @@ impl ProducerTask {
             self.try_cut_and_submit()?;
         }
         ControlFlow::Continue(())
-    }
-
-    fn handle_batch_ack(
-        &mut self,
-        batch_ack: Result<AppendAck, AppendSessionError>,
-        closing: bool,
-    ) -> ControlFlow<()> {
-        let Ok(ack) = batch_ack else {
-            // Leave the fused front ticket in `pending_batch_acks` so `finish` drains every
-            // remaining batch uniformly in submission order.
-            return ControlFlow::Break(());
-        };
-        if closing && self.partial_batch.is_empty() && self.pending_batch_acks.len() == 1 {
-            // Leave the final fused ticket in `pending_batch_acks` so `finish` commits it only
-            // after the owned session closes (`A8a`, `A9`).
-            return ControlFlow::Break(());
-        }
-        let pending = self
-            .pending_batch_acks
-            .pop_front()
-            .expect("pending_batch_acks was non-empty");
-        let count = pending.ack_txs.len();
-        // Release permit, update A9 counters, and dispatch record tickets atomically under
-        // `state` BEFORE waking flushes so `ticket.try_ack()` is always ready once `flush()`
-        // returns (`A7`, `A9`).
-        let new_acked =
-            self.shared
-                .frontend
-                .commit_ack(count, ack.clone(), Some(pending.permit), |_| {
-                    dispatch_acks(Ok(ack), pending.ack_txs);
-                });
-        self.pending_flushes.resolve_through(new_acked);
-        self.cut_if_full()
     }
 
     fn handle_command(
@@ -706,9 +669,8 @@ impl ProducerTask {
             }
             Command::Flush(flush) => {
                 let settled = self.shared.frontend.acked_count();
-                let needs_cut = flush.target_id > settled;
                 self.pending_flushes.push(flush, settled);
-                if needs_cut && !self.partial_batch.is_empty() {
+                if !self.partial_batch.is_empty() {
                     self.try_cut_and_submit()?;
                 }
             }
@@ -726,7 +688,6 @@ impl ProducerTask {
     }
 
     async fn run(mut self) {
-        let _finish_guard = FinishOnDrop::from_frontend(&self.shared.frontend);
         self.drive().await;
         self.finish().await;
     }
@@ -741,7 +702,7 @@ impl ProducerTask {
         let mut head_notified = pin!(head_waiter_notify.notified());
 
         loop {
-            if closing && self.partial_batch.is_empty() && self.pending_batch_acks.is_empty() {
+            if closing && self.partial_batch.is_empty() && self.pending_batches.is_empty() {
                 return;
             }
 
@@ -750,17 +711,28 @@ impl ProducerTask {
             tokio::select! {
                 biased;
 
-                // Deliver completed batch outcomes strictly in submission order (A6, A7).
-                batch_ack = async {
-                    (&mut self
-                        .pending_batch_acks
+                // Observe completed batch outcomes strictly in submission order (A6, A7).
+                // Successful batches already committed shared accounting, released permits, and
+                // dispatched record tickets inside `AppendSessionTask::apply_validated_ack`.
+                outcome = async {
+                    self.pending_batches
                         .front_mut()
                         .expect("guarded by !is_empty()")
-                        .ticket)
                         .await
-                }, if !self.pending_batch_acks.is_empty() => {
-                    if self.handle_batch_ack(batch_ack, closing).is_break() {
-                        return;
+                }, if !self.pending_batches.is_empty() => {
+                    let _ = self.pending_batches.pop_front();
+                    match outcome {
+                        Ok(Ok(new_acked)) => {
+                            self.pending_flushes.resolve_through(new_acked);
+                            if self.cut_if_full().is_break() {
+                                return;
+                            }
+                        }
+                        Ok(Err(failed)) => {
+                            self.failed_batches.push(failed);
+                            return;
+                        }
+                        Err(_) => return,
                     }
                 }
 
@@ -813,37 +785,16 @@ impl ProducerTask {
             "producer frontend must already be closed or closing before finish"
         );
 
-        // Wait for the owned session to settle first; its abort token is a child of ours, and
-        // `close().await` guarantees every submitted batch ticket is already ready (`A8a`).
+        // Wait for the owned session to settle first; it shares our abort handle and accounting,
+        // and `close().await` guarantees every submitted batch outcome is already ready (`A8a`).
         let session_close_res = self.session.close().await;
 
-        let mut failed_batches = Vec::new();
-        while let Some(PendingBatchAck {
-            ticket,
-            ack_txs,
-            permit,
-        }) = self.pending_batch_acks.pop_front()
-        {
-            match ticket.await {
-                Ok(ack) => {
-                    self.shared.frontend.commit_ack(
-                        ack_txs.len(),
-                        ack.clone(),
-                        Some(permit),
-                        |_| {
-                            dispatch_acks(Ok(ack), ack_txs);
-                        },
-                    );
-                }
-                Err(err) => {
-                    drop(permit);
-                    failed_batches.push((err, ack_txs));
-                }
+        while let Some(done_rx) = self.pending_batches.pop_front() {
+            if let Ok(Err(failed)) = done_rx.await {
+                self.failed_batches.push(failed);
             }
         }
 
-        let abort = self.shared.frontend.abort_handle();
-        let abort_reason = abort.is_cancelled().then(|| abort.reason());
         let (queued_cmds, session_failure, ()) =
             self.shared.frontend.seal(&mut self.cmd_rx, |queued| {
                 let has_unsubmitted = !self.orphaned_acks.is_empty()
@@ -852,14 +803,19 @@ impl ProducerTask {
                 let failure = match session_close_res {
                     Err(err) => Some(err),
                     Ok(()) if has_unsubmitted => {
+                        let abort = self.shared.frontend.abort_handle();
                         debug_assert!(
-                            abort_reason.is_some(),
+                            abort.is_cancelled(),
                             "owned session closed cleanly without abort while producer had unsubmitted work"
                         );
-                        abort_reason.map(|reason| {
+                        abort.is_cancelled().then(|| {
                             AppendSessionError::Aborted(AbortedError::new_with_context(
-                                reason,
-                                self.shared.frontend.context().clone(),
+                                abort.reason(),
+                                self.shared
+                                    .frontend
+                                    .context()
+                                    .clone()
+                                    .with_attempts(self.shared.frontend.attempts_made()),
                             ))
                         })
                     }
@@ -870,7 +826,7 @@ impl ProducerTask {
 
         debug!(
             failed = session_failure.is_some(),
-            failed_batches = failed_batches.len(),
+            failed_batches = self.failed_batches.len(),
             partial_records = self.partial_batch.len(),
             "closing producer"
         );
@@ -895,8 +851,10 @@ impl ProducerTask {
             }
         }
 
-        for (err, ack_txs) in failed_batches {
-            dispatch_acks(Err(err), ack_txs);
+        for (err, ack_txs) in self.failed_batches {
+            for ack_tx in ack_txs {
+                let _ = ack_tx.send(Err(err.clone()));
+            }
         }
         for ack_tx in orphaned_acks
             .into_iter()
@@ -979,30 +937,5 @@ impl PartialBatch {
         self.acc.clear();
         self.permit = None;
         std::mem::take(&mut self.ack_txs)
-    }
-}
-
-struct PendingBatchAck {
-    ticket: BatchSubmitTicket,
-    ack_txs: Vec<RecordAckTx>,
-    permit: AppendPermit,
-}
-
-fn dispatch_acks(batch_ack: Result<AppendAck, AppendSessionError>, ack_txs: Vec<RecordAckTx>) {
-    match batch_ack {
-        Ok(batch_ack) => {
-            for (offset, ack_tx) in ack_txs.into_iter().enumerate() {
-                let seq_num = batch_ack.start.seq_num + offset as u64;
-                let _ = ack_tx.send(Ok(RecordAck {
-                    seq_num,
-                    batch: batch_ack.clone(),
-                }));
-            }
-        }
-        Err(err) => {
-            for ack_tx in ack_txs {
-                let _ = ack_tx.send(Err(err.clone()));
-            }
-        }
     }
 }

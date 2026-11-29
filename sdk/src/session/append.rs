@@ -23,9 +23,9 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     api::{BasinClient, Streaming},
-    batching::RECORD_BATCH_MIN,
+    batching::{MatchSeqState, RECORD_BATCH_MIN},
     cancel::CancellationToken,
-    client::{H2SendStream, IDLE_TIMEOUT},
+    client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
         AbortedError, AppendSessionError, ConnectionLostError, ErrorContext, ProtocolError,
         SessionClosedError, TimeoutError, TransportError, ValidationError,
@@ -38,10 +38,6 @@ use crate::{
     },
 };
 
-/// Chunk size used when streaming encoded S2S frames into HTTP/2 DATA frames so wire-send
-/// progress tracks HTTP/2 flow control (`T7c`, `T10`).
-const FRAME_CHUNK_BYTES: usize = 16 * 1024;
-
 /// Ensures a session's [`SessionLifecycle`] reaches `Closed` with an [`AbortedError`] if its
 /// background task panics or is externally cancelled before finishing normally.
 pub(crate) struct FinishOnDrop {
@@ -52,7 +48,7 @@ pub(crate) struct FinishOnDrop {
 }
 
 impl FinishOnDrop {
-    pub(crate) fn from_frontend<S, G>(frontend: &SessionFrontend<S, G>) -> Self {
+    pub(crate) fn from_frontend<S>(frontend: &SessionFrontend<S>) -> Self {
         Self {
             lifecycle: frontend.lifecycle.clone(),
             permits: frontend.permits.clone(),
@@ -95,9 +91,9 @@ pub(crate) struct SubmitTicket<T> {
 }
 
 impl<T: Clone> SubmitTicket<T> {
-    pub(crate) fn from_frontend<S, G>(
+    pub(crate) fn from_frontend<S>(
         rx: oneshot::Receiver<Result<T, AppendSessionError>>,
-        frontend: &SessionFrontend<S, G>,
+        frontend: &SessionFrontend<S>,
     ) -> Self {
         Self {
             state: TicketState::Pending(rx),
@@ -432,8 +428,8 @@ impl SessionLifecycle {
     }
 }
 
-/// Shared abort signal recording the first local abort reason (`explicit` vs `dropped`), while
-/// preferring `"client closed"` when the parent client shutdown token fired (`C12`, `A8c`).
+/// Shared abort signal recording the first abort reason (`explicit`, `dropped`, or
+/// `"client closed"` from parent client shutdown) (`C12`, `A8c`).
 #[derive(Clone)]
 pub(crate) struct SessionAbort {
     client_shutdown: CancellationToken,
@@ -459,16 +455,6 @@ impl SessionAbort {
         }
     }
 
-    pub(crate) fn child(&self) -> Self {
-        Self {
-            client_shutdown: self.client_shutdown.clone(),
-            token: self.token.child_token(),
-            reason: self.reason.clone(),
-            explicit_msg: self.explicit_msg,
-            dropped_msg: self.dropped_msg,
-        }
-    }
-
     pub(crate) fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
     }
@@ -478,20 +464,26 @@ impl SessionAbort {
     }
 
     pub(crate) fn cancel_explicit(&self) {
-        let _ = self.reason.set(self.explicit_msg);
+        if !self.client_shutdown.is_cancelled() {
+            let _ = self.reason.set(self.explicit_msg);
+        }
         self.token.cancel();
     }
 
     pub(crate) fn cancel_dropped(&self) {
-        let _ = self.reason.set(self.dropped_msg);
+        if !self.client_shutdown.is_cancelled() {
+            let _ = self.reason.set(self.dropped_msg);
+        }
         self.token.cancel();
     }
 
     pub(crate) fn reason(&self) -> &'static str {
-        if self.client_shutdown.is_cancelled() {
+        if let Some(&reason) = self.reason.get() {
+            reason
+        } else if self.client_shutdown.is_cancelled() {
             "client closed"
         } else {
-            self.reason.get().copied().unwrap_or(self.dropped_msg)
+            self.dropped_msg
         }
     }
 
@@ -549,22 +541,37 @@ pub(crate) enum Command<S> {
     Close,
 }
 
-struct FrontendState<G = ()> {
+/// Shared accounting and abort-serialization state for [`SessionFrontend`].
+///
+/// [`Producer`](crate::producer::Producer) and its owned [`AppendSessionCore`] share a single
+/// `Arc<StdMutex<FrontendAccounting>>` and [`SessionAbort`] so ack commits, permit releases,
+/// outgoing HTTP/2 writes, and synchronous `abort()` linearize atomically (`A8`, `A9`, `T10`).
+pub(crate) struct FrontendAccounting {
     last_accepted_id: u64,
-    unacked_count: usize,
     acked_count: u64,
     last_ack: Option<AppendAck>,
-    extra: G,
+    match_seq: MatchSeqState,
+}
+
+impl FrontendAccounting {
+    pub(crate) fn new(match_seq: MatchSeqState) -> Arc<StdMutex<Self>> {
+        Arc::new(StdMutex::new(Self {
+            last_accepted_id: 0,
+            acked_count: 0,
+            last_ack: None,
+            match_seq,
+        }))
+    }
 }
 
 /// Shared concurrent front end for [`AppendSessionCore`] and [`Producer`](crate::producer::Producer).
 ///
-/// Centralizes A4b/A7/A8a gate linearization, atomic A9 state transitions (`state -> permits`),
-/// FIFO permit reservation, `flush()`, `close()`, synchronous `abort()` boundary enforcement
-/// (`A8c`), optional owned-session failure propagation (`A3b`/`A8b`), and the two-phase
+/// Centralizes A4b/A7/A8a gate linearization, atomic A9 state transitions (`accounting ->
+/// permits`), FIFO permit reservation, `flush()`, `close()`, synchronous `abort()` boundary
+/// enforcement (`A8c`), optional owned-session failure propagation (`A3b`/`A8b`), and the two-phase
 /// [`seal`](Self::seal)/[`finish`](Self::finish) close protocol (`A8`, `A9`).
-pub(crate) struct SessionFrontend<S, G = ()> {
-    state: StdMutex<FrontendState<G>>,
+pub(crate) struct SessionFrontend<S> {
+    accounting: Arc<StdMutex<FrontendAccounting>>,
     cmd_tx: mpsc::UnboundedSender<Command<S>>,
     lifecycle: Arc<SessionLifecycle>,
     owned_lifecycle: Option<Arc<SessionLifecycle>>,
@@ -573,9 +580,9 @@ pub(crate) struct SessionFrontend<S, G = ()> {
     context: ErrorContext,
 }
 
-impl<S, G> SessionFrontend<S, G> {
+impl<S> SessionFrontend<S> {
     pub(crate) fn new(
-        extra: G,
+        accounting: Arc<StdMutex<FrontendAccounting>>,
         abort: SessionAbort,
         permits: Option<AppendPermits>,
         owned_lifecycle: Option<Arc<SessionLifecycle>>,
@@ -583,13 +590,7 @@ impl<S, G> SessionFrontend<S, G> {
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<Command<S>>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let frontend = Arc::new(Self {
-            state: StdMutex::new(FrontendState {
-                last_accepted_id: 0,
-                unacked_count: 0,
-                acked_count: 0,
-                last_ack: None,
-                extra,
-            }),
+            accounting,
             cmd_tx,
             lifecycle: Arc::new(SessionLifecycle::new()),
             owned_lifecycle,
@@ -648,8 +649,10 @@ impl<S, G> SessionFrontend<S, G> {
             .and_then(AppendPermits::head_waiter_bytes)
     }
 
-    pub(crate) fn is_terminally_closing(&self) -> bool {
-        self.abort.is_cancelled() || self.owned_has_terminal_err()
+    fn is_terminally_closing(&self) -> bool {
+        self.abort.is_cancelled()
+            || self.lifecycle.has_terminal_err()
+            || self.owned_has_terminal_err()
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -659,9 +662,9 @@ impl<S, G> SessionFrontend<S, G> {
     }
 
     pub(crate) fn unacked_bytes(&self) -> usize {
-        // Read under `state` so `unacked_bytes`, `unacked_count`, `acked_count`, and `last_ack`
-        // observe one atomic transition across acks, abort, and close (`A9`, `C12`).
-        let _state = self.state.lock().unwrap();
+        // Read under `accounting` so `unacked_bytes`, `unacked_count`, `acked_count`, and
+        // `last_ack` observe one atomic transition across acks, abort, and close (`A9`, `C12`).
+        let _accounting = self.accounting.lock().unwrap();
         if self.is_terminated() {
             return 0;
         }
@@ -671,93 +674,61 @@ impl<S, G> SessionFrontend<S, G> {
     }
 
     pub(crate) fn unacked_count(&self) -> usize {
-        let state = self.state.lock().unwrap();
+        let accounting = self.accounting.lock().unwrap();
         if self.is_terminated() {
             0
         } else {
-            state.unacked_count
+            accounting
+                .last_accepted_id
+                .saturating_sub(accounting.acked_count) as usize
         }
     }
 
     pub(crate) fn acked_count(&self) -> u64 {
-        self.state.lock().unwrap().acked_count
+        self.accounting.lock().unwrap().acked_count
     }
 
     pub(crate) fn last_ack(&self) -> Option<AppendAck> {
-        self.state.lock().unwrap().last_ack.clone()
+        self.accounting.lock().unwrap().last_ack.clone()
     }
 
-    fn commit_ack_locked(
-        state: &mut FrontendState<G>,
-        count: usize,
-        ack: AppendAck,
-        permit: Option<AppendPermit>,
-    ) -> u64 {
-        state.unacked_count = state.unacked_count.saturating_sub(count);
-        state.acked_count += count as u64;
-        state.last_ack = Some(ack);
-        drop(permit);
-        state.acked_count
-    }
-
-    fn clear_unacked_and_close_permits(&self, state: &mut FrontendState<G>) {
-        state.unacked_count = 0;
-        if let Some(ref permits) = self.permits {
-            permits.close();
-        }
-    }
-
-    /// Run `f` under `state` if the session has not been aborted, returning `None` if already
+    /// Run `f` under `accounting` if the session has not been aborted, returning `None` if already
     /// aborted. Linearizes outgoing HTTP/2 writes with synchronous `abort()` (`A8c`, `T10`).
     pub(crate) fn run_if_not_aborted<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
-        let _state = self.state.lock().unwrap();
+        let _accounting = self.accounting.lock().unwrap();
         if self.abort.is_cancelled() {
             return None;
         }
         Some(f())
     }
 
-    /// Atomically commit an ack under `state -> permits` (`A8a`, `A8c`, `A9`).
+    /// Atomically commit an ack under `accounting -> permits` (`A8a`, `A8c`, `A9`).
     ///
     /// Returns `None` if `abort()` or `client.close()` already cancelled the session, preventing
     /// any late ack arriving after the abort boundary from turning an aborted session into
-    /// success (`T10`). `on_commit` runs while `state` is held so `acked_count` never advances
-    /// ahead of ticket dispatch (`A7`) and a concurrent `abort()` cannot return before the
-    /// committed ack's ticket is ready.
+    /// success (`T10`). `on_commit` runs while `accounting` is held so `acked_count` never
+    /// advances ahead of permit release or ticket dispatch (`A7`) and a concurrent `abort()`
+    /// cannot return before the committed ack's ticket is ready.
     pub(crate) fn try_settle_ack(
         &self,
         count: usize,
         ack: AppendAck,
         on_commit: impl FnOnce(u64),
     ) -> Option<u64> {
-        let mut state = self.state.lock().unwrap();
+        let mut accounting = self.accounting.lock().unwrap();
         if self.abort.is_cancelled() {
             return None;
         }
-        let new_acked = Self::commit_ack_locked(&mut state, count, ack, None);
+        accounting.acked_count += count as u64;
+        accounting.last_ack = Some(ack);
+        let new_acked = accounting.acked_count;
         on_commit(new_acked);
         Some(new_acked)
     }
 
-    /// Unconditionally commit an already-decided ack under `state -> permits` (used by `Producer`
-    /// to honor `A6` outcomes reported by its owned `AppendSession`, updating `unacked_bytes`,
-    /// `unacked_records`, `acked_records`, and `last_ack` atomically before dispatching tickets).
-    pub(crate) fn commit_ack(
-        &self,
-        count: usize,
-        ack: AppendAck,
-        permit: Option<AppendPermit>,
-        on_commit: impl FnOnce(u64),
-    ) -> u64 {
-        let mut state = self.state.lock().unwrap();
-        let new_acked = Self::commit_ack_locked(&mut state, count, ack, permit);
-        on_commit(new_acked);
-        new_acked
-    }
-
     pub(crate) fn validate_monotonic(&self, ack: &AppendAck) -> Result<(), AppendSessionError> {
-        let state = self.state.lock().unwrap();
-        if let Some(ref prev) = state.last_ack {
+        let accounting = self.accounting.lock().unwrap();
+        if let Some(ref prev) = accounting.last_ack {
             ack.validate_monotonic(prev)
                 .map_err(|e| AppendSessionError::Protocol(e.with_context(&self.context)))?;
         }
@@ -774,9 +745,24 @@ impl<S, G> SessionFrontend<S, G> {
         ))
     }
 
-    pub(crate) async fn wait_closed_session_err(&self) -> AppendSessionError {
+    async fn wait_closed_session_err(&self) -> AppendSessionError {
         let _ = self.lifecycle.wait_closed().await;
         self.lifecycle.session_closed_err(&self.context)
+    }
+
+    /// Complete an async `submit()` after acquiring a permit, waiting for final settlement when
+    /// the session is terminally closing so the returned [`SessionClosedError`] carries the
+    /// settled session failure (`A4c`, `E6`).
+    pub(crate) async fn finish_submit<T>(
+        &self,
+        res: Result<T, AppendSessionError>,
+    ) -> Result<T, AppendSessionError> {
+        match res {
+            Err(AppendSessionError::SessionClosed(_)) if self.is_terminally_closing() => {
+                Err(self.wait_closed_session_err().await)
+            }
+            other => other,
+        }
     }
 
     fn closed_err_on_submit(&self, has_unacked: bool) -> AppendSessionError {
@@ -797,24 +783,37 @@ impl<S, G> SessionFrontend<S, G> {
         self.session_closed_err(failure)
     }
 
-    /// Atomically check open state, construct the submit payload under `state`, enqueue
-    /// `Command::Submit`, and advance `unacked_count` and `last_accepted_id` (`A4b`, `A4c`).
+    /// Atomically check open state, construct the submit payload under `accounting`, enqueue
+    /// `Command::Submit`, and advance `last_accepted_id` (`A4b`, `A4c`).
     pub(crate) fn accept<F>(&self, build: F) -> Result<(), AppendSessionError>
     where
-        F: FnOnce(&mut G) -> Result<S, AppendSessionError>,
+        F: FnOnce(&mut MatchSeqState) -> Result<S, AppendSessionError>,
     {
-        let mut state = self.state.lock().unwrap();
-        let has_unacked = state.last_accepted_id > state.acked_count;
+        let mut accounting = self.accounting.lock().unwrap();
+        let has_unacked = accounting.last_accepted_id > accounting.acked_count;
         if !self.is_open() {
             return Err(self.closed_err_on_submit(has_unacked));
         }
-        let item = build(&mut state.extra)?;
+        let item = build(&mut accounting.match_seq)?;
         if self.cmd_tx.send(Command::Submit(item)).is_err() {
             return Err(self.closed_err_on_submit(has_unacked));
         }
-        state.unacked_count += 1;
-        state.last_accepted_id += 1;
+        accounting.last_accepted_id += 1;
         Ok(())
+    }
+
+    /// Enqueue an already-accounted batch from an owning [`Producer`](crate::producer::Producer)
+    /// into its owned append session without modifying `last_accepted_id`.
+    fn accept_owned(&self, item: S) -> Result<(), S> {
+        let _accounting = self.accounting.lock().unwrap();
+        if !self.is_open() {
+            return Err(item);
+        }
+        match self.cmd_tx.send(Command::Submit(item)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendError(Command::Submit(item))) => Err(item),
+            Err(_) => unreachable!("sent Command::Submit"),
+        }
     }
 
     async fn check_open_for_reserve(&self) -> Result<(), AppendSessionError> {
@@ -866,14 +865,15 @@ impl<S, G> SessionFrontend<S, G> {
 
     pub(crate) async fn flush(&self) -> Result<(), AppendSessionError> {
         let flush_state = {
-            let state = self.state.lock().unwrap();
-            let target_id = state.last_accepted_id;
+            let accounting = self.accounting.lock().unwrap();
+            let target_id = accounting.last_accepted_id;
 
-            // Every ack dispatches its ticket while holding `state`, so `acked_count >= target_id`
-            // guarantees every covered ticket is already ready (`A7`, `A9`). Still skip the fast
-            // path while an abort has not yet committed closed state & permit cleanup (`A8c`).
+            // Every ack dispatches its ticket while holding `accounting`, so
+            // `acked_count >= target_id` guarantees every covered ticket is already ready (`A7`,
+            // `A9`). Still skip the fast path while an abort has not yet committed closed state
+            // (`A8c`).
             if (!self.abort.is_cancelled() || self.lifecycle.is_closed())
-                && state.acked_count >= target_id
+                && accounting.acked_count >= target_id
             {
                 return Ok(());
             }
@@ -906,9 +906,6 @@ impl<S, G> SessionFrontend<S, G> {
     }
 
     async fn flush_result_after_close(&self, target_id: u64) -> Result<(), AppendSessionError> {
-        if self.lifecycle.is_closed() && self.acked_count() >= target_id {
-            return Ok(());
-        }
         let close_res = self.lifecycle.wait_closed().await;
         if self.acked_count() >= target_id {
             return Ok(());
@@ -929,7 +926,7 @@ impl<S, G> SessionFrontend<S, G> {
     }
 
     pub(crate) fn start_close(&self) {
-        let _state = self.state.lock().unwrap();
+        let _accounting = self.accounting.lock().unwrap();
         if !self.abort.is_cancelled() && self.lifecycle.mark_closing() {
             let _ = self.cmd_tx.send(Command::Close);
         }
@@ -940,13 +937,16 @@ impl<S, G> SessionFrontend<S, G> {
         self.lifecycle.wait_closed().await
     }
 
-    /// Abort the session (`A8c`). Synchronously linearizes with `try_settle_ack` and outgoing
-    /// writes under `state`, cancels the abort token, zeroes `unacked_count`, and closes the
-    /// permit pool so A9 counters drop to `0` immediately and no late ack or unsent write can
-    /// cross the abort boundary (`T10`).
+    /// Abort the session (`A8c`). Synchronously linearizes with `try_settle_ack`, outgoing writes,
+    /// and `seal()` under `accounting`, cancels the abort token, and closes the permit pool so A9
+    /// counters drop to `0` immediately and no late ack or unsent write can cross the abort
+    /// boundary (`T10`).
     pub(crate) fn abort(&self, explicit: bool) {
-        let mut state = self.state.lock().unwrap();
-        if self.lifecycle.is_closed() {
+        let _accounting = self.accounting.lock().unwrap();
+        if self.lifecycle.is_closed()
+            || self.lifecycle.has_terminal_err()
+            || self.owned_has_terminal_err()
+        {
             return;
         }
         if explicit {
@@ -954,26 +954,30 @@ impl<S, G> SessionFrontend<S, G> {
         } else {
             self.abort.cancel_dropped();
         }
-        self.clear_unacked_and_close_permits(&mut state);
+        if let Some(ref permits) = self.permits {
+            permits.close();
+        }
     }
 
-    /// Phase 1 of session settlement (`A8`, `A9`): under `state`, drain queued commands, compute
-    /// the session failure via `compute_failure`, close permits, zero `unacked_count`, and publish
-    /// closing or terminal failure so waking `submit()`/`reserve()` callers never observe stale
-    /// unacked counters.
+    /// Phase 1 of session settlement (`A8`, `A9`): under `accounting`, drain queued commands,
+    /// compute the session failure via `compute_failure`, close permits, and publish closing or
+    /// terminal failure so waking `submit()`/`reserve()` callers never observe stale unacked
+    /// counters.
     pub(crate) fn seal<R>(
         &self,
         cmd_rx: &mut mpsc::UnboundedReceiver<Command<S>>,
         compute_failure: impl FnOnce(&[Command<S>]) -> (Option<AppendSessionError>, R),
     ) -> (Vec<Command<S>>, Option<AppendSessionError>, R) {
-        let mut state = self.state.lock().unwrap();
+        let _accounting = self.accounting.lock().unwrap();
         cmd_rx.close();
         let mut queued = Vec::new();
         while let Ok(cmd) = cmd_rx.try_recv() {
             queued.push(cmd);
         }
         let (session_failure, extra) = compute_failure(&queued);
-        self.clear_unacked_and_close_permits(&mut state);
+        if let Some(ref permits) = self.permits {
+            permits.close();
+        }
         match &session_failure {
             Some(err) => self.lifecycle.set_terminal_err(err.clone()),
             None => {
@@ -1024,23 +1028,37 @@ impl AppendSessionCore {
             explicit_abort_msg,
             dropped_abort_msg,
         );
-        Self::new_with_abort(client, stream, headers, permits, op, abort)
+        let accounting = FrontendAccounting::new(MatchSeqState::from_option(None));
+        Self::new_inner(client, stream, headers, permits, op, abort, accounting)
     }
 
-    pub(crate) fn new_with_abort(
+    pub(crate) fn new_owned(
+        client: BasinClient,
+        stream: StreamName,
+        headers: StreamHeaders,
+        op: &'static str,
+        abort: SessionAbort,
+        accounting: Arc<StdMutex<FrontendAccounting>>,
+    ) -> Self {
+        Self::new_inner(client, stream, headers, None, op, abort, accounting)
+    }
+
+    fn new_inner(
         client: BasinClient,
         stream: StreamName,
         headers: StreamHeaders,
         permits: Option<AppendPermits>,
         op: &'static str,
         abort: SessionAbort,
+        accounting: Arc<StdMutex<FrontendAccounting>>,
     ) -> Self {
         let basin = client.name.clone();
         let compression = client.base().compression().into_api();
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
-        let (frontend, cmd_rx) = SessionFrontend::new((), abort, permits, None, context);
+        let (frontend, cmd_rx) = SessionFrontend::new(accounting, abort, permits, None, context);
 
         let span = debug_span!("append_session", op, basin = %basin, stream = %stream);
+        let finish_guard = FinishOnDrop::from_frontend(&frontend);
         let task = AppendSessionTask {
             client,
             stream: stream.clone(),
@@ -1053,6 +1071,7 @@ impl AppendSessionCore {
                 pending_flushes: FlushQueue::default(),
                 closing: false,
             },
+            _finish_guard: finish_guard,
         };
         tokio::spawn(task.run().instrument(span));
 
@@ -1068,11 +1087,7 @@ impl AppendSessionCore {
         self.frontend.lifecycle()
     }
 
-    pub(crate) fn submit(
-        &self,
-        input: AppendInput,
-        permit: Option<AppendPermit>,
-    ) -> Result<BatchSubmitTicket, AppendSessionError> {
+    fn encode_batch(&self, input: AppendInput) -> Result<(Bytes, BatchMeta), AppendSessionError> {
         // Encode and compress on the caller task before taking the gate so the session task stays
         // focused on network I/O and state transitions.
         let meta = BatchMeta {
@@ -1088,14 +1103,21 @@ impl AppendSessionCore {
                 ))
             })?
             .encode();
+        Ok((frame, meta))
+    }
 
+    pub(crate) fn submit(
+        &self,
+        input: AppendInput,
+        permit: Option<AppendPermit>,
+    ) -> Result<BatchSubmitTicket, AppendSessionError> {
+        let (frame, meta) = self.encode_batch(input)?;
         let (ack_tx, ack_rx) = oneshot::channel();
         self.frontend.accept(|_| {
             Ok(InflightAppend {
                 frame,
                 meta,
-                ack_tx,
-                permit,
+                settlement: BatchSettlement::Session { ack_tx, permit },
                 may_have_been_appended: false,
             })
         })?;
@@ -1103,6 +1125,39 @@ impl AppendSessionCore {
             ack_rx,
             &self.frontend,
         )))
+    }
+
+    pub(crate) fn submit_producer_batch(
+        &self,
+        input: AppendInput,
+        ack_txs: Vec<RecordAckTx>,
+        permit: AppendPermit,
+    ) -> Result<oneshot::Receiver<ProducerBatchOutcome>, (Vec<RecordAckTx>, AppendPermit)> {
+        let Ok((frame, meta)) = self.encode_batch(input) else {
+            return Err((ack_txs, permit));
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        let append = InflightAppend {
+            frame,
+            meta,
+            settlement: BatchSettlement::Producer {
+                ack_txs,
+                permit,
+                done_tx,
+            },
+            may_have_been_appended: false,
+        };
+        match self.frontend.accept_owned(append) {
+            Ok(()) => Ok(done_rx),
+            Err(InflightAppend {
+                settlement:
+                    BatchSettlement::Producer {
+                        ack_txs, permit, ..
+                    },
+                ..
+            }) => Err((ack_txs, permit)),
+            Err(_) => unreachable!("accept_owned returns the submitted Producer batch"),
+        }
     }
 
     pub(crate) fn start_close(&self) {
@@ -1201,7 +1256,10 @@ impl AppendSession {
             .map_err(|e| self.core.frontend.context.format_validation(e))?;
         let bytes = input.metered_bytes();
         let permit = self.reserve(bytes).await?;
-        permit.submit_validated(input, bytes)
+        self.core
+            .frontend
+            .finish_submit(permit.submit_validated(input, bytes))
+            .await
     }
 
     /// Reserve capacity for a batch of up to `bytes` metered bytes to be submitted.
@@ -1599,22 +1657,6 @@ impl AppendPermits {
         }
     }
 
-    #[cfg(test)]
-    fn try_acquire(&self, bytes: usize) -> Option<AppendPermit> {
-        let mut state = self.inner.lock().unwrap();
-        if !state.closed && state.waiters.is_empty() && state.can_satisfy(bytes) {
-            let has_batch_slot = state.available_batches.is_some();
-            state.take(bytes);
-            Some(AppendPermit {
-                inner: self.inner.clone(),
-                bytes,
-                has_batch_slot,
-            })
-        } else {
-            None
-        }
-    }
-
     /// Acquire capacity FIFO. Returns `None` if the permit pool closed while waiting.
     pub(crate) async fn acquire(&self, bytes: usize) -> Option<AppendPermit> {
         struct AcquireGuard<'a> {
@@ -1699,12 +1741,81 @@ struct BatchMeta {
     match_seq_num: Option<u64>,
 }
 
+pub(crate) type RecordAckTx =
+    oneshot::Sender<Result<crate::producer::RecordAck, AppendSessionError>>;
+
+/// Batch outcome forwarded from an owned [`AppendSessionCore`] to [`Producer`](crate::producer::Producer).
+///
+/// - `Ok(new_acked)`: records were already committed to the shared [`FrontendAccounting`], their
+///   permit released, and their tickets dispatched under the shared lock.
+/// - `Err((err, ack_txs))`: batch failed or aborted; producer seals first and then dispatches `err`
+///   in submission order (`A6`, `A8`).
+pub(crate) type ProducerBatchOutcome = Result<u64, (AppendSessionError, Vec<RecordAckTx>)>;
+
+enum BatchSettlement {
+    Session {
+        ack_tx: oneshot::Sender<Result<AppendAck, AppendSessionError>>,
+        permit: Option<AppendPermit>,
+    },
+    Producer {
+        ack_txs: Vec<RecordAckTx>,
+        permit: AppendPermit,
+        done_tx: oneshot::Sender<ProducerBatchOutcome>,
+    },
+}
+
+impl BatchSettlement {
+    fn ack_count(&self) -> usize {
+        match self {
+            Self::Session { .. } => 1,
+            Self::Producer { ack_txs, .. } => ack_txs.len(),
+        }
+    }
+
+    fn settle_ok(self, ack: AppendAck, new_acked: u64) {
+        match self {
+            Self::Session { ack_tx, permit } => {
+                drop(permit);
+                let _ = ack_tx.send(Ok(ack));
+            }
+            Self::Producer {
+                ack_txs,
+                permit,
+                done_tx,
+            } => {
+                drop(permit);
+                for (offset, ack_tx) in ack_txs.into_iter().enumerate() {
+                    let seq_num = ack.start.seq_num + offset as u64;
+                    let _ = ack_tx.send(Ok(crate::producer::RecordAck::new(seq_num, ack.clone())));
+                }
+                let _ = done_tx.send(Ok(new_acked));
+            }
+        }
+    }
+
+    fn settle_err(self, err: AppendSessionError) {
+        match self {
+            Self::Session { ack_tx, permit } => {
+                drop(permit);
+                let _ = ack_tx.send(Err(err));
+            }
+            Self::Producer {
+                ack_txs,
+                permit,
+                done_tx,
+            } => {
+                drop(permit);
+                let _ = done_tx.send(Err((err, ack_txs)));
+            }
+        }
+    }
+}
+
 struct InflightAppend {
     /// Pre-encoded and compressed S2S frame; cloning on resend is O(1).
     frame: Bytes,
     meta: BatchMeta,
-    ack_tx: oneshot::Sender<Result<AppendAck, AppendSessionError>>,
-    permit: Option<AppendPermit>,
+    settlement: BatchSettlement,
     /// Whether this batch was `Sent` during an attempt that ended with an indefinite error
     /// (including an active attempt ended by an abort) (`Terms`, `A6a`, `E5`).
     may_have_been_appended: bool,
@@ -1809,14 +1920,14 @@ impl Attempt {
             return None;
         }
         if let Some(ref rem) = self.writing {
-            return Some(rem.len().min(FRAME_CHUNK_BYTES));
+            return Some(rem.len().min(H2_SEND_CHUNK_BYTES));
         }
         if self.draining_for_reconnect {
             return None;
         }
         inflight
             .get(self.sent_unacked())
-            .map(|a| a.frame.len().min(FRAME_CHUNK_BYTES))
+            .map(|a| a.frame.len().min(H2_SEND_CHUNK_BYTES))
     }
 
     fn half_close_send(&mut self) {
@@ -1852,7 +1963,7 @@ impl Attempt {
             Some(rem) => rem,
             None => inflight[self.sent_unacked()].frame.clone(),
         };
-        let take = rem.len().min(cap).min(FRAME_CHUNK_BYTES);
+        let take = rem.len().min(cap).min(H2_SEND_CHUNK_BYTES);
         let chunk = rem.split_to(take);
         let should_half_close = rem.is_empty() && self.draining_for_reconnect;
         let now = Instant::now();
@@ -1947,7 +2058,10 @@ enum AttemptResult {
 
 enum CloseCause {
     Clean,
-    Failed(AppendSessionError),
+    Failed {
+        err: AppendSessionError,
+        sent_unacked: usize,
+    },
     Aborted(&'static str),
 }
 
@@ -1958,6 +2072,7 @@ struct AppendSessionTask {
     op: &'static str,
     frontend: Arc<SessionFrontend<InflightAppend>>,
     state: SessionState,
+    _finish_guard: FinishOnDrop,
 }
 
 impl AppendSessionTask {
@@ -1969,7 +2084,6 @@ impl AppendSessionTask {
     }
 
     async fn run(mut self) {
-        let _finish_guard = FinishOnDrop::from_frontend(&self.frontend);
         let cause = self.run_until_close().await;
         self.close_session(cause);
     }
@@ -2032,6 +2146,10 @@ impl AppendSessionTask {
                     made_progress,
                     unacked_sent,
                 } => {
+                    if let Some(reason) = self.check_abort() {
+                        self.state.mark_sent_may_have_been_appended(unacked_sent);
+                        return CloseCause::Aborted(reason);
+                    }
                     if made_progress {
                         retry_backoff.reset();
                     }
@@ -2085,7 +2203,10 @@ impl AppendSessionTask {
                             retries_exhausted = retry_backoff.is_exhausted(),
                             "not retrying append session"
                         );
-                        return CloseCause::Failed(err);
+                        return CloseCause::Failed {
+                            err,
+                            sent_unacked: unacked_sent,
+                        };
                     }
                 }
             }
@@ -2132,9 +2253,23 @@ impl AppendSessionTask {
             self.frontend.seal(&mut self.state.cmd_rx, |queued| {
                 let has_pending = !self.state.inflight_appends.is_empty()
                     || queued.iter().any(|c| matches!(c, Command::Submit(_)));
-                match cause {
+                // Linearize terminal failure vs concurrent `abort()` atomically under `accounting`:
+                // if `abort()` already cancelled the token before `seal()` acquired the lock,
+                // abort wins (`A8c`).
+                let effective_cause = match cause {
+                    CloseCause::Failed { sent_unacked, .. }
+                        if self.frontend.abort_handle().is_cancelled() =>
+                    {
+                        for append in self.state.inflight_appends.iter_mut().take(sent_unacked) {
+                            append.may_have_been_appended = true;
+                        }
+                        CloseCause::Aborted(self.frontend.abort_handle().reason())
+                    }
+                    other => other,
+                };
+                match effective_cause {
                     CloseCause::Clean => (None, None),
-                    CloseCause::Failed(err) => {
+                    CloseCause::Failed { err, .. } => {
                         let any_mhba = self
                             .state
                             .inflight_appends
@@ -2183,8 +2318,7 @@ impl AppendSessionTask {
                 } else {
                     closed_err.clone()
                 };
-                drop(append.permit);
-                let _ = append.ack_tx.send(Err(outcome));
+                append.settlement.settle_err(outcome);
             }
         } else {
             debug_assert!(self.state.inflight_appends.is_empty());
@@ -2193,10 +2327,7 @@ impl AppendSessionTask {
         let settled = self.frontend.acked_count();
         for cmd in queued {
             match cmd {
-                Command::Submit(append) => {
-                    drop(append.permit);
-                    let _ = append.ack_tx.send(Err(closed_err.clone()));
-                }
+                Command::Submit(append) => append.settlement.settle_err(closed_err.clone()),
                 Command::Flush(flush) => self.state.pending_flushes.push(flush, settled),
                 Command::Close => {}
             }
@@ -2206,9 +2337,10 @@ impl AppendSessionTask {
             .finish(&mut self.state.pending_flushes, session_failure);
     }
 
-    /// Apply an already-validated ack atomically under `state -> permits` (`A8a`, `A8c`, `A9`),
-    /// rejecting any ack after `abort()`, recording `T6a` reconnect advice before ticket
-    /// settlement, and dispatching the ticket before releasing `state` or waking flushes (`A7`).
+    /// Apply an already-validated ack atomically under `accounting -> permits` (`A8a`, `A8c`,
+    /// `A9`), rejecting any ack after `abort()`, recording `T6a` reconnect advice before ticket
+    /// settlement, and dispatching the ticket(s) before releasing `accounting` or waking flushes
+    /// (`A7`).
     fn apply_validated_ack(
         &mut self,
         ack: AppendAck,
@@ -2216,31 +2348,41 @@ impl AppendSessionTask {
         attempt: &mut Attempt,
         advised_reconnects: &mut AdvisedReconnects,
     ) -> Result<(), &'static str> {
-        let Some(new_acked) = self.frontend.try_settle_ack(1, ack.clone(), |_| {
-            let InflightAppend { ack_tx, permit, .. } = self
-                .state
-                .inflight_appends
-                .pop_front()
-                .expect("inflight front checked during validation");
-            drop(permit);
-            attempt.on_valid_ack();
-            self.frontend.set_attempts_made(1);
+        let ack_count = self
+            .state
+            .inflight_appends
+            .front()
+            .expect("inflight front checked during validation")
+            .settlement
+            .ack_count();
+        let Some(new_acked) = self
+            .frontend
+            .try_settle_ack(ack_count, ack.clone(), |new_acked| {
+                let InflightAppend { settlement, .. } = self
+                    .state
+                    .inflight_appends
+                    .pop_front()
+                    .expect("inflight front checked during validation");
+                attempt.on_valid_ack();
+                self.frontend.set_attempts_made(1);
 
-            // T6a: stop starting new batches (and half-close if no partial frame is in progress)
-            // BEFORE settling the advice-carrying ack's ticket.
-            if reconnect_advised
-                && !attempt.draining_for_reconnect
-                && advised_reconnects.should_reconnect()
-            {
-                advised_reconnects.record();
-                attempt.start_draining_for_reconnect();
-            }
+                // T6a: stop starting new batches (and half-close if no partial frame is in
+                // progress) BEFORE settling the advice-carrying ack's ticket.
+                if reconnect_advised
+                    && !attempt.draining_for_reconnect
+                    && advised_reconnects.should_reconnect()
+                {
+                    advised_reconnects.record();
+                    attempt.start_draining_for_reconnect();
+                }
 
-            // Dispatch the ticket BEFORE releasing `state` or waking flushes so `ticket.try_ack()`
-            // is ready both when `flush()` returns (`A7`, `A9`) and if a concurrent `abort()`
-            // linearizes right after this commit (`A8c`).
-            let _ = ack_tx.send(Ok(ack));
-        }) else {
+                // Release the permit and dispatch ticket(s) BEFORE releasing `accounting` or
+                // waking flushes so `ticket.try_ack()` is ready both when `flush()` returns
+                // (`A7`, `A9`) and if a concurrent `abort()` linearizes right after this
+                // commit (`A8c`).
+                settlement.settle_ok(ack, new_acked);
+            })
+        else {
             return Err(self.frontend.abort_handle().reason());
         };
 
@@ -2359,7 +2501,12 @@ impl AppendSessionTask {
                                 attempt.sent_unacked(),
                             ) {
                                 Ok(ack) => ack,
-                                Err(err) => return AttemptExit::Failed(err),
+                                Err(err) => {
+                                    if let Some(reason) = self.check_abort() {
+                                        return AttemptExit::Aborted(reason);
+                                    }
+                                    return AttemptExit::Failed(err);
+                                }
                             };
 
                             match self.apply_validated_ack(
@@ -2373,9 +2520,7 @@ impl AppendSessionTask {
                             }
                         }
                         Some(Err(err)) => {
-                            if let Some(reason) = self.check_abort()
-                                && matches!(err, AppendSessionError::ConnectionLost(_))
-                            {
+                            if let Some(reason) = self.check_abort() {
                                 return AttemptExit::Aborted(reason);
                             }
                             return AttemptExit::ResponseError(err);
@@ -2398,6 +2543,9 @@ impl AppendSessionTask {
                             armed = ArmedTimer::None;
                         }
                         ArmedTimer::Watchdog => {
+                            if let Some(reason) = self.check_abort() {
+                                return AttemptExit::Aborted(reason);
+                            }
                             let now = Instant::now();
                             if let Some(dl) = attempt.oldest_deadline()
                                 && dl > now
@@ -2503,7 +2651,7 @@ impl AppendSessionTask {
                     make_err(AppendSessionError::ConnectionLost(
                         ConnectionLostError::new_with_context(
                             "response stream closed early while appends in flight",
-                            sent_unacked == 0,
+                            false,
                             self.frontend.context().clone(),
                         ),
                     ))
@@ -2559,7 +2707,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use futures_util::poll;
+    use futures_util::{FutureExt, poll};
     use http::StatusCode;
     use s2_api::v1::stream::proto;
 
@@ -2640,7 +2788,7 @@ mod tests {
 
         // A small waiter needing 10 bytes MUST NOT jump ahead of the queued 60-byte waiter!
         assert_eq!(permits.head_waiter_bytes(), Some(60));
-        assert!(permits.try_acquire(10).is_none());
+        assert!(permits.acquire(10).now_or_never().is_none());
 
         // Shrinking p1 from 80 -> 20 releases 60 bytes (80 available) and immediately wakes
         // large_fut.
@@ -2659,7 +2807,9 @@ mod tests {
         drop(p1);
         drop(p_large);
         let full = permits
-            .try_acquire(100)
+            .acquire(100)
+            .now_or_never()
+            .flatten()
             .expect("all 100 bytes and batch slots should be restored");
         drop(full);
     }
@@ -2733,8 +2883,8 @@ mod tests {
         use super::AppendPermits;
 
         let permits = AppendPermits::new(None, 100);
-        let mut p1 = permits.try_acquire(30).unwrap();
-        let p2 = permits.try_acquire(40).unwrap();
+        let mut p1 = permits.acquire(30).now_or_never().flatten().unwrap();
+        let p2 = permits.acquire(40).now_or_never().flatten().unwrap();
         assert_eq!(permits.in_flight_bytes(), 70);
 
         p1.merge(p2);
@@ -2742,7 +2892,7 @@ mod tests {
 
         drop(p1);
         assert_eq!(permits.in_flight_bytes(), 0);
-        assert!(permits.try_acquire(100).is_some());
+        assert!(permits.acquire(100).now_or_never().flatten().is_some());
     }
 
     // spec: r1 A1
@@ -2750,36 +2900,41 @@ mod tests {
     fn validate_proto_ack_rejects_unsolicited_overlapping_and_mismatched_acks() {
         use std::collections::VecDeque;
 
-        use super::{BatchMeta, InflightAppend, SessionAbort, SessionFrontend, validate_proto_ack};
-        use crate::types::AppendAck;
+        use super::{
+            BatchMeta, BatchSettlement, FrontendAccounting, InflightAppend, SessionAbort,
+            SessionFrontend, validate_proto_ack,
+        };
+        use crate::{batching::MatchSeqState, types::AppendAck};
 
+        let accounting = FrontendAccounting::new(MatchSeqState::from_option(None));
         let (frontend, _cmd_rx) = SessionFrontend::new(
-            (),
+            accounting,
             SessionAbort::new(CancellationToken::new(), "aborted", "dropped"),
             None,
             None,
             ErrorContext::default(),
         );
-        frontend.state.lock().unwrap().unacked_count = 2;
-        frontend.commit_ack(
-            1,
-            AppendAck {
-                start: StreamPosition {
-                    seq_num: 4,
-                    timestamp: 10,
+        frontend.accounting.lock().unwrap().last_accepted_id = 2;
+        frontend
+            .try_settle_ack(
+                1,
+                AppendAck {
+                    start: StreamPosition {
+                        seq_num: 4,
+                        timestamp: 10,
+                    },
+                    end: StreamPosition {
+                        seq_num: 5,
+                        timestamp: 10,
+                    },
+                    tail: StreamPosition {
+                        seq_num: 6,
+                        timestamp: 12,
+                    },
                 },
-                end: StreamPosition {
-                    seq_num: 5,
-                    timestamp: 10,
-                },
-                tail: StreamPosition {
-                    seq_num: 6,
-                    timestamp: 12,
-                },
-            },
-            None,
-            |_| {},
-        );
+                |_| {},
+            )
+            .expect("not aborted");
         let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
         let inflight = VecDeque::from([InflightAppend {
             frame: Bytes::new(),
@@ -2787,8 +2942,10 @@ mod tests {
                 record_count: 1,
                 match_seq_num: Some(5),
             },
-            ack_tx,
-            permit: None,
+            settlement: BatchSettlement::Session {
+                ack_tx,
+                permit: None,
+            },
             may_have_been_appended: false,
         }]);
         let pos = |seq_num, timestamp| Some(proto::StreamPosition { seq_num, timestamp });

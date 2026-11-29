@@ -4731,3 +4731,387 @@ async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
     ));
     assert!(matches!(ticket.await, Err(AppendSessionError::Aborted(_))));
 }
+
+// spec: r1 A6, A8, A8c, A9, E6
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spec_a6_a8_a9_e6_producer_abort_after_owned_ack_stays_consistent() {
+    // 1. Deterministic post-ack immediate abort: as soon as the owned session commits ack 0 into
+    //    shared accounting, synchronous `abort()` + held-permit `submit()` must observe clean acked
+    //    state (`SessionClosed(None)`, `acked_records == 1`, `ticket.try_ack() == Some(Ok)`, and
+    //    `close() == Ok(())`) with zero forwarding lag.
+    {
+        let batch_received = Arc::new(tokio::sync::Notify::new());
+        let release_ack = Arc::new(tokio::sync::Notify::new());
+        let server = MockH2Server::start({
+            let batch_received = batch_received.clone();
+            let release_ack = release_ack.clone();
+            move |_conn_id, req, respond| {
+                let batch_received = batch_received.clone();
+                let release_ack = release_ack.clone();
+                async move {
+                    let Some(mut s2s) = S2sResponder::open(respond) else {
+                        return;
+                    };
+                    let mut body = req.into_body();
+                    let mut buf = BytesMut::new();
+                    if read_append_input(&mut body, &mut buf).await.is_some() {
+                        batch_received.notify_one();
+                        release_ack.notified().await;
+                        s2s.send_ack(0, 1, false, false);
+                        let _ = s2s.wait_reset().await;
+                    }
+                }
+            }
+        })
+        .await;
+
+        let prod = server
+            .stream(no_retry_config())
+            .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+            .unwrap();
+        let held = prod.reserve(64).await.unwrap();
+        let mut ticket = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+            .await
+            .expect("batch 0 must reach server");
+
+        release_ack.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while prod.acked_records() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("owned session must commit ack 0");
+
+        prod.abort();
+        let held_err = held
+            .submit(AppendRecord::new("after").unwrap())
+            .expect_err("held permit after abort must fail");
+        assert!(
+            matches!(
+                held_err,
+                AppendSessionError::SessionClosed(ref c) if c.failure().is_none()
+            ),
+            "after ack 0 committed, post-abort held permit must report clean SessionClosed(None), got {held_err:?}"
+        );
+        assert_eq!(prod.acked_records(), 1);
+        assert!(prod.last_ack().is_some());
+        assert_eq!(prod.unacked_records(), 0);
+        assert_eq!(prod.unacked_bytes(), 0);
+        let rec_ack = ticket
+            .try_ack()
+            .expect("committed ack ticket must already be ready before abort returned")
+            .expect("committed ack ticket must resolve Ok");
+        assert_eq!(rec_ack.seq_num, 0);
+        prod.close()
+            .await
+            .expect("clean abort after ack must close Ok(())");
+    }
+
+    // 2. Concurrent race between server ack delivery and `Producer::abort()`: every observable
+    //    (held permit error, ticket, A9 counters, and `close()`) must agree on one outcome.
+    let batch_received = Arc::new(tokio::sync::Notify::new());
+    let release_ack = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let batch_received = batch_received.clone();
+        let release_ack = release_ack.clone();
+        move |_conn_id, req, respond| {
+            let batch_received = batch_received.clone();
+            let release_ack = release_ack.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_append_input(&mut body, &mut buf).await.is_some() {
+                    batch_received.notify_one();
+                    release_ack.notified().await;
+                    s2s.send_ack(0, 1, false, false);
+                    let _ = s2s.wait_reset().await;
+                }
+            }
+        }
+    })
+    .await;
+
+    for iter in 0..20 {
+        let prod = server
+            .stream(no_retry_config())
+            .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+            .unwrap();
+        let held = prod.reserve(64).await.unwrap();
+        let ticket = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+            .await
+            .expect("batch 0 must reach server");
+
+        release_ack.notify_one();
+        if iter % 2 == 1 {
+            tokio::task::yield_now().await;
+        }
+        prod.abort();
+        let held_err = held
+            .submit(AppendRecord::new("after").unwrap())
+            .expect_err("held permit after abort must fail");
+        let close_res = prod.close().await;
+        let ticket_res = ticket.await;
+
+        assert_eq!(prod.unacked_records(), 0);
+        assert_eq!(prod.unacked_bytes(), 0);
+        match close_res {
+            Ok(()) => {
+                assert_eq!(prod.acked_records(), 1, "iter {iter}");
+                assert!(prod.last_ack().is_some(), "iter {iter}");
+                assert!(ticket_res.is_ok(), "iter {iter}: {ticket_res:?}");
+                assert!(
+                    matches!(held_err, AppendSessionError::SessionClosed(ref c) if c.failure().is_none()),
+                    "iter {iter}: clean close must match SessionClosed(None), got {held_err:?}"
+                );
+            }
+            Err(AppendSessionError::Aborted(_)) => {
+                assert_eq!(prod.acked_records(), 0, "iter {iter}");
+                assert!(prod.last_ack().is_none(), "iter {iter}");
+                assert!(
+                    matches!(ticket_res, Err(AppendSessionError::Aborted(_))),
+                    "iter {iter}: {ticket_res:?}"
+                );
+                assert!(
+                    matches!(
+                        held_err,
+                        AppendSessionError::SessionClosed(ref c)
+                            if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))
+                    ),
+                    "iter {iter}: aborted close must match SessionClosed(Some(Aborted)), got {held_err:?}"
+                );
+            }
+            other => panic!("iter {iter}: unexpected close result: {other:?}"),
+        }
+    }
+}
+
+// spec: r1 A8c, E6
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spec_a8c_e6_abort_before_terminal_412_wins_atomically() {
+    let batch_received = Arc::new(tokio::sync::Notify::new());
+    let release_412 = Arc::new(tokio::sync::Notify::new());
+    let server = MockH2Server::start({
+        let batch_received = batch_received.clone();
+        let release_412 = release_412.clone();
+        move |_conn_id, req, respond| {
+            let batch_received = batch_received.clone();
+            let release_412 = release_412.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_one_s2s_frame(&mut body, &mut buf, true)
+                    .await
+                    .is_some()
+                {
+                    batch_received.notify_one();
+                    release_412.notified().await;
+                    s2s.send_terminal(412, br#"{"seq_num_mismatch":99}"#);
+                }
+            }
+        }
+    })
+    .await;
+
+    // 1. Deterministic ordering: `abort()` fires first, then server sends terminal 412.
+    {
+        let sess = server
+            .stream(no_retry_config())
+            .append_session(AppendSessionConfig::new())
+            .unwrap();
+        let held = sess.reserve(64).await.unwrap();
+        let ticket = sess.submit(sample_append_input()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+            .await
+            .expect("batch must reach server");
+
+        sess.abort();
+        release_412.notify_one();
+        let held_err = held.submit(sample_append_input()).unwrap_err();
+        let close_err = sess.close().await.unwrap_err();
+        let ticket_err = ticket.await.unwrap_err();
+
+        assert!(
+            matches!(close_err, AppendSessionError::Aborted(_)),
+            "{close_err:?}"
+        );
+        assert!(
+            matches!(ticket_err, AppendSessionError::Aborted(_)),
+            "{ticket_err:?}"
+        );
+        assert!(
+            matches!(
+                held_err,
+                AppendSessionError::SessionClosed(ref c)
+                    if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))
+            ),
+            "{held_err:?}"
+        );
+    }
+
+    // 2. Concurrent race between terminal 412 and `abort()` on both AppendSession and Producer:
+    //    `close()`, `ticket`, and held-permit `submit()` must always agree atomically on either
+    //    `Aborted` or `SeqNumMismatch`.
+    for iter in 0..20 {
+        let sess = server
+            .stream(no_retry_config())
+            .append_session(AppendSessionConfig::new())
+            .unwrap();
+        let held = sess.reserve(64).await.unwrap();
+        let ticket = sess.submit(sample_append_input()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+            .await
+            .expect("batch must reach server");
+
+        release_412.notify_one();
+        if iter % 2 == 1 {
+            tokio::task::yield_now().await;
+        }
+        sess.abort();
+        let held_err = held.submit(sample_append_input()).unwrap_err();
+        let close_err = sess.close().await.unwrap_err();
+        let ticket_err = ticket.await.unwrap_err();
+
+        match close_err {
+            AppendSessionError::Aborted(_) => {
+                assert!(
+                    matches!(ticket_err, AppendSessionError::Aborted(_)),
+                    "sess iter {iter}: {ticket_err:?}"
+                );
+                assert!(
+                    matches!(
+                        held_err,
+                        AppendSessionError::SessionClosed(ref c)
+                            if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))
+                    ),
+                    "sess iter {iter}: {held_err:?}"
+                );
+            }
+            AppendSessionError::SeqNumMismatch(_) => {
+                assert!(
+                    matches!(ticket_err, AppendSessionError::SeqNumMismatch(_)),
+                    "sess iter {iter}: {ticket_err:?}"
+                );
+                assert!(
+                    matches!(
+                        held_err,
+                        AppendSessionError::SessionClosed(ref c)
+                            if matches!(c.failure(), Some(AppendSessionError::SeqNumMismatch(_)))
+                    ),
+                    "sess iter {iter}: {held_err:?}"
+                );
+            }
+            other => panic!("sess iter {iter}: unexpected close error: {other:?}"),
+        }
+
+        let prod = server
+            .stream(no_retry_config())
+            .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+            .unwrap();
+        let held = prod.reserve(64).await.unwrap();
+        let ticket = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), batch_received.notified())
+            .await
+            .expect("producer batch must reach server");
+
+        release_412.notify_one();
+        if iter % 2 == 1 {
+            tokio::task::yield_now().await;
+        }
+        prod.abort();
+        let held_err = held
+            .submit(AppendRecord::new("after").unwrap())
+            .unwrap_err();
+        let close_err = prod.close().await.unwrap_err();
+        let ticket_err = ticket.await.unwrap_err();
+
+        match close_err {
+            AppendSessionError::Aborted(_) => {
+                assert!(
+                    matches!(ticket_err, AppendSessionError::Aborted(_)),
+                    "prod iter {iter}: {ticket_err:?}"
+                );
+                assert!(
+                    matches!(
+                        held_err,
+                        AppendSessionError::SessionClosed(ref c)
+                            if matches!(c.failure(), Some(AppendSessionError::Aborted(_)))
+                    ),
+                    "prod iter {iter}: {held_err:?}"
+                );
+            }
+            AppendSessionError::SeqNumMismatch(_) => {
+                assert!(
+                    matches!(ticket_err, AppendSessionError::SeqNumMismatch(_)),
+                    "prod iter {iter}: {ticket_err:?}"
+                );
+                assert!(
+                    matches!(
+                        held_err,
+                        AppendSessionError::SessionClosed(ref c)
+                            if matches!(c.failure(), Some(AppendSessionError::SeqNumMismatch(_)))
+                    ),
+                    "prod iter {iter}: {held_err:?}"
+                );
+            }
+            other => panic!("prod iter {iter}: unexpected close error: {other:?}"),
+        }
+    }
+}
+
+// spec: r1 A8
+#[test]
+fn spec_a8_dropped_unpolled_runtime_still_settles_close() {
+    let client = s2_sdk::S2::new(s2_sdk::types::S2Config::new("test-token")).unwrap();
+    let (basin, stream_name) = test_basin_and_stream();
+    let stream = client.basin(basin).stream(stream_name);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (sess, prod) = {
+        let _guard = rt.enter();
+        let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+        let prod = stream.producer(ProducerConfig::new()).unwrap();
+        (sess, prod)
+    };
+    // Drop the spawning runtime BEFORE either background task is ever polled.
+    drop(rt);
+
+    let verify_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    verify_rt.block_on(async move {
+        let sess_err = tokio::time::timeout(Duration::from_secs(2), sess.close())
+            .await
+            .expect("AppendSession::close() must not hang after spawning runtime drops")
+            .expect_err("aborted task drop must surface AbortedError");
+        assert!(
+            matches!(sess_err, AppendSessionError::Aborted(_)),
+            "{sess_err:?}"
+        );
+        assert!(!sess.is_open());
+        assert_eq!(sess.unacked_bytes(), 0);
+
+        let prod_err = tokio::time::timeout(Duration::from_secs(2), prod.close())
+            .await
+            .expect("Producer::close() must not hang after spawning runtime drops")
+            .expect_err("aborted task drop must surface AbortedError");
+        assert!(
+            matches!(prod_err, AppendSessionError::Aborted(_)),
+            "{prod_err:?}"
+        );
+        assert!(!prod.is_open());
+        assert_eq!(prod.unacked_bytes(), 0);
+    });
+}

@@ -18,7 +18,10 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use http::{
     HeaderMap, Method, StatusCode, Uri, Version,
-    header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
+    header::{
+        CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, TE,
+        TRANSFER_ENCODING, UPGRADE,
+    },
 };
 use hyper::rt::{Read as HyperRead, Write as HyperWrite};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -47,7 +50,7 @@ const DEFAULT_CONNECTION_RECEIVE_WINDOW: u32 = 256 * 1024 * 1024;
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const H2_SEND_CHUNK_BYTES: usize = 16 * 1024;
+pub(crate) const H2_SEND_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -436,7 +439,10 @@ impl RetireHandle {
 }
 
 fn is_dead_connection_h2_error(err: &h2::Error) -> bool {
-    !err.is_reset()
+    err.is_io()
+        || err.is_go_away()
+        || (!err.is_reset() && err.reason().is_some())
+        || err.to_string().contains("stream ID overflowed")
 }
 
 async fn with_deadline<T>(
@@ -623,10 +629,10 @@ impl StreamingResponse {
 
     /// Collect the body of a non-2xx streaming response (`E2`).
     ///
-    /// Once non-2xx headers have arrived, a timeout or body read/decompression failure retires
-    /// the connection and falls back to empty bytes so
-    /// [`ServerError`](crate::error::ServerError) preserves the HTTP status instead of turning e.g.
-    /// `404` or `412` into a retryable timeout.
+    /// Once non-2xx headers have arrived, a timeout or dead-connection read failure retires the
+    /// connection, and any read, size-limit, or decompression failure falls back to empty bytes
+    /// so [`ServerError`](crate::error::ServerError) preserves the HTTP status instead of turning
+    /// e.g. `404` or `412` into a retryable timeout.
     pub(crate) async fn into_bytes_with_retire_handle(self) -> (Bytes, RetireHandle) {
         // Declare `_permit` before `recv` and `send` so both HTTP/2 stream directions drop and
         // reset before the pool slot is released on early exit or cancellation (`T10`, `C13a`).
@@ -923,22 +929,50 @@ fn client_closed_io_err() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "client closed")
 }
 
-/// Wraps an in-progress connector future (TCP connect + TLS handshake) in [`CloseRegistry`] so
-/// synchronous `S2::close()` drops the future—and its underlying socket descriptor—immediately
-/// before returning (`C12`).
-struct CloseableFuture<F> {
+/// Wraps an in-progress connector future (TCP connect + TLS handshake) in [`CloseRegistry`] and
+/// transfers the resulting transport directly into a registered [`ManagedIo`] while holding the
+/// dial slot lock so synchronous `S2::close()` (`C12`) cannot race across the handoff.
+struct DialManagedFuture<F> {
     slot: Arc<IoSlot<F>>,
+    shared: Option<Arc<ConnShared>>,
+    registry: CloseRegistry,
     _reg: Registration,
 }
 
-impl<F: Future + Unpin> Future for CloseableFuture<F> {
-    type Output = Option<F::Output>;
+impl<F, Io, E> Future for DialManagedFuture<F>
+where
+    F: Future<Output = Result<Io, E>> + Unpin,
+    Io: Send + 'static,
+    E: Into<BoxError>,
+{
+    type Output = Result<ManagedIo<TokioIo<Io>>, DialError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.slot.io.lock().unwrap();
-        match guard.as_mut() {
-            Some(fut) => Pin::new(fut).poll(cx).map(Some),
-            None => Poll::Ready(None),
+        let this = self.get_mut();
+        let mut guard = this.slot.io.lock().unwrap();
+        let Some(fut) = guard.as_mut() else {
+            return Poll::Ready(Err(DialError::Aborted));
+        };
+        match Pin::new(fut).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => {
+                *guard = None;
+                Poll::Ready(Err(DialError::Connect(format_error_chain(
+                    err.into().as_ref(),
+                ))))
+            }
+            Poll::Ready(Ok(io)) => {
+                let shared = this
+                    .shared
+                    .take()
+                    .expect("DialManagedFuture polled after completion");
+                let managed = ManagedIo::try_new(TokioIo::new(io), shared, &this.registry);
+                *guard = None;
+                match managed {
+                    Some(managed) => Poll::Ready(Ok(managed)),
+                    None => Poll::Ready(Err(DialError::Aborted)),
+                }
+            }
         }
     }
 }
@@ -954,9 +988,13 @@ struct ManagedIo<T> {
 }
 
 impl<T: Send + 'static> ManagedIo<T> {
-    fn new(io: T, shared: Arc<ConnShared>, registry: &CloseRegistry) -> Self {
-        let (slot, _reg) = registry.track(io);
-        Self { slot, shared, _reg }
+    fn try_new(io: T, shared: Arc<ConnShared>, registry: &CloseRegistry) -> Option<Self> {
+        let (slot, reg) = registry.track(io);
+        reg.id.is_some().then_some(Self {
+            slot,
+            shared,
+            _reg: reg,
+        })
     }
 }
 
@@ -1188,12 +1226,43 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 }
 
+/// Strip RFC 9113 §8.2.2 connection-specific headers that `h2` rejects with `MalformedHeaders`.
+fn strip_connection_headers(headers: &mut HeaderMap) {
+    const CONNECTION_HEADERS: [HeaderName; 4] = [
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+        TRANSFER_ENCODING,
+        UPGRADE,
+    ];
+    for header in &CONNECTION_HEADERS {
+        headers.remove(header);
+    }
+    if headers.get_all(TE).iter().any(|v| v != "trailers") {
+        headers.remove(TE);
+    }
+    if let http::header::Entry::Occupied(entry) = headers.entry(CONNECTION) {
+        let (_, values) = entry.remove_entry_mult();
+        let values: Vec<_> = values.collect();
+        for value in values {
+            if let Ok(contents) = value.to_str() {
+                for name in contents.split(',') {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        headers.remove(name);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_http_request(
     method: Method,
     uri: &Uri,
     mut headers: HeaderMap,
     content_length: Option<usize>,
 ) -> Result<http::Request<()>, HttpError> {
+    strip_connection_headers(&mut headers);
     if let Some(len) = content_length
         && !headers.contains_key(CONTENT_LENGTH)
     {
@@ -1272,51 +1341,25 @@ fn with_origin_key<R>(uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
         .port_u16()
         .filter(|&p| !((is_http && p == 80) || (is_https && p == 443)));
 
-    // Maximum decimal length of a u16 port with leading ':' is 6 bytes (":65535").
-    let max_len = scheme.len() + 3 + host.len() + usize::from(port.is_some()) * 6;
-    if max_len <= 256 {
-        let mut buf = [0u8; 256];
-        let mut pos = 0;
-        for &b in scheme.as_bytes() {
-            buf[pos] = b.to_ascii_lowercase();
-            pos += 1;
-        }
-        buf[pos..pos + 3].copy_from_slice(b"://");
-        pos += 3;
-        for &b in host.as_bytes() {
-            buf[pos] = b.to_ascii_lowercase();
-            pos += 1;
-        }
-        if let Some(p) = port {
-            buf[pos] = b':';
-            pos += 1;
-            let mut digits = [0u8; 5];
-            let mut n = p;
-            let mut dlen = 0;
-            loop {
-                digits[dlen] = b'0' + (n % 10) as u8;
-                dlen += 1;
-                n /= 10;
-                if n == 0 {
-                    break;
-                }
-            }
-            for i in (0..dlen).rev() {
-                buf[pos] = digits[i];
-                pos += 1;
-            }
-        }
-        let s = std::str::from_utf8(&buf[..pos])
+    let mut buf = [0u8; 256];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let written = match port {
+        Some(p) => write!(cursor, "{scheme}://{host}:{p}"),
+        None => write!(cursor, "{scheme}://{host}"),
+    };
+    if written.is_ok() {
+        let len = cursor.position() as usize;
+        buf[..len].make_ascii_lowercase();
+        let s = std::str::from_utf8(&buf[..len])
             .expect("ASCII-lowercased scheme, host, and port are valid UTF-8");
         return f(s);
     }
 
-    let scheme = scheme.to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    let owned = match port {
-        Some(port) => format!("{scheme}://{host}:{port}"),
+    let mut owned = match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
         None => format!("{scheme}://{host}"),
     };
+    owned.make_ascii_lowercase();
     f(&owned)
 }
 
@@ -1471,6 +1514,7 @@ impl ReadActivity {
 struct PermitState {
     active_requests: usize,
     idle_since: Option<Instant>,
+    retired: bool,
 }
 
 struct ConnShared {
@@ -1489,16 +1533,18 @@ impl ConnShared {
     }
 
     fn effective_limit(&self) -> usize {
-        // Clamp peer limit to at least 1 so `SETTINGS_MAX_CONCURRENT_STREAMS = 0` cannot trigger
-        // an unbounded dial loop in `checkout_and_send` (`C13a`).
         self.max_concurrent_requests
-            .min(self.peer_max_streams.load(Ordering::Acquire).max(1))
+            .min(self.peer_max_streams.load(Ordering::Acquire))
     }
 
     fn update_peer_max_streams(&self, new_max: usize) {
         if self.peer_max_streams.load(Ordering::Acquire) != new_max {
             self.peer_max_streams.store(new_max, Ordering::Release);
         }
+    }
+
+    fn mark_retired(&self) {
+        self.permits.lock().unwrap().retired = true;
     }
 
     fn release_one_locked(&self, state: &mut PermitState) -> bool {
@@ -1523,25 +1569,6 @@ impl RequestPermit {
             shared,
             released: false,
         }
-    }
-
-    /// Atomically release this permit if the connection's active count now exceeds its
-    /// peer-clamped concurrent stream limit (`C13a`), returning `true` so only excess callers
-    /// spill over to another connection.
-    fn try_release_if_over_limit(&mut self) -> bool {
-        let limit = self.shared.effective_limit();
-        let became_idle = {
-            let mut state = self.shared.permits.lock().unwrap();
-            if state.active_requests <= limit {
-                return false;
-            }
-            self.released = true;
-            self.shared.release_one_locked(&mut state)
-        };
-        if became_idle {
-            self.shared.reaper_notify.notify_one();
-        }
-        true
     }
 }
 
@@ -1598,6 +1625,7 @@ impl PooledConnection {
             permits: Mutex::new(PermitState {
                 active_requests: 1,
                 idle_since: None,
+                retired: false,
             }),
             activity: ReadActivity::new(),
             active_notify: Notify::new(),
@@ -1633,8 +1661,7 @@ impl PooledConnection {
     fn try_acquire_permit(&self) -> Option<RequestPermit> {
         let became_active = {
             let mut state = self.shared.permits.lock().unwrap();
-            let effective_limit = self.shared.effective_limit();
-            if state.active_requests >= effective_limit {
+            if state.retired || state.active_requests >= self.shared.effective_limit() {
                 return None;
             }
             let was_idle = state.active_requests == 0;
@@ -1717,10 +1744,15 @@ where
 
 impl<C> HostPool<C> {
     fn remove(&self, id: ConnectionId) -> bool {
-        let mut state = self.state.write().unwrap();
-        let before = state.connections.len();
-        state.connections.retain(|conn| conn.id != id);
-        state.connections.len() < before
+        let removed = {
+            let mut state = self.state.write().unwrap();
+            let Some(pos) = state.connections.iter().position(|conn| conn.id == id) else {
+                return false;
+            };
+            state.connections.remove(pos)
+        };
+        removed.shared.mark_retired();
+        true
     }
 }
 
@@ -1902,9 +1934,14 @@ where
     }
 
     fn clear_and_detach(&self) {
-        let mut state = self.state.write().unwrap();
-        state.connections.clear();
-        state.detached = true;
+        let removed = {
+            let mut state = self.state.write().unwrap();
+            state.detached = true;
+            std::mem::take(&mut state.connections)
+        };
+        for conn in removed {
+            conn.shared.mark_retired();
+        }
     }
 
     /// Reap connections idle for at least `idle_timeout` and return the earliest
@@ -2127,11 +2164,13 @@ async fn dial_http2<C: Connect>(
             .await
             .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
         let (slot, _reg) = close_registry.track(Box::pin(connector.call(origin_uri)));
-        let io = CloseableFuture { slot, _reg }
-            .await
-            .ok_or(DialError::Aborted)?
-            .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
-        let managed = ManagedIo::new(TokioIo::new(io), shared, &close_registry);
+        let managed = DialManagedFuture {
+            slot,
+            shared: Some(shared),
+            registry: close_registry,
+            _reg,
+        }
+        .await?;
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
         let mut builder = h2::client::Builder::new();
         builder
@@ -2315,11 +2354,12 @@ where
     ///
     /// Phase 1 (`T7a`): connection establishment (DNS/TCP/TLS/H2 handshake) is bounded by
     /// `connection_timeout`, completely independent of `request_timeout`.
-    /// Phase 2 (`T7b`): once the connection is dialed, a single `deadline` bounds `poll_ready()`,
-    /// sending request headers, receiving response headers, and unary body collection.
+    /// Phase 2 (`T7b`): once the connection is dialed, a single `deadline` bounds sending request
+    /// headers, receiving response headers, and unary body collection.
     /// Once the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is observed to be lower than our local
-    /// cap (`C13a`), excess callers spill over to a new connection, and stale idle connections
-    /// are transparently evicted and redialed.
+    /// cap (`C13a`), excess callers spill over to a new connection (skipping already-pooled
+    /// `0`-stream connections while letting a freshly dialed `0`-stream connection attempt fail
+    /// without spinning), and stale or retired connections are transparently skipped and redialed.
     async fn checkout_and_send(
         &self,
         http_request: http::Request<()>,
@@ -2346,61 +2386,61 @@ where
                 }
             };
 
-            if permit.try_release_if_over_limit() {
-                continue 'checkout;
-            }
-
-            let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
             // Probe the fresh `SendRequest` clone before consuming `http_request` so stale pooled
             // connections are evicted and redialed transparently (`C13`). In `h2 0.4`, a cloned
-            // `SendRequest` has `pending == None`, so `poll_ready` resolves immediately unless
-            // the connection errored or exhausted stream IDs.
-            let err =
-                match with_deadline(deadline, std::future::poll_fn(|cx| sender.poll_ready(cx)))
-                    .await
-                {
-                    Ok(Ok(())) => {
-                        if permit.try_release_if_over_limit() {
-                            continue 'checkout;
-                        }
-                        let weak: Weak<dyn RetireTarget> =
-                            Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
-                        let retire_handle = RetireHandle::new(weak, id);
-                        let (resp_fut, send_stream) = sender
-                            .send_request(http_request, end_of_stream)
-                            .map_err(|err| {
-                                if is_dead_connection_h2_error(&err) {
-                                    retire_handle.retire();
-                                }
-                                HttpError::Transport(err)
-                            })?;
-                        return Ok(SentStream {
-                            resp_fut,
-                            send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
-                            permit,
-                            retire_handle,
-                            deadline,
-                        });
-                    }
-                    Ok(Err(err)) => err,
-                    Err(_) => {
-                        pool.retire(id);
-                        return Err(HttpError::Timeout);
-                    }
-                };
-
-            pool.remove(id);
-            drop(permit);
-            if reused {
-                tracing::debug!(
-                    origin = %pool.origin,
-                    connection = id.0,
-                    err = %format_error_chain(&err),
-                    "evicted stale pooled HTTP/2 connection; redialing"
-                );
-                continue 'checkout;
+            // `SendRequest` has `pending == None`, so `poll_ready` resolves on the first poll
+            // unless the connection errored or exhausted stream IDs.
+            if let Err(err) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+                pool.remove(id);
+                drop(permit);
+                if reused {
+                    tracing::debug!(
+                        origin = %pool.origin,
+                        connection = id.0,
+                        err = %format_error_chain(&err),
+                        "evicted stale pooled HTTP/2 connection; redialing"
+                    );
+                    continue 'checkout;
+                }
+                return Err(HttpError::Transport(err));
             }
-            return Err(HttpError::Transport(err));
+
+            let send_limit = {
+                let limit = permit.shared.effective_limit();
+                if reused { limit } else { limit.max(1) }
+            };
+            let send_res = {
+                let mut state = permit.shared.permits.lock().unwrap();
+                if state.retired || state.active_requests > send_limit {
+                    permit.released = true;
+                    let became_idle = permit.shared.release_one_locked(&mut state);
+                    drop(state);
+                    if became_idle {
+                        permit.shared.reaper_notify.notify_one();
+                    }
+                    continue 'checkout;
+                }
+                let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
+                sender
+                    .send_request(http_request, end_of_stream)
+                    .map(|pair| (pair, deadline))
+            };
+
+            let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
+            let retire_handle = RetireHandle::new(weak, id);
+            let ((resp_fut, send_stream), deadline) = send_res.map_err(|err| {
+                if is_dead_connection_h2_error(&err) {
+                    retire_handle.retire();
+                }
+                HttpError::Transport(err)
+            })?;
+            return Ok(SentStream {
+                resp_fut,
+                send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
+                permit,
+                retire_handle,
+                deadline,
+            });
         }
     }
 
@@ -2598,10 +2638,12 @@ async fn execute_unary_on_stream(
 }
 
 async fn init_streaming_on_stream(sent_stream: SentStream) -> Result<StreamingResponse, HttpError> {
+    // Declare `permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
+    // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
     let SentStream {
+        permit,
         resp_fut,
         send_stream,
-        permit,
         retire_handle,
         deadline,
     } = sent_stream;
@@ -3567,8 +3609,9 @@ mod tests {
             Http2Config::new().with_max_concurrent_requests(50),
         ));
 
-        // Even when a peer advertises `SETTINGS_MAX_CONCURRENT_STREAMS = 0`, `effective_limit()`
-        // clamps to at least 1 so `checkout_and_send` does not enter an unbounded dial loop.
+        // When a freshly dialed connection advertises `SETTINGS_MAX_CONCURRENT_STREAMS = 0`,
+        // `checkout_and_send` clamps `send_limit` to at least 1 for the fresh dial so it fails or
+        // times out cleanly without entering an unbounded dial loop.
         let req = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
             .timeout(Duration::from_millis(100))
             .build()
@@ -3591,6 +3634,111 @@ mod tests {
             1,
             "zero peer stream limit must not trigger unbounded redials"
         );
+        pool.close();
+    }
+
+    // spec: r1 C13a
+    #[tokio::test]
+    async fn pool_spills_over_from_idle_zero_stream_connection() {
+        let connector = DuplexH2Connector::new();
+        let pool = Arc::new(test_pool_with(
+            connector.clone(),
+            Http2Config::new().with_max_concurrent_requests(50),
+        ));
+
+        let warmup = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.execute_unary(warmup).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
+
+        // Simulate a draining peer updating the already-pooled connection to
+        // SETTINGS_MAX_CONCURRENT_STREAMS = 0.
+        {
+            let hosts = pool.hosts.read().unwrap();
+            let host = hosts.map.get(TEST_ORIGIN).expect("pooled origin");
+            host.state.read().unwrap().connections[0]
+                .shared
+                .update_peer_max_streams(0);
+        }
+
+        let req2 = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.execute_unary(req2).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            connector.dials.load(Ordering::SeqCst),
+            2,
+            "already-pooled 0-stream connection must be skipped in favor of a fresh dial"
+        );
+        pool.close();
+    }
+
+    #[tokio::test]
+    async fn connection_specific_headers_are_stripped_and_do_not_retire_pool() {
+        let mut raw_headers = HeaderMap::new();
+        raw_headers.insert(
+            CONNECTION,
+            HeaderValue::from_static("keep-alive, x-hop-only"),
+        );
+        raw_headers.insert("x-hop-only", HeaderValue::from_static("drop-me"));
+        raw_headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        raw_headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+        raw_headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        raw_headers.insert(UPGRADE, HeaderValue::from_static("h2c"));
+        raw_headers.insert(TE, HeaderValue::from_static("gzip"));
+        raw_headers.insert("x-keep", HeaderValue::from_static("yes"));
+
+        let built = build_http_request(
+            Method::GET,
+            &"http://localhost:8080/test".parse().unwrap(),
+            raw_headers,
+            None,
+        )
+        .unwrap();
+        assert!(!built.headers().contains_key(CONNECTION));
+        assert!(!built.headers().contains_key("x-hop-only"));
+        assert!(!built.headers().contains_key("keep-alive"));
+        assert!(!built.headers().contains_key("proxy-connection"));
+        assert!(!built.headers().contains_key(TRANSFER_ENCODING));
+        assert!(!built.headers().contains_key(UPGRADE));
+        assert!(!built.headers().contains_key(TE));
+        assert_eq!(built.headers()["x-keep"], "yes");
+
+        // `TE: trailers` is permitted by RFC 9113 §8.2.2 and preserved.
+        let mut te_trailers = HeaderMap::new();
+        te_trailers.insert(TE, HeaderValue::from_static("trailers"));
+        let built_te = build_http_request(
+            Method::GET,
+            &"http://localhost:8080/test".parse().unwrap(),
+            te_trailers,
+            None,
+        )
+        .unwrap();
+        assert_eq!(built_te.headers()[TE], "trailers");
+
+        // Executing a request carrying `Connection: keep-alive` succeeds over HTTP/2 and reuses
+        // the pooled connection on subsequent requests.
+        let connector = DuplexH2Connector::new();
+        let pool = test_pool_with(connector.clone(), Http2Config::new());
+        for _ in 0..2 {
+            let req = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
+                .header(CONNECTION, "keep-alive")
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
         pool.close();
     }
 

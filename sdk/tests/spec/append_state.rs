@@ -1171,8 +1171,8 @@ async fn run_append_state_case(case: &AppendStateCase) {
     runner.finish();
 }
 
-// spec: r1 A1, A2, A3, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9a, A9b, A9c, A9d, A9e, E5,
-// E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A1, A2, A3, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e,
+// E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {
     let file: AppendStateFile = read_json("sdk/vectors/append_state.json");
