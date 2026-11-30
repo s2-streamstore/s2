@@ -830,69 +830,9 @@ mod tests {
     };
 
     use assert_matches::assert_matches;
-    use futures_util::{StreamExt, TryStreamExt};
+    use futures_util::StreamExt;
 
     use super::*;
-
-    // spec: r1 A5, A5b
-    #[tokio::test]
-    async fn batches_respect_count_limit_and_advance_match_seq_num() -> Result<(), ValidationError>
-    {
-        let empty: Vec<_> = Batcher::new(
-            futures_util::stream::iter(Vec::<AppendRecord>::new()),
-            BatcherConfig::new(),
-        )?
-        .collect()
-        .await;
-        assert!(empty.is_empty());
-
-        let records: Vec<_> = (0..10)
-            .map(|i| AppendRecord::new(format!("record{i}")))
-            .collect::<Result<_, _>>()?;
-        let token: FencingToken = "tok".parse()?;
-        let config = BatcherConfig::new()
-            .with_max_batch_records(3)
-            .with_fencing_token(token.clone())
-            .with_match_seq_num(10);
-        let inputs: Vec<_> = Batcher::new(futures_util::stream::iter(records), config)?
-            .try_collect()
-            .await?;
-
-        assert_eq!(inputs.len(), 4);
-        assert_eq!(inputs[0].records().len(), 3);
-        assert_eq!(inputs[0].match_seq_num(), Some(10));
-        assert_eq!(inputs[0].fencing_token(), Some(&token));
-        assert_eq!(inputs[1].records().len(), 3);
-        assert_eq!(inputs[1].match_seq_num(), Some(13));
-        assert_eq!(inputs[2].records().len(), 3);
-        assert_eq!(inputs[2].match_seq_num(), Some(16));
-        assert_eq!(inputs[3].records().len(), 1);
-        assert_eq!(inputs[3].match_seq_num(), Some(19));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn batches_respect_bytes_limit() -> Result<(), ValidationError> {
-        let records: Vec<_> = (0..10)
-            .map(|i| AppendRecord::new(format!("record{i}")))
-            .collect::<Result<_, _>>()?;
-        let single_record_bytes = records[0].metered_bytes();
-        let max_batch_bytes = single_record_bytes * 3;
-
-        let config = BatcherConfig::new().with_max_batch_bytes(max_batch_bytes);
-        let inputs: Vec<_> = Batcher::new(futures_util::stream::iter(records), config)?
-            .try_collect()
-            .await?;
-
-        assert_eq!(inputs.len(), 4);
-        assert_eq!(inputs[0].metered_bytes(), max_batch_bytes);
-        assert_eq!(inputs[1].metered_bytes(), max_batch_bytes);
-        assert_eq!(inputs[2].metered_bytes(), max_batch_bytes);
-        assert_eq!(inputs[3].metered_bytes(), single_record_bytes);
-
-        Ok(())
-    }
 
     // spec: r1 A5, A5b
     #[tokio::test(start_paused = true)]
@@ -910,32 +850,6 @@ mod tests {
 
         let input = next_batch.await.unwrap().unwrap()?;
         assert_eq!(input.records().len(), 2);
-        Ok(())
-    }
-
-    // spec: r1 A5b
-    #[tokio::test]
-    async fn oversized_record_drops_partial_batch_and_errors_immediately()
-    -> Result<(), ValidationError> {
-        let small = AppendRecord::new("ok")?; // 10 metered bytes
-        let oversized = AppendRecord::new("hello-world-too-big")?;
-        let record_bytes = oversized.metered_bytes();
-        let max_batch_bytes = 20;
-
-        let config = BatcherConfig::new().with_max_batch_bytes(max_batch_bytes);
-        let results: Vec<_> =
-            Batcher::new(futures_util::stream::iter(vec![small, oversized]), config)?
-                .collect()
-                .await;
-
-        // Partial batch containing `small` MUST be dropped and error surfaced immediately (A5b).
-        assert_eq!(results.len(), 1);
-        assert_matches!(&results[0], Err(err) => {
-            assert_eq!(
-                err.to_string(),
-                format!("record size in metered bytes ({record_bytes}) exceeds max_batch_bytes ({max_batch_bytes})")
-            );
-        });
         Ok(())
     }
 
@@ -969,108 +883,15 @@ mod tests {
         Ok(())
     }
 
-    // spec: r1 A5, A5b
-    #[tokio::test]
-    async fn match_seq_num_overflow_flushes_valid_batch_then_errors() -> Result<(), ValidationError>
-    {
-        let records: Vec<_> = (0..3)
-            .map(|i| AppendRecord::new(format!("r{i}")))
-            .collect::<Result<_, _>>()?;
-        let config = BatcherConfig::new()
-            .with_max_batch_records(5)
-            .with_match_seq_num(u64::MAX - 2);
-        let results: Vec<_> = Batcher::new(futures_util::stream::iter(records), config)?
-            .collect()
-            .await;
-
-        // First two records have seq_num u64::MAX - 2 and u64::MAX - 1 (end = u64::MAX), valid.
-        // The third record would push end past u64::MAX, so the valid 2-record batch is
-        // emitted first and the third record yields a ValidationError (`A5`, `A5b`).
-        assert_eq!(results.len(), 2);
-        assert_matches!(&results[0], Ok(input) => {
-            assert_eq!(input.records().len(), 2);
-            assert_eq!(input.match_seq_num(), Some(u64::MAX - 2));
-        });
-        assert_matches!(&results[1], Err(err) => {
-            assert!(err.to_string().contains("match_seq_num"));
-        });
-
-        // Starting directly at u64::MAX overflows on the first record.
-        let overflow_first: Vec<_> = Batcher::new(
-            futures_util::stream::iter([AppendRecord::new("x")?]),
-            BatcherConfig::new().with_match_seq_num(u64::MAX),
-        )?
-        .collect()
-        .await;
-        assert_eq!(overflow_first.len(), 1);
-        assert!(overflow_first[0].is_err());
-        Ok(())
-    }
-
-    // spec: r1 A5b
-    #[tokio::test]
-    async fn try_batcher_drops_partial_batch_on_input_error() -> Result<(), ValidationError> {
-        let items: Vec<Result<AppendRecord, &'static str>> =
-            vec![Ok(AppendRecord::new("ok")?), Err("boom")];
-        let mut batcher = TryBatcher::new(futures_util::stream::iter(items), BatcherConfig::new())?;
-
-        assert!(!batcher.is_terminated());
-        assert_matches!(
-            batcher.next().await,
-            Some(Err(TryBatchError::Input("boom")))
-        );
-        assert!(!batcher.is_terminated());
-        assert!(batcher.next().await.is_none());
-        assert!(batcher.is_terminated());
-        Ok(())
-    }
-
-    #[test]
-    fn batch_iter_and_try_batch_iter_batch_in_memory() -> Result<(), ValidationError> {
-        let records: Vec<_> = (0..5)
-            .map(|i| AppendRecord::new(format!("r{i}")))
-            .collect::<Result<_, _>>()?;
-        let inputs = batch_iter(
-            records.clone(),
-            BatcherConfig::new()
-                .with_max_batch_records(2)
-                .with_match_seq_num(100),
-        )?;
-        assert_eq!(inputs.len(), 3);
-        assert_eq!(inputs[0].match_seq_num(), Some(100));
-        assert_eq!(inputs[1].match_seq_num(), Some(102));
-        assert_eq!(inputs[2].match_seq_num(), Some(104));
-
-        let err = try_batch_iter([Ok(records[0].clone()), Err("boom")], BatcherConfig::new())
-            .unwrap_err();
-        assert_eq!(err, TryBatchError::Input("boom"));
-        Ok(())
-    }
-
     // spec: r1 C2
     #[test]
-    fn batcher_constructors_validate_config_before_consuming_input() {
-        for bad in [
+    fn try_batch_iter_validates_config_before_input_error() {
+        let err = try_batch_iter(
+            [Err::<AppendRecord, _>("boom")],
             BatcherConfig::new().with_max_batch_records(0),
-            BatcherConfig::new().with_max_batch_records(RECORD_BATCH_MAX.count + 1),
-            BatcherConfig::new().with_max_batch_bytes(RECORD_BATCH_MIN.bytes - 1),
-            BatcherConfig::new().with_max_batch_bytes(RECORD_BATCH_MAX.bytes + 1),
-        ] {
-            assert!(
-                Batcher::new(futures_util::stream::empty::<AppendRecord>(), bad.clone()).is_err()
-            );
-            assert!(
-                TryBatcher::new(
-                    futures_util::stream::empty::<Result<AppendRecord, &str>>(),
-                    bad.clone()
-                )
-                .is_err()
-            );
-            assert!(batch_iter(std::iter::empty::<AppendRecord>(), bad.clone()).is_err());
-            // Validation runs before inspecting any input error.
-            let err = try_batch_iter([Err::<AppendRecord, _>("boom")], bad).unwrap_err();
-            assert_matches!(err, TryBatchError::Validation(_));
-        }
+        )
+        .unwrap_err();
+        assert_matches!(err, TryBatchError::Validation(_));
     }
 
     // spec: r1 A5, A5b

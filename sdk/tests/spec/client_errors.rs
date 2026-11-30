@@ -1405,11 +1405,155 @@ async fn spec_c5_c7_c10_c11_d1_a1_transport_user_agent_inputs_concurrency_and_bi
     assert!(uas.iter().all(|ua| ua == expected_ua), "{uas:?}");
 }
 
+/// Raw HTTP/2 peer that completes the h2 handshake, optionally pushes an initial burst of response
+/// DATA frames on the first request stream, synchronizes delivery via a server PING/PONG, and then
+/// counts client keep-alive PINGs without ACKing them (`C13b`).
+struct RawH2KeepalivePeer {
+    addr: std::net::SocketAddr,
+    synced_rx: tokio::sync::oneshot::Receiver<()>,
+    saw_ping: Arc<tokio::sync::Notify>,
+    saw_ping_count: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RawH2KeepalivePeer {
+    async fn start(burst_frames: Vec<Bytes>) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (synced_tx, synced_rx) = tokio::sync::oneshot::channel::<()>();
+        let saw_ping = Arc::new(tokio::sync::Notify::new());
+        let saw_ping_count = Arc::new(AtomicUsize::new(0));
+
+        let task = tokio::spawn({
+            let saw_ping = saw_ping.clone();
+            let saw_ping_count = saw_ping_count.clone();
+            async move {
+                let mut synced_tx = Some(synced_tx);
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut preface = [0u8; 24];
+                if sock.read_exact(&mut preface).await.is_err() {
+                    return;
+                }
+                // Empty server SETTINGS frame.
+                let _ = sock
+                    .write_all(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
+                    .await;
+                let _ = sock.flush().await;
+
+                let mut hdr = [0u8; 9];
+                let mut synced = false;
+                while sock.read_exact(&mut hdr).await.is_ok() {
+                    let len =
+                        ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                    let frame_type = hdr[3];
+                    let flags = hdr[4];
+                    let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                    let mut payload = vec![0u8; len];
+                    if len > 0 && sock.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if frame_type == 0x04 && (flags & 0x01) == 0 {
+                        let _ = sock
+                            .write_all(&[0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00])
+                            .await;
+                        let _ = sock.flush().await;
+                    } else if frame_type == 0x01 && !synced {
+                        synced = true;
+                        if !burst_frames.is_empty() {
+                            let sid = stream_id.to_be_bytes();
+                            // HPACK `:status: 200` (0x88) with END_HEADERS (0x04).
+                            let _ = sock
+                                .write_all(&[
+                                    0x00, 0x00, 0x01, 0x01, 0x04, sid[0], sid[1], sid[2], sid[3],
+                                    0x88,
+                                ])
+                                .await;
+                            for frame in &burst_frames {
+                                let flen = frame.len();
+                                let data_hdr = [
+                                    ((flen >> 16) & 0xff) as u8,
+                                    ((flen >> 8) & 0xff) as u8,
+                                    (flen & 0xff) as u8,
+                                    0x00,
+                                    0x00,
+                                    sid[0],
+                                    sid[1],
+                                    sid[2],
+                                    sid[3],
+                                ];
+                                let _ = sock.write_all(&data_hdr).await;
+                                let _ = sock.write_all(frame).await;
+                            }
+                        }
+                        let mut ping = [0u8; 17];
+                        ping[2] = 8;
+                        ping[3] = 0x06;
+                        ping[9..17].copy_from_slice(b"sync1234");
+                        let _ = sock.write_all(&ping).await;
+                        let _ = sock.flush().await;
+                    } else if frame_type == 0x06 && (flags & 0x01) != 0 {
+                        if payload.as_slice() == b"sync1234"
+                            && let Some(tx) = synced_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    } else if frame_type == 0x06 && (flags & 0x01) == 0 {
+                        saw_ping_count.fetch_add(1, Ordering::SeqCst);
+                        saw_ping.notify_waiters();
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            synced_rx,
+            saw_ping,
+            saw_ping_count,
+            task,
+        }
+    }
+
+    fn client(&self) -> S2 {
+        S2::new(
+            S2Config::new("test-token")
+                .with_endpoints(S2Endpoints::for_endpoint(format!("http://{}", self.addr)).unwrap())
+                .with_request_timeout(Duration::from_secs(120))
+                .with_retry(no_retry_config()),
+        )
+        .unwrap()
+    }
+
+    async fn wait_synced(&mut self, msg: &str) {
+        tokio::time::timeout(Duration::from_secs(3), &mut self.synced_rx)
+            .await
+            .expect(msg)
+            .unwrap();
+    }
+
+    async fn wait_ping(&self, msg: &str) {
+        if self.saw_ping_count.load(Ordering::SeqCst) == 0 {
+            tokio::time::timeout(Duration::from_secs(3), self.saw_ping.notified())
+                .await
+                .expect(msg);
+        }
+        assert!(self.saw_ping_count.load(Ordering::SeqCst) >= 1, "{msg}");
+    }
+}
+
+impl Drop for RawH2KeepalivePeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 // spec: r1 C13, C13a, C13b
 #[tokio::test]
 async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spills_over() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     let (basin_name, stream_name) = test_basin_and_stream();
 
     // 1. C13 + C13a: verify real pooled connection reuse & spillover when cap is reached.
@@ -1469,113 +1613,19 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
     // 2. C13b: Raw HTTP/2 peer completes handshake and accepts request HEADERS, then ignores
     //    keep-alive PING frames. After 20s (PING sent) + 10s (PING timeout), hyper closes the
     //    connection and the SDK MUST classify it as ConnectionLostError (not TimeoutError).
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (saw_headers_tx, saw_headers_rx) = tokio::sync::oneshot::channel::<()>();
-    let saw_ping = Arc::new(tokio::sync::Notify::new());
-    let saw_ping_count = Arc::new(AtomicUsize::new(0));
-    let raw_server = tokio::spawn({
-        let saw_ping = saw_ping.clone();
-        let saw_ping_count = saw_ping_count.clone();
-        async move {
-            let mut saw_headers_tx = Some(saw_headers_tx);
-            let Ok((mut sock, _)) = listener.accept().await else {
-                return;
-            };
-            // Read client HTTP/2 connection preface (24 bytes).
-            let mut preface = [0u8; 24];
-            if sock.read_exact(&mut preface).await.is_err() {
-                return;
-            }
-            // Send empty server SETTINGS frame (9 bytes: len=0, type=0x04, flags=0, stream=0).
-            let _ = sock
-                .write_all(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
-                .await;
-            let _ = sock.flush().await;
-
-            // Read incoming frames: ACK client SETTINGS, sync handshake via server PING/PONG
-            // once HEADERS arrive so no unread handshake bytes remain in the kernel socket when
-            // the test advances virtual time, then ignore client keep-alive PINGs!
-            let mut hdr = [0u8; 9];
-            let mut headers_seen = false;
-            let mut sync_ping_sent = false;
-            while sock.read_exact(&mut hdr).await.is_ok() {
-                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-                let frame_type = hdr[3];
-                let flags = hdr[4];
-                let mut payload = vec![0u8; len];
-                if len > 0 && sock.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                if frame_type == 0x04 && (flags & 0x01) == 0 {
-                    // Send SETTINGS ACK (len=0, type=0x04, flags=0x01, stream=0).
-                    let _ = sock
-                        .write_all(&[0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00])
-                        .await;
-                    let _ = sock.flush().await;
-                } else if frame_type == 0x01 {
-                    headers_seen = true;
-                    if !sync_ping_sent {
-                        sync_ping_sent = true;
-                        // Send a server PING so receiving the client's PONG proves the client's
-                        // `ManagedIo` has already read all handshake bytes off the wire.
-                        let mut ping = [0u8; 17];
-                        ping[2] = 8; // length = 8
-                        ping[3] = 0x06; // PING
-                        ping[9..17].copy_from_slice(b"sync1234");
-                        let _ = sock.write_all(&ping).await;
-                        let _ = sock.flush().await;
-                    }
-                } else if frame_type == 0x06 && (flags & 0x01) != 0 {
-                    if headers_seen
-                        && payload.as_slice() == b"sync1234"
-                        && let Some(tx) = saw_headers_tx.take()
-                    {
-                        let _ = tx.send(());
-                    }
-                } else if frame_type == 0x06 && (flags & 0x01) == 0 {
-                    // Observed client HTTP/2 keep-alive PING; intentionally do NOT ACK!
-                    saw_ping_count.fetch_add(1, Ordering::SeqCst);
-                    saw_ping.notify_waiters();
-                }
-            }
-        }
-    });
-
-    let raw_endpoints = S2Endpoints::for_endpoint(format!("http://{addr}")).unwrap();
-    let ping_client = S2::new(
-        S2Config::new("test-token")
-            .with_endpoints(raw_endpoints)
-            .with_request_timeout(Duration::from_secs(120))
-            .with_retry(no_retry_config()),
-    )
-    .unwrap();
+    let mut peer = RawH2KeepalivePeer::start(Vec::new()).await;
+    let ping_client = peer.client();
     let ping_stream = ping_client.basin(basin_name).stream(stream_name);
 
     let call = tokio::spawn(async move { ping_stream.check_tail().await });
-    // Wait until the real HTTP/2 handshake + request HEADERS actually arrive on the socket!
-    tokio::time::timeout(Duration::from_secs(3), saw_headers_rx)
-        .await
-        .expect("client must complete HTTP/2 handshake and send HEADERS")
-        .unwrap();
+    peer.wait_synced("client must complete HTTP/2 handshake and send HEADERS")
+        .await;
 
-    // Advance Tokio's clock past hyper's 20s keep-alive PING interval (C13b), then resume so
-    // real TCP I/O delivers the PING frame without auto-advance interference.
     advance_virtual_time(Duration::from_secs(21)).await;
+    peer.wait_ping("C13b: client must send HTTP/2 keep-alive PING within 20s")
+        .await;
 
-    if saw_ping_count.load(Ordering::SeqCst) == 0 {
-        tokio::time::timeout(Duration::from_secs(3), saw_ping.notified())
-            .await
-            .expect("C13b: client must send HTTP/2 keep-alive PING within 20s");
-    }
-    assert!(
-        saw_ping_count.load(Ordering::SeqCst) >= 1,
-        "C13b: client must send HTTP/2 keep-alive PING within 20s"
-    );
-
-    // Advance Tokio's clock past the 10s keep-alive PING timeout (C13b).
     advance_virtual_time(Duration::from_secs(11)).await;
-
     let err = tokio::time::timeout(Duration::from_secs(3), call)
         .await
         .expect("keep-alive PING timeout must fail active request promptly")
@@ -1586,7 +1636,6 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
         "C13b: HTTP/2 keep-alive PING timeout must classify as ConnectionLostError, got {err:?}"
     );
     assert!(err.is_retryable());
-    raw_server.abort();
 }
 
 // spec: r1 T2, T2a, T2b, T7, T7b, M1
@@ -2086,8 +2135,8 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
     })
     .await;
 
-    // 1. Concurrent client.close() + producer.close() with linger = 0 (exercises the race where the
-    //    idle owned session closes cleanly on client close right as ProducerTask cuts a batch).
+    // 1. Concurrent client.close() + producer.close() with linger = 0 (exercises client.close()
+    //    racing right after Producer::submit).
     for _ in 0..8 {
         let s2 = server.client(no_retry_config());
         let stream = s2.basin(basin_name.clone()).stream(stream_name.clone());
@@ -2103,30 +2152,25 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
         let close_err = tokio::time::timeout(Duration::from_secs(1), producer.close())
             .await
             .expect("producer close must resolve promptly")
-            .expect_err("aborted producer with unacked record must fail close");
-        assert!(
-            matches!(close_err, AppendSessionError::Aborted(_)),
-            "producer.close() must report AbortedError (never SessionClosedError), got {close_err:?}"
-        );
+            .unwrap_err();
+        assert_eq!(err_kind(&close_err), "Aborted");
 
         let ticket_err = tokio::time::timeout(Duration::from_secs(1), ticket)
             .await
             .expect("ticket must resolve promptly")
-            .expect_err("ticket must fail");
+            .unwrap_err();
         assert!(
-            matches!(ticket_err, AppendSessionError::Aborted(_))
-                || matches!(
-                    ticket_err,
-                    AppendSessionError::SessionClosed(ref e)
-                        if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
-                ),
-            "ticket must report Aborted or SessionClosed(Some(Aborted)), got {ticket_err:?}"
+            matches!(
+                err_kind(&ticket_err).as_str(),
+                "Aborted" | "SessionClosed(Aborted)"
+            ),
+            "ticket must report Aborted or SessionClosed(Aborted), got {ticket_err:?}"
         );
     }
 
     // 2. Producer::reserve() blocked on capacity while owned session is idle (only a partial batch
-    //    is buffered) and client.close() fires -> reserve() MUST return
-    //    SessionClosed(Some(Aborted)), never SessionClosed(None)!
+    //    is buffered) and client.close() fires -> reserve() MUST return SessionClosed(Aborted),
+    //    never SessionClosed(None)!
     let s2 = server.client(no_retry_config());
     let stream = s2.basin(basin_name).stream(stream_name);
     let max_unacked = 1024 * 1024usize;
@@ -2139,7 +2183,7 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
         .expect("open producer");
 
     // Fill almost all capacity with a single partial batch (not full, so owned session stays idle)
-    // and reserve the remaining slack so the next reserve() blocks without flushing.
+    // and reserve the remaining slack so the next reserve() blocks.
     let fill = producer
         .submit(AppendRecord::new(vec![b'a'; 500 * 1024]).unwrap())
         .await
@@ -2157,34 +2201,22 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
     let reserve_err = tokio::time::timeout(Duration::from_secs(1), blocked_reserve)
         .await
         .expect("blocked reserve must wake promptly")
-        .expect_err("blocked reserve must fail on client close");
-    assert!(
-        matches!(
-            reserve_err,
-            AppendSessionError::SessionClosed(ref e)
-                if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
-        ),
-        "reserve() woken by client close with partial batch must report SessionClosed(Some(Aborted)), got {reserve_err:?}"
-    );
+        .unwrap_err();
+    assert_eq!(err_kind(&reserve_err), "SessionClosed(Aborted)");
 
     drop(hold_permit);
     let fill_err = tokio::time::timeout(Duration::from_secs(1), fill)
         .await
         .expect("fill ticket must resolve")
-        .expect_err("fill ticket must fail");
+        .unwrap_err();
     assert!(
-        matches!(fill_err, AppendSessionError::Aborted(_))
-            || matches!(
-                fill_err,
-                AppendSessionError::SessionClosed(ref e)
-                    if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
-            ),
+        matches!(
+            err_kind(&fill_err).as_str(),
+            "Aborted" | "SessionClosed(Aborted)"
+        ),
         "{fill_err:?}"
     );
-    assert!(matches!(
-        producer.close().await,
-        Err(AppendSessionError::Aborted(_))
-    ));
+    assert_eq!(err_kind(&producer.close().await.unwrap_err()), "Aborted");
 }
 
 #[test]
@@ -2647,110 +2679,12 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
 // spec: r1 C13b
 #[tokio::test]
 async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     let (basin_name, stream_name) = test_basin_and_stream();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let (burst_synced_tx, burst_synced_rx) = tokio::sync::oneshot::channel::<()>();
-    let saw_ping = Arc::new(tokio::sync::Notify::new());
-    let saw_ping_count = Arc::new(AtomicUsize::new(0));
-
-    let raw_server = tokio::spawn({
-        let saw_ping = saw_ping.clone();
-        let saw_ping_count = saw_ping_count.clone();
-        async move {
-            let mut burst_synced_tx = Some(burst_synced_tx);
-            let Ok((mut sock, _)) = listener.accept().await else {
-                return;
-            };
-            let mut preface = [0u8; 24];
-            if sock.read_exact(&mut preface).await.is_err() {
-                return;
-            }
-            // Empty server SETTINGS.
-            let _ = sock
-                .write_all(&[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
-                .await;
-            let _ = sock.flush().await;
-
-            let mut hdr = [0u8; 9];
-            let mut sent_burst = false;
-            while sock.read_exact(&mut hdr).await.is_ok() {
-                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-                let frame_type = hdr[3];
-                let flags = hdr[4];
-                let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
-                let mut payload = vec![0u8; len];
-                if len > 0 && sock.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                if frame_type == 0x04 && (flags & 0x01) == 0 {
-                    let _ = sock
-                        .write_all(&[0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00])
-                        .await;
-                    let _ = sock.flush().await;
-                } else if frame_type == 0x01 && !sent_burst {
-                    sent_burst = true;
-                    // HPACK-encoded `:status: 200` (0x88) with END_HEADERS (0x04).
-                    let sid = stream_id.to_be_bytes();
-                    let headers_frame = [
-                        0x00, 0x00, 0x01, // length = 1
-                        0x01, // HEADERS
-                        0x04, // END_HEADERS
-                        sid[0], sid[1], sid[2], sid[3], 0x88, // :status: 200
-                    ];
-                    let _ = sock.write_all(&headers_frame).await;
-
-                    // Send 3 separate DATA frames carrying 3 s2s ReadBatch records so h2 buffers
-                    // all 3 chunks up front, followed by a server PING to confirm the client's
-                    // `ManagedIo` has finished reading all 3 frames off the wire.
-                    for seq in 0u64..3 {
-                        let s2s_frame = encode_s2s_regular_frame(&proto_read_batch(seq, 3), false);
-                        let flen = s2s_frame.len();
-                        let data_hdr = [
-                            ((flen >> 16) & 0xff) as u8,
-                            ((flen >> 8) & 0xff) as u8,
-                            (flen & 0xff) as u8,
-                            0x00, // DATA
-                            0x00, // flags
-                            sid[0],
-                            sid[1],
-                            sid[2],
-                            sid[3],
-                        ];
-                        let _ = sock.write_all(&data_hdr).await;
-                        let _ = sock.write_all(&s2s_frame).await;
-                    }
-                    let mut ping = [0u8; 17];
-                    ping[2] = 8;
-                    ping[3] = 0x06;
-                    ping[9..17].copy_from_slice(b"brstsync");
-                    let _ = sock.write_all(&ping).await;
-                    let _ = sock.flush().await;
-                } else if frame_type == 0x06 && (flags & 0x01) != 0 {
-                    if payload.as_slice() == b"brstsync"
-                        && let Some(tx) = burst_synced_tx.take()
-                    {
-                        let _ = tx.send(());
-                    }
-                } else if frame_type == 0x06 && (flags & 0x01) == 0 {
-                    // Client keep-alive PING arrived!
-                    saw_ping_count.fetch_add(1, Ordering::SeqCst);
-                    saw_ping.notify_waiters();
-                }
-            }
-        }
-    });
-
-    let client = S2::new(
-        S2Config::new("test-token")
-            .with_endpoints(S2Endpoints::for_endpoint(format!("http://{addr}")).unwrap())
-            .with_request_timeout(Duration::from_secs(120))
-            .with_retry(no_retry_config()),
-    )
-    .unwrap();
+    let burst: Vec<Bytes> = (0u64..3)
+        .map(|seq| encode_s2s_regular_frame(&proto_read_batch(seq, 3), false))
+        .collect();
+    let mut peer = RawH2KeepalivePeer::start(burst).await;
+    let client = peer.client();
     let stream = client.basin(basin_name).stream(stream_name);
     let mut rs = stream
         .read_session(
@@ -2760,30 +2694,21 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
         .unwrap();
 
     // Pull record 0 so the HTTP/2 request opens and all 3 DATA frames arrive in h2's buffer.
-    let r0 = rs.next().await.unwrap().unwrap();
-    assert_eq!(r0.seq_num, 0);
-    tokio::time::timeout(Duration::from_secs(3), burst_synced_rx)
-        .await
-        .expect("client must read all 3 burst DATA frames and ACK sync PING")
-        .unwrap();
+    assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
+    peer.wait_synced("client must read all 3 burst DATA frames and ACK sync PING")
+        .await;
 
     // Wire is now completely silent. Advance 15s, dequeue buffered record 1 (must NOT postpone
     // keep-alive!), then advance 7s more (22s total wire silence, only 7s since dequeue).
     advance_virtual_time(Duration::from_secs(15)).await;
-    let r1 = rs.next().await.unwrap().unwrap();
-    assert_eq!(r1.seq_num, 1);
+    assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 1);
 
     advance_virtual_time(Duration::from_secs(7)).await;
-    if saw_ping_count.load(Ordering::SeqCst) == 0 {
-        tokio::time::timeout(Duration::from_secs(3), saw_ping.notified())
-            .await
-            .expect("C13b: draining buffered DATA must not postpone keep-alive PING past 20s");
-    }
-    assert!(saw_ping_count.load(Ordering::SeqCst) >= 1);
+    peer.wait_ping("C13b: draining buffered DATA must not postpone keep-alive PING past 20s")
+        .await;
 
     drop(rs);
     client.close();
-    raw_server.abort();
 }
 
 // spec: r1 C12

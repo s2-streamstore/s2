@@ -380,6 +380,54 @@ struct NumberCase {
     expect: String,
 }
 
+async fn assert_batching_cfg(
+    stream: &s2_sdk::S2Stream,
+    label: &str,
+    batcher_cfg: BatcherConfig,
+    prod_cfg: ProducerConfig,
+    expect_valid: bool,
+) {
+    assert_eq!(
+        batcher_cfg.validate().is_ok(),
+        expect_valid,
+        "{label}: BatcherConfig::validate"
+    );
+    assert_eq!(
+        prod_cfg.validate().is_ok(),
+        expect_valid,
+        "{label}: ProducerConfig::validate"
+    );
+    let batcher = Batcher::new(
+        futures_util::stream::empty::<AppendRecord>(),
+        batcher_cfg.clone(),
+    );
+    let try_batcher = TryBatcher::new(
+        futures_util::stream::empty::<Result<AppendRecord, ()>>(),
+        batcher_cfg.clone(),
+    );
+    let iter_res = batch_iter(std::iter::empty::<AppendRecord>(), batcher_cfg.clone());
+    let try_iter_res = try_batch_iter(std::iter::empty::<Result<AppendRecord, ()>>(), batcher_cfg);
+    let prod = stream.producer(prod_cfg);
+    assert_eq!(batcher.is_ok(), expect_valid, "{label}");
+    assert_eq!(try_batcher.is_ok(), expect_valid, "{label}");
+    assert_eq!(iter_res.is_ok(), expect_valid, "{label}");
+    assert_eq!(try_iter_res.is_ok(), expect_valid, "{label}");
+    assert_eq!(prod.is_ok(), expect_valid, "{label}");
+    if !expect_valid {
+        assert!(
+            matches!(try_iter_res, Err(TryBatchError::Validation(_))),
+            "{label}"
+        );
+        assert!(
+            matches!(prod, Err(AppendSessionError::Validation(_))),
+            "{label}"
+        );
+    }
+    if let Ok(p) = prod {
+        p.close().await.unwrap();
+    }
+}
+
 // spec: r1 A2d, A2e, C2, D5, R2
 #[tokio::test]
 async fn spec_vectors_numbers() {
@@ -482,30 +530,14 @@ async fn spec_vectors_numbers() {
                 },
                 "batching.match_seq_num" => match raw.parse::<u64>() {
                     Ok(v) => {
-                        let batcher_cfg = BatcherConfig::new().with_match_seq_num(v);
-                        let batcher = Batcher::new(
-                            futures_util::stream::empty::<AppendRecord>(),
-                            batcher_cfg.clone(),
-                        );
-                        let try_batcher = TryBatcher::new(
-                            futures_util::stream::empty::<Result<AppendRecord, ()>>(),
-                            batcher_cfg.clone(),
-                        );
-                        let iter_res =
-                            batch_iter(std::iter::empty::<AppendRecord>(), batcher_cfg.clone());
-                        let try_iter_res = try_batch_iter(
-                            std::iter::empty::<Result<AppendRecord, ()>>(),
-                            batcher_cfg,
-                        );
-                        let prod = stream.producer(ProducerConfig::new().with_match_seq_num(v));
-                        assert_eq!(batcher.is_ok(), expect_valid, "{label}");
-                        assert_eq!(try_batcher.is_ok(), expect_valid, "{label}");
-                        assert_eq!(iter_res.is_ok(), expect_valid, "{label}");
-                        assert_eq!(try_iter_res.is_ok(), expect_valid, "{label}");
-                        assert_eq!(prod.is_ok(), expect_valid, "{label}");
-                        if let Ok(p) = prod {
-                            p.close().await.unwrap();
-                        }
+                        assert_batching_cfg(
+                            &stream,
+                            &label,
+                            BatcherConfig::new().with_match_seq_num(v),
+                            ProducerConfig::new().with_match_seq_num(v),
+                            expect_valid,
+                        )
+                        .await;
                     }
                     Err(_) => skip_unrepresentable(),
                 },
@@ -589,20 +621,24 @@ async fn spec_vectors_numbers() {
                 }),
                 "client.max_attempts" => match raw.parse::<u32>() {
                     Ok(v) => {
-                        let res = S2::new(
-                            S2Config::new("token")
-                                .with_endpoints(http_endpoints.clone())
-                                .with_retry(RetryConfig::new().with_max_attempts(v)),
-                        );
-                        assert_eq!(res.is_ok(), expect_valid, "{label}");
+                        let retry = RetryConfig::new().with_max_attempts(v);
+                        assert_eq!(retry.validate().is_ok(), expect_valid, "{label}");
+                        let cfg = S2Config::new("token")
+                            .with_endpoints(http_endpoints.clone())
+                            .with_retry(retry);
+                        assert_eq!(cfg.validate().is_ok(), expect_valid, "{label}");
+                        assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                     }
                     Err(_) => skip_unrepresentable(),
                 },
                 "session.max_unacked_bytes" => match raw.parse::<usize>() {
                     Ok(v) => {
-                        let sess = stream
-                            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(v));
-                        let prod = stream.producer(ProducerConfig::new().with_max_unacked_bytes(v));
+                        let sess_cfg = AppendSessionConfig::new().with_max_unacked_bytes(v);
+                        let prod_cfg = ProducerConfig::new().with_max_unacked_bytes(v);
+                        assert_eq!(sess_cfg.validate().is_ok(), expect_valid, "{label}");
+                        assert_eq!(prod_cfg.validate().is_ok(), expect_valid, "{label}");
+                        let sess = stream.append_session(sess_cfg);
+                        let prod = stream.producer(prod_cfg);
                         assert_eq!(sess.is_ok(), expect_valid, "{label}");
                         assert_eq!(prod.is_ok(), expect_valid, "{label}");
                         if !expect_valid {
@@ -620,8 +656,9 @@ async fn spec_vectors_numbers() {
                 },
                 "session.max_unacked_batches" => match raw.parse::<usize>() {
                     Ok(v) => {
-                        let res = stream
-                            .append_session(AppendSessionConfig::new().with_max_unacked_batches(v));
+                        let sess_cfg = AppendSessionConfig::new().with_max_unacked_batches(v);
+                        assert_eq!(sess_cfg.validate().is_ok(), expect_valid, "{label}");
+                        let res = stream.append_session(sess_cfg);
                         assert_eq!(res.is_ok(), expect_valid, "{label}");
                         if !expect_valid {
                             assert!(
@@ -634,73 +671,27 @@ async fn spec_vectors_numbers() {
                 },
                 "batching.max_batch_records" => match raw.parse::<usize>() {
                     Ok(v) => {
-                        let batcher_cfg = BatcherConfig::new().with_max_batch_records(v);
-                        let batcher = Batcher::new(
-                            futures_util::stream::empty::<AppendRecord>(),
-                            batcher_cfg.clone(),
-                        );
-                        let try_batcher = TryBatcher::new(
-                            futures_util::stream::empty::<Result<AppendRecord, ()>>(),
-                            batcher_cfg.clone(),
-                        );
-                        let iter_res =
-                            batch_iter(std::iter::empty::<AppendRecord>(), batcher_cfg.clone());
-                        let try_iter_res = try_batch_iter(
-                            std::iter::empty::<Result<AppendRecord, ()>>(),
-                            batcher_cfg,
-                        );
-                        let prod = stream.producer(ProducerConfig::new().with_max_batch_records(v));
-                        assert_eq!(batcher.is_ok(), expect_valid, "{label}");
-                        assert_eq!(try_batcher.is_ok(), expect_valid, "{label}");
-                        assert_eq!(iter_res.is_ok(), expect_valid, "{label}");
-                        assert_eq!(try_iter_res.is_ok(), expect_valid, "{label}");
-                        assert_eq!(prod.is_ok(), expect_valid, "{label}");
-                        if !expect_valid {
-                            assert!(
-                                matches!(try_iter_res, Err(TryBatchError::Validation(_))),
-                                "{label}"
-                            );
-                            assert!(
-                                matches!(prod, Err(AppendSessionError::Validation(_))),
-                                "{label}"
-                            );
-                        }
+                        assert_batching_cfg(
+                            &stream,
+                            &label,
+                            BatcherConfig::new().with_max_batch_records(v),
+                            ProducerConfig::new().with_max_batch_records(v),
+                            expect_valid,
+                        )
+                        .await;
                     }
                     Err(_) => skip_unrepresentable(),
                 },
                 "batching.max_batch_bytes" => match raw.parse::<usize>() {
                     Ok(v) => {
-                        let batcher_cfg = BatcherConfig::new().with_max_batch_bytes(v);
-                        let batcher = Batcher::new(
-                            futures_util::stream::empty::<AppendRecord>(),
-                            batcher_cfg.clone(),
-                        );
-                        let try_batcher = TryBatcher::new(
-                            futures_util::stream::empty::<Result<AppendRecord, ()>>(),
-                            batcher_cfg.clone(),
-                        );
-                        let iter_res =
-                            batch_iter(std::iter::empty::<AppendRecord>(), batcher_cfg.clone());
-                        let try_iter_res = try_batch_iter(
-                            std::iter::empty::<Result<AppendRecord, ()>>(),
-                            batcher_cfg,
-                        );
-                        let prod = stream.producer(ProducerConfig::new().with_max_batch_bytes(v));
-                        assert_eq!(batcher.is_ok(), expect_valid, "{label}");
-                        assert_eq!(try_batcher.is_ok(), expect_valid, "{label}");
-                        assert_eq!(iter_res.is_ok(), expect_valid, "{label}");
-                        assert_eq!(try_iter_res.is_ok(), expect_valid, "{label}");
-                        assert_eq!(prod.is_ok(), expect_valid, "{label}");
-                        if !expect_valid {
-                            assert!(
-                                matches!(try_iter_res, Err(TryBatchError::Validation(_))),
-                                "{label}"
-                            );
-                            assert!(
-                                matches!(prod, Err(AppendSessionError::Validation(_))),
-                                "{label}"
-                            );
-                        }
+                        assert_batching_cfg(
+                            &stream,
+                            &label,
+                            BatcherConfig::new().with_max_batch_bytes(v),
+                            ProducerConfig::new().with_max_batch_bytes(v),
+                            expect_valid,
+                        )
+                        .await;
                     }
                     Err(_) => skip_unrepresentable(),
                 },
@@ -768,70 +759,48 @@ async fn spec_vectors_numbers() {
                         let dur = Duration::from_millis(ms);
                         match other {
                             "client.connection_timeout" => {
-                                let res = S2::new(
-                                    S2Config::new("token")
-                                        .with_endpoints(http_endpoints.clone())
-                                        .with_connection_timeout(dur),
-                                );
-                                assert_eq!(res.is_ok(), expect_valid, "{label}");
+                                let cfg = S2Config::new("token")
+                                    .with_endpoints(http_endpoints.clone())
+                                    .with_connection_timeout(dur);
+                                assert_eq!(cfg.validate().is_ok(), expect_valid, "{label}");
+                                assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                             }
                             "client.request_timeout" => {
-                                let res = S2::new(
-                                    S2Config::new("token")
-                                        .with_endpoints(http_endpoints.clone())
-                                        .with_request_timeout(dur),
-                                );
-                                assert_eq!(res.is_ok(), expect_valid, "{label}");
+                                let cfg = S2Config::new("token")
+                                    .with_endpoints(http_endpoints.clone())
+                                    .with_request_timeout(dur);
+                                assert_eq!(cfg.validate().is_ok(), expect_valid, "{label}");
+                                assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                             }
                             "client.min_base_delay" => {
                                 let retry = RetryConfig::new()
                                     .with_min_base_delay(dur)
                                     .with_max_base_delay(dur.max(Duration::from_secs(1)));
-                                let res = S2::new(
-                                    S2Config::new("token")
-                                        .with_endpoints(http_endpoints.clone())
-                                        .with_retry(retry),
-                                );
-                                assert_eq!(res.is_ok(), expect_valid, "{label}");
+                                assert_eq!(retry.validate().is_ok(), expect_valid, "{label}");
+                                let cfg = S2Config::new("token")
+                                    .with_endpoints(http_endpoints.clone())
+                                    .with_retry(retry);
+                                assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                             }
                             "client.max_base_delay" => {
                                 let retry = RetryConfig::new()
                                     .with_min_base_delay(dur.min(Duration::from_millis(100)))
                                     .with_max_base_delay(dur);
-                                let res = S2::new(
-                                    S2Config::new("token")
-                                        .with_endpoints(http_endpoints.clone())
-                                        .with_retry(retry),
-                                );
-                                assert_eq!(res.is_ok(), expect_valid, "{label}");
+                                assert_eq!(retry.validate().is_ok(), expect_valid, "{label}");
+                                let cfg = S2Config::new("token")
+                                    .with_endpoints(http_endpoints.clone())
+                                    .with_retry(retry);
+                                assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                             }
                             "batching.linger" => {
-                                let batcher_cfg = BatcherConfig::new().with_linger(dur);
-                                let batcher = Batcher::new(
-                                    futures_util::stream::empty::<AppendRecord>(),
-                                    batcher_cfg.clone(),
-                                );
-                                let try_batcher = TryBatcher::new(
-                                    futures_util::stream::empty::<Result<AppendRecord, ()>>(),
-                                    batcher_cfg.clone(),
-                                );
-                                let iter_res = batch_iter(
-                                    std::iter::empty::<AppendRecord>(),
-                                    batcher_cfg.clone(),
-                                );
-                                let try_iter_res = try_batch_iter(
-                                    std::iter::empty::<Result<AppendRecord, ()>>(),
-                                    batcher_cfg,
-                                );
-                                let prod = stream.producer(ProducerConfig::new().with_linger(dur));
-                                assert_eq!(batcher.is_ok(), expect_valid, "{label}");
-                                assert_eq!(try_batcher.is_ok(), expect_valid, "{label}");
-                                assert_eq!(iter_res.is_ok(), expect_valid, "{label}");
-                                assert_eq!(try_iter_res.is_ok(), expect_valid, "{label}");
-                                assert_eq!(prod.is_ok(), expect_valid, "{label}");
-                                if let Ok(p) = prod {
-                                    p.close().await.unwrap();
-                                }
+                                assert_batching_cfg(
+                                    &stream,
+                                    &label,
+                                    BatcherConfig::new().with_linger(dur),
+                                    ProducerConfig::new().with_linger(dur),
+                                    expect_valid,
+                                )
+                                .await;
                             }
                             other => panic!("unhandled millis field {other:?}"),
                         }
@@ -846,10 +815,22 @@ async fn spec_vectors_numbers() {
 
     eprintln!("numbers.json: skipped {skipped_unrepresentable} unrepresentable Rust cases");
     assert!(skipped_unrepresentable > 0);
-    // Cross-field constraint (C2): min_base_delay <= max_base_delay checked at S2::new().
+    // Additional C2 config validate() checks (empty token, Http2Config, min_base_delay >
+    // max_base_delay).
+    assert!(S2Config::new("token").validate().is_ok());
+    assert!(S2Config::new("").validate().is_err());
+    assert!(s2_sdk::types::Http2Config::new().validate().is_ok());
+    assert!(
+        s2_sdk::types::Http2Config::new()
+            .with_max_concurrent_requests(0)
+            .validate()
+            .is_err()
+    );
+
     let bad_retry = RetryConfig::new()
         .with_min_base_delay(Duration::from_secs(2))
         .with_max_base_delay(Duration::from_secs(1));
+    assert!(bad_retry.validate().is_err());
     let _err: ValidationError = S2::new(
         S2Config::new("token")
             .with_endpoints(http_endpoints.clone())
@@ -860,6 +841,7 @@ async fn spec_vectors_numbers() {
     let equal_retry = RetryConfig::new()
         .with_min_base_delay(Duration::ZERO)
         .with_max_base_delay(Duration::ZERO);
+    assert!(equal_retry.validate().is_ok());
     assert!(
         S2::new(
             S2Config::new("token")

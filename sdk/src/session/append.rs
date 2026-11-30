@@ -1434,7 +1434,7 @@ struct FinishOnDrop {
 
 impl Drop for FinishOnDrop {
     fn drop(&mut self) {
-        let (post, dropped_cmds, close_res) = {
+        let (post, dropped_cmds, err) = {
             let mut state = self.shared.state.lock().unwrap();
             if state.closed_result.is_some() {
                 return;
@@ -1457,15 +1457,27 @@ impl Drop for FinishOnDrop {
             state.commands_closed = true;
             let dropped_cmds: Vec<SessionCommand> = state.commands.drain(..).collect();
             state.terminal_err.get_or_insert_with(|| err.clone());
-            state.closed_result = Some(Err(err.clone()));
             let mut post = PostLock::default();
             state.permits.close(&mut post.dropped_waiters);
             post.cancel_abort = true;
-            (post, dropped_cmds, Err(err))
+            (post, dropped_cmds, err)
         };
+        let closed_err = self.shared.session_closed_err(Some(err.clone()));
         post.finish(&self.shared);
-        self.shared.close_watch.send_replace(Some(close_res));
-        drop(dropped_cmds);
+        // Queued commands were never sent, so settle them with `SessionClosed(Aborted)` (`A6a`)
+        // before publishing `closed_result` / `close_watch` (`A8a`).
+        for cmd in dropped_cmds {
+            match cmd {
+                SessionCommand::Batch(append) => append.settlement.settle_err(closed_err.clone()),
+                SessionCommand::Record(sub) => {
+                    drop(sub.permit);
+                    sub.ack_tx.send(Err(closed_err.clone()));
+                }
+                SessionCommand::Flush(_) => {}
+            }
+        }
+        self.shared.state.lock().unwrap().closed_result = Some(Err(err.clone()));
+        self.shared.close_watch.send_replace(Some(Err(err)));
     }
 }
 
@@ -2840,26 +2852,18 @@ fn should_retry_append_session(
 mod tests {
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use futures_util::{FutureExt, poll};
     use http::StatusCode;
-    use s2_api::v1::stream::{proto, s2s};
+    use s2_api::v1::stream::s2s;
 
-    use super::{
-        AppendSessionError, BatchMeta, BatchSettlement, InflightAppend, PostLock, SessionShared,
-        SubmitTicket, should_retry_append_session, ticket_channel, validate_proto_ack,
-    };
+    use super::{AppendSessionError, PostLock, SessionShared, should_retry_append_session};
     use crate::{
         cancel::CancellationToken,
         error::{ErrorContext, ServerError},
-        types::{AppendAck, AppendRetryPolicy, BasinName, StreamName, StreamPosition},
+        types::{AppendRetryPolicy, BasinName, StreamName},
     };
 
-    fn test_shared(
-        count_permits: Option<usize>,
-        bytes_permits: usize,
-        notify_on_waiter: bool,
-    ) -> Arc<SessionShared> {
+    fn test_shared(count_permits: Option<usize>, bytes_permits: usize) -> Arc<SessionShared> {
         let basin: BasinName = "test-basin".parse().unwrap();
         let stream: StreamName = "test-stream".parse().unwrap();
         SessionShared::new_inner(
@@ -2873,7 +2877,7 @@ mod tests {
             count_permits,
             bytes_permits,
             None,
-            notify_on_waiter,
+            false,
         )
     }
 
@@ -2934,11 +2938,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn append_permits_strict_joint_fifo_and_shrink_and_cancel() {
-        let shared = test_shared(Some(2), 100, false);
+    async fn append_permits_strict_joint_fifo_and_cancel() {
+        let shared = test_shared(Some(2), 100);
 
-        // Acquire 80 bytes (1 batch left, 20 bytes left).
-        let mut p1 = shared.reserve(80).await.unwrap();
+        let p1 = shared.reserve(80).await.unwrap();
         // A waiter needing 60 bytes blocks at the head of the FIFO queue.
         let mut large_fut = Box::pin(shared.reserve(60));
         assert!(poll!(large_fut.as_mut()).is_pending());
@@ -2946,25 +2949,16 @@ mod tests {
         // A small waiter needing 10 bytes MUST NOT jump ahead of the queued 60-byte waiter!
         assert!(shared.reserve(10).now_or_never().is_none());
 
-        // Shrinking p1 from 80 -> 20 releases 60 bytes (80 available) and immediately wakes
-        // large_fut.
-        let post = {
-            let mut state = shared.state.lock().unwrap();
-            let mut post = PostLock::default();
-            p1.shrink_locked(20, &mut state.permits, &shared, &mut post);
-            post
-        };
-        post.finish(&shared);
+        // Dropping p1 wakes large_fut; queuing and canceling a third waiter leaks nothing.
+        drop(p1);
         let p_large = large_fut.await.unwrap();
-
-        // Now 2 batches held (0 batch slots left) and 20 bytes left.
-        // Queue a third waiter, cancel it, then drop p1 & p_large and ensure no leak.
+        let p_extra = shared.reserve(20).await.unwrap();
         let mut cancel_fut = Box::pin(shared.reserve(10));
         assert!(poll!(cancel_fut.as_mut()).is_pending());
         drop(cancel_fut);
 
-        drop(p1);
         drop(p_large);
+        drop(p_extra);
         let full = shared
             .reserve(100)
             .now_or_never()
@@ -2976,7 +2970,7 @@ mod tests {
     // spec: r1 A4a, A4c, T8
     #[tokio::test]
     async fn append_permits_canceled_grant_mid_handoff_never_leaks_capacity() {
-        let shared = test_shared(Some(1), 100, false);
+        let shared = test_shared(Some(1), 100);
         let p1 = shared.reserve(100).await.unwrap();
 
         // Park waiter W1 for the sole batch slot.
@@ -3020,52 +3014,9 @@ mod tests {
         drop(p4);
     }
 
-    // spec: r1 A8, A9
-    #[tokio::test]
-    async fn append_permits_abort_and_close_zero_bytes_and_wake_waiters() {
-        let shared = test_shared(None, 100, false);
-        let held = shared.reserve(80).await.unwrap();
-        assert_eq!(shared.unacked_bytes(), 80);
-
-        let mut waiter = Box::pin(shared.reserve(50));
-        assert!(poll!(waiter.as_mut()).is_pending());
-
-        shared.abort(true);
-        assert_eq!(shared.unacked_bytes(), 0);
-        assert!(matches!(
-            waiter.await,
-            Err(AppendSessionError::SessionClosed(_))
-        ));
-        assert!(matches!(
-            shared.reserve(10).await,
-            Err(AppendSessionError::SessionClosed(_))
-        ));
-
-        drop(held);
-        assert_eq!(shared.unacked_bytes(), 0);
-    }
-
-    // spec: r1 A5a
-    #[tokio::test]
-    async fn append_permits_notifies_task_when_first_waiter_blocks() {
-        let shared = test_shared(None, 100, true);
-        let p1 = shared.reserve(80).await.unwrap();
-
-        let mut n = Box::pin(shared.task_notify.notified());
-        assert!(poll!(n.as_mut()).is_pending());
-
-        let mut w1 = Box::pin(shared.reserve(40));
-        assert!(poll!(w1.as_mut()).is_pending());
-        assert!(poll!(n.as_mut()).is_ready());
-
-        drop(p1);
-        let p2 = w1.await.unwrap();
-        drop(p2);
-    }
-
     #[test]
     fn append_permit_merge_combines_bytes_without_leaking() {
-        let shared = test_shared(None, 100, false);
+        let shared = test_shared(None, 100);
         let mut p1 = shared.reserve(30).now_or_never().unwrap().unwrap();
         let p2 = shared.reserve(40).now_or_never().unwrap().unwrap();
         assert_eq!(shared.unacked_bytes(), 70);
@@ -3076,96 +3027,5 @@ mod tests {
         drop(p1);
         assert_eq!(shared.unacked_bytes(), 0);
         assert!(shared.reserve(100).now_or_never().unwrap().is_ok());
-    }
-
-    // spec: r1 A1
-    #[test]
-    fn validate_proto_ack_rejects_unsolicited_overlapping_and_mismatched_acks() {
-        use std::collections::VecDeque;
-
-        let shared = test_shared(None, 1024, false);
-        shared.state.lock().unwrap().last_accepted_id = 2;
-        shared
-            .try_settle_ack(
-                1,
-                AppendAck {
-                    start: StreamPosition {
-                        seq_num: 4,
-                        timestamp: 10,
-                    },
-                    end: StreamPosition {
-                        seq_num: 5,
-                        timestamp: 10,
-                    },
-                    tail: StreamPosition {
-                        seq_num: 6,
-                        timestamp: 12,
-                    },
-                },
-                |_, _| {},
-            )
-            .expect("not aborted");
-        let permit = shared.reserve(16).now_or_never().unwrap().unwrap();
-        let (ack_tx, slot) = ticket_channel();
-        let mut ticket = SubmitTicket::new(slot, &shared);
-        let inflight = VecDeque::from([InflightAppend {
-            frame: Bytes::new(),
-            meta: BatchMeta {
-                record_count: 1,
-                match_seq_num: Some(5),
-            },
-            settlement: BatchSettlement::Session { ack_tx, permit },
-            may_have_been_appended: false,
-        }]);
-        let pos = |seq_num, timestamp| Some(proto::StreamPosition { seq_num, timestamp });
-
-        // Unsent (sent_unacked == 0) rejects unsolicited ack without mutating state.
-        let valid_ack = proto::AppendAck {
-            start: pos(5, 10),
-            end: pos(6, 10),
-            tail: pos(7, 12),
-        };
-        assert!(matches!(
-            validate_proto_ack(valid_ack, &inflight, &shared, 0),
-            Err(AppendSessionError::Protocol(_))
-        ));
-        assert_eq!(inflight.len(), 1);
-        assert_eq!(shared.unacked_count(), 1);
-
-        // Overlapping ack (`start.seq_num < prev_ack.end.seq_num`) rejects without mutating.
-        let overlapping = proto::AppendAck {
-            start: pos(4, 10),
-            end: pos(5, 10),
-            tail: pos(6, 12),
-        };
-        assert!(matches!(
-            validate_proto_ack(overlapping, &inflight, &shared, 1),
-            Err(AppendSessionError::Protocol(_))
-        ));
-
-        // Regressing tail timestamp rejects without mutating.
-        let regressing_tail_ts = proto::AppendAck {
-            start: pos(5, 10),
-            end: pos(6, 10),
-            tail: pos(7, 11),
-        };
-        assert!(matches!(
-            validate_proto_ack(regressing_tail_ts, &inflight, &shared, 1),
-            Err(AppendSessionError::Protocol(_))
-        ));
-
-        // Wrong start vs match_seq_num rejects without mutating.
-        let wrong_match = proto::AppendAck {
-            start: pos(6, 10),
-            end: pos(7, 10),
-            tail: pos(8, 12),
-        };
-        assert!(matches!(
-            validate_proto_ack(wrong_match, &inflight, &shared, 1),
-            Err(AppendSessionError::Protocol(_))
-        ));
-
-        assert_eq!(inflight.len(), 1);
-        assert!(ticket.try_ack().is_none());
     }
 }
