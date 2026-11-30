@@ -122,7 +122,6 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
 ///
 /// Uses [`StdMutex::get_mut`] solely to opt into `Sync` (`Mutex<T>: Sync` for `T: Send`) without
 /// ever locking at runtime or adding an external crate dependency.
-#[derive(Default)]
 struct SyncCell<T>(StdMutex<T>);
 
 impl<T> SyncCell<T> {
@@ -135,7 +134,7 @@ impl<T> SyncCell<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum TerminalClose {
     Clean,
     Error(ReadError),
@@ -445,6 +444,13 @@ impl ReadSessionCore {
         Ok(())
     }
 
+    /// End the current attempt (`T10`) and enforce any concurrent client shutdown (`R9d`) before
+    /// classifying the ending or scheduling a retry.
+    fn end_attempt(&mut self) -> Result<(), TerminalClose> {
+        self.active_mut().phase = DriverPhase::Idle;
+        self.abort_if_shutdown()
+    }
+
     /// Register `cx` with the client shutdown token before returning `Poll::Pending`, or abort
     /// immediately if `S2::close()` already fired.
     fn pending_or_abort(&mut self, cx: &mut Context<'_>) -> Poll<BatchPoll> {
@@ -678,8 +684,7 @@ impl ReadSessionCore {
             DriverPhase::Opening(handle) => match Pin::new(handle).poll(cx) {
                 Poll::Pending => return Ok(Some(self.pending_or_abort(cx))),
                 Poll::Ready(join_res) => {
-                    self.active_mut().phase = DriverPhase::Idle;
-                    self.abort_if_shutdown()?;
+                    self.end_attempt()?;
                     let res = match join_res {
                         Ok(res) => res,
                         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
@@ -727,14 +732,12 @@ impl ReadSessionCore {
                     }
                     Poll::Ready(Some(Err(err))) => {
                         let made_progress = attempt.made_progress;
-                        self.active_mut().phase = DriverPhase::Idle;
-                        self.abort_if_shutdown()?;
+                        self.end_attempt()?;
                         self.handle_stream_error(err, made_progress)?;
                     }
                     Poll::Ready(None) => {
                         let fetched_record = attempt.fetched_record;
-                        self.active_mut().phase = DriverPhase::Idle;
-                        self.abort_if_shutdown()?;
+                        self.end_attempt()?;
                         self.handle_eof(fetched_record)?;
                     }
                     Poll::Pending => {
@@ -749,8 +752,7 @@ impl ReadSessionCore {
                             Poll::Pending => return Ok(Some(self.pending_or_abort(cx))),
                             Poll::Ready(()) => {
                                 attempt.stream.retire_connection();
-                                self.active_mut().phase = DriverPhase::Idle;
-                                self.abort_if_shutdown()?;
+                                self.end_attempt()?;
                                 let err = ReadError::Timeout(TimeoutError::new_with_context(
                                     "heartbeat timeout",
                                     self.context.clone(),
@@ -1563,21 +1565,33 @@ mod tests {
         ));
         assert!(session.next().await.is_none());
 
-        // 2. Active stream error while shutdown is cancelled aborts immediately (no retry backoff
-        //    scheduled, even when max_attempts > 1).
-        let (mut session, tx, _chunks) = test_session_with_retry(
+        // 2. Active stream error racing with client shutdown (shutdown fires during `poll_next`,
+        //    bypassing the loop-entry guard) aborts immediately without scheduling a retry.
+        let mut session = ReadSession::open(
+            test_basin_client(RetryConfig::new().with_max_attempts(3)),
+            "test-stream".parse().unwrap(),
+            StreamHeaders::default(),
             ReadInput::new(ReadStart::SeqNum(0)),
-            RetryConfig::new().with_max_attempts(3),
-        );
-        tx.send(Err(ReadError::ConnectionLost(
+            ReadSessionConfig::default(),
+        )
+        .unwrap();
+        let shutdown = session.core.active_mut().shutdown.clone();
+        let mut item = Some(Err(ReadError::ConnectionLost(
             ConnectionLostError::new_with_context(
                 "conn reset during close",
                 true,
                 ErrorContext::default().into_read_only(),
             ),
-        )))
-        .unwrap();
-        session.core.active_mut().shutdown.cancel();
+        )));
+        session.core.active_mut().phase = DriverPhase::Active(ActiveAttempt::new(
+            Streaming::from_stream_with_chunks_for_test(
+                futures_util::stream::poll_fn(move |_cx| {
+                    shutdown.cancel();
+                    Poll::Ready(item.take())
+                }),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ),
+        ));
         assert!(matches!(
             session.next().await,
             Some(Err(ReadError::Aborted(_)))
@@ -1585,13 +1599,26 @@ mod tests {
         assert!(!session.core.is_active());
         assert!(session.next().await.is_none());
 
-        // 3. Active stream EOF without stop option while shutdown is cancelled aborts immediately.
-        let (mut session, tx, _chunks) = test_session_with_retry(
+        // 3. Active stream EOF racing with client shutdown (shutdown fires during `poll_next`)
+        //    aborts immediately without scheduling a retry.
+        let mut session = ReadSession::open(
+            test_basin_client(RetryConfig::new().with_max_attempts(3)),
+            "test-stream".parse().unwrap(),
+            StreamHeaders::default(),
             ReadInput::new(ReadStart::SeqNum(0)),
-            RetryConfig::new().with_max_attempts(3),
-        );
-        drop(tx);
-        session.core.active_mut().shutdown.cancel();
+            ReadSessionConfig::default(),
+        )
+        .unwrap();
+        let shutdown = session.core.active_mut().shutdown.clone();
+        session.core.active_mut().phase = DriverPhase::Active(ActiveAttempt::new(
+            Streaming::from_stream_with_chunks_for_test(
+                futures_util::stream::poll_fn(move |_cx| {
+                    shutdown.cancel();
+                    Poll::Ready(None)
+                }),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ),
+        ));
         assert!(matches!(
             session.next().await,
             Some(Err(ReadError::Aborted(_)))

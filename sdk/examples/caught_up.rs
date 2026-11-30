@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Read before catching up: {}", record.seq_num);
     }
     if let Some(tail) = session.last_observed_tail() {
-        println!("Caught up through sequence number {}", tail.seq_num);
+        println!("Caught up; next sequence number is {}", tail.seq_num);
     }
 
     let ack = stream.append(AppendRecord::new("third")?).await?;

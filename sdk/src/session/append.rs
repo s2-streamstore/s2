@@ -859,8 +859,9 @@ impl SessionShared {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<AppendPermit, AppendSessionError> {
-        // Uncontested fast path: 1 mutex acquisition, zero `Notify` / `CancellationToken` setup.
-        {
+        // Fast path: 1 mutex acquisition, zero `Notify` / `CancellationToken` setup; if
+        // contended, enqueue under the same lock to establish FIFO position immediately.
+        let (waiter_id, notify) = {
             let mut state = self.lock();
             if !state.phase.is_open() {
                 return Err(self.closed_err_locked(&state));
@@ -868,7 +869,10 @@ impl SessionShared {
             if state.permits.can_satisfy_new(bytes) {
                 return Ok(state.permits.take_permit(bytes, self));
             }
-        }
+            let notify = Arc::new(Notify::new());
+            let id = state.permits.enqueue_waiter(bytes, notify.clone());
+            (id, notify)
+        };
 
         struct ReserveGuard<'a> {
             shared: &'a Arc<SessionShared>,
@@ -888,38 +892,28 @@ impl SessionShared {
 
         let mut guard = ReserveGuard {
             shared: self,
-            waiter_id: None,
+            waiter_id: Some(waiter_id),
         };
-        let mut notify: Option<Arc<Notify>> = None;
         loop {
+            tokio::select! {
+                biased;
+                _ = self.abort_token.cancelled() => {}
+                _ = notify.notified() => {}
+            }
+
             let outcome = self.with_state(|state, post| {
                 if !state.phase.is_open() {
                     guard.waiter_id = None;
                     return Some(Err(self.closed_err_locked(state)));
                 }
-                if let Some(id) = guard.waiter_id {
-                    if let Some(permit) = state.permits.try_take_waiter(id, self, post) {
-                        guard.waiter_id = None;
-                        return Some(Ok(permit));
-                    }
-                } else if state.permits.can_satisfy_new(bytes) {
-                    return Some(Ok(state.permits.take_permit(bytes, self)));
-                } else {
-                    let waiter_notify = notify.get_or_insert_with(|| Arc::new(Notify::new()));
-                    guard.waiter_id =
-                        Some(state.permits.enqueue_waiter(bytes, waiter_notify.clone()));
+                if let Some(permit) = state.permits.try_take_waiter(waiter_id, self, post) {
+                    guard.waiter_id = None;
+                    return Some(Ok(permit));
                 }
                 None
             });
             if let Some(res) = outcome {
                 return res;
-            }
-
-            let waiter_notify = notify.as_ref().expect("queued waiter always has a Notify");
-            tokio::select! {
-                biased;
-                _ = self.abort_token.cancelled() => {}
-                _ = waiter_notify.notified() => {}
             }
         }
     }
@@ -1963,7 +1957,7 @@ impl AppendSessionTask {
             {
                 AttemptExit::Ended("response error dropped under T9")
             }
-            AttemptExit::Error { err, retry_after } => AttemptExit::Error { err, retry_after },
+            exit => exit,
         };
         (exit, made_progress, sent_unacked)
     }
