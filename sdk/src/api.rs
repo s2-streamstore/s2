@@ -2,7 +2,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -576,18 +576,12 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        // Track whether the request was sent for non-read-only unary calls so pre-send
-        // `ConnectionLostError` is definite (`Terms: Sent`, `E3`, `T2c`). The body is driven
-        // inline in `execute_unary_on_stream`, so no frame can be sent after return/drop (`T10`).
-        let track_sent = !self.scope.read_only;
-
         let mut retry_backoff = RetryBackoff::from_config(&self.client.retry_config());
         let mut prior_uncertainty = false;
         let mut request = Some(request);
 
         loop {
             let attempts = retry_backoff.attempt_number();
-            let sent_flag = track_sent.then(|| Arc::new(AtomicBool::new(false)));
 
             let attempt_request = {
                 let mut r = if retry_backoff.is_exhausted() {
@@ -601,9 +595,6 @@ impl<'a> UnaryCall<'a> {
                 };
                 r.headers_mut()
                     .insert(S2_ATTEMPT, attempt_header_value(attempts));
-                if let Some(ref flag) = sent_flag {
-                    r = r.with_sent_flag(flag.clone());
-                }
                 r
             };
 
@@ -635,17 +626,12 @@ impl<'a> UnaryCall<'a> {
                 Err(err) => (err, None, None),
             };
 
-            let was_sent = sent_flag
-                .as_ref()
-                .is_none_or(|flag| flag.load(Ordering::Acquire));
-            let err = err.mark_unsent_connection_lost(!was_sent);
-
             self.client
                 .invalidate_access_token_if_rejected(&err, access_token.as_deref());
             let is_retryable = err.is_retryable_or_auth_refresh(self.client.refreshes_tokens());
 
             if is_retryable
-                && is_safe_to_retry(&err, self.retry_safety, was_sent)
+                && is_safe_to_retry(&err, self.retry_safety)
                 && let Some(backoff) = retry_backoff.next()
             {
                 let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
@@ -657,8 +643,7 @@ impl<'a> UnaryCall<'a> {
                     retries_remaining = retry_backoff.remaining(),
                     "retrying request"
                 );
-                if matches!(self.retry_safety, RetrySafety::Append(_))
-                    && attempt_may_have_side_effects(&err, was_sent)
+                if matches!(self.retry_safety, RetrySafety::Append(_)) && !err.has_no_side_effects()
                 {
                     prior_uncertainty = true;
                 }
@@ -749,20 +734,13 @@ impl<'a> UnaryCall<'a> {
     }
 }
 
-fn attempt_may_have_side_effects<E: TransportError>(err: &E, was_sent: bool) -> bool {
-    !err.has_no_side_effects() && was_sent
-}
-
-fn is_safe_to_retry<E: TransportError>(err: &E, safety: RetrySafety, was_sent: bool) -> bool {
+fn is_safe_to_retry<E: TransportError>(err: &E, safety: RetrySafety) -> bool {
     match safety {
         RetrySafety::All | RetrySafety::Append(AppendRetryPolicy::All) => true,
-        RetrySafety::DefiniteOnly => {
-            // T2d: non-idempotent ops without a request token retry only after a definite error.
-            // (`ConnectionLostError` occurring before sending was already marked definite above.)
+        // T2d / T2b: retry non-idempotent ops without a request token and `NoSideEffects` appends
+        // only after a definite error (pre-send `ConnectionLost` is already classified definite).
+        RetrySafety::DefiniteOnly | RetrySafety::Append(AppendRetryPolicy::NoSideEffects) => {
             err.has_no_side_effects()
-        }
-        RetrySafety::Append(AppendRetryPolicy::NoSideEffects) => {
-            !attempt_may_have_side_effects(err, was_sent)
         }
     }
 }
@@ -1516,36 +1494,22 @@ mod tests {
         let indefinite = append_server_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         let definite = append_server_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
 
-        assert!(is_safe_to_retry(&indefinite, RetrySafety::All, true));
+        assert!(is_safe_to_retry(&indefinite, RetrySafety::All));
         assert!(is_safe_to_retry(
             &indefinite,
             RetrySafety::Append(AppendRetryPolicy::All),
-            true
-        ));
-        // Unsent body: safe under Append(NoSideEffects), still unsafe under DefiniteOnly.
-        assert!(is_safe_to_retry(
-            &indefinite,
-            RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
-            false
         ));
         assert!(!is_safe_to_retry(
             &indefinite,
-            RetrySafety::DefiniteOnly,
-            false
+            RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
         ));
+        assert!(!is_safe_to_retry(&indefinite, RetrySafety::DefiniteOnly));
 
-        // Sent body: only definite errors remain safe.
-        assert!(!is_safe_to_retry(
-            &indefinite,
-            RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
-            true
-        ));
         assert!(is_safe_to_retry(
             &definite,
             RetrySafety::Append(AppendRetryPolicy::NoSideEffects),
-            true
         ));
-        assert!(is_safe_to_retry(&definite, RetrySafety::DefiniteOnly, true));
+        assert!(is_safe_to_retry(&definite, RetrySafety::DefiniteOnly));
     }
 
     #[cfg(feature = "_hidden")]

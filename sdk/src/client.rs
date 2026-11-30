@@ -100,6 +100,8 @@ pub(crate) enum HttpError {
     Connect(String),
     #[error("transport error: {0}")]
     Transport(#[from] h2::Error),
+    #[error("transport error before sending request: {0}")]
+    Unsent(h2::Error),
     #[error("request build error: {0}")]
     RequestBuild(String),
     #[error("response decode error: {0}")]
@@ -159,20 +161,12 @@ pub(crate) struct Request {
     uri: Uri,
     headers: HeaderMap,
     body: Body,
-    sent: Option<Arc<AtomicBool>>,
     timeout: Option<Duration>,
 }
 
 impl Request {
     pub(crate) fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut self.headers
-    }
-
-    pub(crate) fn with_sent_flag(self, sent: Arc<AtomicBool>) -> Self {
-        Self {
-            sent: Some(sent),
-            ..self
-        }
     }
 
     pub(crate) fn compress(self, compression: Compression) -> Result<Self, HttpError> {
@@ -200,7 +194,6 @@ impl Request {
             uri: self.uri.clone(),
             headers: self.headers.clone(),
             body,
-            sent: None,
             timeout: self.timeout,
         })
     }
@@ -334,7 +327,6 @@ impl RequestBuilder {
             uri: self.uri,
             headers: self.headers,
             body: self.body.unwrap_or_default(),
-            sent: None,
             timeout: self.timeout,
         })
     }
@@ -1338,10 +1330,10 @@ struct PermitState {
     retired: bool,
 }
 
-enum IdleCheck {
-    Active,
-    NotYet(Instant),
-    Expired,
+enum ConnTimer {
+    Idle,
+    WaitingForPing,
+    WaitingForPong,
 }
 
 struct ConnShared {
@@ -1373,25 +1365,28 @@ impl ConnShared {
         self.permits.lock().unwrap().retired = true;
     }
 
-    /// Check whether this connection has been idle for `IDLE_TIMEOUT` (`C13c`).
+    /// Compute the next keep-alive (`C13b`) or idle-expiry (`C13c`) timer state and deadline,
+    /// returning `None` if the connection has reached `IDLE_TIMEOUT`.
     ///
-    /// Atomically marks the connection `retired` under `permits` when expired so no concurrent
+    /// Atomically marks the connection `retired` under `permits` on expiry so no concurrent
     /// checkout can acquire a permit on an expiring connection.
-    fn check_idle_expiry(&self, now: Instant) -> IdleCheck {
+    fn next_timer(&self, now: Instant) -> Option<(ConnTimer, Instant)> {
         let mut state = self.permits.lock().unwrap();
-        if state.active_requests > 0 {
-            return IdleCheck::Active;
+        if state.active_requests == 0
+            && let Some(since) = state.idle_since
+        {
+            let deadline = since + IDLE_TIMEOUT;
+            if deadline <= now {
+                state.retired = true;
+                return None;
+            }
+            return Some((ConnTimer::Idle, deadline));
         }
-        let Some(since) = state.idle_since else {
-            return IdleCheck::Active;
-        };
-        let deadline = since + IDLE_TIMEOUT;
-        if deadline <= now {
-            state.retired = true;
-            IdleCheck::Expired
-        } else {
-            IdleCheck::NotYet(deadline)
-        }
+        drop(state);
+        Some((
+            ConnTimer::WaitingForPing,
+            self.activity.last_read_at() + KEEP_ALIVE_INTERVAL,
+        ))
     }
 }
 
@@ -1468,6 +1463,16 @@ impl PooledConnection {
                 return None;
             }
             let was_idle = state.active_requests == 0;
+            if was_idle
+                && state
+                    .idle_since
+                    .is_some_and(|since| since + IDLE_TIMEOUT <= Instant::now())
+            {
+                // C13c: enforce the 90 s idle deadline even if checkout races ahead of
+                // `drive_connection`'s timer task.
+                state.retired = true;
+                return None;
+            }
             state.active_requests += 1;
             state.idle_since = None;
             was_idle
@@ -1533,21 +1538,28 @@ impl<C> HostPool<C> {
     fn remove(&self, id: ConnectionId) -> bool {
         let (removed, empty) = {
             let mut state = self.state.write().unwrap();
-            let Some(pos) = state.connections.iter().position(|conn| conn.id == id) else {
-                return false;
-            };
-            let removed = state.connections.remove(pos);
-            // Mark retired before releasing `state` (`HostPool.state -> ConnShared.permits`) so
-            // a concurrent `retire()` cannot observe `id` already gone while `retired` is still
-            // false (`T6`).
-            removed.shared.mark_retired();
-            (removed, state.connections.is_empty())
+            let removed = state
+                .connections
+                .iter()
+                .position(|conn| conn.id == id)
+                .map(|pos| {
+                    let removed = state.connections.remove(pos);
+                    // Mark retired before releasing `state` (`HostPool.state ->
+                    // ConnShared.permits`) so a concurrent `retire()` cannot observe `id` already
+                    // gone while `retired` is still false (`T6`).
+                    removed.shared.mark_retired();
+                    removed
+                });
+            // Check emptiness even when `id` was already removed so a second concurrent remover
+            // retries detachment if the first remover's `try_write()` bounced off this lock.
+            (removed, !state.detached && state.connections.is_empty())
         };
+        let did_remove = removed.is_some();
         drop(removed);
         if empty {
             detach_host_pool_if_empty(&self.hosts, &self.origin);
         }
-        true
+        did_remove
     }
 
     /// Atomically detach this host pool if it currently has no pooled connections.
@@ -1771,27 +1783,10 @@ async fn drive_connection<T>(
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut ping_pong = conn.ping_pong().expect("h2 connection provides ping_pong");
-
-    enum ConnTimer {
-        Idle,
-        WaitingForPing,
-        WaitingForPong,
-    }
-
-    let mut timer_sleep = pin!(tokio::time::sleep(Duration::ZERO));
-    let mut timer_state = match shared.check_idle_expiry(Instant::now()) {
-        IdleCheck::Active => {
-            timer_sleep
-                .as_mut()
-                .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-            ConnTimer::WaitingForPing
-        }
-        IdleCheck::NotYet(deadline) => {
-            timer_sleep.as_mut().reset(deadline);
-            ConnTimer::Idle
-        }
-        IdleCheck::Expired => return,
+    let Some((mut timer_state, deadline)) = shared.next_timer(Instant::now()) else {
+        return;
     };
+    let mut timer_sleep = pin!(tokio::time::sleep_until(deadline));
 
     let mut conn = pin!(conn);
     loop {
@@ -1817,18 +1812,12 @@ async fn drive_connection<T>(
                 if matches!(timer_state, ConnTimer::WaitingForPong) =>
             {
                 match res {
-                    Ok(_) => match shared.check_idle_expiry(Instant::now()) {
-                        IdleCheck::Active => {
-                            timer_sleep
-                                .as_mut()
-                                .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-                            timer_state = ConnTimer::WaitingForPing;
-                        }
-                        IdleCheck::NotYet(deadline) => {
+                    Ok(_) => match shared.next_timer(Instant::now()) {
+                        Some((next_state, deadline)) => {
+                            timer_state = next_state;
                             timer_sleep.as_mut().reset(deadline);
-                            timer_state = ConnTimer::Idle;
                         }
-                        IdleCheck::Expired => break,
+                        None => break,
                     },
                     Err(err) => {
                         tracing::debug!(
@@ -1848,74 +1837,49 @@ async fn drive_connection<T>(
             // wakeup overhead.
             _ = &mut timer_sleep => {
                 let now = Instant::now();
-                match timer_state {
-                    ConnTimer::Idle => match shared.check_idle_expiry(now) {
-                        IdleCheck::Active => {
-                            timer_sleep
-                                .as_mut()
-                                .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-                            timer_state = ConnTimer::WaitingForPing;
-                        }
-                        IdleCheck::NotYet(deadline) => {
-                            timer_sleep.as_mut().reset(deadline);
-                        }
-                        IdleCheck::Expired => {
-                            tracing::debug!(
-                                origin = %origin,
-                                connection = id.0,
-                                "reaped idle HTTP/2 connection"
-                            );
-                            break;
-                        }
-                    },
-                    ConnTimer::WaitingForPing => match shared.check_idle_expiry(now) {
-                        IdleCheck::Active => {
-                            let next_ping_at = shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL;
-                            if next_ping_at > now {
-                                timer_sleep.as_mut().reset(next_ping_at);
-                                continue;
-                            }
-                            if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
-                                tracing::debug!(
-                                    origin = %origin,
-                                    connection = id.0,
-                                    err = %format_error_chain(&err),
-                                    "failed to send HTTP/2 keep-alive PING"
-                                );
-                                break;
-                            }
-                            timer_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
-                            timer_state = ConnTimer::WaitingForPong;
-                        }
-                        IdleCheck::NotYet(deadline) => {
-                            timer_sleep.as_mut().reset(deadline);
-                            timer_state = ConnTimer::Idle;
-                        }
-                        IdleCheck::Expired => {
-                            tracing::debug!(
-                                origin = %origin,
-                                connection = id.0,
-                                "reaped idle HTTP/2 connection"
-                            );
-                            break;
-                        }
-                    },
-                    ConnTimer::WaitingForPong => {
+                if matches!(timer_state, ConnTimer::WaitingForPong) {
+                    tracing::debug!(
+                        origin = %origin,
+                        connection = id.0,
+                        "HTTP/2 keep-alive PING timed out; closing connection"
+                    );
+                    break;
+                }
+                let Some((next_state, deadline)) = shared.next_timer(now) else {
+                    tracing::debug!(
+                        origin = %origin,
+                        connection = id.0,
+                        "reaped idle HTTP/2 connection"
+                    );
+                    break;
+                };
+                if matches!(
+                    (&timer_state, &next_state),
+                    (ConnTimer::WaitingForPing, ConnTimer::WaitingForPing)
+                ) && deadline <= now
+                {
+                    if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
                         tracing::debug!(
                             origin = %origin,
                             connection = id.0,
-                            "HTTP/2 keep-alive PING timed out; closing connection"
+                            err = %format_error_chain(&err),
+                            "failed to send HTTP/2 keep-alive PING"
                         );
                         break;
                     }
+                    timer_state = ConnTimer::WaitingForPong;
+                    timer_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
+                } else {
+                    timer_state = next_state;
+                    timer_sleep.as_mut().reset(deadline);
                 }
             }
             _ = shared.active_notify.notified(), if matches!(timer_state, ConnTimer::Idle) => {
                 if shared.has_active_requests() {
+                    timer_state = ConnTimer::WaitingForPing;
                     timer_sleep
                         .as_mut()
                         .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-                    timer_state = ConnTimer::WaitingForPing;
                 }
             }
         }
@@ -2181,7 +2145,7 @@ where
                     );
                     continue 'checkout;
                 }
-                return Err(HttpError::Transport(err));
+                return Err(HttpError::Unsent(err));
             }
 
             let send_limit = {
@@ -2208,7 +2172,7 @@ where
                     if is_dead_connection_h2_error(&err) {
                         retire_handle.retire();
                     }
-                    HttpError::Transport(err)
+                    HttpError::Unsent(err)
                 })?;
             return Ok(SentStream {
                 resp_fut,
@@ -2433,14 +2397,10 @@ where
             request.headers,
             content_length,
         )?;
-        let sent = request.sent;
         self.run_guarded(async {
             let sent_stream = self
                 .checkout_and_send(http_request, end_of_stream, request.timeout)
                 .await?;
-            if let Some(flag) = sent {
-                flag.store(true, Ordering::Release);
-            }
             execute_unary_on_stream(sent_stream, remaining).await
         })
         .await
@@ -3396,7 +3356,8 @@ mod tests {
         assert!(
             matches!(
                 status_res,
-                Ok(StatusCode::OK) | Err(HttpError::Timeout | HttpError::Transport(_))
+                Ok(StatusCode::OK)
+                    | Err(HttpError::Timeout | HttpError::Transport(_) | HttpError::Unsent(_))
             ),
             "unexpected result: {status_res:?}"
         );
@@ -3840,5 +3801,51 @@ mod tests {
         // re-enters `pool.close()` (acquiring `hosts.write()`). Must not deadlock.
         detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    // spec: r1 C13c
+    #[tokio::test(start_paused = true)]
+    async fn checkout_does_not_revive_connection_past_idle_timeout() {
+        let (_tx, rx) = watch::channel(DialOutcome::Pending);
+        let (pooled, permit) = PooledConnection::new_connecting(ConnectionId::next(), 10, rx);
+        drop(permit); // becomes idle at t = 0
+
+        tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+
+        assert!(
+            pooled.try_acquire_permit().is_none(),
+            "expired idle connection must not be revived before drive_connection ticks"
+        );
+        assert!(pooled.shared.permits.lock().unwrap().retired);
+    }
+
+    // spec: r1 C13c
+    #[tokio::test]
+    async fn concurrent_remove_detaches_empty_host_pool_after_contended_detach() {
+        let pool = test_pool();
+        let uri: Uri = TEST_ORIGIN.parse().unwrap();
+        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
+
+        let id = ConnectionId::next();
+        let (_tx, rx) = watch::channel(DialOutcome::Pending);
+        let (pooled, _permit) = PooledConnection::new_connecting(id, 10, rx);
+        host_pool.state.write().unwrap().connections.push(pooled);
+
+        // Simulate remover 1 removing `id` and attempting `detach_host_pool_if_empty` while
+        // remover 2 holds `host_pool.state.write()` (so remover 1's `try_write()` bounces).
+        {
+            let mut state = host_pool.state.write().unwrap();
+            state.connections.clear();
+            detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
+            assert!(
+                pool.hosts.read().unwrap().map.contains_key(TEST_ORIGIN),
+                "contended detach_if_empty must skip while state lock is held"
+            );
+        }
+
+        // Remover 2 now finishes `remove(id)` for the already-removed id and must detach the
+        // empty host pool so no empty origin entry leaks.
+        assert!(!host_pool.remove(id));
+        assert!(pool.hosts.read().unwrap().map.is_empty());
     }
 }

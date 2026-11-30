@@ -632,14 +632,17 @@ async fn spec_a8_a9_held_permits_zero_unacked_bytes_on_close_and_do_not_keep_ses
         let mut close_fut = Box::pin(handle.close());
         // First poll starts clean close synchronously on an empty session and immediately zeroes
         // held-permit bytes before yielding (`A8a`, `A9`).
-        let _ = futures_util::poll!(close_fut.as_mut());
+        let first_poll = futures_util::poll!(close_fut.as_mut());
         assert!(!handle.is_open());
         assert_eq!(handle.unacked_bytes(), 0);
         assert_eq!(handle.unacked_count(), 0);
-        tokio::time::timeout(Duration::from_secs(1), close_fut)
-            .await
-            .expect("close must not wait on held permits")
-            .unwrap();
+        match first_poll {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => tokio::time::timeout(Duration::from_secs(1), close_fut)
+                .await
+                .expect("close must not wait on held permits")
+                .unwrap(),
+        }
         assert_eq!(
             err_kind(&p1.submit_sample().unwrap_err()),
             "SessionClosed(None)"
@@ -1928,10 +1931,13 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
         match trigger {
             WakeTrigger::Close => {
                 let mut close_fut = Box::pin(sess.close());
-                let _ = futures_util::poll!(close_fut.as_mut());
+                let first_poll = futures_util::poll!(close_fut.as_mut());
                 assert!(woken.load(Ordering::SeqCst));
                 assert_eq!(err_kind(&waiting.await.unwrap_err()), "SessionClosed(None)");
-                close_fut.await.unwrap();
+                match first_poll {
+                    Poll::Ready(res) => res.unwrap(),
+                    Poll::Pending => close_fut.await.unwrap(),
+                }
             }
             WakeTrigger::Abort => {
                 sess.abort();

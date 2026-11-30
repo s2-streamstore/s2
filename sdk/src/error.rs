@@ -2256,7 +2256,6 @@ macro_rules! impl_transport_error {
 impl_transport_error!(
     RequestError,
     from_http_response: |status, body, ctx| RequestError::Server(ServerError::from_response(status, body, ctx)),
-    unsent_conn_lost: true,
 );
 impl_transport_error!(
     ReadError,
@@ -2271,7 +2270,6 @@ impl_transport_error!(
 impl_transport_error!(
     AppendError,
     from_http_response: parse_append_response,
-    unsent_conn_lost: true,
     prior_uncertainty: true,
 );
 impl_transport_error!(
@@ -2300,6 +2298,12 @@ pub(crate) fn classify_http_error<E: TransportError>(
             let refused = h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM);
             ConnectionLostError::new_with_context(detail, refused, context).into()
         }
+        client::HttpError::Unsent(h2_err) => ConnectionLostError::new_with_context(
+            client::format_error_chain(&h2_err),
+            true,
+            context,
+        )
+        .into(),
         client::HttpError::RequestBuild(message) => {
             ProtocolError::new_with_context(format!("request build: {message}"), context).into()
         }
@@ -2591,5 +2595,26 @@ mod tests {
         assert!(matches!(classified, RequestError::Protocol(_)));
         assert!(classified.has_no_side_effects());
         assert!(!classified.is_retryable());
+    }
+
+    // spec: r1 E3, T2c
+    #[test]
+    fn h2_unsent_maps_to_definite_connection_lost_even_for_writes() {
+        let write_ctx = ErrorContext::stream("append", "b", "s", false);
+        let unsent = classify_http_error::<AppendError>(
+            client::HttpError::Unsent(h2::Error::from(h2::Reason::INTERNAL_ERROR)),
+            write_ctx.clone(),
+        );
+        assert!(matches!(unsent, AppendError::ConnectionLost(_)));
+        assert!(unsent.is_retryable());
+        assert!(unsent.has_no_side_effects());
+
+        let sent = classify_http_error::<AppendError>(
+            client::HttpError::Transport(h2::Error::from(h2::Reason::INTERNAL_ERROR)),
+            write_ctx,
+        );
+        assert!(matches!(sent, AppendError::ConnectionLost(_)));
+        assert!(sent.is_retryable());
+        assert!(!sent.has_no_side_effects());
     }
 }

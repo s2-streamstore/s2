@@ -365,19 +365,6 @@ impl PermitsState {
         self.total_bytes - self.available_bytes
     }
 
-    /// Returns `(count, remaining_bytes)` for the longest leading prefix of `waiters` that fits
-    /// simultaneously in `available_bytes` (`A4a`).
-    fn fitting_prefix(&self) -> (usize, usize) {
-        let mut remaining = self.available_bytes;
-        for (idx, waiter) in self.waiters.iter().enumerate() {
-            let Some(next) = remaining.checked_sub(waiter.bytes) else {
-                return (idx, remaining);
-            };
-            remaining = next;
-        }
-        (self.waiters.len(), remaining)
-    }
-
     /// True iff the head FIFO waiter fits in `available_bytes` (`A4a`).
     fn has_eligible_waiter(&self) -> bool {
         self.waiters
@@ -387,8 +374,10 @@ impl PermitsState {
 
     /// True iff a newly arriving `bytes` request fits behind all existing waiters (`A4a`).
     fn can_satisfy_new(&self, bytes: usize) -> bool {
-        let (fit, remaining) = self.fitting_prefix();
-        fit == self.waiters.len() && bytes <= remaining
+        self.waiters
+            .iter()
+            .try_fold(self.available_bytes, |rem, w| rem.checked_sub(w.bytes))
+            .is_some_and(|rem| bytes <= rem)
     }
 
     fn take_permit(&mut self, bytes: usize, shared: &Arc<SessionShared>) -> AppendPermit {
@@ -990,7 +979,7 @@ impl SessionShared {
     }
 
     fn start_close(&self) {
-        self.with_state(|state, post| {
+        let finish_unused = self.with_state(|state, post| {
             if state.phase.is_open() {
                 if state.accepted_count == state.acked_count {
                     // A8a: nothing pending -> seal cleanly immediately and zero held permits.
@@ -1001,7 +990,15 @@ impl SessionShared {
                 }
                 post.notify_task = true;
             }
+            // A3 / A8a / A8c: a never-used session has no attempt to tear down, no tickets to
+            // settle, and no pending work (so even abort closes cleanly per A8).
+            let unused = state.phase.is_sealed() && state.accepted_count == 0;
+            debug_assert!(!unused || state.terminal_err.is_none());
+            unused
         });
+        if finish_unused {
+            self.finish(0, None);
+        }
     }
 
     pub(crate) async fn close(&self) -> Result<(), AppendSessionError> {
@@ -1063,9 +1060,13 @@ impl SessionShared {
             Some(err) => Err(err),
             None => Ok(()),
         };
-        self.progress.send_modify(|p| {
+        self.progress.send_if_modified(|p| {
+            if p.closed.is_some() {
+                return false;
+            }
             p.acked_count = acked;
             p.closed = Some(close_result);
+            true
         });
     }
 }
@@ -1501,14 +1502,12 @@ struct Attempt {
     /// established or the oldest pending batch became oldest (`T7c`); while idle, when the attempt
     /// became idle (`A3`, `C13c`).
     phase_since: Instant,
-    ack_timeout: Duration,
 }
 
 impl Attempt {
     fn new(
         acks: Streaming<proto::AppendAck, AppendSessionError>,
         send_stream: H2SendStream,
-        ack_timeout: Duration,
     ) -> Self {
         Self {
             send_stream,
@@ -1518,7 +1517,6 @@ impl Attempt {
             acked: 0,
             draining_for_reconnect: false,
             phase_since: Instant::now(),
-            ack_timeout,
         }
     }
 
@@ -1590,36 +1588,21 @@ impl Attempt {
         true
     }
 
-    /// End the attempt (`T10`), dropping `send_stream` first so `ResetOnDrop` clears any buffered
-    /// outbound `DATA` frames before the attempt finishes, then returning `(acked, sent_unacked)`.
+    /// End the attempt (`T10`), dropping `send_stream` first (by field order) so `ResetOnDrop`
+    /// clears any buffered outbound `DATA` frames before returning `(acked, sent_unacked)`.
     fn end(self) -> (usize, usize) {
-        let result = (self.acked, self.sent_unacked());
-        drop(self.send_stream);
-        drop(self.acks);
-        result
+        (self.acked, self.sent_unacked())
     }
 }
 
 enum AttemptExit {
-    Sealed,
-    Ended(&'static str),
-    Error(AppendSessionError),
-}
-
-enum AttemptOutcome {
     /// Session closed cleanly or was aborted (`A8a`, `A8c`, `C12`).
     Sealed,
     /// Attempt ended cleanly without error or budget consumption (`A3`, `T6a`, `T9`).
     Ended(&'static str),
     /// Attempt failed with an error.
-    Error {
-        err: AppendSessionError,
-        made_progress: bool,
-        unacked_sent: usize,
-    },
+    Error(AppendSessionError),
 }
-
-struct Sealed;
 
 struct AppendSessionTask {
     client: BasinClient,
@@ -1652,13 +1635,13 @@ impl AppendSessionTask {
     }
 
     /// Drain all queued commands in FIFO order (`A4b`, `A5`, `A5a`, `A7`, `A8a`) in a single
-    /// mutex acquisition, returning `Ok(grew_inflight)` or `Err(Sealed)` if the session sealed.
-    fn drain_commands(&mut self) -> Result<bool, Sealed> {
+    /// mutex acquisition, returning `Some(grew_inflight)` or `None` if the session sealed.
+    fn drain_commands(&mut self) -> Option<bool> {
         let was_empty = self.inflight_appends.is_empty();
         let (cmds, closing) = {
             let mut state = self.shared.lock();
             match state.phase {
-                Phase::Sealed => return Err(Sealed),
+                Phase::Sealed => return None,
                 Phase::Open => (std::mem::take(&mut state.commands), false),
                 Phase::Closing => (std::mem::take(&mut state.commands), true),
             }
@@ -1696,7 +1679,7 @@ impl AppendSessionTask {
             b.cut(&mut self.inflight_appends, compression);
         }
 
-        Ok(was_empty && !self.inflight_appends.is_empty())
+        Some(was_empty && !self.inflight_appends.is_empty())
     }
 
     async fn run(mut self) {
@@ -1716,7 +1699,7 @@ impl AppendSessionTask {
             }
 
             // Lazy open (`A3`, `T6`): do not open a request until a batch is ready to send.
-            if self.inflight_appends.is_empty() && self.wait_for_work().await.is_err() {
+            if self.inflight_appends.is_empty() && !self.wait_for_work().await {
                 return None;
             }
 
@@ -1726,11 +1709,12 @@ impl AppendSessionTask {
                 inflight = self.inflight_appends.len(),
                 "opening append session request"
             );
-            let outcome = self.run_attempt(&mut advised_reconnects, attempt_num).await;
+            let (exit, made_progress, unacked_sent) =
+                self.run_attempt(&mut advised_reconnects, attempt_num).await;
 
-            match outcome {
-                AttemptOutcome::Sealed => return None,
-                AttemptOutcome::Ended(reason) => {
+            match exit {
+                AttemptExit::Sealed => return None,
+                AttemptExit::Ended(reason) => {
                     retry_backoff.reset();
                     debug!(
                         reason,
@@ -1739,11 +1723,7 @@ impl AppendSessionTask {
                         "append session attempt ended without error"
                     );
                 }
-                AttemptOutcome::Error {
-                    mut err,
-                    made_progress,
-                    unacked_sent,
-                } => {
+                AttemptExit::Error(mut err) => {
                     if made_progress {
                         retry_backoff.reset();
                     }
@@ -1804,16 +1784,18 @@ impl AppendSessionTask {
         }
     }
 
-    async fn wait_for_work(&mut self) -> Result<(), Sealed> {
+    async fn wait_for_work(&mut self) -> bool {
         let shared = self.shared.clone();
         loop {
             let notified = shared.task_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            self.drain_commands()?;
+            if self.drain_commands().is_none() {
+                return false;
+            }
             if !self.inflight_appends.is_empty() {
-                return Ok(());
+                return true;
             }
 
             let linger_active = self.batcher.as_ref().is_some_and(|b| b.linger.is_armed());
@@ -1824,7 +1806,7 @@ impl AppendSessionTask {
             };
             tokio::select! {
                 biased;
-                _ = shared.abort_token.cancelled() => return Err(Sealed),
+                _ = shared.abort_token.cancelled() => return false,
                 _ = notified => {}
                 _ = wait_linger, if linger_active => {}
             }
@@ -1902,9 +1884,9 @@ impl AppendSessionTask {
         &mut self,
         advised_reconnects: &mut AdvisedReconnects,
         attempt_num: u32,
-    ) -> AttemptOutcome {
+    ) -> (AttemptExit, bool, usize) {
         if self.shared.abort_token.is_cancelled() {
-            return AttemptOutcome::Sealed;
+            return (AttemptExit::Sealed, false, 0);
         }
         let connect_fut = self.client.append_session(
             self.shared.op(),
@@ -1915,24 +1897,14 @@ impl AppendSessionTask {
 
         let (acks, send_stream) = tokio::select! {
             biased;
-            _ = self.shared.abort_token.cancelled() => return AttemptOutcome::Sealed,
+            _ = self.shared.abort_token.cancelled() => return (AttemptExit::Sealed, false, 0),
             res = connect_fut => match res {
                 Ok(pair) => pair,
-                Err(err) => {
-                    return AttemptOutcome::Error {
-                        err,
-                        made_progress: false,
-                        unacked_sent: 0,
-                    };
-                }
+                Err(err) => return (AttemptExit::Error(err), false, 0),
             }
         };
 
-        self.attempt = Some(Attempt::new(
-            acks,
-            send_stream,
-            self.client.base().request_timeout(),
-        ));
+        self.attempt = Some(Attempt::new(acks, send_stream));
         let exit = self.drive_attempt(advised_reconnects).await;
         let (acked, sent_unacked) = self.attempt.take().expect("attempt active").end();
         let made_progress = acked > 0;
@@ -1943,41 +1915,40 @@ impl AppendSessionTask {
 
         // Single `T9` / `T10` decision table using the exact `(acked, sent_unacked)` fixed
         // atomically by `Attempt::end()`.
-        match exit {
+        let exit = match exit {
             AttemptExit::Sealed => {
                 // Clean close always has `sent_unacked == 0`, so marking unconditionally handles
                 // aborts (`Terms: May have been appended`) without a separate phase variant.
                 self.mark_sent_may_have_been_appended(sent_unacked);
-                AttemptOutcome::Sealed
+                AttemptExit::Sealed
             }
-            AttemptExit::Ended(reason) => AttemptOutcome::Ended(reason),
-            AttemptExit::Error(err) => {
-                if self.shared.phase().is_sealed() {
-                    if !err.has_no_side_effects() {
-                        self.mark_sent_may_have_been_appended(sent_unacked);
-                    }
-                    AttemptOutcome::Sealed
-                } else if made_progress
+            AttemptExit::Ended(reason) => AttemptExit::Ended(reason),
+            AttemptExit::Error(err) if self.shared.phase().is_sealed() => {
+                // T10 first-error-wins when an attempt error races an abort: only mark sent
+                // batches indefinite if this error itself was indefinite.
+                if !err.has_no_side_effects() {
+                    self.mark_sent_may_have_been_appended(sent_unacked);
+                }
+                AttemptExit::Sealed
+            }
+            AttemptExit::Error(err)
+                if made_progress
                     && sent_unacked == 0
                     && !matches!(
                         err,
                         AppendSessionError::Protocol(_) | AppendSessionError::Timeout(_)
-                    )
-                {
-                    AttemptOutcome::Ended("response error dropped under T9")
-                } else {
-                    AttemptOutcome::Error {
-                        err,
-                        made_progress,
-                        unacked_sent: sent_unacked,
-                    }
-                }
+                    ) =>
+            {
+                AttemptExit::Ended("response error dropped under T9")
             }
-        }
+            AttemptExit::Error(err) => AttemptExit::Error(err),
+        };
+        (exit, made_progress, sent_unacked)
     }
 
     async fn drive_attempt(&mut self, advised_reconnects: &mut AdvisedReconnects) -> AttemptExit {
         let notify_shared = self.shared.clone();
+        let ack_timeout = self.client.base().request_timeout();
         let mut timer = pin!(tokio::time::sleep(Duration::ZERO));
         let mut armed_deadline: Option<Instant> = None;
 
@@ -1987,12 +1958,12 @@ impl AppendSessionTask {
             notified.as_mut().enable();
 
             match self.drain_commands() {
-                Err(Sealed) => return AttemptExit::Sealed,
-                Ok(true) => {
+                None => return AttemptExit::Sealed,
+                Some(true) => {
                     // T7c / A3: start a fresh watchdog when the idle attempt receives work.
                     self.attempt.as_mut().expect("attempt active").phase_since = Instant::now();
                 }
-                Ok(false) => {}
+                Some(false) => {}
             }
 
             let Self {
@@ -2023,7 +1994,7 @@ impl AppendSessionTask {
                     .checked_add(if inflight_appends.is_empty() {
                         IDLE_TIMEOUT
                     } else {
-                        attempt.ack_timeout
+                        ack_timeout
                     });
             if armed_deadline != desired_deadline {
                 if let Some(dl) = desired_deadline {
@@ -2586,5 +2557,24 @@ mod tests {
         drop(p1);
         assert_eq!(shared.unacked_bytes(), 0);
         assert!(shared.reserve(100).now_or_never().unwrap().is_ok());
+    }
+
+    // spec: r1 A3, A8, A8a, A8c, C12
+    #[test]
+    fn closing_unused_session_completes_without_worker_task() {
+        // Clean close on an unused session publishes `progress.closed` immediately without
+        // waiting on a parked worker task.
+        let shared = test_shared(1024);
+        assert!(matches!(shared.close().now_or_never(), Some(Ok(()))));
+        assert!(!shared.is_open());
+        assert_eq!(shared.unacked_bytes(), 0);
+
+        // Client-closed (`C12`) unused session also completes `close()` cleanly and immediately
+        // because nothing was pending (`A8`, `A8c`).
+        let shared = test_shared(1024);
+        shared.abort_token.cancel();
+        assert!(matches!(shared.close().now_or_never(), Some(Ok(()))));
+        assert!(!shared.is_open());
+        assert_eq!(shared.unacked_bytes(), 0);
     }
 }
