@@ -2011,17 +2011,25 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() {
     let ack_server = auto_ack_s2s_server().await;
-    let err_server = MockH2Server::start(|_conn_id, req, respond| async move {
-        let Some(mut s2s) = S2sResponder::open(respond) else {
-            return;
-        };
-        let mut body = req.into_body();
-        let mut buf = BytesMut::new();
-        if read_one_s2s_frame(&mut body, &mut buf, true)
-            .await
-            .is_some()
-        {
-            s2s.send_terminal(412, br#"{"seq_num_mismatch":99}"#);
+    let err_gate = Arc::new(tokio::sync::Notify::new());
+    let err_server = MockH2Server::start({
+        let err_gate = err_gate.clone();
+        move |_conn_id, req, respond| {
+            let err_gate = err_gate.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                if read_one_s2s_frame(&mut body, &mut buf, true)
+                    .await
+                    .is_some()
+                {
+                    err_gate.notified().await;
+                    s2s.send_terminal(412, br#"{"seq_num_mismatch":99}"#);
+                }
+            }
         }
     })
     .await;
@@ -2060,6 +2068,9 @@ async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() 
             for _ in 0..3 {
                 tickets.push(handle.submit_sample().await.unwrap());
             }
+            // Release the terminal error only after all 3 tickets are accepted so a fast
+            // worker thread cannot fail the session before submissions 2..3 run.
+            err_gate.notify_one();
             assert!(
                 tokio::spawn({
                     let handle = handle.clone();
