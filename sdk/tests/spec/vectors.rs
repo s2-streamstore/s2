@@ -2657,8 +2657,8 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
     h.assert_no_unexpected_requests(&case_label);
 }
 
-// spec: r1 D4, R1, R6, R6a, R7, R7a, R7b, R7c, R8, R8a, R8c, R8d, R9, R9a, R9b, R9c, R9d, R10a,
-// R10b, R10c, T6a, T6b
+// spec: r1 D4, R1, R6, R6a, R7, R7a, R7b, R7c, R8, R8a, R8c, R8d, R9, R9a, R9b, R9c, R9d, R10a
+// spec: r1 R10b, R10c, T6a, T6b
 #[tokio::test]
 async fn spec_vectors_read_state() {
     let file: ReadStateFile = read_json("sdk/vectors/read_state.json");

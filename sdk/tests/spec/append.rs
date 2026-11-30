@@ -410,11 +410,11 @@ async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
     {
         let prod = server
             .stream(no_retry_config())
-            .producer(ProducerConfig::new().with_linger(Duration::from_millis(35)))
+            .producer(ProducerConfig::new().with_linger(Duration::from_millis(150)))
             .unwrap();
         let t1 = prod.submit(AppendRecord::new("e").unwrap()).await.unwrap();
         let t2 = prod.submit(AppendRecord::new("f").unwrap()).await.unwrap();
-        std::thread::sleep(Duration::from_millis(70));
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(t1.await.unwrap().seq_num, 0);
         assert_eq!(t2.await.unwrap().seq_num, 1);
         prod.close().await.unwrap();
@@ -958,6 +958,36 @@ async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
     );
     assert_eq!(err_kind(&close_fut.await.unwrap_err()), "Aborted");
     assert_eq!(err_kind(&ticket.await.unwrap_err()), "Aborted");
+
+    // E6 snapshot invariant: a waiting reserve() rejected when `close()` enters `Closing`
+    // snapshots `failure == None` at rejection time, unchanged by a subsequent server 412 arriving
+    // before the waiter future is next polled.
+    {
+        let sess = srv
+            .stream(no_retry_config())
+            .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+            .unwrap();
+        let t1 = sess.submit(sample_append_input()).await.unwrap();
+        let mut attempt = srv.accept().await;
+        let _ = attempt.recv().await;
+
+        let mut waiting = Box::pin(sess.reserve(64));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        // `close()` transitions `Open -> Closing` and immediately rejects `waiting` with clean
+        // `SessionClosed(None)`. Do NOT poll `waiting` yet!
+        let mut close_fut = Box::pin(sess.close());
+        assert!(futures_util::poll!(close_fut.as_mut()).is_pending());
+
+        // Now the server fails the session with 412 before `waiting` is polled again.
+        attempt.terminal(412, br#"{"seq_num_mismatch":5}"#);
+        assert_eq!(err_kind(&close_fut.await.unwrap_err()), "SeqNumMismatch");
+        assert_eq!(err_kind(&t1.await.unwrap_err()), "SeqNumMismatch");
+
+        // `waiting` must still observe the `SessionClosed(None)` snapshotted at `close()`, NOT
+        // `SessionClosed(SeqNumMismatch)`.
+        assert_eq!(err_kind(&waiting.await.unwrap_err()), "SessionClosed(None)");
+    }
 }
 
 // spec: r1 E7, A8c

@@ -1585,7 +1585,7 @@ impl<C> HostPool<C>
 where
     C: Connect,
 {
-    fn new(origin: String, origin_uri: Uri, pool: &Pool<C>) -> Self {
+    fn new(origin: String, origin_uri: Uri, connector: C, pool: &Pool<C>) -> Self {
         Self {
             origin,
             origin_uri,
@@ -1595,7 +1595,7 @@ where
                 connections: Vec::new(),
                 detached: false,
             }),
-            connector: pool.connector.clone(),
+            connector,
             shutdown: pool.shutdown.clone(),
             reaper_notify: pool.reaper_notify.clone(),
         }
@@ -2143,20 +2143,31 @@ where
                 return Ok(pool.clone());
             }
         }
+        // Clone outside the `hosts` write lock so a re-entrant custom connector's `Clone` or
+        // `Drop` calling `S2::close()` cannot deadlock (`C12`).
+        let connector = self.connector.clone();
         let mut hosts = self.hosts.write().unwrap();
         if hosts.closed {
+            drop(hosts);
+            drop(connector);
             return Err(HttpError::Closed);
         }
-        Ok(hosts
-            .map
-            .entry(origin.to_owned())
-            .or_insert_with(|| {
-                let origin_uri = origin
-                    .parse::<Uri>()
-                    .unwrap_or_else(|_| fallback_uri.clone());
-                Arc::new(HostPool::new(origin.to_owned(), origin_uri, self))
-            })
-            .clone())
+        if let Some(pool) = hosts.map.get(origin).cloned() {
+            drop(hosts);
+            drop(connector);
+            return Ok(pool);
+        }
+        let origin_uri = origin
+            .parse::<Uri>()
+            .unwrap_or_else(|_| fallback_uri.clone());
+        let pool = Arc::new(HostPool::new(
+            origin.to_owned(),
+            origin_uri,
+            connector,
+            self,
+        ));
+        hosts.map.insert(origin.to_owned(), pool.clone());
+        Ok(pool)
     }
 
     fn checkout_for_origin(&self, uri: &Uri) -> Result<(Arc<HostPool<C>>, Checkout), HttpError> {
@@ -2370,6 +2381,28 @@ async fn drive_with_upload<F: Future>(
     }
 }
 
+async fn await_h2_response<F, T>(
+    deadline: Option<Instant>,
+    retire_handle: &RetireHandle,
+    fut: F,
+) -> Result<T, HttpError>
+where
+    F: Future<Output = Result<T, h2::Error>>,
+{
+    with_deadline(deadline, fut)
+        .await
+        .map_err(|_| {
+            retire_handle.retire();
+            HttpError::Timeout
+        })?
+        .map_err(|err| {
+            if is_dead_connection_h2_error(&err) {
+                retire_handle.retire();
+            }
+            HttpError::Transport(err)
+        })
+}
+
 async fn execute_unary_on_stream(
     sent_stream: SentStream,
     mut remaining: Bytes,
@@ -2386,8 +2419,9 @@ async fn execute_unary_on_stream(
     } = sent_stream;
 
     let mut body_done = remaining.is_empty();
-    let response = with_deadline(
+    let response = await_h2_response(
         deadline,
+        &retire_handle,
         drive_with_upload(
             resp_fut,
             &mut send_stream,
@@ -2396,17 +2430,7 @@ async fn execute_unary_on_stream(
             &mut body_done,
         ),
     )
-    .await
-    .map_err(|_| {
-        retire_handle.retire();
-        HttpError::Timeout
-    })?
-    .map_err(|err| {
-        if is_dead_connection_h2_error(&err) {
-            retire_handle.retire();
-        }
-        HttpError::Transport(err)
-    })?;
+    .await?;
 
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
@@ -2477,18 +2501,7 @@ async fn init_streaming_on_stream(sent_stream: SentStream) -> Result<StreamingRe
         deadline,
     } = sent_stream;
 
-    let response = with_deadline(deadline, resp_fut)
-        .await
-        .map_err(|_| {
-            retire_handle.retire();
-            HttpError::Timeout
-        })?
-        .map_err(|err| {
-            if is_dead_connection_h2_error(&err) {
-                retire_handle.retire();
-            }
-            HttpError::Transport(err)
-        })?;
+    let response = await_h2_response(deadline, &retire_handle, resp_fut).await?;
 
     let (parts, recv) = response.into_parts();
     Ok(StreamingResponse::new(
@@ -3676,10 +3689,25 @@ mod tests {
     // spec: r1 C12
     #[tokio::test]
     async fn reentrant_pool_close_from_custom_connector_never_deadlocks() {
-        #[derive(Clone)]
         struct ReentrantConnector {
             pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
             dropped: Arc<AtomicBool>,
+            close_on_clone: bool,
+        }
+
+        impl Clone for ReentrantConnector {
+            fn clone(&self) -> Self {
+                if self.close_on_clone
+                    && let Some(pool) = self.pool.get()
+                {
+                    pool.close();
+                }
+                Self {
+                    pool: self.pool.clone(),
+                    dropped: self.dropped.clone(),
+                    close_on_clone: self.close_on_clone,
+                }
+            }
         }
 
         struct ReentrantDialFut {
@@ -3723,28 +3751,33 @@ mod tests {
             }
         }
 
-        let slot = Arc::new(OnceLock::new());
-        let dropped = Arc::new(AtomicBool::new(false));
-        let pool = Arc::new(Pool::new(
-            ReentrantConnector {
-                pool: slot.clone(),
-                dropped: dropped.clone(),
-            },
-            Duration::from_secs(5),
-            Http2Config::new(),
-            CancellationToken::new(),
-        ));
-        let _ = slot.set(pool.clone());
+        for close_on_clone in [false, true] {
+            let slot = Arc::new(OnceLock::new());
+            let dropped = Arc::new(AtomicBool::new(false));
+            let pool = Arc::new(Pool::new(
+                ReentrantConnector {
+                    pool: slot.clone(),
+                    dropped: dropped.clone(),
+                    close_on_clone,
+                },
+                Duration::from_secs(5),
+                Http2Config::new(),
+                CancellationToken::new(),
+            ));
+            let _ = slot.set(pool.clone());
 
-        let req = RequestBuilder::get("http://localhost:8080/tail".parse().unwrap())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
-            .await
-            .expect("re-entrant close inside connector poll/Drop must not deadlock");
-        assert!(matches!(res, Err(HttpError::Closed)));
-        assert!(dropped.load(Ordering::SeqCst));
+            let req = RequestBuilder::get("http://localhost:8080/tail".parse().unwrap())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
+                .await
+                .expect("re-entrant close inside connector Clone/poll/Drop must not deadlock");
+            assert!(matches!(res, Err(HttpError::Closed)));
+            if !close_on_clone {
+                assert!(dropped.load(Ordering::SeqCst));
+            }
+        }
     }
 
     // spec: r1 C12

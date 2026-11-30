@@ -219,15 +219,16 @@ pub struct Producer {
 
 impl fmt::Debug for Producer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snap = self.shared.debug_snapshot();
         f.debug_struct("Producer")
             .field("basin", self.shared.basin())
             .field("stream", self.shared.stream())
             .field("max_batch_bytes", &self.max_batch_bytes)
-            .field("is_open", &self.is_open())
-            .field("unacked_bytes", &self.unacked_bytes())
-            .field("unacked_records", &self.unacked_records())
-            .field("acked_records", &self.acked_records())
-            .field("last_ack", &self.last_ack())
+            .field("is_open", &snap.is_open)
+            .field("unacked_bytes", &snap.unacked_bytes)
+            .field("unacked_records", &snap.unacked_count)
+            .field("acked_records", &snap.acked_count)
+            .field("last_ack", &snap.last_ack)
             .finish_non_exhaustive()
     }
 }

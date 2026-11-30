@@ -389,27 +389,24 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
         );
     }
 
-    match err {
-        AppendSessionError::Server(se) => {
-            if let Some(status) = exp.status {
-                assert_eq!(se.status.as_u16(), status, "{label}: status on {err:?}");
-            }
-            if let Some(code) = &exp.code {
-                assert_eq!(
-                    se.code.as_deref(),
-                    Some(code.as_str()),
-                    "{label}: code on {err:?}"
-                );
-            }
+    if exp.status.is_some() || exp.code.is_some() {
+        let se = err
+            .server_error()
+            .unwrap_or_else(|| panic!("{label}: expected server_error() on {err:?}"));
+        if let Some(status) = exp.status {
+            assert_eq!(se.status.as_u16(), status, "{label}: status on {err:?}");
         }
+        if let Some(code) = &exp.code {
+            assert_eq!(
+                se.code.as_deref(),
+                Some(code.as_str()),
+                "{label}: code on {err:?}"
+            );
+        }
+    }
+
+    match err {
         AppendSessionError::SeqNumMismatch(e) => {
-            if let Some(status) = exp.status {
-                assert_eq!(
-                    e.server_error().status.as_u16(),
-                    status,
-                    "{label}: status on {err:?}"
-                );
-            }
             if let Some(seq) = exp.assignable_seq_num {
                 assert_eq!(
                     e.assignable_seq_num, seq.0,
@@ -418,13 +415,6 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
             }
         }
         AppendSessionError::FencingTokenMismatch(e) => {
-            if let Some(status) = exp.status {
-                assert_eq!(
-                    e.server_error().status.as_u16(),
-                    status,
-                    "{label}: status on {err:?}"
-                );
-            }
             if let Some(tok) = &exp.current_fencing_token {
                 assert_eq!(
                     &*e.current_fencing_token, tok,
@@ -1159,6 +1149,7 @@ impl AppendStateRunner {
                 );
             }
         }
+        tokio::task::yield_now().await;
         assert!(
             self.req_rx.try_recv().is_err(),
             "{}: SDK opened an unexpected extra HTTP request",
@@ -1176,8 +1167,8 @@ async fn run_append_state_case(case: &AppendStateCase) {
     runner.finish().await;
 }
 
-// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e,
-// E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e
+// spec: r1 E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {
     let file: AppendStateFile = read_json("sdk/vectors/append_state.json");

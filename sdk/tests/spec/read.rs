@@ -2161,3 +2161,44 @@ async fn spec_r6b_t8_partial_frame_survives_canceled_wait() {
     assert_eq!(rec2.body.as_ref(), b"rec-2");
     assert_eq!(server.request_count(), 1);
 }
+
+// spec: r1 C12, R9d
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_c12_r9d_client_close_aborts_established_read_session_never_connection_lost() {
+    let server = MockH2Server::start(|_conn_id, _req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        s2s.send_regular(&proto_read_batch(0, 10), false, false);
+        std::future::pending::<()>().await;
+    })
+    .await;
+
+    for iter in 0..25 {
+        let client = server.client(no_retry_config());
+        let (basin_name, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin_name).stream(stream_name);
+        let mut rs = stream
+            .read_session(
+                ReadInput::new(ReadStart::SeqNum(0)),
+                ReadSessionConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
+
+        let reader = tokio::spawn(async move { rs.next().await });
+        tokio::task::yield_now().await;
+        client.close();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("read session must settle on S2::close()")
+            .unwrap()
+            .expect("C12/R9d: S2::close() must yield AbortedError, not clean None")
+            .expect_err("expected error after S2::close()");
+        assert!(
+            matches!(err, ReadSessionError::Aborted(_)),
+            "iter {iter}: C12/R9d expected ReadSessionError::Aborted, got {err:?}"
+        );
+    }
+}

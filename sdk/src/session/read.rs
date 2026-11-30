@@ -19,6 +19,7 @@ use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
     api::{BasinClient, Streaming},
+    batching::ReusableSleep,
     cancel::{CancellationToken, ShutdownWait},
     error::{
         AbortedError, ClientClosedError, ConnectionLostError, ErrorContext, ProtocolError,
@@ -596,8 +597,6 @@ enum DriverPhase {
         sleep: ReusableSleep,
     },
 }
-
-use crate::batching::ReusableSleep;
 
 struct DecodedBatch {
     batch: ReadBatch,

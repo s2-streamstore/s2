@@ -394,13 +394,14 @@ impl BaseClient {
             let _guard = self.inner.close_lock.lock().unwrap();
             self.inner.session_close.close_all()
         };
-        // Evict pooled handles and cancel pool tasks outside `close_lock` so no caller waker or
-        // connector drop runs while `close_lock` is held.
+        // Publish parent cancellation BEFORE evicting/canceling pool connections so active
+        // `ReadSession`s never classify a pool-teardown disconnect as `ConnectionLostError`
+        // (`C12`, `R9d`), and run pool teardown and caller wakes outside `close_lock`.
+        self.inner.shutdown.cancel();
         self.inner.client.close();
         for wake in wakes {
             wake.finish();
         }
-        self.inner.shutdown.cancel();
     }
 
     pub(crate) fn register_client_close(
