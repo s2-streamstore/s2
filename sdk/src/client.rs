@@ -806,281 +806,15 @@ pub(crate) trait RequestExecutor: Send + Sync {
     fn close(&self) {}
 }
 
-trait ForceClose: Send + Sync {
-    fn force_close(&self);
-}
-
-enum SlotState<T> {
-    Idle(T),
-    Polling,
-    Closed,
-}
-
-struct IoSlot<T> {
-    state: Mutex<SlotState<T>>,
-}
-
-impl<T> IoSlot<T> {
-    fn new(io: T) -> Self {
-        Self {
-            state: Mutex::new(SlotState::Idle(io)),
-        }
-    }
-
-    fn take_for_poll(&self) -> Option<T> {
-        let mut guard = self.state.lock().unwrap();
-        match std::mem::replace(&mut *guard, SlotState::Polling) {
-            SlotState::Idle(io) => Some(io),
-            prev => {
-                *guard = prev;
-                None
-            }
-        }
-    }
-
-    /// Return `io` after polling unless the slot closed concurrently; otherwise drop `io` outside
-    /// the lock and return `false`.
-    fn restore_after_poll(&self, io: T) -> bool {
-        let dropped = {
-            let mut guard = self.state.lock().unwrap();
-            match *guard {
-                SlotState::Polling => {
-                    *guard = SlotState::Idle(io);
-                    None
-                }
-                SlotState::Closed => Some(io),
-                SlotState::Idle(_) => unreachable!("IoSlot::restore_after_poll while Idle"),
-            }
-        };
-        let still_open = dropped.is_none();
-        drop(dropped);
-        still_open
-    }
-
-    fn finish_closed(&self) -> bool {
-        let mut guard = self.state.lock().unwrap();
-        let was_closed = matches!(*guard, SlotState::Closed);
-        *guard = SlotState::Closed;
-        was_closed
-    }
-
-    fn poll_with<R>(
-        &self,
-        f: impl FnOnce(&mut T) -> Poll<std::io::Result<R>>,
-    ) -> Poll<std::io::Result<R>> {
-        let Some(mut io) = self.take_for_poll() else {
-            return Poll::Ready(Err(client_closed_io_err()));
-        };
-        let res = f(&mut io);
-        if self.restore_after_poll(io) {
-            res
-        } else {
-            Poll::Ready(Err(client_closed_io_err()))
-        }
-    }
-}
-
-impl<T: Send> ForceClose for IoSlot<T> {
-    fn force_close(&self) {
-        // Take under lock and drop outside lock so socket/connector teardown never blocks the
-        // registry or deadlocks on re-entrant `S2::close()`.
-        let io = {
-            let mut guard = self.state.lock().unwrap();
-            match std::mem::replace(&mut *guard, SlotState::Closed) {
-                SlotState::Idle(io) => Some(io),
-                SlotState::Polling | SlotState::Closed => None,
-            }
-        };
-        drop(io);
-    }
-}
-
-#[derive(Default)]
-struct CloseRegistryState {
-    closed: bool,
-    teardown_owner: Option<std::thread::ThreadId>,
-    next_id: u64,
-    handles: HashMap<u64, Arc<dyn ForceClose>>,
-}
-
-/// Drop guard that removes a tracked handle from [`CloseRegistry`] when the owning future or I/O
-/// stream finishes normally.
-struct Registration {
-    registry: CloseRegistry,
-    id: Option<u64>,
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.registry.unregister(id);
-        }
-    }
-}
-
-/// Tracks active HTTP/2 transport streams and in-progress dial futures (DNS/TCP/TLS) so
-/// synchronous `S2::close()` (`C12`) tears down every live and handshaking socket before
-/// returning—even on a current-thread runtime and across concurrent `close()` callers—while
-/// allowing re-entrant `close()` from inside custom connector `poll` / `Drop` without deadlocking.
-#[derive(Clone, Default)]
-struct CloseRegistry {
-    inner: Arc<Mutex<CloseRegistryState>>,
-    teardown_cv: Arc<std::sync::Condvar>,
-}
-
-impl CloseRegistry {
-    fn track<T: Send + 'static>(&self, value: T) -> (Arc<IoSlot<T>>, Registration) {
-        let slot = Arc::new(IoSlot::new(value));
-        let id = self.register(slot.clone());
-        (
-            slot,
-            Registration {
-                registry: self.clone(),
-                id,
-            },
-        )
-    }
-
-    fn register(&self, handle: Arc<dyn ForceClose>) -> Option<u64> {
-        let mut state = self.inner.lock().unwrap();
-        if state.closed {
-            drop(state);
-            handle.force_close();
-            return None;
-        }
-        let id = state.next_id;
-        state.next_id += 1;
-        state.handles.insert(id, handle);
-        Some(id)
-    }
-
-    fn unregister(&self, id: u64) {
-        self.inner.lock().unwrap().handles.remove(&id);
-    }
-
-    fn close_all(&self) {
-        struct TeardownGuard<'a>(&'a CloseRegistry);
-        impl Drop for TeardownGuard<'_> {
-            fn drop(&mut self) {
-                let mut state = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-                state.teardown_owner = None;
-                self.0.teardown_cv.notify_all();
-            }
-        }
-
-        let current_tid = std::thread::current().id();
-        let handles: Vec<Arc<dyn ForceClose>> = {
-            let mut state = self.inner.lock().unwrap();
-            state.closed = true;
-            if state.teardown_owner == Some(current_tid) {
-                // Re-entrant `close()` from inside a resource's `Drop` / `poll` on this thread.
-                return;
-            }
-            while state.teardown_owner.is_some() {
-                state = self.teardown_cv.wait(state).unwrap();
-            }
-            let handles: Vec<_> = state.handles.drain().map(|(_, h)| h).collect();
-            if handles.is_empty() {
-                return;
-            }
-            state.teardown_owner = Some(current_tid);
-            handles
-        };
-        let _guard = TeardownGuard(self);
-        for handle in handles {
-            handle.force_close();
-        }
-    }
-}
-
-fn client_closed_io_err() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "client closed")
-}
-
-/// Wraps an in-progress connector future (TCP connect + TLS handshake) in [`CloseRegistry`] and
-/// transfers the resulting transport into a registered [`ManagedIo`] without holding any lock
-/// across `Future::poll` or `Drop` (`C12`).
-struct DialManagedFuture<F> {
-    slot: Arc<IoSlot<F>>,
-    shared: Option<Arc<ConnShared>>,
-    registry: CloseRegistry,
-    _reg: Registration,
-}
-
-impl<F, Io, E> Future for DialManagedFuture<F>
-where
-    F: Future<Output = Result<Io, E>> + Unpin,
-    Io: Send + 'static,
-    E: Into<BoxError>,
-{
-    type Output = Result<ManagedIo<TokioIo<Io>>, DialError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let Some(mut fut) = this.slot.take_for_poll() else {
-            return Poll::Ready(Err(DialError::Aborted));
-        };
-        match Pin::new(&mut fut).poll(cx) {
-            Poll::Pending => {
-                if this.slot.restore_after_poll(fut) {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(Err(DialError::Aborted))
-                }
-            }
-            Poll::Ready(Err(err)) => {
-                let was_closed = this.slot.finish_closed();
-                drop(fut);
-                if was_closed {
-                    Poll::Ready(Err(DialError::Aborted))
-                } else {
-                    Poll::Ready(Err(DialError::Connect(format_error_chain(
-                        err.into().as_ref(),
-                    ))))
-                }
-            }
-            Poll::Ready(Ok(io)) => {
-                let was_closed = this.slot.finish_closed();
-                drop(fut);
-                if was_closed {
-                    drop(io);
-                    return Poll::Ready(Err(DialError::Aborted));
-                }
-                let shared = this
-                    .shared
-                    .take()
-                    .expect("DialManagedFuture polled after completion");
-                match ManagedIo::try_new(TokioIo::new(io), shared, &this.registry) {
-                    Some(managed) => Poll::Ready(Ok(managed)),
-                    None => Poll::Ready(Err(DialError::Aborted)),
-                }
-            }
-        }
-    }
-}
-
-/// `tokio::io` wrapper placed directly beneath `h2::client::Connection` to:
-/// 1. Synchronously drop live transport streams on `S2::close()` (`C12`), and
-/// 2. Record [`ReadActivity`] on real inbound connection reads (`C13b`), never on locally buffered
-///    `RecvStream` dequeues.
-struct ManagedIo<T> {
-    slot: Arc<IoSlot<T>>,
+/// `tokio::io` wrapper placed directly beneath `h2::client::Connection` to record
+/// [`ReadActivity`] on real inbound connection reads (`C13b`), never on locally buffered
+/// `RecvStream` dequeues.
+struct ActivityIo<T> {
+    io: T,
     shared: Arc<ConnShared>,
-    _reg: Registration,
 }
 
-impl<T: Send + 'static> ManagedIo<T> {
-    fn try_new(io: T, shared: Arc<ConnShared>, registry: &CloseRegistry) -> Option<Self> {
-        let (slot, reg) = registry.track(io);
-        reg.id.is_some().then_some(Self {
-            slot,
-            shared,
-            _reg: reg,
-        })
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for ManagedIo<T> {
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1088,7 +822,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for ManagedIo<T> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
-        let res = this.slot.poll_with(|io| Pin::new(io).poll_read(cx, buf));
+        let res = Pin::new(&mut this.io).poll_read(cx, buf);
         if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             this.shared.activity.touch();
         }
@@ -1096,28 +830,25 @@ impl<T: AsyncRead + Unpin> AsyncRead for ManagedIo<T> {
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for ManagedIo<T> {
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.slot.poll_with(|io| Pin::new(io).poll_write(cx, buf))
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.slot.poll_with(|io| Pin::new(io).poll_flush(cx))
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.slot.poll_with(|io| Pin::new(io).poll_shutdown(cx))
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 
     fn is_write_vectored(&self) -> bool {
-        matches!(
-            &*self.slot.state.lock().unwrap(),
-            SlotState::Idle(io) if io.is_write_vectored()
-        )
+        self.io.is_write_vectored()
     }
 
     fn poll_write_vectored(
@@ -1125,8 +856,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ManagedIo<T> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        self.slot
-            .poll_with(|io| Pin::new(io).poll_write_vectored(cx, bufs))
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
     }
 }
 
@@ -1814,7 +1544,6 @@ struct HostPool<C> {
     state: StdRwLock<HostPoolState>,
     connector: C,
     shutdown: CancellationToken,
-    close_registry: CloseRegistry,
     reaper_notify: Arc<Notify>,
 }
 
@@ -1868,7 +1597,6 @@ where
             }),
             connector: pool.connector.clone(),
             shutdown: pool.shutdown.clone(),
-            close_registry: pool.close_registry.clone(),
             reaper_notify: pool.reaper_notify.clone(),
         }
     }
@@ -1958,7 +1686,6 @@ where
         let connection_timeout = self.connection_timeout;
         let http2 = self.http2;
         let shutdown = self.shutdown.clone();
-        let close_registry = self.close_registry.clone();
 
         tokio::spawn(async move {
             struct RemoveOnDrop<C: Connect> {
@@ -1987,7 +1714,6 @@ where
                 http2,
                 shutdown.clone(),
                 shared.clone(),
-                close_registry,
             )
             .await
             {
@@ -2008,6 +1734,10 @@ where
                 }
             };
 
+            if shutdown.is_cancelled() {
+                let _ = tx.send(DialOutcome::Aborted);
+                return;
+            }
             shared.update_peer_max_streams(conn.max_concurrent_send_streams());
             if let Some(pool) = weak_pool.upgrade() {
                 pool.promote_ready(id, sender.clone());
@@ -2249,11 +1979,10 @@ async fn dial_http2<C: Connect>(
     http2_config: Http2Config,
     shutdown: CancellationToken,
     shared: Arc<ConnShared>,
-    close_registry: CloseRegistry,
 ) -> Result<
     (
         H2SendRequest,
-        h2::client::Connection<ManagedIo<TokioIo<C::Io>>, Bytes>,
+        h2::client::Connection<ActivityIo<TokioIo<C::Io>>, Bytes>,
     ),
     DialError,
 > {
@@ -2261,14 +1990,10 @@ async fn dial_http2<C: Connect>(
         futures_util::future::poll_fn(|cx| connector.poll_ready(cx))
             .await
             .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
-        let (slot, _reg) = close_registry.track(Box::pin(connector.call(origin_uri)));
-        let managed = DialManagedFuture {
-            slot,
-            shared: Some(shared),
-            registry: close_registry,
-            _reg,
-        }
-        .await?;
+        let io = connector
+            .call(origin_uri)
+            .await
+            .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
         let mut builder = h2::client::Builder::new();
         builder
@@ -2276,7 +2001,10 @@ async fn dial_http2<C: Connect>(
             .initial_connection_window_size(conn_window)
             .enable_push(false);
         builder
-            .handshake::<_, Bytes>(managed)
+            .handshake::<_, Bytes>(ActivityIo {
+                io: TokioIo::new(io),
+                shared,
+            })
             .await
             .map_err(|e| DialError::Connect(format_error_chain(&e)))
     };
@@ -2330,7 +2058,6 @@ pub(crate) struct Pool<C> {
     hosts: Arc<StdRwLock<PoolHosts<C>>>,
     connector: C,
     shutdown: CancellationToken,
-    close_registry: CloseRegistry,
     reaper_notify: Arc<Notify>,
     reaper: OnceLock<AbortOnDropHandle<()>>,
 }
@@ -2340,7 +2067,6 @@ impl<C> Drop for Pool<C> {
         // Cancel any in-flight dials or live connection tasks if the last client/handle is
         // dropped without calling `S2::close()`.
         self.shutdown.cancel();
-        self.close_registry.close_all();
     }
 }
 
@@ -2365,7 +2091,6 @@ where
             hosts,
             connector,
             shutdown,
-            close_registry: CloseRegistry::default(),
             reaper_notify: Arc::new(Notify::new()),
             reaper: OnceLock::new(),
         }
@@ -2839,14 +2564,13 @@ where
             hosts.closed = true;
             hosts.map.drain().map(|(_, pool)| pool).collect()
         };
+        // C12: publish shutdown before detaching pooled handles so any concurrent in-flight
+        // request classifies teardown as `HttpError::Closed` (`AbortedError`), never a retryable
+        // `ConnectionLostError`.
+        self.shutdown.cancel();
         for pool in pools {
             pool.clear_and_detach();
         }
-        // C12: publish shutdown BEFORE tearing down sockets so any concurrent in-flight request
-        // observing socket closure classifies it as `HttpError::Closed` (`AbortedError`), never a
-        // retryable `ConnectionLostError`.
-        self.shutdown.cancel();
-        self.close_registry.close_all();
     }
 }
 
@@ -3950,160 +3674,82 @@ mod tests {
     }
 
     // spec: r1 C12
-    #[test]
-    fn close_registry_serializes_concurrent_close_all() {
-        use std::sync::{Barrier, Condvar, Mutex};
-
-        struct SlowClose {
-            entered: Arc<Barrier>,
-            release: Arc<(Mutex<bool>, Condvar)>,
-            finished: Arc<AtomicBool>,
-        }
-
-        impl ForceClose for SlowClose {
-            fn force_close(&self) {
-                self.entered.wait();
-                let (lock, cvar) = &*self.release;
-                let mut done = lock.lock().unwrap();
-                while !*done {
-                    done = cvar.wait(done).unwrap();
-                }
-                self.finished.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let registry = CloseRegistry::default();
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let finished = Arc::new(AtomicBool::new(false));
-        let _id = registry.register(Arc::new(SlowClose {
-            entered: entered.clone(),
-            release: release.clone(),
-            finished: finished.clone(),
-        }));
-
-        let first = std::thread::spawn({
-            let registry = registry.clone();
-            move || registry.close_all()
-        });
-        entered.wait();
-
-        // A second concurrent close_all() must block until the first finishes tearing down the
-        // registered resource.
-        let second = std::thread::spawn({
-            let registry = registry.clone();
-            let finished = finished.clone();
-            move || {
-                registry.close_all();
-                assert!(
-                    finished.load(Ordering::SeqCst),
-                    "concurrent close_all() returned before teardown finished"
-                );
-            }
-        });
-
-        // Give `second` a brief moment to contend on `teardown_lock`, then release `first`.
-        std::thread::sleep(Duration::from_millis(15));
-        assert!(!finished.load(Ordering::SeqCst));
-        {
-            let (lock, cvar) = &*release;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
-        first.join().unwrap();
-        second.join().unwrap();
-    }
-
-    // spec: r1 C12
     #[tokio::test]
-    async fn reentrant_close_from_dial_poll_and_drop_never_deadlocks() {
-        // 1. Re-entrant `close_all()` inside `DialManagedFuture::poll`.
-        let registry = CloseRegistry::default();
-        let dropped = Arc::new(AtomicBool::new(false));
-        struct ReentrantPollFut {
-            registry: CloseRegistry,
+    async fn reentrant_pool_close_from_custom_connector_never_deadlocks() {
+        #[derive(Clone)]
+        struct ReentrantConnector {
+            pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
             dropped: Arc<AtomicBool>,
         }
-        impl Drop for ReentrantPollFut {
+
+        struct ReentrantDialFut {
+            pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ReentrantDialFut {
             fn drop(&mut self) {
                 self.dropped.store(true, Ordering::SeqCst);
-                self.registry.close_all();
+                if let Some(pool) = self.pool.get() {
+                    pool.close();
+                }
             }
         }
-        impl Future for ReentrantPollFut {
-            type Output = Result<DuplexStream, std::io::Error>;
+
+        impl Future for ReentrantDialFut {
+            type Output = Result<TokioIo<DuplexStream>, std::io::Error>;
             fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-                self.registry.close_all();
+                if let Some(pool) = self.pool.get() {
+                    pool.close();
+                }
                 Poll::Pending
             }
         }
 
-        let (slot, reg) = registry.track(ReentrantPollFut {
-            registry: registry.clone(),
-            dropped: dropped.clone(),
-        });
-        let dial = DialManagedFuture {
-            slot,
-            shared: Some(Arc::new(ConnShared {
-                max_concurrent_requests: 1,
-                permits: Mutex::new(PermitState {
-                    active_requests: 0,
-                    idle_since: None,
-                    retired: false,
-                }),
-                activity: ReadActivity::new(),
-                active_notify: Notify::new(),
-                peer_max_streams: AtomicUsize::new(usize::MAX),
-                closed: AtomicBool::new(false),
-                reaper_notify: Arc::new(Notify::new()),
-            })),
-            registry: registry.clone(),
-            _reg: reg,
-        };
-        assert!(matches!(dial.await, Err(DialError::Aborted)));
-        assert!(dropped.load(Ordering::SeqCst));
+        impl Service<Uri> for ReentrantConnector {
+            type Response = TokioIo<DuplexStream>;
+            type Error = std::io::Error;
+            type Future = ReentrantDialFut;
 
-        // 2. Re-entrant `close_all()` inside a tracked resource's `Drop` during `close_all()`.
-        let registry2 = CloseRegistry::default();
-        let dropped2 = Arc::new(AtomicBool::new(false));
-        struct ReentrantDrop {
-            registry: CloseRegistry,
-            dropped: Arc<AtomicBool>,
-        }
-        impl Drop for ReentrantDrop {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-                self.registry.close_all();
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
             }
-        }
-        let (_slot2, _reg2) = registry2.track(ReentrantDrop {
-            registry: registry2.clone(),
-            dropped: dropped2.clone(),
-        });
-        registry2.close_all();
-        assert!(dropped2.load(Ordering::SeqCst));
-    }
 
-    // spec: r1 C12
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pool_close_publishes_shutdown_before_teardown_completes() {
-        use std::sync::{Barrier, Condvar};
-
-        struct BlockingTeardown {
-            entered: Arc<Barrier>,
-            release: Arc<(Mutex<bool>, Condvar)>,
-        }
-        impl ForceClose for BlockingTeardown {
-            fn force_close(&self) {
-                self.entered.wait();
-                let (lock, cvar) = &*self.release;
-                let mut done = lock.lock().unwrap();
-                while !*done {
-                    done = cvar.wait(done).unwrap();
+            fn call(&mut self, _dst: Uri) -> Self::Future {
+                ReentrantDialFut {
+                    pool: self.pool.clone(),
+                    dropped: self.dropped.clone(),
                 }
             }
         }
 
+        let slot = Arc::new(OnceLock::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pool = Arc::new(Pool::new(
+            ReentrantConnector {
+                pool: slot.clone(),
+                dropped: dropped.clone(),
+            },
+            Duration::from_secs(5),
+            Http2Config::new(),
+            CancellationToken::new(),
+        ));
+        let _ = slot.set(pool.clone());
+
+        let req = RequestBuilder::get("http://localhost:8080/tail".parse().unwrap())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
+            .await
+            .expect("re-entrant close inside connector poll/Drop must not deadlock");
+        assert!(matches!(res, Err(HttpError::Closed)));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    // spec: r1 C12
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pool_close_fails_inflight_unary_with_closed_and_tears_down_connection() {
         let connector = DuplexH2Connector::new();
         let pool = Arc::new(test_pool_with(connector.clone(), Http2Config::new()));
 
@@ -4117,36 +3763,19 @@ mod tests {
         });
         connector.wait_active_connections(1).await;
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let _blocker = pool.close_registry.register(Arc::new(BlockingTeardown {
-            entered: entered.clone(),
-            release: release.clone(),
-        }));
+        pool.close();
 
-        let closer = std::thread::spawn({
-            let pool = pool.clone();
-            move || pool.close()
-        });
-        entered.wait();
-
-        // While teardown is still paused mid-way, the in-flight request must ALREADY resolve as
-        // `HttpError::Closed` (`AbortedError`), never `HttpError::Transport` (`ConnectionLost`).
         let res = tokio::time::timeout(Duration::from_secs(2), call)
             .await
-            .expect("in-flight unary call must settle during Pool::close")
+            .expect("in-flight unary call must settle on Pool::close")
             .unwrap();
         assert!(
             matches!(res, Err(HttpError::Closed)),
             "expected HttpError::Closed, got {:?}",
             res.err()
         );
-
-        {
-            let (lock, cvar) = &*release;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
-        closer.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), connector.wait_active_connections(0))
+            .await
+            .expect("Pool::close must tear down pooled connection");
     }
 }

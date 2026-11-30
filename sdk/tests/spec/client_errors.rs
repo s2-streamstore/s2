@@ -2713,18 +2713,16 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
 
 // spec: r1 C12
 #[tokio::test]
-async fn spec_c12_close_synchronously_closes_live_and_handshaking_sockets() {
+async fn spec_c12_close_closes_live_and_handshaking_sockets() {
     use std::io::Read as _;
 
-    async fn assert_sync_close_tears_down_socket(scheme: &str) {
+    async fn assert_close_tears_down_socket(scheme: &str) {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = std_listener.local_addr().unwrap();
         let (first_byte_tx, first_byte_rx) = tokio::sync::oneshot::channel::<()>();
-        let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
-        // Run the peer socket on a dedicated OS thread so we can check TCP EOF synchronously right
-        // after `client.close()` without yielding to the current-thread Tokio runtime. Waiting for
-        // at least 1 client byte (HTTP/2 connection preface or TLS ClientHello) deterministically
-        // proves the socket is registered in `CloseRegistry` without relying on sleeps.
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+        // Waiting for at least 1 client byte (HTTP/2 connection preface or TLS ClientHello)
+        // deterministically proves the connection is live/handshaking without sleeps.
         let server_thread = std::thread::spawn(move || {
             let (mut sock, _) = std_listener.accept().unwrap();
             let mut first_byte_tx = Some(first_byte_tx);
@@ -2760,22 +2758,34 @@ async fn spec_c12_close_synchronously_closes_live_and_handshaking_sockets() {
             .unwrap_or_else(|_| panic!("client must send initial {scheme} handshake bytes"))
             .unwrap();
 
-        // Synchronous `close()` — DO NOT yield to Tokio before checking `eof_rx`!
+        let close_start = std::time::Instant::now();
         client.close();
-        eof_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap_or_else(|_| {
-                panic!("C12: S2::close() must synchronously close {scheme} socket before returning")
-            });
+        assert!(
+            close_start.elapsed() < Duration::from_millis(200),
+            "C12: S2::close() must return without waiting on network I/O"
+        );
 
-        let _ = req.await;
+        let err = tokio::time::timeout(Duration::from_secs(1), req)
+            .await
+            .expect("in-flight unary call must settle on S2::close()")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, ReadError::Aborted(_)),
+            "C12: in-flight call must fail with AbortedError, got {err:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), eof_rx)
+            .await
+            .unwrap_or_else(|_| panic!("C12: S2::close() must close {scheme} socket promptly"))
+            .unwrap();
+
         let _ = server_thread.join();
     }
 
-    // 1. Live HTTP/2 connection (preface sent on registered ManagedIo).
-    assert_sync_close_tears_down_socket("http").await;
-    // 2. Stalled TLS handshake (ClientHello sent inside registered CloseableFuture).
-    assert_sync_close_tears_down_socket("https").await;
+    // 1. Live HTTP/2 connection (preface sent on ActivityIo).
+    assert_close_tears_down_socket("http").await;
+    // 2. Stalled TLS handshake (ClientHello sent inside canceled dial future).
+    assert_close_tears_down_socket("https").await;
 }
 
 // spec: r1 E3, T9

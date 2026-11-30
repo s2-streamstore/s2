@@ -394,8 +394,8 @@ impl BaseClient {
             let _guard = self.inner.close_lock.lock().unwrap();
             self.inner.session_close.close_all()
         };
-        // `Pool::close` serializes socket teardown internally (`CloseRegistry`), so running it
-        // outside `close_lock` ensures no caller waker fires while `close_lock` is held.
+        // Evict pooled handles and cancel pool tasks outside `close_lock` so no caller waker or
+        // connector drop runs while `close_lock` is held.
         self.inner.client.close();
         for wake in wakes {
             wake.finish();
