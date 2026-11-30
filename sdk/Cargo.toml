@@ -35,7 +35,7 @@ bytes = { workspace = true }
 flate2.workspace = true
 futures-core = { workspace = true }
 futures-util = { workspace = true }
-h2 = "0.4"
+h2 = "0.4.16"
 http = { workspace = true }
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "tls12"] }

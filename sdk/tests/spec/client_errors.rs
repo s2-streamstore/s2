@@ -1611,8 +1611,8 @@ async fn spec_c13b_http2_keepalive_ping_timeout_maps_to_connection_lost_and_spil
     assert_eq!(pool_server.connection_count(), 2);
 
     // 2. C13b: Raw HTTP/2 peer completes handshake and accepts request HEADERS, then ignores
-    //    keep-alive PING frames. After 20s (PING sent) + 10s (PING timeout), hyper closes the
-    //    connection and the SDK MUST classify it as ConnectionLostError (not TimeoutError).
+    //    keep-alive PING frames. After 20s (PING sent) + 10s (PING timeout), the SDK closes the
+    //    connection and MUST classify it as ConnectionLostError (not TimeoutError).
     let mut peer = RawH2KeepalivePeer::start(Vec::new()).await;
     let ping_client = peer.client();
     let ping_stream = ping_client.basin(basin_name).stream(stream_name);

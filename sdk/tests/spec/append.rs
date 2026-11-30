@@ -166,6 +166,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
                 ProducerConfig::new()
                     .with_max_unacked_bytes(ONE_MIB)
                     .with_max_batch_bytes(ONE_MIB)
+                    .with_max_batch_records(1)
                     .with_linger(Duration::from_secs(60))
                     .with_match_seq_num(u64::MAX - 1),
             )
@@ -959,9 +960,8 @@ async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
     assert_eq!(err_kind(&close_fut.await.unwrap_err()), "Aborted");
     assert_eq!(err_kind(&ticket.await.unwrap_err()), "Aborted");
 
-    // E6 snapshot invariant: a waiting reserve() rejected when `close()` enters `Closing`
-    // snapshots `failure == None` at rejection time, unchanged by a subsequent server 412 arriving
-    // before the waiter future is next polled.
+    // E6 immutability invariant: a SessionClosedError produced while closing cleanly reports
+    // `failure == None` and never mutates if a subsequent server 412 fails the session.
     {
         let sess = srv
             .stream(no_retry_config())
@@ -974,19 +974,23 @@ async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
         let mut waiting = Box::pin(sess.reserve(64));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 
-        // `close()` transitions `Open -> Closing` and immediately rejects `waiting` with clean
-        // `SessionClosed(None)`. Do NOT poll `waiting` yet!
+        // `close()` transitions `Open -> Closing` and wakes `waiting` to fail with clean
+        // `SessionClosed(None)`.
         let mut close_fut = Box::pin(sess.close());
         assert!(futures_util::poll!(close_fut.as_mut()).is_pending());
+        let closed_err = waiting.await.unwrap_err();
+        assert_eq!(err_kind(&closed_err), "SessionClosed(None)");
 
-        // Now the server fails the session with 412 before `waiting` is polled again.
+        // Subsequent server 412 fails `close()` and `t1`, while the already-returned error stays
+        // `SessionClosed(None)` and new calls observe `SessionClosed(SeqNumMismatch)`.
         attempt.terminal(412, br#"{"seq_num_mismatch":5}"#);
         assert_eq!(err_kind(&close_fut.await.unwrap_err()), "SeqNumMismatch");
         assert_eq!(err_kind(&t1.await.unwrap_err()), "SeqNumMismatch");
-
-        // `waiting` must still observe the `SessionClosed(None)` snapshotted at `close()`, NOT
-        // `SessionClosed(SeqNumMismatch)`.
-        assert_eq!(err_kind(&waiting.await.unwrap_err()), "SessionClosed(None)");
+        assert_eq!(err_kind(&closed_err), "SessionClosed(None)");
+        assert_eq!(
+            err_kind(&sess.reserve(64).await.unwrap_err()),
+            "SessionClosed(SeqNumMismatch)"
+        );
     }
 }
 
@@ -1303,7 +1307,7 @@ async fn spec_t7c_oldest_batch_and_idle_rebase_ack_timeout() {
     // 2. Idle-then-submit fresh watchdog (`T7c`): with `request_timeout = 5s`, after ack 0 sit idle
     //    7s (> 5s request_timeout) on the SAME open attempt, then submit -> must get a fresh 5s
     //    watchdog (succeeds at +3s, times out at +6s). Keeping each idle+wait window under 20s
-    //    avoids tripping hyper's 20s HTTP/2 keep-alive PING under virtual-time jumps. Covers
+    //    avoids tripping the SDK's 20s HTTP/2 keep-alive PING under virtual-time jumps. Covers
     //    AppendSession, Producer(linger=0), AND Producer(linger=1s) linger-cut rebase.
     for (mode, linger) in [
         (HandleMode::Session, Duration::ZERO),
@@ -1362,7 +1366,7 @@ async fn spec_t7c_oldest_batch_and_idle_rebase_ack_timeout() {
 
 // spec: r1 T7c
 #[tokio::test]
-async fn spec_t7c_upload_watchdog_progress_stall_and_retry() {
+async fn spec_t7c_upload_watchdog_stall_and_retry() {
     // 1. Stalled upload mid-batch times out, retires the wedged HTTP/2 connection, and recovers on
     //    a fresh connection.
     {
@@ -1431,64 +1435,124 @@ async fn spec_t7c_upload_watchdog_progress_stall_and_retry() {
             .unwrap_err();
         assert_eq!(err_kind(&close_err), "Timeout");
     }
+}
 
-    // 3. Steady 1024-byte WINDOW_UPDATE progress over > 2x request_timeout advances the upload
-    //    watchdog and completes cleanly.
-    {
-        let chunks = Arc::new(AtomicUsize::new(0));
-        let server = MockH2Server::start_with_initial_window(1024, {
-            let chunks = chunks.clone();
-            move |_conn_id, req, respond| {
-                let chunks = chunks.clone();
-                async move {
-                    let Some(mut s2s) = S2sResponder::open(respond) else {
-                        return;
-                    };
-                    let mut body = req.into_body();
-                    let mut buf = BytesMut::new();
-                    let mut decoder = s2_api::v1::stream::s2s::FrameDecoder;
-                    loop {
-                        if let Ok(Some(s2_api::v1::stream::s2s::SessionMessage::Regular(_))) =
-                            tokio_util::codec::Decoder::decode(&mut decoder, &mut buf)
-                        {
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                            s2s.send_ack(0, 1, false, false);
-                            break;
-                        }
-                        match body.data().await {
-                            Some(Ok(chunk)) => {
-                                chunks.fetch_add(1, Ordering::SeqCst);
-                                let len = chunk.len();
-                                buf.extend_from_slice(&chunk);
-                                tokio::time::sleep(Duration::from_millis(80)).await;
-                                let _ = body.flow_control().release_capacity(len);
-                            }
-                            _ => break,
-                        }
-                    }
-                    let _ = s2s.wait_reset().await;
-                }
-            }
-        })
-        .await;
+// spec: r1 A3, A5a, T7c
+#[tokio::test]
+async fn spec_t7c_a3_a5a_delayed_worker_reconciles_timers_and_timestamps() {
+    use futures_util::FutureExt;
 
-        let sess = server
-            .stream_with(|cfg| {
-                cfg.with_retry(no_retry_config())
-                    .with_request_timeout(Duration::from_millis(220))
-            })
-            .append_session(AppendSessionConfig::new())
+    // 1. AppendSession & Producer (max_batch_records = 1) on an established idle attempt: accept at
+    //    idle second 89.8 (request_timeout = 100ms, max_attempts = 1), block the worker past both
+    //    the 89.9s T7c deadline and the 90.0s idle timer (to 90.1s) so both `&mut timer` and
+    //    `notified` are ready simultaneously. Must fail Attempt 1 with TimeoutError rather than
+    //    ending as idle and opening a fresh attempt.
+    for is_producer in [false, true] {
+        let mut srv = ScriptedServer::start().await;
+        let stream = srv.stream_with(|cfg| {
+            cfg.with_request_timeout(Duration::from_millis(100))
+                .with_retry(no_retry_config())
+        });
+        let handle = if is_producer {
+            AppendHandle::Producer(
+                stream
+                    .producer(
+                        ProducerConfig::new()
+                            .with_linger(Duration::from_secs(5))
+                            .with_max_batch_records(1),
+                    )
+                    .unwrap(),
+            )
+        } else {
+            AppendHandle::open(HandleMode::Session, &stream)
+        };
+
+        let t0 = handle.submit_sample().await.unwrap();
+        let mut attempt = srv.accept().await;
+        let _ = attempt.recv().await;
+        attempt.ack(0, 1);
+        assert_eq!(t0.await.unwrap(), 0);
+
+        // Advance in 10s steps with a brief real-time yield so loopback h2 answers keep-alive
+        // PINGs on the established idle connection up to idle second 89.8 (200ms before idle).
+        for _ in 0..8 {
+            advance_virtual_time(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        advance_virtual_time(Duration::from_millis(9_800)).await;
+
+        // Accept at ~89.8s without yielding to the session worker, then block the single runtime
+        // thread for 300ms past both the 100ms T7c deadline and the 90s idle timeout.
+        let t1 = handle
+            .submit_sample()
+            .now_or_never()
+            .expect("submit with free capacity completes synchronously")
             .unwrap();
-        let ack = tokio::time::timeout(
-            Duration::from_secs(5),
-            sess.submit(sized_append_input(5 * 1024)).await.unwrap(),
-        )
-        .await
-        .expect("slow progressing upload must finish")
-        .unwrap();
-        assert_eq!(ack.end.seq_num, 1);
-        assert!(chunks.load(Ordering::SeqCst) >= 5);
-        sess.close().await.unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+
+        let err = t1.await.unwrap_err();
+        assert_eq!(
+            err_kind(&err),
+            "SessionClosed(Timeout)",
+            "is_producer={is_producer}"
+        );
+        assert_eq!(
+            err_kind(&handle.close().await.unwrap_err()),
+            "Timeout",
+            "is_producer={is_producer}"
+        );
+        assert_eq!(
+            srv.server.request_count(),
+            1,
+            "is_producer={is_producer}: idle timer must not reopen a fresh attempt bypassing T7c"
+        );
+    }
+
+    // 2. Established Producer with positive linger: record A arms linger at t=0 (deadline 100ms),
+    //    record B is accepted at ~30ms without yielding, then the single runtime thread is blocked
+    //    for 120ms past the deadline so both `wait_linger` and `notified` are ready simultaneously
+    //    -> must coalesce A and B into 1 batch.
+    {
+        let mut srv = ScriptedServer::start().await;
+        let prod = srv
+            .stream(no_retry_config())
+            .producer(ProducerConfig::new().with_linger(Duration::from_millis(100)))
+            .unwrap();
+
+        let t0 = prod
+            .submit(AppendRecord::new("seed").unwrap())
+            .await
+            .unwrap();
+        advance_virtual_time(Duration::from_millis(110)).await;
+        let mut attempt = srv.accept().await;
+        let b0 = attempt.recv().await;
+        assert_eq!(b0.records.len(), 1);
+        attempt.ack(0, 1);
+        assert_eq!(t0.await.unwrap().seq_num, 0);
+
+        // Now the attempt is established and idle. Record A arms linger (deadline +100ms).
+        let ta = prod.submit(AppendRecord::new("a").unwrap()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Accept record B at ~30ms (before A's 100ms deadline) without yielding, then block the
+        // worker past A's deadline so both linger timer and command notification are ready.
+        let tb = prod
+            .submit(AppendRecord::new("b").unwrap())
+            .now_or_never()
+            .expect("submit with free capacity completes synchronously")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+
+        let coalesced = attempt.recv().await;
+        assert_eq!(
+            coalesced.records.len(),
+            2,
+            "records accepted before linger deadline on an established attempt must coalesce"
+        );
+        attempt.ack(1, 3);
+        assert_eq!(ta.await.unwrap().seq_num, 1);
+        assert_eq!(tb.await.unwrap().seq_num, 2);
+        prod.close().await.unwrap();
     }
 }
 

@@ -3063,31 +3063,10 @@ async fn spec_vectors_batcher() {
             continue;
         }
 
-        let mut built_records = Vec::with_capacity(case.records.len());
-        let mut record_ctor_failed = false;
-        for (idx, r) in case.records.iter().enumerate() {
-            let body = vec![(idx % 251) as u8; r.body_len];
-            match AppendRecord::new(body) {
-                Ok(mut rec) => {
-                    if let Some(ts) = &r.timestamp {
-                        rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
-                    }
-                    built_records.push(rec);
-                }
-                Err(_) => {
-                    assert_eq!(expect.end, "ValidationError", "{label}");
-                    assert!(expect.batches.is_empty(), "{label}");
-                    record_ctor_failed = true;
-                    break;
-                }
-            }
-        }
-        if record_ctor_failed {
-            skipped_rust_type_enforced += 1;
-            eprintln!(
-                "batcher.json: verified > 1 MiB AppendRecord constructor rejection for {label}"
-            );
-            continue;
+        #[derive(Debug)]
+        enum BatchInputErr {
+            Upstream(String),
+            RecordValidation,
         }
 
         // Build BatcherConfig with 60s linger per vectors/README.md.
@@ -3157,25 +3136,45 @@ async fn spec_vectors_batcher() {
             BatcherInputEnd::Error { error } => Some(error.clone()),
         };
 
-        // 1. Run TryBatcher on ALL cases (including upstream error).
+        // Construct each record lazily as it is fed to TryBatcher / try_batch_iter so prior
+        // complete batches are emitted before a > 1 MiB record fails (`vectors/README.md`).
+        let lazy_items = || {
+            let records = case.records.iter().enumerate().map(|(idx, r)| {
+                let body = vec![(idx % 251) as u8; r.body_len];
+                match AppendRecord::new(body) {
+                    Ok(mut rec) => {
+                        if let Some(ts) = &r.timestamp {
+                            rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
+                        }
+                        Ok(rec)
+                    }
+                    Err(_) => Err(BatchInputErr::RecordValidation),
+                }
+            });
+            let tail = upstream_error
+                .clone()
+                .map(|e| Err(BatchInputErr::Upstream(e)))
+                .into_iter();
+            records.chain(tail)
+        };
+
+        // 1. Run TryBatcher on ALL cases (including > 1 MiB record validation and upstream errors).
         {
-            let mut items: Vec<Result<AppendRecord, String>> =
-                built_records.iter().cloned().map(Ok).collect();
-            if let Some(err) = &upstream_error {
-                items.push(Err(err.clone()));
-            }
             let mut batcher =
-                TryBatcher::new(futures_util::stream::iter(items), cfg.clone()).unwrap();
+                TryBatcher::new(futures_util::stream::iter(lazy_items()), cfg.clone()).unwrap();
             let mut actual = Vec::new();
             let mut end = "clean".to_owned();
             while let Some(item) = batcher.next().await {
                 match item {
                     Ok(batch) => actual.push(batch),
-                    Err(TryBatchError::Validation(_)) => {
+                    Err(
+                        TryBatchError::Validation(_)
+                        | TryBatchError::Input(BatchInputErr::RecordValidation),
+                    ) => {
                         end = "ValidationError".to_owned();
                         break;
                     }
-                    Err(TryBatchError::Input(e)) => {
+                    Err(TryBatchError::Input(BatchInputErr::Upstream(e))) => {
                         end = e;
                         break;
                     }
@@ -3189,14 +3188,9 @@ async fn spec_vectors_batcher() {
             assert_eq!(end, expect.end, "{label} (TryBatcher): end");
         }
 
-        // 2. Run try_batch_iter when input_end is clean or upstream error and expected end matches.
+        // 2. Run try_batch_iter on ALL cases.
         {
-            let mut items: Vec<Result<AppendRecord, String>> =
-                built_records.iter().cloned().map(Ok).collect();
-            if let Some(err) = &upstream_error {
-                items.push(Err(err.clone()));
-            }
-            let res = try_batch_iter(items, cfg.clone());
+            let res = try_batch_iter(lazy_items(), cfg.clone());
             match expect.end.as_str() {
                 "clean" => {
                     let actual = res.unwrap_or_else(|e| {
@@ -3206,21 +3200,46 @@ async fn spec_vectors_batcher() {
                 }
                 "ValidationError" => {
                     assert!(
-                        matches!(res, Err(TryBatchError::Validation(_))),
+                        matches!(
+                            res,
+                            Err(TryBatchError::Validation(_)
+                                | TryBatchError::Input(BatchInputErr::RecordValidation))
+                        ),
                         "{label} (try_batch_iter): expected ValidationError, got {res:?}"
                     );
                 }
                 expected_upstream => {
                     assert!(
-                        matches!(&res, Err(TryBatchError::Input(e)) if e == expected_upstream),
+                        matches!(
+                            &res,
+                            Err(TryBatchError::Input(BatchInputErr::Upstream(e)))
+                                if e == expected_upstream
+                        ),
                         "{label} (try_batch_iter): expected Input({expected_upstream:?}), got {res:?}"
                     );
                 }
             }
         }
 
-        // 3. Run infallible Batcher + batch_iter on clean input_end cases (per vectors/README.md).
-        if upstream_error.is_none() {
+        // 3. Run infallible Batcher + batch_iter when all records are constructible and input_end
+        //    is clean (per vectors/README.md).
+        let maybe_records: Result<Vec<AppendRecord>, _> = case
+            .records
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let body = vec![(idx % 251) as u8; r.body_len];
+                AppendRecord::new(body).map(|mut rec| {
+                    if let Some(ts) = &r.timestamp {
+                        rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
+                    }
+                    rec
+                })
+            })
+            .collect();
+        if upstream_error.is_none()
+            && let Ok(built_records) = maybe_records
+        {
             let mut batcher = Batcher::new(
                 futures_util::stream::iter(built_records.clone()),
                 cfg.clone(),
@@ -3254,7 +3273,7 @@ async fn spec_vectors_batcher() {
     }
 
     assert_eq!(
-        skipped_rust_type_enforced, 2,
-        "expected exactly 2 constructor/type-enforced skips in batcher.json"
+        skipped_rust_type_enforced, 1,
+        "expected exactly 1 unrepresentable u64 timestamp skip in batcher.json"
     );
 }

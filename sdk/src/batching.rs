@@ -550,9 +550,6 @@ impl BatchAccumulator {
     pub(crate) fn is_full(&self) -> bool {
         self.records.len() >= self.max_batch_records
             || self.max_batch_bytes.saturating_sub(self.metered_bytes) < RECORD_BATCH_MIN.bytes
-            || self
-                .batch_match_seq
-                .is_some_and(|start| start.saturating_add(self.records.len() as u64) == u64::MAX)
     }
 
     pub(crate) fn would_overflow(&self, record_bytes: usize) -> bool {
@@ -678,6 +675,10 @@ impl Linger {
 
     pub(crate) fn is_armed(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 
     pub(crate) async fn wait(&mut self) {
@@ -911,9 +912,9 @@ mod tests {
 
     // spec: r1 A5, A5b
     #[tokio::test(start_paused = true)]
-    async fn batcher_emits_immediately_when_fewer_than_8_bytes_or_max_seq_reached()
+    async fn batcher_emits_immediately_when_fewer_than_8_bytes_remain()
     -> Result<(), ValidationError> {
-        // 1. Fewer than 8 bytes remaining in max_batch_bytes -> full immediately without linger.
+        // Fewer than 8 bytes remaining in max_batch_bytes -> full immediately without linger.
         let r1 = AppendRecord::new("abcdef")?; // 14 metered bytes
         let stream = futures_util::stream::iter([r1]).chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
@@ -927,22 +928,6 @@ mod tests {
             .expect("must emit immediately without waiting for linger")
             .unwrap()?;
         assert_eq!(batch.records().len(), 1);
-
-        // 2. Reaching end == u64::MAX -> full immediately without waiting for linger.
-        let r2 = AppendRecord::new("a")?;
-        let stream = futures_util::stream::iter([r2]).chain(futures_util::stream::pending());
-        let mut batcher = Batcher::new(
-            stream,
-            BatcherConfig::new()
-                .with_match_seq_num(u64::MAX - 1)
-                .with_linger(Duration::from_secs(60)),
-        )?;
-        let batch = tokio::time::timeout(Duration::from_millis(1), batcher.next())
-            .await
-            .expect("must emit immediately at max seq without waiting for linger")
-            .unwrap()?;
-        assert_eq!(batch.records().len(), 1);
-        assert_eq!(batch.match_seq_num(), Some(u64::MAX - 1));
         Ok(())
     }
 

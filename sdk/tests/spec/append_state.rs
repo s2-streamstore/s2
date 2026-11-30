@@ -40,7 +40,6 @@ struct AppendStateCase {
     name: String,
     mode: String,
     #[serde(default)]
-    #[allow(dead_code)]
     transport: Option<String>,
     #[serde(default)]
     max_attempts: Option<u32>,
@@ -184,7 +183,8 @@ struct StateExpect {
     unacked_records: Option<usize>,
     #[serde(default)]
     acked_records: Option<u64>,
-    last_ack: Option<AckSpec>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    last_ack: Nullable<AckSpec>,
 }
 
 #[derive(Deserialize)]
@@ -492,11 +492,19 @@ fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
             }
         }
     }
-    assert_eq!(
-        handle.last_ack(),
-        exp.last_ack.as_ref().map(AckSpec::to_ack),
-        "{label}: last_ack"
-    );
+    match &exp.last_ack {
+        Nullable::Omitted => {}
+        Nullable::Null => assert!(
+            handle.last_ack().is_none(),
+            "{label}: expected last_ack == None, got {:?}",
+            handle.last_ack()
+        ),
+        Nullable::Some(expected) => assert_eq!(
+            handle.last_ack(),
+            Some(expected.to_ack()),
+            "{label}: last_ack"
+        ),
+    }
 }
 
 fn build_error_body(
@@ -546,6 +554,7 @@ struct AppendStateRunner {
     handle: Arc<AppendHandle>,
     active: Option<ActiveAttempt>,
     prev_conn_id: Option<usize>,
+    expected_requests: usize,
     pending_submits: HashMap<String, PendingSubmitFuture>,
     tickets: HashMap<String, Ticket>,
     pending_ops: HashMap<String, PendingOpFuture>,
@@ -554,6 +563,11 @@ struct AppendStateRunner {
 impl AppendStateRunner {
     async fn new(case: &AppendStateCase) -> Self {
         let case_label = format!("[{}][{}] {}", case.rule, case.mode, case.name);
+        assert!(
+            case.transport.as_deref().is_none_or(|t| t == "s2s"),
+            "{case_label}: unsupported transport {:?}",
+            case.transport
+        );
         let (req_tx, req_rx) = mpsc::unbounded_channel::<IncomingRequest>();
         let (mock_server, endpoint_url) = if case.connect_error {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -645,6 +659,7 @@ impl AppendStateRunner {
             handle,
             active: None,
             prev_conn_id: None,
+            expected_requests: 0,
             pending_submits: HashMap::new(),
             tickets: HashMap::new(),
             pending_ops: HashMap::new(),
@@ -946,6 +961,7 @@ impl AppendStateRunner {
             );
         }
         self.prev_conn_id = Some(req.conn_id);
+        self.expected_requests += 1;
 
         if let Some(resp) = response {
             let body = build_error_body(
@@ -1133,8 +1149,23 @@ impl AppendStateRunner {
     }
 
     async fn finish(mut self) {
+        let is_closed = !self.handle.is_open()
+            && match &*self.handle {
+                AppendHandle::Session(s) => s.unacked_batches() == 0,
+                AppendHandle::Producer(p) => p.unacked_records() == 0,
+            };
+        if is_closed {
+            // Idempotent wait ensures the session background task has exited before verifying
+            // no unexpected extra requests were opened.
+            let _ = step_timeout(
+                &self.case_label,
+                "closed session task completion",
+                self.handle.close(),
+            )
+            .await;
+        }
         if let Some(mut cur) = self.active.take() {
-            if !self.handle.is_open() {
+            if is_closed || cur.server_ended_response {
                 cur.assert_no_extra_sends(&self.case_label).await;
             } else if cur.saw_expect_send
                 && let Some(Some(extra)) = futures_util::FutureExt::now_or_never(read_append_input(
@@ -1150,6 +1181,14 @@ impl AppendStateRunner {
             }
         }
         tokio::task::yield_now().await;
+        if let Some(server) = &self.mock_server {
+            assert_eq!(
+                server.request_count(),
+                self.expected_requests,
+                "{}: SDK opened an unexpected extra HTTP request",
+                self.case_label
+            );
+        }
         assert!(
             self.req_rx.try_recv().is_err(),
             "{}: SDK opened an unexpected extra HTTP request",

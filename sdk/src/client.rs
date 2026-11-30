@@ -2312,7 +2312,7 @@ fn reap_idle_connections<C: Connect>(
     };
 
     let mut next_deadline: Option<Instant> = None;
-    for pool in &pools {
+    for pool in pools {
         if let Some(deadline) = pool.reap_idle(now, idle_timeout) {
             next_deadline = Some(match next_deadline {
                 Some(earliest) => earliest.min(deadline),
@@ -2321,20 +2321,26 @@ fn reap_idle_connections<C: Connect>(
         }
     }
 
-    hosts
-        .write()
-        .unwrap()
-        .map
-        .retain(|_, pool| !pool.detach_if_empty());
+    // Collect removed pools and drop them strictly outside `hosts.write()` so a re-entrant custom
+    // connector's `Drop` calling `Pool::close()` cannot deadlock (`C12`).
+    let mut removed = Vec::new();
+    {
+        let mut hosts = hosts.write().unwrap();
+        hosts.map.retain(|_, pool| {
+            if pool.detach_if_empty() {
+                removed.push(pool.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    drop(removed);
 
     next_deadline
 }
 
-async fn drive_full_body(
-    send_stream: &mut h2::SendStream<Bytes>,
-    remaining: &mut Bytes,
-    sent: Option<&AtomicBool>,
-) {
+async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mut Bytes) {
     while !remaining.is_empty() {
         let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
         let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
@@ -2346,9 +2352,6 @@ async fn drive_full_body(
         if send_stream.send_data(chunk, eos).is_err() {
             return;
         }
-        if let Some(flag) = sent {
-            flag.store(true, Ordering::Release);
-        }
     }
 }
 
@@ -2356,7 +2359,6 @@ async fn drive_with_upload<F: Future>(
     fut: F,
     send_stream: &mut Option<ResetOnDrop>,
     remaining: &mut Bytes,
-    sent: Option<&AtomicBool>,
     body_done: &mut bool,
 ) -> F::Output {
     let mut fut = pin!(fut);
@@ -2371,7 +2373,6 @@ async fn drive_with_upload<F: Future>(
                         .expect("non-empty unary body has open send_stream")
                         .stream_mut(),
                     remaining,
-                    sent,
                 )
                 .await
             }, if !*body_done => {
@@ -2406,7 +2407,6 @@ where
 async fn execute_unary_on_stream(
     sent_stream: SentStream,
     mut remaining: Bytes,
-    sent: Option<Arc<AtomicBool>>,
 ) -> Result<UnaryResponse, HttpError> {
     // Declare `_permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
     // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
@@ -2422,13 +2422,7 @@ async fn execute_unary_on_stream(
     let response = await_h2_response(
         deadline,
         &retire_handle,
-        drive_with_upload(
-            resp_fut,
-            &mut send_stream,
-            &mut remaining,
-            sent.as_deref(),
-            &mut body_done,
-        ),
+        drive_with_upload(resp_fut, &mut send_stream, &mut remaining, &mut body_done),
     )
     .await?;
 
@@ -2440,7 +2434,6 @@ async fn execute_unary_on_stream(
                 collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None),
                 &mut send_stream,
                 &mut remaining,
-                sent.as_deref(),
                 &mut body_done,
             ),
         )
@@ -2543,10 +2536,10 @@ where
             let sent_stream = self
                 .checkout_and_send(http_request, end_of_stream, request.timeout)
                 .await?;
-            if end_of_stream && let Some(ref flag) = sent {
+            if let Some(flag) = sent {
                 flag.store(true, Ordering::Release);
             }
-            execute_unary_on_stream(sent_stream, remaining, sent).await
+            execute_unary_on_stream(sent_stream, remaining).await
         })
         .await
     }
@@ -3810,5 +3803,76 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), connector.wait_active_connections(0))
             .await
             .expect("Pool::close must tear down pooled connection");
+    }
+
+    // spec: r1 C12
+    #[tokio::test]
+    async fn idle_reaper_drops_reentrant_connector_outside_hosts_lock() {
+        use std::sync::OnceLock;
+
+        struct DropCloseConnector {
+            pool: Arc<OnceLock<Arc<Pool<DropCloseConnector>>>>,
+            host_connector_dropped: Arc<AtomicBool>,
+            is_host_clone: bool,
+        }
+
+        impl Clone for DropCloseConnector {
+            fn clone(&self) -> Self {
+                Self {
+                    pool: self.pool.clone(),
+                    host_connector_dropped: self.host_connector_dropped.clone(),
+                    is_host_clone: true,
+                }
+            }
+        }
+
+        impl Drop for DropCloseConnector {
+            fn drop(&mut self) {
+                if self.is_host_clone {
+                    self.host_connector_dropped.store(true, Ordering::SeqCst);
+                    if let Some(pool) = self.pool.get() {
+                        pool.close();
+                    }
+                }
+            }
+        }
+
+        impl Service<Uri> for DropCloseConnector {
+            type Response = TokioIo<DuplexStream>;
+            type Error = std::io::Error;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _dst: Uri) -> Self::Future {
+                Box::pin(async { Err(std::io::Error::other("unused")) })
+            }
+        }
+
+        let slot = Arc::new(OnceLock::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pool = Arc::new(Pool::new(
+            DropCloseConnector {
+                pool: slot.clone(),
+                host_connector_dropped: dropped.clone(),
+                is_host_clone: false,
+            },
+            Duration::from_secs(5),
+            Http2Config::new(),
+            CancellationToken::new(),
+        ));
+        let _ = slot.set(pool.clone());
+
+        let uri: Uri = TEST_ORIGIN.parse().unwrap();
+        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
+        drop(host_pool);
+
+        // `reap_idle_connections` removes the empty `HostPool`, whose connector `Drop` re-enters
+        // `pool.close()` (acquiring `hosts.write()`). Must not deadlock.
+        let next = reap_idle_connections(&pool.hosts, Instant::now(), IDLE_TIMEOUT);
+        assert!(next.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }
