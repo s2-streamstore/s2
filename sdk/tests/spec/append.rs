@@ -1959,7 +1959,7 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
                 client.close();
                 assert!(
                     woken.load(Ordering::SeqCst),
-                    "S2::close() must wake parked reserve() synchronously via ShutdownWait"
+                    "S2::close() must wake parked reserve() synchronously"
                 );
                 assert_eq!(err_kind(&waiting.await.unwrap_err()), "SessionClosed(None)");
                 sess.close().await.unwrap();

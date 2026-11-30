@@ -21,7 +21,7 @@ use tracing::{Instrument, debug, debug_span};
 use crate::{
     api::{BasinClient, Streaming},
     batching::{BatchAccumulator, Linger, MatchSeqState, RECORD_BATCH_MIN},
-    cancel::{CancellationToken, ShutdownWait},
+    cancel::CancellationToken,
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
         AbortedError, AppendSessionError, ConnectionLostError, ErrorContext, ProtocolError,
@@ -338,17 +338,17 @@ impl AppendSessionConfig {
 // Single-mutex session state, RAII permits, and PostLock wake discipline
 // ---------------------------------------------------------------------------
 
-/// Deferred wakeups and waker drops collected while mutating [`SessionShared::state`].
+/// Deferred notifications collected while mutating [`SessionShared::state`].
 ///
 /// Enforces one uniform lock discipline across the entire session layer: caller wakers NEVER
-/// clone, execute, or drop while any SDK mutex is held.
+/// execute while any SDK mutex is held.
 #[must_use]
 #[derive(Default)]
 struct PostLock {
     wakers: Vec<Waker>,
-    drop_wakers: Vec<Waker>,
     publish_acked: Option<u64>,
     notify_task: bool,
+    notify_permits: bool,
     cancel_abort: bool,
 }
 
@@ -357,10 +357,12 @@ impl PostLock {
         if self.cancel_abort {
             shared.abort_token.cancel();
         }
+        if self.notify_permits {
+            shared.permit_notify.notify_waiters();
+        }
         for waker in self.wakers {
             waker.wake();
         }
-        drop(self.drop_wakers);
         if let Some(acked) = self.publish_acked {
             shared.progress.send_modify(|p| p.acked_count = acked);
         }
@@ -373,7 +375,6 @@ impl PostLock {
 struct PermitWaiter {
     id: u64,
     bytes: usize,
-    waker: Option<Waker>,
 }
 
 struct PermitsState {
@@ -420,6 +421,13 @@ impl PermitsState {
         self.fitting_prefix().0 < self.waiters.len()
     }
 
+    /// True iff the head FIFO waiter fits in the currently available capacity (`A4a`).
+    fn has_eligible_waiter(&self) -> bool {
+        self.waiters.front().is_some_and(|head| {
+            self.available_batches.is_none_or(|c| c > 0) && head.bytes <= self.available_bytes
+        })
+    }
+
     /// True iff a newly arriving `bytes` request fits behind all existing waiters (`A4a`).
     fn can_satisfy_new(&self, bytes: usize) -> bool {
         let (fit, remaining) = self.fitting_prefix();
@@ -443,50 +451,22 @@ impl PermitsState {
         }
     }
 
-    fn enqueue_waiter(&mut self, bytes: usize, waker: Waker) -> u64 {
+    fn enqueue_waiter(&mut self, bytes: usize) -> u64 {
         let id = self.next_waiter_id;
         self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
-        self.waiters.push_back(PermitWaiter {
-            id,
-            bytes,
-            waker: Some(waker),
-        });
+        self.waiters.push_back(PermitWaiter { id, bytes });
         id
     }
 
-    fn try_take_waiter(
-        &mut self,
-        id: u64,
-        shared: &Arc<SessionShared>,
-        post: &mut PostLock,
-    ) -> Option<AppendPermit> {
+    fn try_take_waiter(&mut self, id: u64, shared: &Arc<SessionShared>) -> Option<AppendPermit> {
         let (fit, _) = self.fitting_prefix();
         let pos = self.waiters.iter().take(fit).position(|w| w.id == id)?;
         let removed = self.waiters.remove(pos)?;
-        post.drop_wakers.extend(removed.waker);
         Some(self.take_permit(removed.bytes, shared))
     }
 
-    fn waker_matches(&self, id: u64, waker: &Waker) -> bool {
-        self.waiters
-            .iter()
-            .find(|w| w.id == id)
-            .is_some_and(|w| w.waker.as_ref().is_some_and(|cur| cur.will_wake(waker)))
-    }
-
-    fn set_waker(&mut self, id: u64, waker: Waker, post: &mut PostLock) {
-        if let Some(waiter) = self.waiters.iter_mut().find(|w| w.id == id) {
-            post.drop_wakers.extend(waiter.waker.replace(waker));
-        } else {
-            post.drop_wakers.push(waker);
-        }
-    }
-
-    fn wake_eligible(&mut self, post: &mut PostLock) {
-        let (fit, _) = self.fitting_prefix();
-        for waiter in self.waiters.iter_mut().take(fit) {
-            post.wakers.extend(waiter.waker.take());
-        }
+    fn notify_if_eligible(&self, post: &mut PostLock) {
+        post.notify_permits |= self.has_eligible_waiter();
     }
 
     fn release(&mut self, bytes: usize, has_batch_slot: bool, post: &mut PostLock) {
@@ -494,20 +474,21 @@ impl PermitsState {
             *c += 1;
         }
         self.available_bytes += bytes;
-        self.wake_eligible(post);
+        self.notify_if_eligible(post);
     }
 
     fn remove_waiter(&mut self, id: u64, post: &mut PostLock) {
         if let Some(pos) = self.waiters.iter().position(|w| w.id == id) {
-            if let Some(removed) = self.waiters.remove(pos) {
-                post.drop_wakers.extend(removed.waker);
-            }
-            self.wake_eligible(post);
+            self.waiters.remove(pos);
+            self.notify_if_eligible(post);
         }
     }
 
-    fn reject_waiters(&mut self, wakers: &mut Vec<Waker>) {
-        wakers.extend(self.waiters.drain(..).filter_map(|w| w.waker));
+    fn reject_waiters(&mut self, post: &mut PostLock) {
+        if !self.waiters.is_empty() {
+            self.waiters.clear();
+            post.notify_permits = true;
+        }
     }
 }
 
@@ -562,7 +543,7 @@ impl AppendPermit {
             let excess = self.bytes - new_bytes;
             self.bytes = new_bytes;
             permits.available_bytes += excess;
-            permits.wake_eligible(post);
+            permits.notify_if_eligible(post);
         }
     }
 
@@ -756,7 +737,7 @@ impl SessionMutexState {
     fn seal(&mut self, failure: Option<AppendSessionError>, post: &mut PostLock) {
         self.phase = Phase::Sealed;
         self.terminal_err = failure;
-        self.permits.reject_waiters(&mut post.wakers);
+        self.permits.reject_waiters(post);
     }
 }
 
@@ -773,6 +754,7 @@ pub(crate) struct SessionShared {
     labels: &'static SessionLabels,
     state: StdMutex<SessionMutexState>,
     task_notify: Notify,
+    permit_notify: Notify,
     abort_token: CancellationToken,
     progress: watch::Sender<SessionProgress>,
 }
@@ -826,6 +808,7 @@ impl SessionShared {
                 commands: VecDeque::new(),
             }),
             task_notify: Notify::new(),
+            permit_notify: Notify::new(),
             abort_token: client.shutdown_token().child_token(),
             progress,
         });
@@ -864,7 +847,7 @@ impl SessionShared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Execute `f` under the state mutex and dispatch all collected wakes/drops strictly outside.
+    /// Execute `f` under the state mutex and dispatch all deferred notifications strictly outside.
     fn with_state_raw<R>(&self, f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R) -> R {
         let mut post = PostLock::default();
         let res = {
@@ -876,7 +859,7 @@ impl SessionShared {
     }
 
     /// Mutating state entry point: lazily folds a parent `S2::close()` (`C12`) into `Phase::Sealed`
-    /// before running `f`, then dispatches all wakes/drops outside the mutex.
+    /// before running `f`, then dispatches all deferred notifications outside the mutex.
     fn with_state<R>(&self, f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R) -> R {
         self.with_state_raw(|state, post| {
             if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
@@ -952,6 +935,19 @@ impl SessionShared {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<AppendPermit, AppendSessionError> {
+        // Uncontested fast path: 1 mutex acquisition, zero `Notify` / `CancellationToken` setup.
+        if let Some(res) = self.with_state(|state, _| {
+            if !state.phase.is_open() {
+                Some(Err(self.closed_err_locked(state)))
+            } else if state.permits.can_satisfy_new(bytes) {
+                Some(Ok(state.permits.take_permit(bytes, self)))
+            } else {
+                None
+            }
+        }) {
+            return res;
+        }
+
         struct ReserveGuard<'a> {
             shared: &'a Arc<SessionShared>,
             waiter_id: Option<u64>,
@@ -972,56 +968,42 @@ impl SessionShared {
             shared: self,
             waiter_id: None,
         };
-        let mut shutdown_wait = ShutdownWait::default();
-        std::future::poll_fn(|cx| {
-            // Never call `Waker::clone` inside `SessionShared::state` (re-entrant `RawWaker`
-            // safety), while keeping the uncontested fast path and same-waker re-polls zero-clone.
-            let mut owned_waker: Option<Waker> = None;
-            let outcome = loop {
-                let step = self.with_state(|state, post| {
-                    if !state.phase.is_open() {
-                        guard.waiter_id = None;
-                        return Some(Poll::Ready(Err(self.closed_err_locked(state))));
-                    }
-                    if let Some(id) = guard.waiter_id {
-                        if let Some(permit) = state.permits.try_take_waiter(id, self, post) {
-                            guard.waiter_id = None;
-                            return Some(Poll::Ready(Ok(permit)));
-                        }
-                        if state.permits.waker_matches(id, cx.waker()) {
-                            return Some(Poll::Pending);
-                        }
-                        let waker = owned_waker.take()?;
-                        state.permits.set_waker(id, waker, post);
-                        return Some(Poll::Pending);
-                    }
-                    if state.permits.can_satisfy_new(bytes) {
-                        return Some(Poll::Ready(Ok(state.permits.take_permit(bytes, self))));
-                    }
-                    let waker = owned_waker.take()?;
-                    guard.waiter_id = Some(state.permits.enqueue_waiter(bytes, waker));
-                    post.notify_task = self.labels.is_producer;
-                    Some(Poll::Pending)
-                });
-                match step {
-                    Some(outcome) => break outcome,
-                    None => owned_waker = Some(cx.waker().clone()),
-                }
-            };
-            drop(owned_waker);
+        loop {
+            // Enable notification BEFORE acquiring `SessionShared::state` so no concurrent
+            // capacity release or close can be missed (`A4a`, `A4c`).
+            let notified = self.permit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-            // Register with `abort_token` lazily when parked so `S2::close()` wakes this waiter
-            // immediately even if the session worker is not currently being polled (`C12`, `A4c`).
-            if outcome.is_pending() && shutdown_wait.poll(&self.abort_token, cx) {
-                let err = self.with_state(|state, _| {
+            let res = self.with_state(|state, post| {
+                if !state.phase.is_open() {
                     guard.waiter_id = None;
-                    self.closed_err_locked(state)
-                });
-                return Poll::Ready(Err(err));
+                    return Some(Err(self.closed_err_locked(state)));
+                }
+                if let Some(id) = guard.waiter_id {
+                    if let Some(permit) = state.permits.try_take_waiter(id, self) {
+                        guard.waiter_id = None;
+                        return Some(Ok(permit));
+                    }
+                    return None;
+                }
+                if state.permits.can_satisfy_new(bytes) {
+                    return Some(Ok(state.permits.take_permit(bytes, self)));
+                }
+                guard.waiter_id = Some(state.permits.enqueue_waiter(bytes));
+                post.notify_task = self.labels.is_producer;
+                None
+            });
+            if let Some(res) = res {
+                return res;
             }
-            outcome
-        })
-        .await
+
+            tokio::select! {
+                biased;
+                _ = self.abort_token.cancelled() => {}
+                _ = notified => {}
+            }
+        }
     }
 
     pub(crate) async fn flush(&self) -> Result<(), AppendSessionError> {
@@ -1084,7 +1066,7 @@ impl SessionShared {
                     state.seal(None, post);
                 } else {
                     state.phase = Phase::Closing;
-                    state.permits.reject_waiters(&mut post.wakers);
+                    state.permits.reject_waiters(post);
                 }
                 post.notify_task = true;
             }
@@ -2381,6 +2363,7 @@ mod tests {
                 commands: VecDeque::new(),
             }),
             task_notify: Notify::new(),
+            permit_notify: Notify::new(),
             abort_token: CancellationToken::new(),
             progress,
         })
@@ -2610,13 +2593,12 @@ mod tests {
                     .poll(&mut Context::from_waker(&waker))
                     .is_pending()
             );
-            drop(waker); // Only the waiter queue + ShutdownWait hold the Arc now.
+            drop(waker); // Only Notify + CancellationToken hold the Arc now.
             drop(parked);
         }
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
-        // 2. Replacing a parked waiter's Waker (`update_waker`) drops the old Waker outside the
-        //    mutex.
+        // 2. Replacing a parked waiter's Waker drops the old Waker outside the mutex.
         let mut parked = Box::pin(shared.reserve(100));
         {
             let w1 = make_waker();
@@ -2638,7 +2620,7 @@ mod tests {
         }
         assert_eq!(drops.load(Ordering::SeqCst), 2);
 
-        // 3. Granting capacity (`try_take_waiter`) drops any stored Waker outside the mutex.
+        // 3. Granting capacity wakes and drops the stored Waker outside the mutex.
         drop(p1);
         let p2 = parked.await.unwrap();
         drop(p2);
@@ -2648,15 +2630,14 @@ mod tests {
     #[test]
     fn append_permits_prefix_checks_are_overflow_safe() {
         let mut permits = PermitsState::new(None, 100);
-        let waker = Waker::noop().clone();
-        let _ = permits.enqueue_waiter(usize::MAX, waker.clone());
-        let _ = permits.enqueue_waiter(usize::MAX, waker);
+        let _ = permits.enqueue_waiter(usize::MAX);
+        let _ = permits.enqueue_waiter(usize::MAX);
 
         assert!(!permits.can_satisfy_new(1));
         assert!(permits.has_blocked_waiter());
         let mut post = PostLock::default();
-        permits.wake_eligible(&mut post);
-        assert!(post.wakers.is_empty());
+        permits.notify_if_eligible(&mut post);
+        assert!(!post.notify_permits);
     }
 
     #[tokio::test]
