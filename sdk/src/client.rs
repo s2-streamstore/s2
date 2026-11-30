@@ -1,13 +1,13 @@
 use std::{
     collections::HashMap,
-    convert::Infallible,
     future::Future,
     io::{Read as _, Write as _},
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
-        Arc, Mutex, OnceLock, RwLock as StdRwLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, RwLock as StdRwLock, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -17,29 +17,25 @@ use flate2::{Compression as FlateCompression, bufread::MultiGzDecoder, write::Gz
 use futures_core::Stream;
 use futures_util::StreamExt;
 use http::{
-    HeaderMap, Method, StatusCode, Uri,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue},
+    HeaderMap, Method, StatusCode, Uri, Version,
+    header::{
+        CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, TE,
+        TRANSFER_ENCODING, UPGRADE,
+    },
 };
-use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
-use hyper::{
-    body::{Frame, Incoming},
-    client::conn::http2,
-    rt::{Read as HyperRead, Write as HyperWrite},
-};
+use hyper::rt::{Read as HyperRead, Write as HyperWrite};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioTimer};
+use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Notify, watch},
     time::{Instant, timeout, timeout_at},
 };
-use tokio_util::task::AbortOnDropHandle;
 use tower_service::Service;
 
 use crate::{
     cancel::CancellationToken,
-    error::find_source_err,
-    send_gate::{GatedRequestBody, SendGate},
     types::{Compression, Http2Config},
 };
 
@@ -50,14 +46,14 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION: usize = 50;
 // or unary calls.
 pub(crate) const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 const DEFAULT_CONNECTION_RECEIVE_WINDOW: u32 = 256 * 1024 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const H2_SEND_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type BoxBody = UnsyncBoxBody<Bytes, BoxError>;
 
 pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut out = err.to_string();
@@ -103,7 +99,9 @@ pub(crate) enum HttpError {
     #[error("connect error: {0}")]
     Connect(String),
     #[error("transport error: {0}")]
-    Transport(#[from] hyper::Error),
+    Transport(#[from] h2::Error),
+    #[error("transport error before sending request: {0}")]
+    Unsent(h2::Error),
     #[error("request build error: {0}")]
     RequestBuild(String),
     #[error("response decode error: {0}")]
@@ -123,7 +121,7 @@ pub(crate) enum HttpError {
 enum BodyInner {
     Empty,
     Full(Bytes),
-    Streaming(BoxBody),
+    Bidi,
 }
 
 pub(crate) struct Body(BodyInner);
@@ -133,53 +131,15 @@ impl Body {
         Self(BodyInner::Empty)
     }
 
-    pub(crate) fn wrap_stream<S, E>(stream: S) -> Self
-    where
-        S: Stream<Item = Result<Bytes, E>> + Send + 'static,
-        E: Into<BoxError> + 'static,
-    {
-        let stream_body = StreamBody::new(stream.map(|r| r.map(Frame::data).map_err(Into::into)));
-        Self(BodyInner::Streaming(BoxBody::new(stream_body)))
-    }
-
-    fn gated(self, gate: SendGate) -> Self {
-        match self.0 {
-            BodyInner::Full(bytes) => {
-                debug_assert!(
-                    !bytes.is_empty(),
-                    "gated body should be non-empty so SendGate can observe frames"
-                );
-                let boxed = BoxBody::new(GatedRequestBody::new(
-                    Full::new(bytes).map_err(|e: Infallible| match e {}),
-                    gate,
-                ));
-                Self(BodyInner::Streaming(boxed))
-            }
-            other => {
-                debug_assert!(
-                    false,
-                    "gated body is only used for non-empty unary full bodies"
-                );
-                Self(other)
-            }
-        }
+    pub(crate) fn bidi() -> Self {
+        Self(BodyInner::Bidi)
     }
 
     fn as_bytes(&self) -> Option<&[u8]> {
         match &self.0 {
             BodyInner::Empty => Some(&[]),
             BodyInner::Full(bytes) => Some(bytes),
-            BodyInner::Streaming(_) => None,
-        }
-    }
-
-    fn into_http_body(self) -> BoxBody {
-        match self.0 {
-            BodyInner::Empty => BoxBody::new(Empty::new().map_err(|e: Infallible| match e {})),
-            BodyInner::Full(bytes) => {
-                BoxBody::new(Full::new(bytes).map_err(|e: Infallible| match e {}))
-            }
-            BodyInner::Streaming(stream) => stream,
+            BodyInner::Bidi => None,
         }
     }
 }
@@ -209,17 +169,6 @@ impl Request {
         &mut self.headers
     }
 
-    pub(crate) fn has_non_empty_body(&self) -> bool {
-        matches!(&self.body.0, BodyInner::Full(bytes) if !bytes.is_empty())
-    }
-
-    pub(crate) fn with_gated_body(self, gate: SendGate) -> Self {
-        Self {
-            body: self.body.gated(gate),
-            ..self
-        }
-    }
-
     pub(crate) fn compress(self, compression: Compression) -> Result<Self, HttpError> {
         let (body, content_encoding) = compress_body(self.body, compression)?;
         let mut headers = self.headers;
@@ -237,7 +186,7 @@ impl Request {
         let body = match &self.body.0 {
             BodyInner::Empty => Body::empty(),
             BodyInner::Full(bytes) => Body(BodyInner::Full(bytes.clone())),
-            BodyInner::Streaming(_) => return None,
+            BodyInner::Bidi => return None,
         };
 
         Some(Self {
@@ -472,18 +421,165 @@ impl RetireHandle {
     }
 }
 
-fn is_dead_connection_hyper_error(err: &hyper::Error) -> bool {
-    err.is_timeout()
-        || err.is_closed()
-        || find_source_err::<h2::Error>(err)
-            .is_some_and(|h2_err| h2_err.is_io() || h2_err.is_go_away())
+fn is_dead_connection_h2_error(err: &h2::Error) -> bool {
+    err.is_io()
+        || err.is_go_away()
+        || (!err.is_reset() && err.reason().is_some())
+        // `h2 0.4.21` does not expose a dedicated predicate for `UserError::OverflowedStreamId`.
+        || err.to_string().contains("stream ID overflowed")
+}
+
+async fn with_deadline<T>(
+    deadline: Option<Instant>,
+    fut: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(dl) => timeout_at(dl, fut).await,
+        None => Ok(fut.await),
+    }
+}
+
+/// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
+/// bytes. Cancel-safe across `tokio::select!`.
+async fn h2_next_capacity(
+    send: &mut h2::SendStream<Bytes>,
+    want: usize,
+) -> Result<Option<usize>, h2::Error> {
+    loop {
+        let cap = send.capacity();
+        if cap > 0 {
+            return Ok(Some(cap));
+        }
+        send.reserve_capacity(want);
+        let cap = send.capacity();
+        if cap > 0 {
+            return Ok(Some(cap));
+        }
+        match std::future::poll_fn(|cx| send.poll_capacity(cx))
+            .await
+            .transpose()?
+        {
+            Some(cap) => {
+                let avail = cap.min(send.capacity());
+                if avail > 0 {
+                    return Ok(Some(avail));
+                }
+            }
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Explicitly sends `RST_STREAM(CANCEL)` on drop.
+///
+/// In `h2 0.4.21`, dropping `SendStream` skips implicit reset once `state.is_closed()`, even if
+/// outbound `DATA` frames are still buffered in `Prioritize`; explicit `send_reset(CANCEL)`
+/// clears queued frames whenever the send queue is non-empty and is a no-op once both directions
+/// are closed and the send queue is flushed (`send.rs:245`, `T10`).
+struct ResetOnDrop(h2::SendStream<Bytes>);
+
+impl ResetOnDrop {
+    fn stream_mut(&mut self) -> &mut h2::SendStream<Bytes> {
+        &mut self.0
+    }
+}
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        self.0.send_reset(h2::Reason::CANCEL);
+    }
+}
+
+/// Flow-controlled HTTP/2 request send stream owned directly by a bidirectional streaming attempt.
+///
+/// Tracks capacity at the actual HTTP/2 send window boundary (`Terms: Sent`, `A1`). Holds a
+/// [`ResetOnDrop`] through half-close (`T6a`) and drop so any unsent `DATA` still queued in `h2`
+/// is cleared when the attempt ends (`T10`, `C13a`).
+pub(crate) struct H2SendStream {
+    inner: ResetOnDrop,
+    writable: bool,
+    _permit: Arc<RequestPermit>,
+}
+
+impl H2SendStream {
+    fn new(inner: ResetOnDrop, permit: Arc<RequestPermit>) -> Self {
+        Self {
+            inner,
+            writable: true,
+            _permit: permit,
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.writable
+    }
+
+    /// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
+    /// bytes. Cancel-safe across `tokio::select!`.
+    pub(crate) async fn next_capacity(&mut self, want: usize) -> Result<Option<usize>, h2::Error> {
+        h2_next_capacity(self.inner.stream_mut(), want).await
+    }
+
+    /// Send a DATA frame whose length fits within the capacity returned by [`next_capacity`].
+    pub(crate) fn send_data(&mut self, data: Bytes) -> Result<(), h2::Error> {
+        self.inner.stream_mut().send_data(data, false)
+    }
+
+    /// Stop writing after a peer reset/close while keeping `ResetOnDrop` alive until the attempt
+    /// finishes draining any buffered inbound acks (`T10`).
+    pub(crate) fn stop_writing(&mut self) {
+        self.writable = false;
+    }
+
+    /// Half-close the request stream with an empty `END_STREAM` frame (`T6a`), releasing unused
+    /// reserved capacity while retaining [`ResetOnDrop`] until the attempt ends so any still-queued
+    /// outbound `DATA` is cleared if the response terminates early (`T10`).
+    pub(crate) fn close_gracefully(&mut self) {
+        if self.writable {
+            self.writable = false;
+            let stream = self.inner.stream_mut();
+            stream.reserve_capacity(0);
+            let _ = stream.send_data(Bytes::new(), true);
+        }
+    }
+}
+
+fn h2_data_stream(mut recv: h2::RecvStream) -> impl Stream<Item = Result<Bytes, h2::Error>> {
+    futures_util::stream::poll_fn(move |cx| match recv.poll_data(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(None) => Poll::Ready(None),
+        Poll::Ready(Some(Ok(chunk))) => {
+            if !chunk.is_empty() {
+                let _ = recv.flow_control().release_capacity(chunk.len());
+            }
+            Poll::Ready(Some(Ok(chunk)))
+        }
+        Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+    })
+}
+
+fn h2_recv_into_stream(
+    recv: h2::RecvStream,
+    permit: Arc<RequestPermit>,
+    retire_handle: RetireHandle,
+) -> impl Stream<Item = Result<Bytes, HttpError>> {
+    h2_data_stream(recv).map(move |item| {
+        let _ = &permit;
+        item.map_err(|err| {
+            if is_dead_connection_h2_error(&err) {
+                retire_handle.retire();
+            }
+            HttpError::Transport(err)
+        })
+    })
 }
 
 pub(crate) struct StreamingResponse {
     status: StatusCode,
     headers: HeaderMap,
-    body: Incoming,
-    permit: RequestPermit,
+    recv: h2::RecvStream,
+    send: Option<H2SendStream>,
+    permit: Arc<RequestPermit>,
     retire_handle: RetireHandle,
     deadline: Option<Instant>,
 }
@@ -492,15 +588,19 @@ impl StreamingResponse {
     fn new(
         status: StatusCode,
         headers: HeaderMap,
-        body: Incoming,
+        recv: h2::RecvStream,
+        send: Option<ResetOnDrop>,
         permit: RequestPermit,
         retire_handle: RetireHandle,
         deadline: Option<Instant>,
     ) -> Self {
+        let permit = Arc::new(permit);
+        let send = send.map(|s| H2SendStream::new(s, permit.clone()));
         Self {
             status,
             headers,
-            body,
+            recv,
+            send,
             permit,
             retire_handle,
             deadline,
@@ -513,23 +613,31 @@ impl StreamingResponse {
 
     /// Collect the body of a non-2xx streaming response (`E2`).
     ///
-    /// Once non-2xx headers have arrived, a timeout or body read/decompression failure retires
-    /// the connection and falls back to empty bytes so
-    /// [`ServerError`](crate::error::ServerError) preserves the HTTP status instead of turning e.g.
-    /// `404` or `412` into a retryable timeout.
+    /// Once non-2xx headers have arrived, a timeout or dead-connection read failure retires the
+    /// connection, and any read, size-limit, or decompression failure falls back to empty bytes
+    /// so [`ServerError`](crate::error::ServerError) preserves the HTTP status instead of turning
+    /// e.g. `404` or `412` into a retryable timeout.
     pub(crate) async fn into_bytes_with_retire_handle(self) -> (Bytes, RetireHandle) {
+        // Declare `_permit` before `recv` and `send` so both HTTP/2 stream directions drop and
+        // reset before the pool slot is released on early exit or cancellation (`T10`, `C13a`).
         let Self {
+            permit: _permit,
             status,
             headers,
-            body,
-            permit,
+            recv,
+            mut send,
             retire_handle,
             deadline,
         } = self;
+        if let Some(ref mut send_stream) = send {
+            // Bidi requests carry no `Content-Length` and send no bytes before 200; half-close
+            // cleanly while retaining `ResetOnDrop` until after the error body is collected.
+            send_stream.close_gracefully();
+        }
         let bytes =
-            collect_and_decompress_error_body(status, &headers, body, deadline, &retire_handle)
+            collect_and_decompress_error_body(status, &headers, recv, deadline, &retire_handle)
                 .await;
-        drop(permit);
+        drop(send);
         (bytes, retire_handle)
     }
 
@@ -537,25 +645,34 @@ impl StreamingResponse {
         self,
     ) -> (impl Stream<Item = Result<Bytes, HttpError>>, RetireHandle) {
         let Self {
-            body,
+            recv,
+            send,
             permit,
             retire_handle,
             ..
         } = self;
-        let stream_retire = retire_handle.clone();
-        let stream = http_body_util::BodyStream::new(body).filter_map(move |result| {
-            let _ = &permit;
-            std::future::ready(match result {
-                Ok(frame) => frame.into_data().ok().map(Ok),
-                Err(e) => {
-                    if is_dead_connection_hyper_error(&e) {
-                        stream_retire.retire();
-                    }
-                    Some(Err(HttpError::Transport(e)))
-                }
-            })
-        });
+        drop(send);
+        let stream = h2_recv_into_stream(recv, permit, retire_handle.clone());
         (stream, retire_handle)
+    }
+
+    pub(crate) fn into_bidi_stream(
+        self,
+    ) -> (
+        impl Stream<Item = Result<Bytes, HttpError>>,
+        H2SendStream,
+        RetireHandle,
+    ) {
+        let Self {
+            recv,
+            send,
+            permit,
+            retire_handle,
+            ..
+        } = self;
+        let send_stream = send.expect("bidi streaming response must carry an H2SendStream");
+        let recv_stream = h2_recv_into_stream(recv, permit, retire_handle.clone());
+        (recv_stream, send_stream, retire_handle)
     }
 }
 
@@ -565,28 +682,21 @@ enum CollectBodyError<E> {
     Transport(E),
 }
 
-async fn collect_bounded_body<B>(
-    mut body: B,
+async fn collect_bounded_stream<S, E>(
+    mut stream: S,
     limit: usize,
     deadline: Option<Instant>,
-) -> Result<Bytes, CollectBodyError<B::Error>>
+) -> Result<Bytes, CollectBodyError<E>>
 where
-    B: http_body::Body<Data = Bytes> + Unpin,
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
-    if body.size_hint().lower() > limit as u64 {
-        return Err(CollectBodyError::TooLarge);
-    }
-
     let collect = async {
         let mut first: Option<Bytes> = None;
         let mut buf: Option<Vec<u8>> = None;
         let mut total: usize = 0;
 
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(CollectBodyError::Transport)?;
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
+        while let Some(chunk) = stream.next().await {
+            let data = chunk.map_err(CollectBodyError::Transport)?;
             if data.is_empty() {
                 continue;
             }
@@ -597,13 +707,7 @@ where
             if let Some(buf) = buf.as_mut() {
                 buf.extend_from_slice(&data);
             } else if let Some(prev) = first.take() {
-                let remaining_hint =
-                    body.size_hint()
-                        .upper()
-                        .unwrap_or_else(|| body.size_hint().lower())
-                        .min((limit - total) as u64)
-                        .min(total.saturating_mul(4) as u64) as usize;
-                let mut combined = Vec::with_capacity(total + remaining_hint);
+                let mut combined = Vec::with_capacity(total.saturating_mul(2).min(limit));
                 combined.extend_from_slice(&prev);
                 combined.extend_from_slice(&data);
                 buf = Some(combined);
@@ -622,25 +726,30 @@ where
         })
     };
 
-    match deadline {
-        Some(dl) => timeout_at(dl, collect)
-            .await
-            .unwrap_or(Err(CollectBodyError::Timeout)),
-        None => collect.await,
-    }
+    with_deadline(deadline, collect)
+        .await
+        .unwrap_or(Err(CollectBodyError::Timeout))
+}
+
+async fn collect_h2_recv_body(
+    recv: h2::RecvStream,
+    limit: usize,
+    deadline: Option<Instant>,
+) -> Result<Bytes, CollectBodyError<h2::Error>> {
+    collect_bounded_stream(h2_data_stream(recv), limit, deadline).await
 }
 
 async fn collect_and_decompress_error_body(
     status: StatusCode,
     headers: &HeaderMap,
-    body: Incoming,
+    recv: h2::RecvStream,
     deadline: Option<Instant>,
     retire_handle: &RetireHandle,
 ) -> Bytes {
-    let bytes = match collect_bounded_body(body, MAX_ERROR_RESPONSE_BYTES, deadline).await {
+    let bytes = match collect_h2_recv_body(recv, MAX_ERROR_RESPONSE_BYTES, deadline).await {
         Ok(bytes) => bytes,
         Err(CollectBodyError::Timeout) => {
-            // Dropping `body` resets the HTTP/2 stream; retiring the connection prevents
+            // Dropping `recv` resets the HTTP/2 stream; retiring the connection prevents
             // reusing a stalled peer while preserving the already-received HTTP status.
             tracing::debug!(
                 status = status.as_u16(),
@@ -663,7 +772,7 @@ async fn collect_and_decompress_error_body(
                 err = %format_error_chain(&err),
                 "failed reading non-2xx error body; preserving HTTP status"
             );
-            if is_dead_connection_hyper_error(&err) {
+            if is_dead_connection_h2_error(&err) {
                 retire_handle.retire();
             }
             return Bytes::new();
@@ -687,6 +796,60 @@ pub(crate) trait RequestExecutor: Send + Sync {
     async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError>;
     async fn init_streaming(&self, request: Request) -> Result<StreamingResponse, HttpError>;
     fn close(&self) {}
+}
+
+/// `tokio::io` wrapper placed directly beneath `h2::client::Connection` to record
+/// [`ReadActivity`] on real inbound connection reads (`C13b`), never on locally buffered
+/// `RecvStream` dequeues.
+struct ActivityIo<T> {
+    io: T,
+    shared: Arc<ConnShared>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.io).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.shared.activity.touch();
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
 }
 
 pub(crate) fn default_http_connector(connect_timeout: Option<Duration>) -> HttpConnector {
@@ -865,20 +1028,71 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 }
 
+/// Strip RFC 9113 §8.2.2 connection-specific headers that `h2` rejects with `MalformedHeaders`.
+pub(crate) fn strip_connection_headers(headers: &mut HeaderMap) {
+    const CONNECTION_HEADERS: [HeaderName; 4] = [
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+        TRANSFER_ENCODING,
+        UPGRADE,
+    ];
+    for header in &CONNECTION_HEADERS {
+        headers.remove(header);
+    }
+    if headers.contains_key(TE) {
+        let all_trailers = headers
+            .get_all(TE)
+            .iter()
+            .all(|v| v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("trailers")));
+        if all_trailers {
+            // `h2` checks `te == "trailers"` case-sensitively; normalize valid case variants.
+            if headers.get_all(TE).iter().any(|v| v != "trailers") {
+                headers.insert(TE, HeaderValue::from_static("trailers"));
+            }
+        } else {
+            headers.remove(TE);
+        }
+    }
+    if let http::header::Entry::Occupied(entry) = headers.entry(CONNECTION) {
+        let (_, values) = entry.remove_entry_mult();
+        let values: Vec<_> = values.collect();
+        for value in values {
+            if let Ok(contents) = value.to_str() {
+                for name in contents.split(',') {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        headers.remove(name);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_http_request(
     method: Method,
     uri: &Uri,
-    headers: HeaderMap,
-    body: BoxBody,
-) -> Result<http::Request<BoxBody>, HttpError> {
-    let mut builder = http::Request::builder().method(method).uri(uri.clone());
+    mut headers: HeaderMap,
+    content_length: Option<usize>,
+) -> Result<http::Request<()>, HttpError> {
+    strip_connection_headers(&mut headers);
+    if let Some(len) = content_length
+        && !headers.contains_key(CONTENT_LENGTH)
+    {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(uri.clone())
+        .version(Version::HTTP_2);
 
     if let Some(req_headers) = builder.headers_mut() {
         *req_headers = headers;
     }
 
     builder
-        .body(body)
+        .body(())
         .map_err(|error| HttpError::RequestBuild(error.to_string()))
 }
 
@@ -940,51 +1154,25 @@ fn with_origin_key<R>(uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
         .port_u16()
         .filter(|&p| !((is_http && p == 80) || (is_https && p == 443)));
 
-    // Maximum decimal length of a u16 port with leading ':' is 6 bytes (":65535").
-    let max_len = scheme.len() + 3 + host.len() + usize::from(port.is_some()) * 6;
-    if max_len <= 256 {
-        let mut buf = [0u8; 256];
-        let mut pos = 0;
-        for &b in scheme.as_bytes() {
-            buf[pos] = b.to_ascii_lowercase();
-            pos += 1;
-        }
-        buf[pos..pos + 3].copy_from_slice(b"://");
-        pos += 3;
-        for &b in host.as_bytes() {
-            buf[pos] = b.to_ascii_lowercase();
-            pos += 1;
-        }
-        if let Some(p) = port {
-            buf[pos] = b':';
-            pos += 1;
-            let mut digits = [0u8; 5];
-            let mut n = p;
-            let mut dlen = 0;
-            loop {
-                digits[dlen] = b'0' + (n % 10) as u8;
-                dlen += 1;
-                n /= 10;
-                if n == 0 {
-                    break;
-                }
-            }
-            for i in (0..dlen).rev() {
-                buf[pos] = digits[i];
-                pos += 1;
-            }
-        }
-        let s = std::str::from_utf8(&buf[..pos])
+    let mut buf = [0u8; 256];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let written = match port {
+        Some(p) => write!(cursor, "{scheme}://{host}:{p}"),
+        None => write!(cursor, "{scheme}://{host}"),
+    };
+    if written.is_ok() {
+        let len = cursor.position() as usize;
+        buf[..len].make_ascii_lowercase();
+        let s = std::str::from_utf8(&buf[..len])
             .expect("ASCII-lowercased scheme, host, and port are valid UTF-8");
         return f(s);
     }
 
-    let scheme = scheme.to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    let owned = match port {
-        Some(port) => format!("{scheme}://{host}:{port}"),
+    let mut owned = match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
         None => format!("{scheme}://{host}"),
     };
+    owned.make_ascii_lowercase();
     f(&owned)
 }
 
@@ -1108,38 +1296,119 @@ fn decompress_body(
     Ok(bytes)
 }
 
+/// Lock-free tracker of the most recent inbound connection read or idle-to-active transition on a
+/// pooled connection for `C13b` keep-alive PING scheduling.
+struct ReadActivity {
+    base: Instant,
+    last_read_ms: AtomicU64,
+}
+
+impl ReadActivity {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            last_read_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_ms = Instant::now()
+            .saturating_duration_since(self.base)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.last_read_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    fn last_read_at(&self) -> Instant {
+        self.base + Duration::from_millis(self.last_read_ms.load(Ordering::Relaxed))
+    }
+}
+
 struct PermitState {
     active_requests: usize,
     idle_since: Option<Instant>,
+    retired: bool,
 }
 
-struct RequestPermit {
-    state: Arc<Mutex<PermitState>>,
-    reaper_notify: Arc<Notify>,
+enum ConnTimer {
+    Idle,
+    WaitingForPing,
+    WaitingForPong,
 }
+
+struct ConnShared {
+    max_concurrent_requests: usize,
+    permits: Mutex<PermitState>,
+    activity: ReadActivity,
+    active_notify: Notify,
+    peer_max_streams: AtomicUsize,
+    closed: AtomicBool,
+}
+
+impl ConnShared {
+    fn has_active_requests(&self) -> bool {
+        self.permits.lock().unwrap().active_requests > 0
+    }
+
+    fn effective_limit(&self) -> usize {
+        self.max_concurrent_requests
+            .min(self.peer_max_streams.load(Ordering::Acquire))
+            .max(1)
+    }
+
+    fn update_peer_max_streams(&self, new_max: usize) {
+        if self.peer_max_streams.load(Ordering::Acquire) != new_max {
+            self.peer_max_streams.store(new_max, Ordering::Release);
+        }
+    }
+
+    fn mark_retired(&self) {
+        self.permits.lock().unwrap().retired = true;
+    }
+
+    /// Compute the next keep-alive (`C13b`) or idle-expiry (`C13c`) timer state and deadline,
+    /// returning `None` if the connection has reached `IDLE_TIMEOUT`.
+    ///
+    /// Atomically marks the connection `retired` under `permits` on expiry so no concurrent
+    /// checkout can acquire a permit on an expiring connection.
+    fn next_timer(&self, now: Instant) -> Option<(ConnTimer, Instant)> {
+        let mut state = self.permits.lock().unwrap();
+        if state.active_requests == 0
+            && let Some(since) = state.idle_since
+        {
+            let deadline = since + IDLE_TIMEOUT;
+            if deadline <= now {
+                state.retired = true;
+                return None;
+            }
+            return Some((ConnTimer::Idle, deadline));
+        }
+        drop(state);
+        Some((
+            ConnTimer::WaitingForPing,
+            self.activity.last_read_at() + KEEP_ALIVE_INTERVAL,
+        ))
+    }
+}
+
+struct RequestPermit(Arc<ConnShared>);
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        let became_idle = {
-            let mut state = self.state.lock().unwrap();
-            state.active_requests = state.active_requests.saturating_sub(1);
-            if state.active_requests == 0 {
-                state.idle_since = Some(Instant::now());
-                true
-            } else {
-                false
-            }
-        };
-        if became_idle {
-            self.reaper_notify.notify_one();
+        let mut state = self.0.permits.lock().unwrap();
+        state.active_requests = state.active_requests.saturating_sub(1);
+        if state.active_requests == 0 {
+            state.idle_since = Some(Instant::now());
         }
     }
 }
 
+type H2SendRequest = h2::client::SendRequest<Bytes>;
+
 #[derive(Clone)]
 enum DialOutcome {
     Pending,
-    Ready(http2::SendRequest<BoxBody>),
+    Ready(H2SendRequest),
     Failed(Arc<String>),
     Aborted,
 }
@@ -1149,100 +1418,87 @@ enum DialError {
     Aborted,
 }
 
-enum ConnectionState {
-    Connecting(watch::Receiver<DialOutcome>),
-    Ready(http2::SendRequest<BoxBody>),
-}
-
 struct PooledConnection {
     id: ConnectionId,
-    max_concurrent_requests: usize,
-    peer_max_streams: Arc<AtomicUsize>,
-    state: Arc<Mutex<PermitState>>,
-    reaper_notify: Arc<Notify>,
-    conn: ConnectionState,
+    shared: Arc<ConnShared>,
+    dial: watch::Receiver<DialOutcome>,
 }
 
 impl PooledConnection {
     fn new_connecting(
         id: ConnectionId,
         max_concurrent_requests: usize,
-        rx: watch::Receiver<DialOutcome>,
-        reaper_notify: Arc<Notify>,
+        dial: watch::Receiver<DialOutcome>,
     ) -> (Self, RequestPermit) {
-        let state = Arc::new(Mutex::new(PermitState {
-            active_requests: 1,
-            idle_since: None,
-        }));
-        let permit = RequestPermit {
-            state: state.clone(),
-            reaper_notify: reaper_notify.clone(),
-        };
-        (
-            Self {
-                id,
-                max_concurrent_requests,
-                peer_max_streams: Arc::new(AtomicUsize::new(usize::MAX)),
-                state,
-                reaper_notify,
-                conn: ConnectionState::Connecting(rx),
-            },
-            permit,
-        )
+        let shared = Arc::new(ConnShared {
+            max_concurrent_requests,
+            permits: Mutex::new(PermitState {
+                active_requests: 1,
+                idle_since: None,
+                retired: false,
+            }),
+            activity: ReadActivity::new(),
+            active_notify: Notify::new(),
+            peer_max_streams: AtomicUsize::new(usize::MAX),
+            closed: AtomicBool::new(false),
+        });
+        let permit = RequestPermit(shared.clone());
+        (Self { id, shared, dial }, permit)
     }
 
     fn is_live(&self) -> bool {
-        match &self.conn {
-            ConnectionState::Ready(sender) => !sender.is_closed(),
-            ConnectionState::Connecting(rx) => match &*rx.borrow() {
-                DialOutcome::Pending => rx.has_changed().is_ok(),
-                DialOutcome::Ready(sender) => !sender.is_closed(),
-                DialOutcome::Failed(_) | DialOutcome::Aborted => false,
-            },
+        if self.shared.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        match &*self.dial.borrow() {
+            DialOutcome::Pending => self.dial.has_changed().is_ok(),
+            DialOutcome::Ready(_) => true,
+            DialOutcome::Failed(_) | DialOutcome::Aborted => false,
         }
     }
 
     fn try_acquire_permit(&self) -> Option<RequestPermit> {
-        let mut state = self.state.lock().unwrap();
-        let effective_limit = self
-            .max_concurrent_requests
-            .min(self.peer_max_streams.load(Ordering::Relaxed));
-        if state.active_requests >= effective_limit {
-            return None;
+        let became_active = {
+            let mut state = self.shared.permits.lock().unwrap();
+            if state.retired || state.active_requests >= self.shared.effective_limit() {
+                return None;
+            }
+            let was_idle = state.active_requests == 0;
+            if was_idle
+                && state
+                    .idle_since
+                    .is_some_and(|since| since + IDLE_TIMEOUT <= Instant::now())
+            {
+                // C13c: enforce the 90 s idle deadline even if checkout races ahead of
+                // `drive_connection`'s timer task.
+                state.retired = true;
+                return None;
+            }
+            state.active_requests += 1;
+            state.idle_since = None;
+            was_idle
+        };
+        if became_active {
+            self.shared.activity.touch();
+            self.shared.active_notify.notify_one();
         }
-        state.active_requests += 1;
-        state.idle_since = None;
-        Some(RequestPermit {
-            state: self.state.clone(),
-            reaper_notify: self.reaper_notify.clone(),
-        })
-    }
-
-    fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
-        let state = self.state.lock().unwrap();
-        if state.active_requests == 0 {
-            state.idle_since.map(|since| since + idle_timeout)
-        } else {
-            None
-        }
+        Some(RequestPermit(self.shared.clone()))
     }
 }
 
-enum Checkout {
-    Ready {
-        id: ConnectionId,
-        sender: http2::SendRequest<BoxBody>,
-        permit: RequestPermit,
-    },
-    Connecting {
-        id: ConnectionId,
-        rx: watch::Receiver<DialOutcome>,
-        permit: RequestPermit,
-    },
+struct Checkout {
+    id: ConnectionId,
+    rx: watch::Receiver<DialOutcome>,
+    permit: RequestPermit,
+    reused: bool,
 }
 
-struct CheckedOutSender {
-    sender: http2::SendRequest<BoxBody>,
+struct SentStream {
+    resp_fut: h2::client::ResponseFuture,
+    /// Present only when the request has an open send half (`!end_of_stream`); requests whose
+    /// `HEADERS` already set `END_STREAM` drop the plain `h2::SendStream` immediately so
+    /// `ResetOnDrop` cannot send a premature `RST_STREAM(CANCEL)` while `recv` is still open.
+    send_stream: Option<ResetOnDrop>,
     permit: RequestPermit,
     retire_handle: RetireHandle,
     deadline: Option<Instant>,
@@ -1261,7 +1517,7 @@ struct HostPool<C> {
     state: StdRwLock<HostPoolState>,
     connector: C,
     shutdown: CancellationToken,
-    reaper_notify: Arc<Notify>,
+    hosts: Weak<StdRwLock<PoolHosts<C>>>,
 }
 
 impl<C> RetireTarget for HostPool<C>
@@ -1281,10 +1537,43 @@ where
 
 impl<C> HostPool<C> {
     fn remove(&self, id: ConnectionId) -> bool {
-        let mut state = self.state.write().unwrap();
-        let before = state.connections.len();
-        state.connections.retain(|conn| conn.id != id);
-        state.connections.len() < before
+        let (removed, empty) = {
+            let mut state = self.state.write().unwrap();
+            let removed = state
+                .connections
+                .iter()
+                .position(|conn| conn.id == id)
+                .map(|pos| {
+                    let removed = state.connections.remove(pos);
+                    // Mark retired before releasing `state` (`HostPool.state ->
+                    // ConnShared.permits`) so a concurrent `retire()` cannot observe `id` already
+                    // gone while `retired` is still false (`T6`).
+                    removed.shared.mark_retired();
+                    removed
+                });
+            // Check emptiness even when `id` was already removed so a second concurrent remover
+            // retries detachment if the first remover's `try_write()` bounced off this lock.
+            (removed, !state.detached && state.connections.is_empty())
+        };
+        let did_remove = removed.is_some();
+        drop(removed);
+        if empty {
+            detach_host_pool_if_empty(&self.hosts, &self.origin);
+        }
+        did_remove
+    }
+
+    /// Atomically detach this host pool if it currently has no pooled connections.
+    fn detach_if_empty(&self) -> bool {
+        let Ok(mut state) = self.state.try_write() else {
+            return false;
+        };
+        if state.connections.is_empty() {
+            state.detached = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1292,27 +1581,19 @@ impl<C> HostPool<C>
 where
     C: Connect,
 {
-    fn new(
-        origin: String,
-        origin_uri: Uri,
-        connector: C,
-        connection_timeout: Duration,
-        http2: Http2Config,
-        shutdown: CancellationToken,
-        reaper_notify: Arc<Notify>,
-    ) -> Self {
+    fn new(origin: String, origin_uri: Uri, connector: C, pool: &Pool<C>) -> Self {
         Self {
             origin,
             origin_uri,
-            connection_timeout,
-            http2,
+            connection_timeout: pool.connection_timeout,
+            http2: pool.http2,
             state: StdRwLock::new(HostPoolState {
                 connections: Vec::new(),
                 detached: false,
             }),
             connector,
-            shutdown,
-            reaper_notify,
+            shutdown: pool.shutdown.clone(),
+            hosts: Arc::downgrade(&pool.hosts),
         }
     }
 
@@ -1326,24 +1607,16 @@ where
                 continue;
             }
             if let Some(permit) = pooled.try_acquire_permit() {
-                return Some(match &pooled.conn {
-                    ConnectionState::Ready(sender) => Checkout::Ready {
-                        id: pooled.id,
-                        sender: sender.clone(),
-                        permit,
-                    },
-                    ConnectionState::Connecting(rx) => match &*rx.borrow() {
-                        DialOutcome::Ready(sender) => Checkout::Ready {
-                            id: pooled.id,
-                            sender: sender.clone(),
-                            permit,
-                        },
-                        _ => Checkout::Connecting {
-                            id: pooled.id,
-                            rx: rx.clone(),
-                            permit,
-                        },
-                    },
+                // Only clone the `watch::Receiver` under `HostPool.state` — never clone
+                // `H2SendRequest` here, because cloning `h2::client::SendRequest` acquires h2's
+                // streams mutex and would invert locks with `S2::close()` called from an h2 waker
+                // (`C11`, `C12`).
+                let reused = matches!(&*pooled.dial.borrow(), DialOutcome::Ready(_));
+                return Some(Checkout {
+                    id: pooled.id,
+                    rx: pooled.dial.clone(),
+                    permit,
+                    reused,
                 });
             }
         }
@@ -1365,34 +1638,42 @@ where
         if state.detached {
             return None;
         }
-        // Evict closed/failed connections before checking capacity or dialing.
-        state.connections.retain(PooledConnection::is_live);
+        // Evict closed/failed connections before checking capacity or dialing, dropping them
+        // strictly outside `self.state` so `H2SendRequest::drop` never runs under the pool lock.
+        let evicted: Vec<_> = state
+            .connections
+            .extract_if(.., |conn| !conn.is_live())
+            .collect();
         if let Some(checkout) = Self::try_checkout_existing(&state.connections) {
+            drop(state);
+            drop(evicted);
             return Some(checkout);
         }
 
         let id = ConnectionId::next();
         let (tx, rx) = watch::channel(DialOutcome::Pending);
-        let (pooled, permit) = PooledConnection::new_connecting(
-            id,
-            self.max_concurrent_requests(),
-            rx.clone(),
-            self.reaper_notify.clone(),
-        );
-        let peer_max_streams = pooled.peer_max_streams.clone();
+        let (pooled, permit) =
+            PooledConnection::new_connecting(id, self.max_concurrent_requests(), rx.clone());
+        let shared = pooled.shared.clone();
         state.connections.push(pooled);
         drop(state);
+        drop(evicted);
 
-        self.spawn_connection(id, tx, peer_max_streams);
+        self.spawn_connection(id, tx, shared);
 
-        Some(Checkout::Connecting { id, rx, permit })
+        Some(Checkout {
+            id,
+            rx,
+            permit,
+            reused: false,
+        })
     }
 
     fn spawn_connection(
         self: &Arc<Self>,
         id: ConnectionId,
         tx: watch::Sender<DialOutcome>,
-        peer_max_streams: Arc<AtomicUsize>,
+        shared: Arc<ConnShared>,
     ) {
         let weak_pool = Arc::downgrade(self);
         let connector = self.connector.clone();
@@ -1406,9 +1687,11 @@ where
             struct RemoveOnDrop<C: Connect> {
                 pool: Weak<HostPool<C>>,
                 id: ConnectionId,
+                shared: Arc<ConnShared>,
             }
             impl<C: Connect> Drop for RemoveOnDrop<C> {
                 fn drop(&mut self) {
+                    self.shared.closed.store(true, Ordering::Release);
                     if let Some(pool) = self.pool.upgrade() {
                         pool.remove(self.id);
                     }
@@ -1417,6 +1700,7 @@ where
             let _remove_guard = RemoveOnDrop {
                 pool: weak_pool.clone(),
                 id,
+                shared: shared.clone(),
             };
 
             let (sender, conn) = match dial_http2(
@@ -1425,6 +1709,7 @@ where
                 connection_timeout,
                 http2,
                 shutdown.clone(),
+                shared.clone(),
             )
             .await
             {
@@ -1445,123 +1730,160 @@ where
                 }
             };
 
-            peer_max_streams.store(conn.current_max_send_streams(), Ordering::Relaxed);
-            if let Some(pool) = weak_pool.upgrade() {
-                pool.promote_ready(id, sender.clone());
+            if shutdown.is_cancelled() {
+                let _ = tx.send(DialOutcome::Aborted);
+                return;
             }
+            shared.update_peer_max_streams(conn.max_concurrent_send_streams());
             let _ = tx.send(DialOutcome::Ready(sender));
-            // Drop the watch sender immediately so its stored `SendRequest` is released once
-            // waiting callers finish dialing; otherwise `conn` stays open after idle reaping
-            // or connection retirement.
+            // Drop the watch sender immediately so the pooled `watch::Receiver` owns the stored
+            // `SendRequest` and releases it once evicted or reaped.
             drop(tx);
 
-            // Drive the HTTP/2 connection until all handles close, an error occurs, or
-            // client shutdown fires (`C12`, dropping `conn` and its socket immediately).
-            // Refresh the peer's advertised `SETTINGS_MAX_CONCURRENT_STREAMS` after each poll so
-            // checkout spills over to a new connection when the peer advertises a lower cap
-            // (`C13a`).
-            let mut conn = pin!(conn);
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => {}
-                res = std::future::poll_fn(|cx| {
-                    let poll = conn.as_mut().poll(cx);
-                    peer_max_streams.store(conn.current_max_send_streams(), Ordering::Relaxed);
-                    poll
-                }) => {
-                    if let Err(err) = res {
+            drive_connection(conn, &origin, id, &shared, &shutdown).await;
+        });
+    }
+
+    fn clear_and_detach(&self) -> Vec<PooledConnection> {
+        let mut state = self.state.write().unwrap();
+        state.detached = true;
+        let removed = std::mem::take(&mut state.connections);
+        for conn in &removed {
+            conn.shared.mark_retired();
+        }
+        removed
+    }
+}
+
+fn detach_host_pool_if_empty<C>(hosts: &Weak<StdRwLock<PoolHosts<C>>>, origin: &str) {
+    let Some(hosts) = hosts.upgrade() else {
+        return;
+    };
+    let removed = {
+        let mut hosts = hosts.write().unwrap();
+        match hosts.map.get(origin) {
+            Some(pool) if pool.detach_if_empty() => hosts.map.remove(origin),
+            _ => None,
+        }
+    };
+    // Drop outside `hosts.write()` so a re-entrant custom connector's `Drop` calling
+    // `Pool::close()` cannot deadlock (`C12`).
+    drop(removed);
+}
+
+/// Drive an established HTTP/2 connection, its `C13b` keep-alive PING loop, and its `C13c`
+/// per-connection 90 s idle timeout until all handles close, idle/PING expiry fires, a transport
+/// error occurs, or client shutdown fires (`C12`).
+async fn drive_connection<T>(
+    mut conn: h2::client::Connection<T, Bytes>,
+    origin: &str,
+    id: ConnectionId,
+    shared: &ConnShared,
+    shutdown: &CancellationToken,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut ping_pong = conn.ping_pong().expect("h2 connection provides ping_pong");
+    let Some((mut timer_state, deadline)) = shared.next_timer(Instant::now()) else {
+        return;
+    };
+    let mut timer_sleep = pin!(tokio::time::sleep_until(deadline));
+
+    let mut conn = pin!(conn);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = std::future::poll_fn(|cx| {
+                let poll = conn.as_mut().poll(cx);
+                shared.update_peer_max_streams(conn.max_concurrent_send_streams());
+                poll
+            }) => {
+                if let Err(err) = res {
+                    tracing::debug!(
+                        origin = %origin,
+                        connection = id.0,
+                        err = %format_error_chain(&err),
+                        "HTTP/2 connection closed"
+                    );
+                }
+                break;
+            }
+            res = std::future::poll_fn(|cx| ping_pong.poll_pong(cx)),
+                if matches!(timer_state, ConnTimer::WaitingForPong) =>
+            {
+                match res {
+                    Ok(_) => match shared.next_timer(Instant::now()) {
+                        Some((next_state, deadline)) => {
+                            timer_state = next_state;
+                            timer_sleep.as_mut().reset(deadline);
+                        }
+                        None => break,
+                    },
+                    Err(err) => {
                         tracing::debug!(
                             origin = %origin,
                             connection = id.0,
                             err = %format_error_chain(&err),
-                            "HTTP/2 connection closed"
+                            "HTTP/2 keep-alive PING failed"
                         );
+                        break;
                     }
                 }
             }
-        });
-    }
-
-    fn promote_ready(&self, id: ConnectionId, sender: http2::SendRequest<BoxBody>) {
-        let mut state = self.state.write().unwrap();
-        if let Some(entry) = state.connections.iter_mut().find(|c| c.id == id) {
-            entry.conn = ConnectionState::Ready(sender);
-        }
-    }
-
-    fn clear_and_detach(&self) {
-        let mut state = self.state.write().unwrap();
-        state.connections.clear();
-        state.detached = true;
-    }
-
-    /// Reap connections idle for at least `idle_timeout` and return the earliest
-    /// future deadline among remaining idle connections (`C13c`).
-    fn reap_idle(&self, now: Instant, idle_timeout: Duration) -> Option<Instant> {
-        let mut state = self.state.write().unwrap();
-        let before = state.connections.len();
-        let mut next_deadline: Option<Instant> = None;
-        state.connections.retain(|conn| {
-            if !conn.is_live() {
-                return false;
-            }
-            if let Some(deadline) = conn.idle_deadline(idle_timeout) {
-                if deadline <= now {
-                    return false;
+            // C13b / C13c: placed after `conn` and `poll_pong` so an already-arrived PONG always
+            // wins over the 10 s timeout. Because `KEEP_ALIVE_INTERVAL` (20 s) < `IDLE_TIMEOUT`
+            // (90 s), a connection going idle while waiting for a PING transitions to `Idle` on the
+            // next tick and closes at the exact `idle_since + 90 s` deadline without per-request
+            // wakeup overhead.
+            _ = &mut timer_sleep => {
+                let now = Instant::now();
+                if matches!(timer_state, ConnTimer::WaitingForPong) {
+                    tracing::debug!(
+                        origin = %origin,
+                        connection = id.0,
+                        "HTTP/2 keep-alive PING timed out; closing connection"
+                    );
+                    break;
                 }
-                next_deadline = Some(match next_deadline {
-                    Some(earliest) => earliest.min(deadline),
-                    None => deadline,
-                });
+                let Some((next_state, deadline)) = shared.next_timer(now) else {
+                    tracing::debug!(
+                        origin = %origin,
+                        connection = id.0,
+                        "reaped idle HTTP/2 connection"
+                    );
+                    break;
+                };
+                if matches!(
+                    (&timer_state, &next_state),
+                    (ConnTimer::WaitingForPing, ConnTimer::WaitingForPing)
+                ) && deadline <= now
+                {
+                    if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
+                        tracing::debug!(
+                            origin = %origin,
+                            connection = id.0,
+                            err = %format_error_chain(&err),
+                            "failed to send HTTP/2 keep-alive PING"
+                        );
+                        break;
+                    }
+                    timer_state = ConnTimer::WaitingForPong;
+                    timer_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
+                } else {
+                    timer_state = next_state;
+                    timer_sleep.as_mut().reset(deadline);
+                }
             }
-            true
-        });
-        let reaped = before - state.connections.len();
-        if reaped > 0 {
-            tracing::debug!(
-                origin = %self.origin,
-                reaped,
-                remaining = state.connections.len(),
-                "reaped idle HTTP/2 connections"
-            );
-        }
-        next_deadline
-    }
-
-    /// Atomically detach this host pool if it currently has no pooled connections.
-    fn detach_if_empty(&self) -> bool {
-        let Ok(mut state) = self.state.try_write() else {
-            return false;
-        };
-        if state.connections.is_empty() {
-            state.detached = true;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Hyper executor that aborts every spawned HTTP/2 connection and body-pumping task immediately
-/// when client shutdown fires (`C12`), so sockets and flow-control-blocked streams do not outlive
-/// `S2::close()`.
-#[derive(Clone)]
-struct ShutdownExecutor(CancellationToken);
-
-impl<F> hyper::rt::Executor<F> for ShutdownExecutor
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    fn execute(&self, fut: F) {
-        let shutdown = self.0.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => {}
-                _ = fut => {}
+            _ = shared.active_notify.notified(), if matches!(timer_state, ConnTimer::Idle) => {
+                if shared.has_active_requests() {
+                    timer_state = ConnTimer::WaitingForPing;
+                    timer_sleep
+                        .as_mut()
+                        .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
+                }
             }
-        });
+        }
     }
 }
 
@@ -1600,41 +1922,42 @@ async fn dial_http2<C: Connect>(
     connection_timeout: Duration,
     http2_config: Http2Config,
     shutdown: CancellationToken,
+    shared: Arc<ConnShared>,
 ) -> Result<
     (
-        http2::SendRequest<BoxBody>,
-        http2::Connection<C::Io, BoxBody, ShutdownExecutor>,
+        H2SendRequest,
+        h2::client::Connection<ActivityIo<TokioIo<C::Io>>, Bytes>,
     ),
     DialError,
 > {
     let dial = async {
         futures_util::future::poll_fn(|cx| connector.poll_ready(cx))
             .await
-            .map_err(|e| format_error_chain(e.into().as_ref()))?;
+            .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
         let io = connector
             .call(origin_uri)
             .await
-            .map_err(|e| format_error_chain(e.into().as_ref()))?;
+            .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
-        let mut builder = http2::Builder::new(ShutdownExecutor(shutdown.clone()));
+        let mut builder = h2::client::Builder::new();
         builder
-            .timer(TokioTimer::new())
-            .keep_alive_interval(KEEP_ALIVE_INTERVAL)
-            .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
-            .initial_stream_window_size(stream_window)
-            .initial_connection_window_size(conn_window);
+            .initial_window_size(stream_window)
+            .initial_connection_window_size(conn_window)
+            .enable_push(false);
         builder
-            .handshake(io)
+            .handshake::<_, Bytes>(ActivityIo {
+                io: TokioIo::new(io),
+                shared,
+            })
             .await
-            .map_err(|e| format_error_chain(&e))
+            .map_err(|e| DialError::Connect(format_error_chain(&e)))
     };
 
     tokio::select! {
         biased;
         _ = shutdown.cancelled() => Err(DialError::Aborted),
         res = timeout(connection_timeout, dial) => match res {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(msg)) => Err(DialError::Connect(msg)),
+            Ok(res) => res,
             Err(_) => Err(DialError::Connect("connection timed out".to_owned())),
         },
     }
@@ -1643,7 +1966,7 @@ async fn dial_http2<C: Connect>(
 async fn wait_for_dial(
     rx: &mut watch::Receiver<DialOutcome>,
     shutdown: &CancellationToken,
-) -> Result<http2::SendRequest<BoxBody>, HttpError> {
+) -> Result<H2SendRequest, HttpError> {
     loop {
         match &*rx.borrow_and_update() {
             DialOutcome::Pending => {}
@@ -1679,8 +2002,6 @@ pub(crate) struct Pool<C> {
     hosts: Arc<StdRwLock<PoolHosts<C>>>,
     connector: C,
     shutdown: CancellationToken,
-    reaper_notify: Arc<Notify>,
-    reaper: OnceLock<AbortOnDropHandle<()>>,
 }
 
 impl<C> Drop for Pool<C> {
@@ -1712,42 +2033,7 @@ where
             hosts,
             connector,
             shutdown,
-            reaper_notify: Arc::new(Notify::new()),
-            reaper: OnceLock::new(),
         }
-    }
-
-    fn ensure_reaper_started(&self) {
-        self.reaper.get_or_init(|| {
-            let hosts = self.hosts.clone();
-            let shutdown = self.shutdown.clone();
-            let notify = self.reaper_notify.clone();
-            AbortOnDropHandle::new(tokio::spawn(async move {
-                let mut shutdown_fut = pin!(shutdown.cancelled());
-                loop {
-                    let next_deadline = reap_idle_connections(&hosts, Instant::now(), IDLE_TIMEOUT);
-                    match next_deadline {
-                        Some(deadline) => {
-                            // `IDLE_TIMEOUT` is uniform across all connections, so no newly-idle
-                            // connection can expire earlier than `deadline`; sleep until then
-                            // rather than waking on every request completion.
-                            tokio::select! {
-                                biased;
-                                _ = &mut shutdown_fut => break,
-                                _ = tokio::time::sleep_until(deadline) => {}
-                            }
-                        }
-                        None => {
-                            tokio::select! {
-                                biased;
-                                _ = &mut shutdown_fut => break,
-                                _ = notify.notified() => {}
-                            }
-                        }
-                    }
-                }
-            }))
-        });
     }
 
     fn get_or_create_host_pool(
@@ -1764,28 +2050,31 @@ where
                 return Ok(pool.clone());
             }
         }
+        // Clone outside the `hosts` write lock so a re-entrant custom connector's `Clone` or
+        // `Drop` calling `S2::close()` cannot deadlock (`C12`).
+        let connector = self.connector.clone();
         let mut hosts = self.hosts.write().unwrap();
         if hosts.closed {
+            drop(hosts);
+            drop(connector);
             return Err(HttpError::Closed);
         }
-        Ok(hosts
-            .map
-            .entry(origin.to_owned())
-            .or_insert_with(|| {
-                let origin_uri = origin
-                    .parse::<Uri>()
-                    .unwrap_or_else(|_| fallback_uri.clone());
-                Arc::new(HostPool::new(
-                    origin.to_owned(),
-                    origin_uri,
-                    self.connector.clone(),
-                    self.connection_timeout,
-                    self.http2,
-                    self.shutdown.clone(),
-                    self.reaper_notify.clone(),
-                ))
-            })
-            .clone())
+        if let Some(pool) = hosts.map.get(origin).cloned() {
+            drop(hosts);
+            drop(connector);
+            return Ok(pool);
+        }
+        let origin_uri = origin
+            .parse::<Uri>()
+            .unwrap_or_else(|_| fallback_uri.clone());
+        let pool = Arc::new(HostPool::new(
+            origin.to_owned(),
+            origin_uri,
+            connector,
+            self,
+        ));
+        hosts.map.insert(origin.to_owned(), pool.clone());
+        Ok(pool)
     }
 
     fn checkout_for_origin(&self, uri: &Uri) -> Result<(Arc<HostPool<C>>, Checkout), HttpError> {
@@ -1801,206 +2090,251 @@ where
         })
     }
 
-    /// Acquire a live, ready HTTP/2 `SendRequest` for `uri`'s origin.
+    /// Acquire a ready HTTP/2 connection for `http_request`'s origin and send the initial request
+    /// `HEADERS`.
     ///
     /// Phase 1 (`T7a`): connection establishment (DNS/TCP/TLS/H2 handshake) is bounded by
     /// `connection_timeout`, completely independent of `request_timeout`.
-    /// Phase 2 (`T7b`): once the connection is dialed, a single `deadline` bounds `sender.ready()`,
-    /// request headers/response headers, and unary body collection.
-    /// If any reused idle connections closed right before `ready()`, transparently evict them and
-    /// dial a fresh connection so the caller sees no spurious error.
-    async fn checkout_ready(
+    /// Phase 2 (`T7b`): once the connection is dialed, a single `deadline` bounds sending request
+    /// headers, receiving response headers, and unary body collection.
+    /// Once the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is observed to be lower than our local
+    /// cap (`C13a`, assuming at least 1 stream), excess callers spill over to a new connection,
+    /// and stale or retired connections are transparently skipped and redialed.
+    async fn checkout_and_send(
         &self,
-        uri: &Uri,
+        http_request: http::Request<()>,
+        end_of_stream: bool,
         request_timeout: Option<Duration>,
-    ) -> Result<CheckedOutSender, HttpError> {
-        loop {
+    ) -> Result<SentStream, HttpError> {
+        let uri = http_request.uri().clone();
+        'checkout: loop {
             if self.shutdown.is_cancelled() {
                 return Err(HttpError::Closed);
             }
-            let (pool, checkout) = self.checkout_for_origin(uri)?;
-            let (id, mut sender, permit, reused) = match checkout {
-                Checkout::Ready { id, sender, permit } => (id, sender, permit, true),
-                Checkout::Connecting { id, mut rx, permit } => {
-                    let sender = match wait_for_dial(&mut rx, &self.shutdown).await {
-                        Ok(sender) => sender,
-                        Err(err) => {
-                            pool.remove(id);
-                            return Err(err);
-                        }
-                    };
-                    (id, sender, permit, false)
-                }
-            };
-
-            let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
-            let ready_res = match deadline {
-                Some(dl) => match timeout_at(dl, sender.ready()).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        pool.retire(id);
-                        return Err(HttpError::Timeout);
-                    }
+            let (
+                pool,
+                Checkout {
+                    id,
+                    mut rx,
+                    permit,
+                    reused,
                 },
-                None => sender.ready().await,
-            };
-
-            match ready_res {
-                Ok(()) => {
-                    let weak: Weak<dyn RetireTarget> =
-                        Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
-                    let retire_handle = RetireHandle::new(weak, id);
-                    return Ok(CheckedOutSender {
-                        sender,
-                        permit,
-                        retire_handle,
-                        deadline,
-                    });
-                }
+            ) = self.checkout_for_origin(&uri)?;
+            let mut sender = match wait_for_dial(&mut rx, &self.shutdown).await {
+                Ok(sender) => sender,
                 Err(err) => {
                     pool.remove(id);
-                    drop(permit);
-                    if reused {
-                        tracing::debug!(
-                            origin = %pool.origin,
-                            connection = id.0,
-                            err = %format_error_chain(&err),
-                            "evicted stale pooled HTTP/2 connection; redialing"
-                        );
-                        continue;
-                    }
-                    return Err(HttpError::Transport(err));
+                    return Err(err);
                 }
+            };
+            drop(rx);
+
+            // Probe the fresh `SendRequest` clone before consuming `http_request` so stale pooled
+            // connections are evicted and redialed transparently (`C13`). In `h2 0.4`, a cloned
+            // `SendRequest` has `pending == None`, so `poll_ready` resolves on the first poll
+            // unless the connection errored or exhausted stream IDs.
+            if let Err(err) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+                pool.remove(id);
+                drop(permit);
+                if reused {
+                    tracing::debug!(
+                        origin = %pool.origin,
+                        connection = id.0,
+                        err = %format_error_chain(&err),
+                        "evicted stale pooled HTTP/2 connection; redialing"
+                    );
+                    continue 'checkout;
+                }
+                return Err(HttpError::Unsent(err));
             }
+
+            // Check retirement / peer stream cap and release `permits` BEFORE calling
+            // `sender.send_request` so we never hold `ConnShared.permits` across h2's streams
+            // mutex (`C11`, `C12`).
+            let should_retry_checkout = {
+                let state = permit.0.permits.lock().unwrap();
+                state.retired || state.active_requests > permit.0.effective_limit()
+            };
+            if should_retry_checkout {
+                drop(permit);
+                continue 'checkout;
+            }
+            let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
+            let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
+            let retire_handle = RetireHandle::new(weak, id);
+            let (resp_fut, send_stream) = sender
+                .send_request(http_request, end_of_stream)
+                .map_err(|err| {
+                    if is_dead_connection_h2_error(&err) {
+                        retire_handle.retire();
+                    }
+                    HttpError::Unsent(err)
+                })?;
+            return Ok(SentStream {
+                resp_fut,
+                send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
+                permit,
+                retire_handle,
+                deadline,
+            });
         }
     }
 
-    async fn send_with<T, F, Fut>(&self, request: Request, run: F) -> Result<T, HttpError>
+    async fn run_guarded<T, Fut>(&self, fut: Fut) -> Result<T, HttpError>
     where
-        F: FnOnce(CheckedOutSender, Request) -> Fut,
         Fut: Future<Output = Result<T, HttpError>>,
     {
         if self.shutdown.is_cancelled() {
             return Err(HttpError::Closed);
         }
-        self.ensure_reaper_started();
-        let request_timeout = request.timeout;
         let shutdown = self.shutdown.clone();
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Err(HttpError::Closed),
-            res = async {
-                let checked_out = self
-                    .checkout_ready(&request.uri, request_timeout)
-                    .await?;
-                run(checked_out, request).await
-            } => res,
-        }
-    }
-}
-
-fn reap_idle_connections<C: Connect>(
-    hosts: &StdRwLock<PoolHosts<C>>,
-    now: Instant,
-    idle_timeout: Duration,
-) -> Option<Instant> {
-    let pools: Vec<Arc<HostPool<C>>> = {
-        let hosts = hosts.read().unwrap();
-        hosts.map.values().cloned().collect()
-    };
-
-    let mut next_deadline: Option<Instant> = None;
-    for pool in &pools {
-        if let Some(deadline) = pool.reap_idle(now, idle_timeout) {
-            next_deadline = Some(match next_deadline {
-                Some(earliest) => earliest.min(deadline),
-                None => deadline,
-            });
-        }
-    }
-
-    hosts
-        .write()
-        .unwrap()
-        .map
-        .retain(|_, pool| !pool.detach_if_empty());
-
-    next_deadline
-}
-
-async fn send_http_request(
-    mut sender: http2::SendRequest<BoxBody>,
-    request: Request,
-    retire_handle: &RetireHandle,
-    deadline: Option<Instant>,
-) -> Result<http::Response<Incoming>, HttpError> {
-    let http_request = build_http_request(
-        request.method,
-        &request.uri,
-        request.headers,
-        request.body.into_http_body(),
-    )?;
-
-    let send_fut = sender.send_request(http_request);
-    match deadline {
-        Some(dl) => match timeout_at(dl, send_fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                retire_handle.retire();
-                return Err(HttpError::Timeout);
+            res = fut => {
+                if self.shutdown.is_cancelled() {
+                    Err(HttpError::Closed)
+                } else {
+                    res
+                }
             }
-        },
-        None => send_fut.await,
-    }
-    .map_err(|err| {
-        if is_dead_connection_hyper_error(&err) {
-            retire_handle.retire();
         }
-        HttpError::Transport(err)
-    })
+    }
 }
 
-async fn execute_unary_with(
-    checked_out: CheckedOutSender,
-    request: Request,
+async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mut Bytes) {
+    while !remaining.is_empty() {
+        let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
+        let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
+            return;
+        };
+        let take = remaining.len().min(cap);
+        let chunk = remaining.split_to(take);
+        let eos = remaining.is_empty();
+        if send_stream.send_data(chunk, eos).is_err() {
+            return;
+        }
+    }
+}
+
+async fn drive_with_upload<F: Future>(
+    fut: F,
+    send_stream: &mut Option<ResetOnDrop>,
+    remaining: &mut Bytes,
+    body_done: &mut bool,
+) -> F::Output {
+    let mut fut = pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            res = fut.as_mut() => return res,
+            () = async {
+                drive_full_body(
+                    send_stream
+                        .as_mut()
+                        .expect("non-empty unary body has open send_stream")
+                        .stream_mut(),
+                    remaining,
+                )
+                .await
+            }, if !*body_done => {
+                *body_done = true;
+            }
+        }
+    }
+}
+
+async fn await_h2_response<F, T>(
+    deadline: Option<Instant>,
+    retire_handle: &RetireHandle,
+    fut: F,
+) -> Result<T, HttpError>
+where
+    F: Future<Output = Result<T, h2::Error>>,
+{
+    with_deadline(deadline, fut)
+        .await
+        .map_err(|_| {
+            retire_handle.retire();
+            HttpError::Timeout
+        })?
+        .map_err(|err| {
+            if is_dead_connection_h2_error(&err) {
+                retire_handle.retire();
+            }
+            HttpError::Transport(err)
+        })
+}
+
+async fn execute_unary_on_stream(
+    sent_stream: SentStream,
+    mut remaining: Bytes,
 ) -> Result<UnaryResponse, HttpError> {
-    let CheckedOutSender {
-        sender,
+    // Declare `_permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
+    // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
+    let SentStream {
         permit: _permit,
+        resp_fut,
+        mut send_stream,
         retire_handle,
         deadline,
-    } = checked_out;
-    let response = send_http_request(sender, request, &retire_handle, deadline).await?;
+    } = sent_stream;
 
-    let (parts, body) = response.into_parts();
+    let mut body_done = remaining.is_empty();
+    let response = await_h2_response(
+        deadline,
+        &retire_handle,
+        drive_with_upload(resp_fut, &mut send_stream, &mut remaining, &mut body_done),
+    )
+    .await?;
+
+    let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
-        let bytes = collect_bounded_body(body, MAX_RESPONSE_BYTES, deadline)
-            .await
-            .map_err(|err| match err {
-                CollectBodyError::Timeout => {
+        let collect_res = with_deadline(
+            deadline,
+            drive_with_upload(
+                collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None),
+                &mut send_stream,
+                &mut remaining,
+                &mut body_done,
+            ),
+        )
+        .await
+        .unwrap_or(Err(CollectBodyError::Timeout));
+        let bytes = collect_res.map_err(|err| match err {
+            CollectBodyError::Timeout => {
+                retire_handle.retire();
+                HttpError::Timeout
+            }
+            CollectBodyError::TooLarge => HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES),
+            CollectBodyError::Transport(h2_err) => {
+                if is_dead_connection_h2_error(&h2_err) {
                     retire_handle.retire();
-                    HttpError::Timeout
                 }
-                CollectBodyError::TooLarge => HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES),
-                CollectBodyError::Transport(hyper_err) => {
-                    if is_dead_connection_hyper_error(&hyper_err) {
-                        retire_handle.retire();
-                    }
-                    HttpError::Transport(hyper_err)
-                }
-            })?;
+                HttpError::Transport(h2_err)
+            }
+        })?;
+        // Dropping `send_stream` (`ResetOnDrop`) is a no-op once both directions are closed and
+        // flushed (`h2 0.4.21` `send.rs:245`), and clears any still-queued outbound `DATA` if the
+        // peer completed an early 2xx response (`T10`).
+        drop(send_stream);
         decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES)?
     } else {
-        // Non-2xx headers already received (`E2`): preserve HTTP status even if collecting
-        // or decompressing the error body stalls or fails.
-        collect_and_decompress_error_body(
+        // Non-2xx headers already received (`E2`): stop uploading without sending a short
+        // `END_STREAM` (which would violate `Content-Length` under RFC 9113 §8.1.1 and cause the
+        // peer to `RST_STREAM(PROTOCOL_ERROR)` before we finish reading the error body). Dropping
+        // `ResetOnDrop` after collection sends `RST_STREAM(CANCEL)` to both tear down any
+        // unfinished send half and clear any buffered outbound `DATA` (`T10`).
+        let bytes = collect_and_decompress_error_body(
             parts.status,
             &parts.headers,
-            body,
+            recv,
             deadline,
             &retire_handle,
         )
-        .await
+        .await;
+        drop(send_stream);
+        bytes
     };
 
     Ok(UnaryResponse {
@@ -2011,23 +2345,25 @@ async fn execute_unary_with(
     })
 }
 
-async fn init_streaming_with(
-    checked_out: CheckedOutSender,
-    request: Request,
-) -> Result<StreamingResponse, HttpError> {
-    let CheckedOutSender {
-        sender,
+async fn init_streaming_on_stream(sent_stream: SentStream) -> Result<StreamingResponse, HttpError> {
+    // Declare `permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
+    // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
+    let SentStream {
         permit,
+        resp_fut,
+        send_stream,
         retire_handle,
         deadline,
-    } = checked_out;
-    let response = send_http_request(sender, request, &retire_handle, deadline).await?;
+    } = sent_stream;
 
-    let (parts, body) = response.into_parts();
+    let response = await_h2_response(deadline, &retire_handle, resp_fut).await?;
+
+    let (parts, recv) = response.into_parts();
     Ok(StreamingResponse::new(
         parts.status,
         parts.headers,
-        body,
+        recv,
+        send_stream,
         permit,
         retire_handle,
         deadline,
@@ -2040,22 +2376,76 @@ where
     C: Connect,
 {
     async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError> {
-        self.send_with(request, execute_unary_with).await
+        let remaining = match request.body.0 {
+            BodyInner::Empty => Bytes::new(),
+            BodyInner::Full(bytes) => bytes,
+            BodyInner::Bidi => {
+                return Err(HttpError::RequestBuild(
+                    "bidirectional body cannot be used for unary requests".into(),
+                ));
+            }
+        };
+        let end_of_stream = remaining.is_empty();
+        let content_length = (!end_of_stream).then_some(remaining.len());
+        let http_request = build_http_request(
+            request.method,
+            &request.uri,
+            request.headers,
+            content_length,
+        )?;
+        self.run_guarded(async {
+            let sent_stream = self
+                .checkout_and_send(http_request, end_of_stream, request.timeout)
+                .await?;
+            execute_unary_on_stream(sent_stream, remaining).await
+        })
+        .await
     }
 
     async fn init_streaming(&self, request: Request) -> Result<StreamingResponse, HttpError> {
-        self.send_with(request, init_streaming_with).await
+        let is_bidi = match request.body.0 {
+            BodyInner::Empty => false,
+            BodyInner::Bidi => true,
+            BodyInner::Full(_) => {
+                return Err(HttpError::RequestBuild(
+                    "full body cannot be used for streaming requests".into(),
+                ));
+            }
+        };
+        let http_request = build_http_request(request.method, &request.uri, request.headers, None)?;
+        self.run_guarded(async {
+            let sent_stream = self
+                .checkout_and_send(http_request, !is_bidi, request.timeout)
+                .await?;
+            init_streaming_on_stream(sent_stream).await
+        })
+        .await
     }
 
     fn close(&self) {
-        self.shutdown.cancel();
         let pools: Vec<_> = {
             let mut hosts = self.hosts.write().unwrap();
             hosts.closed = true;
             hosts.map.drain().map(|(_, pool)| pool).collect()
         };
-        for pool in pools {
-            pool.clear_and_detach();
+        // C12: publish shutdown before detaching pooled handles so any concurrent in-flight
+        // request classifies teardown as `HttpError::Closed` (`AbortedError`), never a retryable
+        // `ConnectionLostError`.
+        self.shutdown.cancel();
+        let mut removed = Vec::new();
+        for pool in &pools {
+            removed.extend(pool.clear_and_detach());
+        }
+        // Drop `H2SendRequest`s and `HostPool`s off the caller's stack when running inside Tokio
+        // so calling `S2::close()` from an `h2`-invoked custom waker cannot re-enter `h2`'s
+        // streams mutex (`C12`).
+        if (!removed.is_empty() || !pools.is_empty())
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                drop(removed);
+                drop(pools);
+            });
         }
     }
 }
@@ -2064,7 +2454,10 @@ where
 mod tests {
     use std::{
         pin::Pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
         task::{Context, Poll},
     };
 
@@ -2239,14 +2632,11 @@ mod tests {
         origin: &str,
     ) -> (ConnectionId, RequestPermit) {
         let uri: Uri = origin.parse().unwrap();
-        let (_host_pool, checkout) = pool.checkout_for_origin(&uri).unwrap();
-        match checkout {
-            Checkout::Ready { id, permit, .. } => (id, permit),
-            Checkout::Connecting { id, mut rx, permit } => {
-                wait_for_dial(&mut rx, &pool.shutdown).await.unwrap();
-                (id, permit)
-            }
-        }
+        let (_host_pool, mut checkout) = pool.checkout_for_origin(&uri).unwrap();
+        wait_for_dial(&mut checkout.rx, &pool.shutdown)
+            .await
+            .unwrap();
+        (checkout.id, checkout.permit)
     }
 
     #[test]
@@ -2264,54 +2654,13 @@ mod tests {
             .build()
             .unwrap();
         let cloned = request.try_clone().unwrap();
-        let http = build_http_request(
-            cloned.method,
-            &cloned.uri,
-            cloned.headers,
-            cloned.body.into_http_body(),
-        )
-        .unwrap();
+        let http = build_http_request(cloned.method, &cloned.uri, cloned.headers, None).unwrap();
         let values = http.headers().get_all("x-tag").iter().collect::<Vec<_>>();
         assert_eq!(values.len(), 2);
         assert_eq!(values[0], "first");
         assert_eq!(values[1], "second");
         assert!(values[1].is_sensitive());
         assert_eq!(http.headers()[CONTENT_ENCODING], "gzip");
-    }
-
-    #[test]
-    fn uri_query_and_origin_normalization() {
-        let base: Uri = "https://example.com".parse().unwrap();
-        assert_eq!(
-            uri_with_path(
-                &base,
-                format!("v1/access-tokens/{}", urlencoding::encode("a/b?c d")),
-            ),
-            "https://example.com/v1/access-tokens/a%2Fb%3Fc%20d"
-        );
-
-        #[derive(serde::Serialize)]
-        struct Params<'a> {
-            prefix: &'a str,
-        }
-        let req = RequestBuilder::get("https://example.com/v1/streams?limit=1".parse().unwrap())
-            .query(&Params { prefix: "a/b c" })
-            .build()
-            .unwrap();
-        assert_eq!(
-            req.uri,
-            "https://example.com/v1/streams?limit=1&prefix=a%2Fb+c"
-        );
-
-        for (raw, expected) in [
-            ("HTTP://Example.COM:80/v1", "http://example.com"),
-            ("http://example.com/v1", "http://example.com"),
-            ("HTTPS://A.S2.DEV:443/v1", "https://a.s2.dev"),
-            ("https://a.s2.dev:8443/v1", "https://a.s2.dev:8443"),
-        ] {
-            let r = RequestBuilder::get(raw.parse().unwrap()).build().unwrap();
-            assert_eq!(with_origin_key(&r.uri, str::to_owned), expected);
-        }
     }
 
     #[cfg(feature = "rustls-aws-lc-rs")]
@@ -2454,6 +2803,60 @@ mod tests {
         connector.wait_active_connections(0).await;
         assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 0);
         assert!(!pool.hosts.read().unwrap().map.contains_key(TEST_ORIGIN));
+    }
+
+    // spec: r1 C13c
+    #[test]
+    fn idle_expiry_works_across_overlapping_and_sequential_runtimes() {
+        let connector = DuplexH2Connector::new();
+        let pool = test_pool_with(connector.clone(), Http2Config::new());
+
+        let rt_a = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt_b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        // Open origin A on runtime A, then origin B on runtime B while A is still alive, then
+        // drop runtime A. Origin B's connection must still expire at 90s on runtime B's driver.
+        rt_a.block_on(async {
+            let req = RequestBuilder::get("http://localhost:8080/a".parse().unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        });
+        rt_b.block_on(async {
+            let req = RequestBuilder::get("http://localhost:8081/b".parse().unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(host_connection_count(&pool, "http://localhost:8081"), 1);
+        });
+        drop(rt_a);
+
+        rt_b.block_on(async {
+            tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+            connector.wait_active_connections(0).await;
+            assert_eq!(host_connection_count(&pool, "http://localhost:8081"), 0);
+            assert!(
+                !pool
+                    .hosts
+                    .read()
+                    .unwrap()
+                    .map
+                    .contains_key("http://localhost:8081")
+            );
+        });
     }
 
     // spec: r1 T7a, T7b
@@ -2691,39 +3094,59 @@ mod tests {
 
     #[tokio::test]
     async fn collect_bounded_body_enforces_limit_across_single_and_multiple_frames() {
-        // Empty body.
-        let empty = collect_bounded_body(Empty::<Bytes>::new(), 8, None)
-            .await
-            .ok()
-            .unwrap();
+        // Empty stream.
+        let empty = collect_bounded_stream(
+            futures_util::stream::empty::<Result<Bytes, std::convert::Infallible>>(),
+            8,
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
         assert!(empty.is_empty());
 
-        // Single-frame exact boundary succeeds; one byte over fails immediately via size_hint.
-        let exact = collect_bounded_body(Full::new(Bytes::from_static(b"12345678")), 8, None)
-            .await
-            .ok()
-            .unwrap();
+        // Single-frame exact boundary succeeds; one byte over fails.
+        let exact = collect_bounded_stream(
+            futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                b"12345678",
+            ))]),
+            8,
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
         assert_eq!(exact.as_ref(), b"12345678");
         assert!(matches!(
-            collect_bounded_body(Full::new(Bytes::from_static(b"123456789")), 8, None).await,
+            collect_bounded_stream(
+                futures_util::stream::iter([Ok::<_, std::convert::Infallible>(
+                    Bytes::from_static(b"123456789",)
+                )]),
+                8,
+                None,
+            )
+            .await,
             Err(CollectBodyError::TooLarge)
         ));
 
-        // Multi-frame stream with unknown size_hint: exact limit succeeds, +1 byte fails.
-        let ok_stream = StreamBody::new(futures_util::stream::iter([
-            Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"abcd"))),
-            Ok(Frame::data(Bytes::new())),
-            Ok(Frame::data(Bytes::from_static(b"efgh"))),
-        ]));
-        let combined = collect_bounded_body(ok_stream, 8, None).await.ok().unwrap();
+        // Multi-frame stream: exact limit succeeds, +1 byte fails.
+        let ok_stream = futures_util::stream::iter([
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"abcd")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"efgh")),
+        ]);
+        let combined = collect_bounded_stream(ok_stream, 8, None)
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(combined.as_ref(), b"abcdefgh");
 
-        let over_stream = StreamBody::new(futures_util::stream::iter([
-            Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"abcd"))),
-            Ok(Frame::data(Bytes::from_static(b"efghi"))),
-        ]));
+        let over_stream = futures_util::stream::iter([
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"abcd")),
+            Ok(Bytes::from_static(b"efghi")),
+        ]);
         assert!(matches!(
-            collect_bounded_body(over_stream, 8, None).await,
+            collect_bounded_stream(over_stream, 8, None).await,
             Err(CollectBodyError::TooLarge)
         ));
     }
@@ -2848,7 +3271,7 @@ mod tests {
                             .unwrap()
                             .connections
                             .first()
-                            .map(|c| c.peer_max_streams.load(Ordering::Relaxed))
+                            .map(|c| c.shared.peer_max_streams.load(Ordering::Relaxed))
                     })
                 };
                 if observed == Some(1) {
@@ -2878,7 +3301,7 @@ mod tests {
                             .unwrap()
                             .connections
                             .first()
-                            .map(|c| c.state.lock().unwrap().active_requests)
+                            .map(|c| c.shared.permits.lock().unwrap().active_requests)
                     })
                 };
                 if active == Some(1) {
@@ -2903,11 +3326,71 @@ mod tests {
         pool.close();
     }
 
+    #[tokio::test]
+    async fn connection_specific_headers_are_stripped_and_do_not_retire_pool() {
+        let mut raw_headers = HeaderMap::new();
+        raw_headers.insert(
+            CONNECTION,
+            HeaderValue::from_static("keep-alive, x-hop-only"),
+        );
+        raw_headers.insert("x-hop-only", HeaderValue::from_static("drop-me"));
+        raw_headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        raw_headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+        raw_headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        raw_headers.insert(UPGRADE, HeaderValue::from_static("h2c"));
+        raw_headers.insert(TE, HeaderValue::from_static("gzip"));
+        raw_headers.insert("x-keep", HeaderValue::from_static("yes"));
+
+        let built = build_http_request(
+            Method::GET,
+            &"http://localhost:8080/test".parse().unwrap(),
+            raw_headers,
+            None,
+        )
+        .unwrap();
+        assert!(!built.headers().contains_key(CONNECTION));
+        assert!(!built.headers().contains_key("x-hop-only"));
+        assert!(!built.headers().contains_key("keep-alive"));
+        assert!(!built.headers().contains_key("proxy-connection"));
+        assert!(!built.headers().contains_key(TRANSFER_ENCODING));
+        assert!(!built.headers().contains_key(UPGRADE));
+        assert!(!built.headers().contains_key(TE));
+        assert_eq!(built.headers()["x-keep"], "yes");
+
+        // `TE: trailers` is permitted by RFC 9113 §8.2.2 and preserved.
+        let mut te_trailers = HeaderMap::new();
+        te_trailers.insert(TE, HeaderValue::from_static("trailers"));
+        let built_te = build_http_request(
+            Method::GET,
+            &"http://localhost:8080/test".parse().unwrap(),
+            te_trailers,
+            None,
+        )
+        .unwrap();
+        assert_eq!(built_te.headers()[TE], "trailers");
+
+        // Executing a request carrying `Connection: keep-alive` succeeds over HTTP/2 and reuses
+        // the pooled connection on subsequent requests.
+        let connector = DuplexH2Connector::new();
+        let pool = test_pool_with(connector.clone(), Http2Config::new());
+        for _ in 0..2 {
+            let req = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
+                .header(CONNECTION, "keep-alive")
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
+        pool.close();
+    }
+
     #[test]
     fn connecting_entry_is_not_live_after_dial_sender_dropped() {
         let (tx, rx) = watch::channel(DialOutcome::Pending);
-        let (pooled, _permit) =
-            PooledConnection::new_connecting(ConnectionId::next(), 10, rx, Arc::new(Notify::new()));
+        let (pooled, _permit) = PooledConnection::new_connecting(ConnectionId::next(), 10, rx);
         assert!(pooled.is_live());
         drop(tx);
         assert!(!pooled.is_live());
@@ -2997,6 +3480,25 @@ mod tests {
         assert_eq!(with_q1, "https://example.com:8443/v1/streams?a=1");
         let with_q2 = uri_with_query(&with_q1, "b=2").unwrap();
         assert_eq!(with_q2, "https://example.com:8443/v1/streams?a=1&b=2");
+        assert_eq!(
+            uri_with_path(
+                &"https://example.com".parse().unwrap(),
+                format!("v1/access-tokens/{}", urlencoding::encode("a/b?c d")),
+            ),
+            "https://example.com/v1/access-tokens/a%2Fb%3Fc%20d"
+        );
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            prefix: &'a str,
+        }
+        let req = RequestBuilder::get("https://example.com/v1/streams?limit=1".parse().unwrap())
+            .query(&Params { prefix: "a/b c" })
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.uri,
+            "https://example.com/v1/streams?limit=1&prefix=a%2Fb+c"
+        );
     }
 
     #[test]
@@ -3016,5 +3518,247 @@ mod tests {
         let before = within_budget.capacity();
         shrink_if_excess_slack(&mut within_budget, 4096);
         assert_eq!(within_budget.capacity(), before);
+    }
+
+    // spec: r1 C12
+    #[tokio::test]
+    async fn reentrant_pool_close_from_custom_connector_never_deadlocks() {
+        struct ReentrantConnector {
+            pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
+            dropped: Arc<AtomicBool>,
+            close_on_clone: bool,
+        }
+
+        impl Clone for ReentrantConnector {
+            fn clone(&self) -> Self {
+                if self.close_on_clone
+                    && let Some(pool) = self.pool.get()
+                {
+                    pool.close();
+                }
+                Self {
+                    pool: self.pool.clone(),
+                    dropped: self.dropped.clone(),
+                    close_on_clone: self.close_on_clone,
+                }
+            }
+        }
+
+        struct ReentrantDialFut {
+            pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ReentrantDialFut {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                if let Some(pool) = self.pool.get() {
+                    pool.close();
+                }
+            }
+        }
+
+        impl Future for ReentrantDialFut {
+            type Output = Result<TokioIo<DuplexStream>, std::io::Error>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if let Some(pool) = self.pool.get() {
+                    pool.close();
+                }
+                Poll::Pending
+            }
+        }
+
+        impl Service<Uri> for ReentrantConnector {
+            type Response = TokioIo<DuplexStream>;
+            type Error = std::io::Error;
+            type Future = ReentrantDialFut;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _dst: Uri) -> Self::Future {
+                ReentrantDialFut {
+                    pool: self.pool.clone(),
+                    dropped: self.dropped.clone(),
+                }
+            }
+        }
+
+        for close_on_clone in [false, true] {
+            let slot = Arc::new(OnceLock::new());
+            let dropped = Arc::new(AtomicBool::new(false));
+            let pool = Arc::new(Pool::new(
+                ReentrantConnector {
+                    pool: slot.clone(),
+                    dropped: dropped.clone(),
+                    close_on_clone,
+                },
+                Duration::from_secs(5),
+                Http2Config::new(),
+                CancellationToken::new(),
+            ));
+            let _ = slot.set(pool.clone());
+
+            let req = RequestBuilder::get("http://localhost:8080/tail".parse().unwrap())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
+                .await
+                .expect("re-entrant close inside connector Clone/poll/Drop must not deadlock");
+            assert!(matches!(res, Err(HttpError::Closed)));
+            if !close_on_clone {
+                assert!(dropped.load(Ordering::SeqCst));
+            }
+        }
+    }
+
+    // spec: r1 C12
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pool_close_fails_inflight_unary_with_closed_and_tears_down_connection() {
+        let connector = DuplexH2Connector::new();
+        let pool = Arc::new(test_pool_with(connector.clone(), Http2Config::new()));
+
+        let req = RequestBuilder::post("http://localhost:8080/stall-headers".parse().unwrap())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let call = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.execute_unary(req).await }
+        });
+        connector.wait_active_connections(1).await;
+
+        pool.close();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .expect("in-flight unary call must settle on Pool::close")
+            .unwrap();
+        assert!(
+            matches!(res, Err(HttpError::Closed)),
+            "expected HttpError::Closed, got {:?}",
+            res.err()
+        );
+        tokio::time::timeout(Duration::from_secs(2), connector.wait_active_connections(0))
+            .await
+            .expect("Pool::close must tear down pooled connection");
+    }
+
+    // spec: r1 C12
+    #[tokio::test]
+    async fn idle_reaper_drops_reentrant_connector_outside_hosts_lock() {
+        use std::sync::OnceLock;
+
+        struct DropCloseConnector {
+            pool: Arc<OnceLock<Arc<Pool<DropCloseConnector>>>>,
+            host_connector_dropped: Arc<AtomicBool>,
+            is_host_clone: bool,
+        }
+
+        impl Clone for DropCloseConnector {
+            fn clone(&self) -> Self {
+                Self {
+                    pool: self.pool.clone(),
+                    host_connector_dropped: self.host_connector_dropped.clone(),
+                    is_host_clone: true,
+                }
+            }
+        }
+
+        impl Drop for DropCloseConnector {
+            fn drop(&mut self) {
+                if self.is_host_clone {
+                    self.host_connector_dropped.store(true, Ordering::SeqCst);
+                    if let Some(pool) = self.pool.get() {
+                        pool.close();
+                    }
+                }
+            }
+        }
+
+        impl Service<Uri> for DropCloseConnector {
+            type Response = TokioIo<DuplexStream>;
+            type Error = std::io::Error;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _dst: Uri) -> Self::Future {
+                Box::pin(async { Err(std::io::Error::other("unused")) })
+            }
+        }
+
+        let slot = Arc::new(OnceLock::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pool = Arc::new(Pool::new(
+            DropCloseConnector {
+                pool: slot.clone(),
+                host_connector_dropped: dropped.clone(),
+                is_host_clone: false,
+            },
+            Duration::from_secs(5),
+            Http2Config::new(),
+            CancellationToken::new(),
+        ));
+        let _ = slot.set(pool.clone());
+
+        let uri: Uri = TEST_ORIGIN.parse().unwrap();
+        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
+        drop(host_pool);
+
+        // `detach_host_pool_if_empty` removes the empty `HostPool`, whose connector `Drop`
+        // re-enters `pool.close()` (acquiring `hosts.write()`). Must not deadlock.
+        detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    // spec: r1 C13c
+    #[tokio::test(start_paused = true)]
+    async fn checkout_does_not_revive_connection_past_idle_timeout() {
+        let (_tx, rx) = watch::channel(DialOutcome::Pending);
+        let (pooled, permit) = PooledConnection::new_connecting(ConnectionId::next(), 10, rx);
+        drop(permit); // becomes idle at t = 0
+
+        tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+
+        assert!(
+            pooled.try_acquire_permit().is_none(),
+            "expired idle connection must not be revived before drive_connection ticks"
+        );
+        assert!(pooled.shared.permits.lock().unwrap().retired);
+    }
+
+    // spec: r1 C13c
+    #[tokio::test]
+    async fn concurrent_remove_detaches_empty_host_pool_after_contended_detach() {
+        let pool = test_pool();
+        let uri: Uri = TEST_ORIGIN.parse().unwrap();
+        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
+
+        let id = ConnectionId::next();
+        let (_tx, rx) = watch::channel(DialOutcome::Pending);
+        let (pooled, _permit) = PooledConnection::new_connecting(id, 10, rx);
+        host_pool.state.write().unwrap().connections.push(pooled);
+
+        // Simulate remover 1 removing `id` and attempting `detach_host_pool_if_empty` while
+        // remover 2 holds `host_pool.state.write()` (so remover 1's `try_write()` bounces).
+        {
+            let mut state = host_pool.state.write().unwrap();
+            state.connections.clear();
+            detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
+            assert!(
+                pool.hosts.read().unwrap().map.contains_key(TEST_ORIGIN),
+                "contended detach_if_empty must skip while state lock is held"
+            );
+        }
+
+        // Remover 2 now finishes `remove(id)` for the already-removed id and must detach the
+        // empty host pool so no empty origin entry leaks.
+        assert!(!host_pool.remove(id));
+        assert!(pool.hosts.read().unwrap().map.is_empty());
     }
 }

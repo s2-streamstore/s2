@@ -2,9 +2,8 @@ pub mod append;
 pub mod read;
 
 pub(crate) use append::{
-    AppendPermit, AppendPermits, AppendSession, AppendSessionConfig, AppendSessionCore,
-    BatchSubmitTicket, FinishOnDrop, SessionAbort, SessionLifecycle, SubmitTicket,
-    validate_max_unacked_bytes, validate_reserve_bytes,
+    AppendPermit, AppendSession, AppendSessionConfig, SessionKind, SessionShared, SubmitTicket,
+    define_submit_ticket, validate_max_unacked_bytes, validate_reserve_bytes,
 };
 pub(crate) use read::{ReadBatchSession, ReadSession, ReadSessionConfig};
 

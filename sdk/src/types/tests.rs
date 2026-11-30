@@ -273,11 +273,24 @@ fn append_ack_from_proto_requires_all_positions() {
             tail: pos(10),
         },
         3,
+        Some(5),
     )
     .unwrap();
     assert_eq!(
         (ack.start.seq_num, ack.end.seq_num, ack.tail.seq_num),
         (5, 8, 10)
+    );
+    assert!(
+        AppendAck::try_from_proto(
+            api::stream::proto::AppendAck {
+                start: pos(5),
+                end: pos(8),
+                tail: pos(10),
+            },
+            3,
+            Some(6),
+        )
+        .is_err()
     );
 
     for (raw, count) in [
@@ -322,7 +335,7 @@ fn append_ack_from_proto_requires_all_positions() {
             2,
         ),
     ] {
-        assert!(AppendAck::try_from_proto(raw, count).is_err());
+        assert!(AppendAck::try_from_proto(raw, count, None).is_err());
     }
 }
 
@@ -563,15 +576,15 @@ fn error_helpers_debug_and_conversions() {
     assert_eq!(s2_err.known_code(), Some(ErrorCode::StreamNotFound));
     assert!(s2_err.has_error_code(ErrorCode::StreamNotFound));
 
-    // Clean Debug does not dump internal ErrorContext or no_side_effects internals.
-    let proto = ProtocolError::new_definite(
-        "encode failed",
+    // Clean Debug does not dump internal ErrorContext internals.
+    let proto = ProtocolError::new_with_context(
+        "bad frame",
         ErrorContext::stream("append_session", "b", "s", false),
     );
-    assert!(proto.has_no_side_effects());
+    assert!(!proto.has_no_side_effects());
     let proto_dbg = format!("{proto:?}");
     assert!(!proto_dbg.contains("ErrorContext"));
-    assert!(proto_dbg.contains("has_no_side_effects: true"));
+    assert!(proto_dbg.contains("has_no_side_effects: false"));
 
     // Wrapper From conversions and into_* owned accessors.
     let indef = IndefiniteAppendError::new(AppendError::Server(ServerError::new(

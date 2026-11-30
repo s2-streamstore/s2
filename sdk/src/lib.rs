@@ -68,18 +68,24 @@ Choose the append surface that matches your workload:
   that batches individual [`AppendRecord`](types::AppendRecord)s according to
   [`ProducerConfig`](producer::ProducerConfig) (linger, batch size/count limits, backpressure,
   fencing token, and auto-incrementing `match_seq_num`). Call [`Producer::flush`](producer::Producer::flush)
-  to wait for previously accepted records, observe live queue depth and progress via
+  to wait for previously accepted records, observe live state and progress via
+  [`is_open`](producer::Producer::is_open),
   [`unacked_bytes`](producer::Producer::unacked_bytes),
-  [`unacked_records`](producer::Producer::unacked_records), and
-  [`acked_records`](producer::Producer::acked_records), and call
+  [`unacked_records`](producer::Producer::unacked_records),
+  [`acked_records`](producer::Producer::acked_records), and
+  [`last_ack`](producer::Producer::last_ack), and call
   [`Producer::close`](producer::Producer::close) before dropping so buffered batches are flushed
   cleanly.
 * **Pre-batched pipelining**: [`S2Stream::append_session`] returns an
   [`AppendSession`](append_session::AppendSession) for submitting pre-formed
   [`AppendInput`](types::AppendInput)s with backpressure ([`reserve`](append_session::AppendSession::reserve)
-  / [`submit`](append_session::AppendSession::submit)) and live depth accessors
-  ([`unacked_bytes`](append_session::AppendSession::unacked_bytes),
-  [`unacked_batches`](append_session::AppendSession::unacked_batches)). Standalone batching helpers
+  / [`submit`](append_session::AppendSession::submit)), [`flush`](append_session::AppendSession::flush),
+  and live state accessors
+  ([`is_open`](append_session::AppendSession::is_open),
+  [`unacked_bytes`](append_session::AppendSession::unacked_bytes),
+  [`unacked_batches`](append_session::AppendSession::unacked_batches),
+  [`acked_batches`](append_session::AppendSession::acked_batches),
+  [`last_ack`](append_session::AppendSession::last_ack)). Standalone batching helpers
   live in [`batching`] ([`Batcher`](batching::Batcher), [`TryBatcher`](batching::TryBatcher),
   [`batch_iter`](batching::batch_iter), and [`try_batch_iter`](batching::try_batch_iter)).
 
@@ -196,7 +202,6 @@ mod api;
 mod cancel;
 mod client;
 mod reconnect;
-mod send_gate;
 mod session;
 
 pub mod batching;

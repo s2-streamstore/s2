@@ -7,8 +7,9 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Wake, Waker},
     time::Duration,
 };
 
@@ -19,20 +20,27 @@ use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use prost::Message as _;
 use s2_api::v1::stream::{
     proto::{
-        AppendAck as ProtoAppendAck, ReadBatch as ProtoReadBatch,
+        AppendAck as ProtoAppendAck, AppendInput as ProtoAppendInput, ReadBatch as ProtoReadBatch,
         SequencedRecord as ProtoSequencedRecord, StreamPosition as ProtoStreamPosition,
     },
     s2s::{FrameDecoder, SessionMessage},
 };
 use s2_sdk::{
     S2, S2Stream,
+    append_session::{AppendSession, AppendSessionConfig, BatchSubmitPermit, BatchSubmitTicket},
+    error::AppendSessionError,
+    producer::{Producer, ProducerConfig, RecordSubmitPermit, RecordSubmitTicket},
     types::{
-        AppendInput, AppendRecord, AppendRecordBatch, BasinName, RetryConfig, S2Config,
+        AppendAck, AppendInput, AppendRecord, AppendRecordBatch, BasinName, RetryConfig, S2Config,
         S2Endpoints, StreamName,
     },
 };
 use serde::Deserialize;
-use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 use tokio_util::codec::Decoder;
 
 pub type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -72,12 +80,31 @@ pub struct MockH2Server {
     addr: SocketAddr,
     connection_count: Arc<AtomicUsize>,
     request_count: Arc<AtomicUsize>,
+    connections: Arc<Mutex<BTreeMap<usize, tokio::task::AbortHandle>>>,
     task: JoinHandle<()>,
 }
 
 impl MockH2Server {
     /// Start a mock HTTP/2 server with a custom per-request handler.
     pub async fn start<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(usize, Request<h2::RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::start_configured(None, handler).await
+    }
+
+    /// Start a mock HTTP/2 server with an explicit `SETTINGS_INITIAL_WINDOW_SIZE` (for testing
+    /// flow-control-blocked uploads and incremental `WINDOW_UPDATE` progress).
+    pub async fn start_with_initial_window<F, Fut>(initial_window_size: u32, handler: F) -> Self
+    where
+        F: Fn(usize, Request<h2::RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::start_configured(Some(initial_window_size), handler).await
+    }
+
+    async fn start_configured<F, Fut>(initial_window_size: Option<u32>, handler: F) -> Self
     where
         F: Fn(usize, Request<h2::RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -90,9 +117,11 @@ impl MockH2Server {
         let addr = listener.local_addr().expect("listener local_addr");
         let connection_count = Arc::new(AtomicUsize::new(0));
         let request_count = Arc::new(AtomicUsize::new(0));
+        let connections = Arc::new(Mutex::new(BTreeMap::new()));
 
         let conn_counter = connection_count.clone();
         let req_counter = request_count.clone();
+        let conns_map = connections.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else {
@@ -102,8 +131,14 @@ impl MockH2Server {
                 let conn_id = conn_counter.fetch_add(1, Ordering::SeqCst);
                 let handler = handler.clone();
                 let req_counter = req_counter.clone();
-                tokio::spawn(async move {
-                    let Ok(mut conn) = h2::server::handshake(socket).await else {
+                let conns_cleanup = conns_map.clone();
+                let conn_handle = tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    if let Some(win) = initial_window_size {
+                        builder.initial_window_size(win);
+                    }
+                    let Ok(mut conn) = builder.handshake(socket).await else {
+                        conns_cleanup.lock().unwrap().remove(&conn_id);
                         return;
                     };
                     while let Some(Ok((req, respond))) = conn.accept().await {
@@ -113,7 +148,12 @@ impl MockH2Server {
                             handler(conn_id, req, respond).await;
                         });
                     }
+                    conns_cleanup.lock().unwrap().remove(&conn_id);
                 });
+                conns_map
+                    .lock()
+                    .unwrap()
+                    .insert(conn_id, conn_handle.abort_handle());
             }
         });
 
@@ -121,7 +161,16 @@ impl MockH2Server {
             addr,
             connection_count,
             request_count,
+            connections,
             task,
+        }
+    }
+
+    /// Abruptly drop the underlying TCP connection for `conn_id` without sending `GOAWAY` or
+    /// `RST_STREAM` (exercises real TCP-EOF / connection-break handling).
+    pub fn disconnect_connection(&self, conn_id: usize) {
+        if let Some(handle) = self.connections.lock().unwrap().remove(&conn_id) {
+            handle.abort();
         }
     }
 
@@ -196,6 +245,9 @@ impl MockH2Server {
 impl Drop for MockH2Server {
     fn drop(&mut self) {
         self.task.abort();
+        for handle in self.connections.lock().unwrap().values() {
+            handle.abort();
+        }
     }
 }
 
@@ -622,4 +674,573 @@ pub fn encode_hex(bytes: &[u8]) -> String {
         write!(out, "{b:02x}").unwrap();
     }
     out
+}
+
+/// Shared representation of vector entries that branch on `if_representable` / `otherwise` (`D4`).
+///
+/// Rust's `u64` covers the full `0..=2^64 - 1` API range, so `resolve_u64` checks `all_u64`
+/// (whether every input integer is representable as `u64` without overflow).
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Conditional<T> {
+    Branch { if_representable: T, otherwise: T },
+    Direct(T),
+}
+
+impl<T> Conditional<T> {
+    pub fn resolve(&self, representable: bool) -> &T {
+        match self {
+            Self::Branch {
+                if_representable,
+                otherwise,
+            } => {
+                if representable {
+                    if_representable
+                } else {
+                    otherwise
+                }
+            }
+            Self::Direct(v) => v,
+        }
+    }
+}
+
+/// Deserializes a decimal-string-encoded `u64` from shared conformance vector JSON files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct U64Str(pub u64);
+
+impl<'de> Deserialize<'de> for U64Str {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<u64>().map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Mock HTTP/2 server that acks every unary or session `AppendInput` starting at its
+/// `match_seq_num` (default `0`), and answers `GET` requests with an empty tail.
+pub async fn start_echo_match_seq_append_server() -> MockH2Server {
+    MockH2Server::start(|_conn_id, req, respond| async move {
+        if req.method() == http::Method::GET {
+            send_tail_json(respond, 200, 0, 0);
+        } else if header_str(&req, "content-type") == Some("s2s/proto") {
+            let Some(mut s2s) = S2sResponder::open(respond) else {
+                return;
+            };
+            let mut body = req.into_body();
+            let mut buf = BytesMut::new();
+            while let Some(input) = read_append_input(&mut body, &mut buf).await {
+                let start = input.match_seq_num.unwrap_or(0);
+                let end = start + input.records.len() as u64;
+                s2s.send_ack(start, end, false, false);
+            }
+            s2s.send_eof();
+        } else {
+            let mut body = req.into_body();
+            let raw = drain_body(&mut body).await;
+            let input = ProtoAppendInput::decode(raw).expect("valid unary AppendInput");
+            let start = input.match_seq_num.unwrap_or(0);
+            let end = start + input.records.len() as u64;
+            send_proto(respond, proto_append_ack(start, end));
+        }
+    })
+    .await
+}
+
+/// Mock HTTP/2 server that accepts `s2s/proto` append streams and monotonically acks every batch
+/// starting from sequence number `0`.
+pub async fn auto_ack_s2s_server() -> MockH2Server {
+    MockH2Server::start(|_conn_id, req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        let mut body = req.into_body();
+        let mut buf = BytesMut::new();
+        let mut seq = 0u64;
+        while let Some(input) = read_append_input(&mut body, &mut buf).await {
+            let next = seq + input.records.len() as u64;
+            s2s.send_ack(seq, next, false, false);
+            seq = next;
+        }
+        s2s.send_eof();
+    })
+    .await
+}
+
+/// Compact structured name for [`AppendSessionError`] chains, e.g. `"SessionClosed(Aborted)"`,
+/// `"Indefinite(SeqNumMismatch)"`, `"Server(503)"`, `"SessionClosed(None)"`.
+pub fn err_kind(err: &AppendSessionError) -> String {
+    match err {
+        AppendSessionError::SessionClosed(c) => match c.failure() {
+            Some(inner) => format!("SessionClosed({})", err_kind(inner)),
+            None => "SessionClosed(None)".to_owned(),
+        },
+        AppendSessionError::IndefiniteAppend(w) => {
+            format!("Indefinite({})", err_kind(w.final_attempt_error()))
+        }
+        AppendSessionError::SeqNumMismatch(_) => "SeqNumMismatch".to_owned(),
+        AppendSessionError::FencingTokenMismatch(_) => "FencingTokenMismatch".to_owned(),
+        AppendSessionError::Server(se) => format!("Server({})", se.status.as_u16()),
+        AppendSessionError::Validation(_) => "Validation".to_owned(),
+        AppendSessionError::Connect(_) => "Connect".to_owned(),
+        AppendSessionError::ConnectionLost(_) => "ConnectionLost".to_owned(),
+        AppendSessionError::Timeout(_) => "Timeout".to_owned(),
+        AppendSessionError::Protocol(_) => "Protocol".to_owned(),
+        AppendSessionError::ClientClosed(_) => "ClientClosed".to_owned(),
+        AppendSessionError::Aborted(_) => "Aborted".to_owned(),
+        _ => "Unknown".to_owned(),
+    }
+}
+
+/// Drain an HTTP/2 request body until `RST_STREAM(CANCEL)` arrives (`T10`), asserting the reset
+/// was actively observed and returning total DATA bytes received before the reset.
+pub async fn drain_until_cancel(body: &mut h2::RecvStream, context: &str) -> usize {
+    let mut total = 0usize;
+    let mut saw_cancel = false;
+    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(2), body.data()).await {
+        match item {
+            Ok(chunk) => total += chunk.len(),
+            Err(err) => {
+                saw_cancel = err.is_reset() && err.reason() == Some(h2::Reason::CANCEL);
+                break;
+            }
+        }
+    }
+    assert!(saw_cancel, "{context}");
+    total
+}
+
+/// Build a custom `Waker` that invokes `inspect` synchronously on wake and tracks wakeup state.
+pub fn inspect_waker(
+    f: impl Fn() + Send + Sync + 'static,
+) -> (Waker, Arc<AtomicBool>, Arc<Notify>) {
+    struct InspectWake<F> {
+        inspect: F,
+        woken: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+    impl<F: Fn() + Send + Sync> Wake for InspectWake<F> {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            (self.inspect)();
+            self.woken.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+        }
+    }
+    let woken = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let waker = Waker::from(Arc::new(InspectWake {
+        inspect: f,
+        woken: woken.clone(),
+        notify: notify.clone(),
+    }));
+    (waker, woken, notify)
+}
+
+/// Channel-driven mock HTTP/2 server for step-by-step deterministic tests without nested closures
+/// or `Arc<Notify>` boilerplate. Automatically answers `GET` requests (e.g. `check_tail` warm-ups).
+pub struct ScriptedServer {
+    pub server: MockH2Server,
+    rx: mpsc::UnboundedReceiver<ScriptedRequest>,
+}
+
+pub struct ScriptedRequest {
+    pub conn_id: usize,
+    pub attempt_header: Option<String>,
+    pub body: h2::RecvStream,
+    pub respond: SendResponse<Bytes>,
+}
+
+pub struct ScriptedAttempt {
+    pub conn_id: usize,
+    pub attempt_header: Option<String>,
+    pub body: h2::RecvStream,
+    pub buf: BytesMut,
+    pub s2s: S2sResponder,
+}
+
+impl ScriptedServer {
+    pub async fn start() -> Self {
+        Self::new(None).await
+    }
+
+    pub async fn with_initial_window(window: u32) -> Self {
+        Self::new(Some(window)).await
+    }
+
+    async fn new(window: Option<u32>) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = move |conn_id, req: Request<h2::RecvStream>, respond: SendResponse<Bytes>| {
+            let tx = tx.clone();
+            async move {
+                if req.method() == http::Method::GET {
+                    send_tail_json(respond, 200, 0, 0);
+                    return;
+                }
+                let attempt_header = header_str(&req, "s2-attempt").map(str::to_owned);
+                let _ = tx.send(ScriptedRequest {
+                    conn_id,
+                    attempt_header,
+                    body: req.into_body(),
+                    respond,
+                });
+            }
+        };
+        let server = match window {
+            Some(w) => MockH2Server::start_with_initial_window(w, handler).await,
+            None => MockH2Server::start(handler).await,
+        };
+        Self { server, rx }
+    }
+
+    pub fn client(&self, retry: RetryConfig) -> S2 {
+        self.server.client(retry)
+    }
+
+    pub fn stream(&self, retry: RetryConfig) -> S2Stream {
+        self.server.stream(retry)
+    }
+
+    pub fn stream_with(&self, configure: impl FnOnce(S2Config) -> S2Config) -> S2Stream {
+        self.server.stream_with(configure)
+    }
+
+    pub async fn next_request(&mut self) -> ScriptedRequest {
+        tokio::time::timeout(Duration::from_secs(2), self.rx.recv())
+            .await
+            .expect("timed out waiting for scripted request")
+            .expect("scripted server channel closed")
+    }
+
+    pub async fn accept(&mut self) -> ScriptedAttempt {
+        let req = self.next_request().await;
+        req.open_s2s()
+    }
+}
+
+impl ScriptedRequest {
+    pub fn open_s2s(self) -> ScriptedAttempt {
+        let s2s = S2sResponder::open(self.respond).expect("open 200 OK s2s stream");
+        ScriptedAttempt {
+            conn_id: self.conn_id,
+            attempt_header: self.attempt_header,
+            body: self.body,
+            buf: BytesMut::new(),
+            s2s,
+        }
+    }
+}
+
+impl ScriptedAttempt {
+    pub async fn recv(&mut self) -> ProtoAppendInput {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_append_input(&mut self.body, &mut self.buf),
+        )
+        .await
+        .expect("timed out waiting for AppendInput frame")
+        .expect("append stream ended before expected AppendInput")
+    }
+
+    pub async fn recv_no_release(&mut self) -> ProtoAppendInput {
+        let msg = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_one_s2s_frame(&mut self.body, &mut self.buf, false),
+        )
+        .await
+        .expect("timed out waiting for AppendInput frame")
+        .expect("append stream ended before expected AppendInput");
+        let SessionMessage::Regular(frame) = msg else {
+            panic!("expected regular s2s frame");
+        };
+        let payload = frame.decompressed().expect("valid compressed s2s frame");
+        ProtoAppendInput::decode(payload).expect("valid AppendInput protobuf")
+    }
+
+    pub fn ack(&mut self, start: u64, end: u64) {
+        self.s2s.send_ack(start, end, false, false);
+    }
+
+    pub fn ack_advised(&mut self, start: u64, end: u64) {
+        self.s2s.send_ack(start, end, true, false);
+    }
+
+    pub fn raw(&mut self, bytes: Bytes, eos: bool) {
+        self.s2s.send_raw(bytes, eos);
+    }
+
+    pub fn terminal(&mut self, status: u16, body: &[u8]) {
+        self.s2s.send_terminal(status, body);
+    }
+
+    pub fn eof(&mut self) {
+        self.s2s.send_eof();
+    }
+
+    pub fn reset(&mut self, reason: h2::Reason) {
+        self.s2s.reset(reason);
+    }
+
+    pub async fn wait_reset(&mut self) -> Option<h2::Reason> {
+        tokio::time::timeout(Duration::from_secs(2), self.s2s.wait_reset())
+            .await
+            .expect("timed out waiting for stream reset")
+            .ok()
+    }
+}
+
+/// Uniform handle over [`AppendSession`] and [`Producer`] for running shared concurrency, race,
+/// and lifecycle tests across both surfaces without copy-pasting test bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleMode {
+    Session,
+    Producer,
+}
+
+impl HandleMode {
+    pub const ALL: [Self; 2] = [Self::Session, Self::Producer];
+}
+
+pub enum AppendHandle {
+    Session(AppendSession),
+    Producer(Producer),
+}
+
+#[derive(Debug)]
+pub enum AppendTicket {
+    Batch(BatchSubmitTicket),
+    Record(RecordSubmitTicket),
+}
+
+#[derive(Debug)]
+pub enum AppendPermitHandle {
+    Batch(BatchSubmitPermit),
+    Record(RecordSubmitPermit),
+}
+
+impl AppendHandle {
+    pub fn open(mode: HandleMode, stream: &S2Stream) -> Self {
+        match mode {
+            HandleMode::Session => Self::Session(
+                stream
+                    .append_session(AppendSessionConfig::new())
+                    .expect("open append session"),
+            ),
+            HandleMode::Producer => Self::Producer(
+                stream
+                    .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+                    .expect("open producer"),
+            ),
+        }
+    }
+
+    pub fn open_with_linger(mode: HandleMode, stream: &S2Stream, linger: Duration) -> Self {
+        match mode {
+            HandleMode::Session => Self::open(mode, stream),
+            HandleMode::Producer => Self::Producer(
+                stream
+                    .producer(ProducerConfig::new().with_linger(linger))
+                    .expect("open producer"),
+            ),
+        }
+    }
+
+    pub fn open_with_max_unacked_bytes(mode: HandleMode, stream: &S2Stream, bytes: usize) -> Self {
+        match mode {
+            HandleMode::Session => Self::Session(
+                stream
+                    .append_session(AppendSessionConfig::new().with_max_unacked_bytes(bytes))
+                    .expect("open append session"),
+            ),
+            HandleMode::Producer => Self::Producer(
+                stream
+                    .producer(
+                        ProducerConfig::new()
+                            .with_max_unacked_bytes(bytes)
+                            .with_max_batch_bytes((1024 * 1024).min(bytes / 2))
+                            .with_linger(Duration::ZERO),
+                    )
+                    .expect("open producer"),
+            ),
+        }
+    }
+
+    pub async fn reserve(&self, bytes: usize) -> Result<AppendPermitHandle, AppendSessionError> {
+        match self {
+            Self::Session(s) => s.reserve(bytes).await.map(AppendPermitHandle::Batch),
+            Self::Producer(p) => p.reserve(bytes).await.map(AppendPermitHandle::Record),
+        }
+    }
+
+    pub async fn submit_sample(&self) -> Result<AppendTicket, AppendSessionError> {
+        match self {
+            Self::Session(s) => s
+                .submit(sample_append_input())
+                .await
+                .map(AppendTicket::Batch),
+            Self::Producer(p) => p
+                .submit(AppendRecord::new("payload").unwrap())
+                .await
+                .map(AppendTicket::Record),
+        }
+    }
+
+    pub async fn submit_sized(&self, body_len: usize) -> Result<AppendTicket, AppendSessionError> {
+        match self {
+            Self::Session(s) => s
+                .submit(sized_append_input(body_len))
+                .await
+                .map(AppendTicket::Batch),
+            Self::Producer(p) => p
+                .submit(AppendRecord::new(vec![b'x'; body_len]).unwrap())
+                .await
+                .map(AppendTicket::Record),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        match self {
+            Self::Session(s) => s.is_open(),
+            Self::Producer(p) => p.is_open(),
+        }
+    }
+
+    pub fn unacked_bytes(&self) -> usize {
+        match self {
+            Self::Session(s) => s.unacked_bytes(),
+            Self::Producer(p) => p.unacked_bytes(),
+        }
+    }
+
+    pub fn unacked_count(&self) -> usize {
+        match self {
+            Self::Session(s) => s.unacked_batches(),
+            Self::Producer(p) => p.unacked_records(),
+        }
+    }
+
+    pub fn acked_count(&self) -> u64 {
+        match self {
+            Self::Session(s) => s.acked_batches(),
+            Self::Producer(p) => p.acked_records(),
+        }
+    }
+
+    pub fn last_ack(&self) -> Option<AppendAck> {
+        match self {
+            Self::Session(s) => s.last_ack(),
+            Self::Producer(p) => p.last_ack(),
+        }
+    }
+
+    pub async fn flush(&self) -> Result<(), AppendSessionError> {
+        match self {
+            Self::Session(s) => s.flush().await,
+            Self::Producer(p) => p.flush().await,
+        }
+    }
+
+    pub async fn close(&self) -> Result<(), AppendSessionError> {
+        match self {
+            Self::Session(s) => s.close().await,
+            Self::Producer(p) => p.close().await,
+        }
+    }
+
+    pub fn abort(&self) {
+        match self {
+            Self::Session(s) => s.abort(),
+            Self::Producer(p) => p.abort(),
+        }
+    }
+}
+
+impl AppendPermitHandle {
+    pub fn submit_sample(self) -> Result<AppendTicket, AppendSessionError> {
+        match self {
+            Self::Batch(p) => p.submit(sample_append_input()).map(AppendTicket::Batch),
+            Self::Record(p) => p
+                .submit(AppendRecord::new("payload").unwrap())
+                .map(AppendTicket::Record),
+        }
+    }
+}
+
+impl AppendTicket {
+    pub fn try_ack_ok(&mut self) -> Option<Result<u64, AppendSessionError>> {
+        match self {
+            Self::Batch(t) => t.try_ack().map(|r| r.map(|a| a.start.seq_num)),
+            Self::Record(t) => t.try_ack().map(|r| r.map(|a| a.seq_num)),
+        }
+    }
+}
+
+impl Future for AppendTicket {
+    type Output = Result<u64, AppendSessionError>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Batch(t) => Pin::new(t).poll(cx).map(|r| r.map(|a| a.start.seq_num)),
+            Self::Record(t) => Pin::new(t).poll(cx).map(|r| r.map(|a| a.seq_num)),
+        }
+    }
+}
+
+/// Assert that unary `append()` and `AppendSession::submit()` both accept a valid `AppendInput`
+/// (returning the expected `match_seq_num` ack range) or both reject an invalid `AppendInput`
+/// with `ValidationError` before sending any HTTP request (`A2`).
+pub async fn assert_append_input_validation(
+    server: &MockH2Server,
+    stream: &S2Stream,
+    label: &str,
+    input: AppendInput,
+    expect_valid: bool,
+) {
+    let expected_start = input.match_seq_num().unwrap_or(0);
+    let expected_end = expected_start.wrapping_add(input.records().len() as u64);
+    let reqs_before = server.request_count();
+
+    let unary_res = stream.append(input.clone()).await;
+    if expect_valid {
+        let ack = unary_res.unwrap_or_else(|e| panic!("{label}: unary expected valid, got {e:?}"));
+        assert_eq!(ack.start.seq_num, expected_start, "{label}");
+        assert_eq!(ack.end.seq_num, expected_end, "{label}");
+
+        let session = stream.append_session(Default::default()).unwrap();
+        let ticket = session
+            .submit(input)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: session expected valid, got {e:?}"));
+        let session_ack = ticket.await.unwrap();
+        assert_eq!(session_ack.start.seq_num, expected_start, "{label}");
+        assert_eq!(session_ack.end.seq_num, expected_end, "{label}");
+        session.close().await.unwrap();
+    } else {
+        assert!(
+            matches!(unary_res, Err(s2_sdk::error::AppendError::Validation(_))),
+            "{label}: unary expected ValidationError, got {unary_res:?}"
+        );
+        let session = stream.append_session(Default::default()).unwrap();
+        let session_res = session.submit(input).await;
+        assert!(
+            matches!(
+                session_res,
+                Err(s2_sdk::error::AppendSessionError::Validation(_))
+            ),
+            "{label}: session expected ValidationError, got {session_res:?}"
+        );
+        assert_eq!(
+            server.request_count(),
+            reqs_before,
+            "{label}: invalid batch must not send any HTTP request"
+        );
+        session.close().await.unwrap();
+    }
 }

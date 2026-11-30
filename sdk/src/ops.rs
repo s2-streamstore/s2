@@ -185,8 +185,7 @@ impl S2 {
     pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let base = self
             .base
-            .with_retry(retry)
-            .map_err(|e| init_error(e, "S2::with_retry"))?;
+            .with_retry(retry, OpScope::account("S2::with_retry", true))?;
         Ok(Self { base, ..self })
     }
 
@@ -403,12 +402,12 @@ impl S2 {
         input: IssueAccessTokenInput,
     ) -> Result<String, RequestError> {
         let scope = OpScope::account("issue_access_token", false);
-        if self.base.is_closed() {
-            return Err(ClientClosedError::new_with_context(scope.context(1)).into());
-        }
         let req = input
             .try_into_api()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        if self.base.is_closed() {
+            return Err(ClientClosedError::new_with_context(scope.context(1)).into());
+        }
         let response: api::access::IssueAccessTokenResponse = self
             .base
             .unary(self.post("/v1/access-tokens").json(&req).build(), scope)
@@ -673,14 +672,7 @@ impl S2Basin {
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
     pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
-        if let Err(err) = retry.validate() {
-            return Err(self
-                .client
-                .basin_scope("S2Basin::with_retry", true)
-                .context(1)
-                .format_validation(err));
-        }
-        let client = self.client.with_retry(retry)?;
+        let client = self.client.with_retry(retry, "S2Basin::with_retry", None)?;
         Ok(Self { client })
     }
 
@@ -899,14 +891,9 @@ impl S2Stream {
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
     pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
-        if let Err(err) = retry.validate() {
-            return Err(self
-                .client
-                .stream_scope("S2Stream::with_retry", &self.name, true)
-                .context(1)
-                .format_validation(err));
-        }
-        let client = self.client.with_retry(retry)?;
+        let client = self
+            .client
+            .with_retry(retry, "S2Stream::with_retry", Some(&self.name))?;
         Ok(Self { client, ..self })
     }
 
@@ -917,13 +904,13 @@ impl S2Stream {
         }
     }
 
-    fn ensure_open(&self, op: &'static str, read_only: bool) -> Result<(), ClientClosedError> {
+    fn ensure_open(&self, op: &'static str) -> Result<(), ClientClosedError> {
         if self.client.is_closed() {
             return Err(ClientClosedError::new_with_context(ErrorContext::stream(
                 op,
                 self.client.name.as_ref(),
                 self.name.as_ref(),
-                read_only,
+                false,
             )));
         }
         Ok(())
@@ -978,12 +965,14 @@ impl S2Stream {
     ) -> Result<AppendAck, AppendError> {
         use prost::Message as _;
 
-        self.ensure_open("append", false)?;
         let scope = self.client.stream_scope("append", &self.name, false);
+        // Validate inputs before encoding or sending (`A2`, `C12`).
         input
             .validate_for_write()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        self.ensure_open("append")?;
         let expected_records = input.records().len() as u64;
+        let expected_match_seq = input.match_seq_num();
         let proto_input = input.into_proto();
         let headers = self.headers(stream_config);
         let req = self
@@ -1004,8 +993,10 @@ impl S2Stream {
             .append_retry_policy()
             .send_proto::<_, AppendError>()
             .await?;
-        Ok(AppendAck::try_from_proto(ack, expected_records)
-            .map_err(|e| e.with_context(&scope.context(attempts)))?)
+        Ok(
+            AppendAck::try_from_proto(ack, expected_records, expected_match_seq)
+                .map_err(|e| e.with_context(&scope.context(attempts)))?,
+        )
     }
 
     /// Read records.
@@ -1046,8 +1037,8 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`AppendSessionError::Validation`] if `config` is invalid.
+    /// Returns [`AppendSessionError::Validation`] if `config` is invalid, or
+    /// [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called.
     ///
     /// # Panics
     ///
@@ -1056,13 +1047,13 @@ impl S2Stream {
         &self,
         config: AppendSessionConfig,
     ) -> Result<AppendSession, AppendSessionError> {
-        self.ensure_open("append_session", false)?;
         let scope = self
             .client
             .stream_scope("append_session", &self.name, false);
         config
             .validate()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        self.ensure_open("append_session")?;
         Ok(AppendSession::new(
             self.client.clone(),
             self.name.clone(),
@@ -1075,18 +1066,18 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`AppendSessionError::Validation`] if `config` is invalid.
+    /// Returns [`AppendSessionError::Validation`] if `config` is invalid, or
+    /// [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called.
     ///
     /// # Panics
     ///
     /// Panics if called outside the context of a Tokio runtime.
     pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendSessionError> {
-        self.ensure_open("producer", false)?;
         let scope = self.client.stream_scope("producer", &self.name, false);
         config
             .validate()
             .map_err(|e| scope.context(1).format_validation(e))?;
+        self.ensure_open("producer")?;
         Ok(Producer::new(
             self.client.clone(),
             self.name.clone(),
@@ -1105,15 +1096,14 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`.
+    /// Returns [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadSessionError::ClientClosed`] if [`S2::close`] has
+    /// already been called.
     pub fn read_session(
         &self,
         input: impl Into<ReadInput>,
         config: ReadSessionConfig,
     ) -> Result<ReadSession, ReadSessionError> {
-        self.ensure_open("read_session", true)?;
         let input = input.into();
         let headers = self.headers(input.stream_config());
         ReadSession::open(
@@ -1134,15 +1124,14 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadSessionError::ClientClosed`] if [`S2::close`] has already been called, or
-    /// [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`.
+    /// Returns [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadSessionError::ClientClosed`] if [`S2::close`] has
+    /// already been called.
     pub fn read_batch_session(
         &self,
         input: impl Into<ReadInput>,
         config: ReadSessionConfig,
     ) -> Result<ReadBatchSession, ReadSessionError> {
-        self.ensure_open("read_batch_session", true)?;
         let input = input.into();
         let headers = self.headers(input.stream_config());
         ReadBatchSession::open(
