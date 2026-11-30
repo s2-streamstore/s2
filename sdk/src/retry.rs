@@ -4,6 +4,11 @@ use rand::{RngExt, rng};
 
 use crate::types::RetryConfig;
 
+/// Cap timer delays at ~30 years (matching Tokio's internal `safe_delay`) so extreme caller
+/// retry delays or `retry-after-ms` values (such as `Duration::MAX`) never overflow
+/// `Instant + Duration` or Tokio's millisecond tick conversion.
+pub(crate) const MAX_TIMER_DELAY: Duration = Duration::from_secs(86_400 * 365 * 30);
+
 pub(crate) struct RetryBackoff {
     min_base_delay: Duration,
     max_base_delay: Duration,

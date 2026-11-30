@@ -31,19 +31,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let mut session = stream.read_session(ReadStart::TailOffset(2), ReadSessionConfig::new())?;
-    let mut caught_up = session.caught_up();
-
-    loop {
-        tokio::select! {
-            tail = &mut caught_up => {
-                println!("Caught up through sequence number {}", tail?.seq_num);
-                break;
-            }
-            Some(record) = session.next() => {
-                let record = record?;
-                println!("Read before catching up: {}", record.seq_num);
-            }
-        }
+    let mut catching_up = session.until_caught_up();
+    while let Some(record) = catching_up.next().await {
+        let record = record?;
+        println!("Read before catching up: {}", record.seq_num);
+    }
+    if let Some(tail) = session.last_observed_tail() {
+        println!("Caught up through sequence number {}", tail.seq_num);
     }
 
     let ack = stream.append(AppendRecord::new("third")?).await?;

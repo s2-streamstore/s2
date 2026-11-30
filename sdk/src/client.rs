@@ -611,6 +611,10 @@ impl StreamingResponse {
         self.status
     }
 
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
     /// Collect the body of a non-2xx streaming response (`E2`).
     ///
     /// Once non-2xx headers have arrived, a timeout or dead-connection read failure retires the
@@ -1186,7 +1190,10 @@ fn compress_body(
     body: Body,
     compression: Compression,
 ) -> Result<(Body, Option<HeaderValue>), HttpError> {
-    if matches!(body.0, BodyInner::Empty) || matches!(compression, Compression::None) {
+    if matches!(body.0, BodyInner::Empty)
+        || body.as_bytes().is_some_and(<[u8]>::is_empty)
+        || matches!(compression, Compression::None)
+    {
         return Ok((body, None));
     }
     let Some(data) = body.as_bytes() else {
@@ -1907,7 +1914,9 @@ fn effective_max_concurrent_requests(http2_config: Http2Config) -> usize {
     let configured = http2_config
         .max_concurrent_requests
         .unwrap_or(DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION);
-    if http2_config.connection_receive_window.is_none() {
+    if http2_config.max_concurrent_requests.is_none()
+        && http2_config.connection_receive_window.is_none()
+    {
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
         let window_fit = (conn_window / stream_window).max(1) as usize;
         configured.min(window_fit)
@@ -2129,11 +2138,24 @@ where
             };
             drop(rx);
 
+            let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
+
             // Probe the fresh `SendRequest` clone before consuming `http_request` so stale pooled
-            // connections are evicted and redialed transparently (`C13`). In `h2 0.4`, a cloned
-            // `SendRequest` has `pending == None`, so `poll_ready` resolves on the first poll
-            // unless the connection errored or exhausted stream IDs.
-            if let Err(err) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+            // connections are evicted and redialed transparently (`C13`). Bound `poll_ready` by
+            // `request_timeout` (`T7b`) so a connection stalled at the peer's stream cap never
+            // parks past the attempt deadline.
+            let ready_res =
+                match with_deadline(deadline, std::future::poll_fn(|cx| sender.poll_ready(cx)))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        pool.retire(id);
+                        drop(permit);
+                        return Err(HttpError::Timeout);
+                    }
+                };
+            if let Err(err) = ready_res {
                 pool.remove(id);
                 drop(permit);
                 if reused {
@@ -2159,7 +2181,6 @@ where
                 drop(permit);
                 continue 'checkout;
             }
-            let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
             let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
             let retire_handle = RetireHandle::new(weak, id);
             let (resp_fut, send_stream) = sender
@@ -3220,11 +3241,10 @@ mod tests {
         let cfg = Http2Config::new().with_stream_receive_window(16 * MIB);
         assert_eq!(effective_receive_windows(cfg), (16 * MIB, 800 * MIB));
 
-        // Scaling clamps to HTTP/2's 2^31 - 1 ceiling without overflowing, and effective
-        // per-connection concurrency clamps to keep auto-sized windows isolated (`C13d`).
-        let cfg = Http2Config::new()
-            .with_max_concurrent_requests(100)
-            .with_stream_receive_window(64 * MIB);
+        // Scaling clamps to HTTP/2's 2^31 - 1 ceiling without overflowing; when
+        // max_concurrent_requests is unset, default per-connection concurrency auto-fits to keep
+        // windows isolated (`C13d`).
+        let cfg = Http2Config::new().with_stream_receive_window(64 * MIB);
         assert_eq!(
             effective_receive_windows(cfg),
             (64 * MIB, Http2Config::MAX_RECEIVE_WINDOW)
@@ -3760,5 +3780,61 @@ mod tests {
         // empty host pool so no empty origin entry leaks.
         assert!(!host_pool.remove(id));
         assert!(pool.hosts.read().unwrap().map.is_empty());
+    }
+
+    // spec: r1 C6
+    #[test]
+    fn compress_body_skips_empty_full_body() {
+        for algo in [Compression::Gzip, Compression::Zstd] {
+            let (body, encoding) = compress_body(Body::from(Vec::new()), algo).unwrap();
+            assert!(encoding.is_none(), "C6: empty body must not be compressed");
+            assert_eq!(body.as_bytes(), Some(&[][..]));
+        }
+    }
+
+    // spec: r1 T7b
+    #[tokio::test]
+    async fn poll_ready_stalled_on_zero_peer_stream_cap_times_out_within_request_timeout() {
+        let mut connector = DuplexH2Connector::new();
+        connector.max_concurrent_streams = Some(0);
+        let pool = test_pool_with(
+            connector,
+            Http2Config::new().with_max_concurrent_requests(1),
+        );
+        // Dial the connection and wait until `drive_connection` observes the peer's
+        // `SETTINGS_MAX_CONCURRENT_STREAMS = 0` frame before issuing the request.
+        let (_id, permit) = checkout_permit(&pool, TEST_ORIGIN).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while permit.0.peer_max_streams.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("peer SETTINGS_MAX_CONCURRENT_STREAMS = 0 must propagate");
+        drop(permit);
+
+        let req = RequestBuilder::get(
+            format!("{TEST_ORIGIN}/v1/streams/s/records/tail")
+                .parse()
+                .unwrap(),
+        )
+        .timeout(Duration::from_millis(80))
+        .build()
+        .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
+            .await
+            .expect("T7b: stalled zero-stream-cap send must be bounded by request_timeout")
+            .err()
+            .expect("T7b: expected timeout error");
+        assert!(
+            matches!(err, HttpError::Timeout),
+            "T7b: expected HttpError::Timeout when peer advertises 0 streams, got {err:?}"
+        );
+        assert_eq!(
+            host_connection_count(&pool, TEST_ORIGIN),
+            0,
+            "T7b: timed-out connection must be retired from the pool"
+        );
     }
 }

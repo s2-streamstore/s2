@@ -2546,3 +2546,66 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
         assert!(dropped_closed.load(Ordering::SeqCst));
     }
 }
+
+// spec: r1 A6a, A8c, T10
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_abort_racing_definite_attempt_error_settles_sent_batch_as_aborted() {
+    for iter in 0..40 {
+        let frame_seen = Arc::new(tokio::sync::Notify::new());
+        let send_412 = Arc::new(tokio::sync::Notify::new());
+        let server = MockH2Server::start({
+            let frame_seen = frame_seen.clone();
+            let send_412 = send_412.clone();
+            move |_conn_id, req, respond| {
+                let frame_seen = frame_seen.clone();
+                let send_412 = send_412.clone();
+                async move {
+                    let Some(mut s2s) = S2sResponder::open(respond) else {
+                        return;
+                    };
+                    let mut body = req.into_body();
+                    let mut buf = BytesMut::new();
+                    let _ = read_one_s2s_frame(&mut body, &mut buf, true).await;
+                    frame_seen.notify_one();
+                    send_412.notified().await;
+                    s2s.send_terminal(412, br#"{"seq_num_mismatch":99}"#);
+                }
+            }
+        })
+        .await;
+
+        let sess = server
+            .stream(no_retry_config())
+            .append_session(AppendSessionConfig::default())
+            .unwrap();
+        let ticket = sess.submit(sample_append_input()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), frame_seen.notified())
+            .await
+            .expect("batch frame must reach server");
+
+        // Race a definite server 412 terminal frame against `sess.abort()`.
+        send_412.notify_one();
+        if iter % 2 == 0 {
+            tokio::task::yield_now().await;
+        }
+        sess.abort();
+
+        let close_err = sess.close().await.unwrap_err();
+        let ticket_err = ticket.await.unwrap_err();
+        match &close_err {
+            AppendSessionError::Aborted(_) => {
+                assert!(
+                    matches!(ticket_err, AppendSessionError::Aborted(_)),
+                    "iter {iter}: T10/A6a: when abort wins over definite attempt error, sent batch must settle as AbortedError, not {ticket_err:?}"
+                );
+            }
+            AppendSessionError::SeqNumMismatch(_) => {
+                assert!(
+                    matches!(ticket_err, AppendSessionError::SeqNumMismatch(_)),
+                    "iter {iter}: A6a: when 412 wins, sent batch must settle as SeqNumMismatch, not {ticket_err:?}"
+                );
+            }
+            other => panic!("iter {iter}: unexpected close error {other:?}"),
+        }
+    }
+}

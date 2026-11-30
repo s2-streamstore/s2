@@ -437,6 +437,19 @@ fn http2_config_bounds() {
         .with_stream_receive_window(64 * 1024)
         .with_connection_receive_window(4 * 1024 * 1024);
     assert!(new_client(isolated_small_streams).is_ok());
+
+    // Explicit max_concurrent_requests paired with a stream_receive_window whose product exceeds
+    // HTTP/2's 2^31 - 1 ceiling fails validation rather than silently clamping concurrency (`C2`).
+    let exceeds_max_conn_window = Http2Config::new()
+        .with_max_concurrent_requests(100)
+        .with_stream_receive_window(64 * 1024 * 1024);
+    assert!(new_client(exceeds_max_conn_window).is_err());
+
+    // Leaving max_concurrent_requests unset with a large stream_receive_window remains valid and
+    // auto-fits default concurrency to the capped connection window.
+    let auto_fit_default_concurrency =
+        Http2Config::new().with_stream_receive_window(64 * 1024 * 1024);
+    assert!(new_client(auto_fit_default_concurrency).is_ok());
 }
 
 // spec: r1 C2

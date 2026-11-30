@@ -634,7 +634,7 @@ async fn read_session_beyond_tail_and_clamp(
         .expect_err("should be err");
     assert_matches!(
         err,
-        ReadSessionError::ReadUnwritten(ReadUnwrittenError {
+        ReadError::ReadUnwritten(ReadUnwrittenError {
             tail: StreamPosition { seq_num: 1, .. },
             ..
         })
@@ -668,28 +668,23 @@ async fn read_session_reports_caught_up_after_tail_delivery(
         ReadInput::new(ReadStart::TailOffset(2)),
         ReadSessionConfig::default(),
     )?;
-    let mut caught_up = session.caught_up();
     let mut seq_nums = Vec::new();
 
     assert!(!session.is_caught_up());
     assert_eq!(session.next_seq_num(), None);
-    let caught_up_tail = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            tokio::select! {
-                tail = &mut caught_up => break tail,
-                record = session.next() => {
-                    let record = record.expect("session should reach the tail")?;
-                    seq_nums.push(record.seq_num);
-                }
-            }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut catching_up = session.until_caught_up();
+        while let Some(record) = catching_up.next().await {
+            seq_nums.push(record?.seq_num);
         }
+        Ok::<_, ReadError>(())
     })
     .await
     .expect("session should reach the tail within 30 seconds")?;
 
     assert!(session.is_caught_up());
     assert_eq!(seq_nums, [ack.tail.seq_num - 2, ack.tail.seq_num - 1]);
-    assert_eq!(caught_up_tail, ack.tail);
+    assert_eq!(session.last_observed_tail(), Some(ack.tail));
     assert_eq!(session.next_seq_num(), Some(ack.tail.seq_num));
 
     let next_ack = stream.append(AppendRecord::new("third")?).await?;
@@ -717,11 +712,11 @@ async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
     ] {
         assert_matches!(
             stream.read_session(bad_input.clone(), ReadSessionConfig::default()),
-            Err(ReadSessionError::Validation(_))
+            Err(ReadError::Validation(_))
         );
         assert_matches!(
             stream.read_batch_session(bad_input, ReadSessionConfig::default()),
-            Err(ReadSessionError::Validation(_))
+            Err(ReadError::Validation(_))
         );
     }
 
@@ -730,13 +725,11 @@ async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
         ReadInput::new(ReadStart::SeqNum(0)).with_count(10),
         ReadSessionConfig::default(),
     )?;
-    let empty_cu = empty_sess.caught_up();
     assert!(empty_sess.next().await.is_none());
     assert!(empty_sess.is_caught_up());
     assert_eq!(empty_sess.next_seq_num(), Some(0));
     assert_eq!(empty_sess.last_observed_tail().map(|t| t.seq_num), Some(0));
-    assert_eq!(empty_cu.await?.seq_num, 0);
-    assert_eq!(empty_sess.caught_up().await?.seq_num, 0);
+    assert!(empty_sess.until_caught_up().next().await.is_none());
 
     // Non-empty stream: wait = 0 starting at tail ends cleanly caught up at current tail.
     let ack = stream.append(AppendRecord::new("only")?).await?;
@@ -744,13 +737,11 @@ async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
         ReadInput::new(ReadStart::SeqNum(ack.tail.seq_num)).with_wait_secs(0),
         ReadSessionConfig::default(),
     )?;
-    let tail_cu = tail_sess.caught_up();
     assert!(tail_sess.next().await.is_none());
     assert!(tail_sess.is_caught_up());
     assert_eq!(tail_sess.next_seq_num(), Some(ack.tail.seq_num));
     assert_eq!(tail_sess.last_observed_tail(), Some(ack.tail));
-    assert_eq!(tail_cu.await?, ack.tail);
-    assert_eq!(tail_sess.caught_up().await?, ack.tail);
+    assert!(tail_sess.until_caught_up().next().await.is_none());
 
     Ok(())
 }
@@ -982,15 +973,12 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
         ReadInput::new(ReadStart::TAIL).with_stream_config(override_config),
         ReadSessionConfig::default(),
     )?;
-    let mut caught_up = session.caught_up();
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            res = &mut caught_up => res.map(|_| ()),
-            item = session.next() => match item {
-                Some(Err(e)) => Err(e),
-                _ => Ok(()),
-            },
+        let mut catching_up = session.until_caught_up();
+        while let Some(item) = catching_up.next().await {
+            item?;
         }
+        Ok::<_, ReadError>(())
     })
     .await
     .expect("read session should connect and create stream")?;

@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::VarError,
-    pin::Pin,
     str::FromStr,
     sync::{
         Arc, Mutex,
@@ -27,12 +26,9 @@ use s2_sdk::{
     S2,
     append_session::AppendSessionConfig,
     batching::{Batcher, BatcherConfig, TryBatchError, TryBatcher, batch_iter, try_batch_iter},
-    error::{
-        AppendError, AppendSessionError, ReadError, ReadSessionError, RequestError, S2Error,
-        ValidationError,
-    },
+    error::{AppendError, AppendSessionError, ReadError, RequestError, S2Error, ValidationError},
     producer::ProducerConfig,
-    read_session::{CaughtUp, ReadBatchSession, ReadSession, ReadSessionConfig, ReadSessionState},
+    read_session::{ReadBatchSession, ReadSession, ReadSessionConfig},
     types::{
         AccessTokenMatcher, AccessTokenScope, AccountEndpoint, AccountMetricSet, AppendInput,
         AppendRecord, AppendRecordBatch, BasinEndpoint, BasinMatcher, BasinMetricSet, BasinName,
@@ -585,14 +581,8 @@ async fn spec_vectors_numbers() {
                             assert_eq!(rs.is_ok(), expect_valid, "{label}");
                             assert_eq!(rbs.is_ok(), expect_valid, "{label}");
                             if !expect_valid {
-                                assert!(
-                                    matches!(rs, Err(ReadSessionError::Validation(_))),
-                                    "{label}"
-                                );
-                                assert!(
-                                    matches!(rbs, Err(ReadSessionError::Validation(_))),
-                                    "{label}"
-                                );
+                                assert!(matches!(rs, Err(ReadError::Validation(_))), "{label}");
+                                assert!(matches!(rbs, Err(ReadError::Validation(_))), "{label}");
                             }
                         }
                         Err(_) => skip_unrepresentable(),
@@ -1143,7 +1133,7 @@ async fn spec_vectors_s2s_frames() {
         }
 
         // 2. Replay the ending bytes through a real ReadSession so terminal/error parsing goes
-        //    through the SDK's real ReadSessionError::from_terminal_message & stream decoder!
+        //    through the SDK's real ReadError::from_terminal_message & stream decoder!
         *pending_wire.lock().unwrap() = Bytes::copy_from_slice(&wire[end_slice_offset..]);
         let mut sess = stream
             .read_session(
@@ -1158,7 +1148,7 @@ async fn spec_vectors_s2s_frames() {
                 "{label}: expected clean EOF, got {outcome:?}"
             ),
             "ServerError" => match outcome {
-                Some(Err(ReadSessionError::Server(s))) => {
+                Some(Err(ReadError::Server(s))) => {
                     assert_eq!(Some(s.status.as_u16()), case.expect.end.status, "{label}");
                     assert_eq!(s.code, case.expect.end.code, "{label}");
                     if let Some(expected_msg) = &case.expect.end.message {
@@ -1168,11 +1158,11 @@ async fn spec_vectors_s2s_frames() {
                 other => panic!("{label}: expected ServerError, got {other:?}"),
             },
             "ProtocolError" => assert!(
-                matches!(outcome, Some(Err(ReadSessionError::Protocol(_)))),
+                matches!(outcome, Some(Err(ReadError::Protocol(_)))),
                 "{label}: expected ProtocolError, got {outcome:?}"
             ),
             "ConnectionLostError" => assert!(
-                matches!(outcome, Some(Err(ReadSessionError::ConnectionLost(_)))),
+                matches!(outcome, Some(Err(ReadError::ConnectionLost(_)))),
                 "{label}: expected ConnectionLostError, got {outcome:?}"
             ),
             other => panic!("{label}: unexpected end type {other:?}"),
@@ -1739,14 +1729,6 @@ struct ReadStateRecord {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum CaughtUpExpect {
-    Pending,
-    Resolved(ReadStatePos),
-    Error(String),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
 enum IterationExpect {
     Clean,
     Record(String),
@@ -1759,7 +1741,6 @@ struct ReadStateExpect {
     next_seq_num: Option<String>,
     last_observed_tail: Option<ReadStatePos>,
     is_caught_up: bool,
-    caught_up: CaughtUpExpect,
     #[serde(default)]
     iteration: Option<IterationExpect>,
 }
@@ -1817,7 +1798,6 @@ enum ReadStateStep {
         tail: ReadStatePos,
         #[serde(default)]
         reconnect_advised: bool,
-        expect: Option<StepExpect>,
     },
     ReceiveCleanEnd,
     ReceiveError {
@@ -1828,13 +1808,21 @@ enum ReadStateStep {
     },
     Disconnect,
     NextRequest {
-        expect: Option<StepExpect>,
+        #[serde(default)]
+        until_caught_up: bool,
         expect_request: Option<ExpectRequest>,
     },
     Pull {
         expect: StepExpect,
     },
+    PullUntilCaughtUp {
+        expect: StepExpect,
+    },
     Close {
+        #[expect(
+            dead_code,
+            reason = "Rust drops ReadSession on close with no post-drop handle"
+        )]
         expect: Option<StepExpect>,
     },
     Abort {
@@ -1889,41 +1877,67 @@ enum ReadStateSession {
 }
 
 impl ReadStateSession {
-    fn state(&self) -> ReadSessionState {
+    fn next_seq_num(&self) -> Option<u64> {
         match self {
-            Self::Records(s) => s.state(),
-            Self::Batches(s) => s.state(),
+            Self::Records(s) => s.next_seq_num(),
+            Self::Batches(s) => s.next_seq_num(),
         }
     }
 
-    async fn next_record(&mut self) -> Option<Result<SequencedRecord, ReadSessionError>> {
+    fn last_observed_tail(&self) -> Option<s2_sdk::types::StreamPosition> {
         match self {
-            Self::Records(s) => s.next().await,
-            Self::Batches(s) => match s.next().await {
-                None => None,
-                Some(Err(e)) => Some(Err(e)),
-                Some(Ok(batch)) => {
-                    assert_eq!(
-                        batch.records.len(),
-                        1,
-                        "batch-view parity runner expects single-record batches"
-                    );
-                    Some(Ok(batch.records.into_iter().next().unwrap()))
+            Self::Records(s) => s.last_observed_tail(),
+            Self::Batches(s) => s.last_observed_tail(),
+        }
+    }
+
+    fn is_caught_up(&self) -> bool {
+        match self {
+            Self::Records(s) => s.is_caught_up(),
+            Self::Batches(s) => s.is_caught_up(),
+        }
+    }
+
+    async fn next_record(
+        &mut self,
+        until_caught_up: bool,
+    ) -> Option<Result<SequencedRecord, ReadError>> {
+        match self {
+            Self::Records(s) => {
+                if until_caught_up {
+                    s.until_caught_up().next().await
+                } else {
+                    s.next().await
                 }
-            },
+            }
+            Self::Batches(s) => {
+                let next_batch = if until_caught_up {
+                    s.until_caught_up().next().await
+                } else {
+                    s.next().await
+                };
+                match next_batch {
+                    None => None,
+                    Some(Err(e)) => Some(Err(e)),
+                    Some(Ok(batch)) => {
+                        assert_eq!(
+                            batch.records.len(),
+                            1,
+                            "batch-view parity runner expects single-record batches"
+                        );
+                        Some(Ok(batch.records.into_iter().next().unwrap()))
+                    }
+                }
+            }
         }
     }
 }
 
-type PullOutput = (
-    ReadStateSession,
-    Option<Result<SequencedRecord, ReadSessionError>>,
-);
+type PullOutput = (ReadStateSession, Option<Result<SequencedRecord, ReadError>>);
 
 struct ReadStateSessionSlot {
     session: Option<ReadStateSession>,
-    pending: Option<tokio::task::JoinHandle<PullOutput>>,
-    closed_by_caller: bool,
+    pending: Option<(bool, tokio::task::JoinHandle<PullOutput>)>,
 }
 
 impl ReadStateSessionSlot {
@@ -1931,23 +1945,39 @@ impl ReadStateSessionSlot {
         Self {
             session: Some(session),
             pending: None,
-            closed_by_caller: false,
         }
     }
 
-    fn ensure_pulling(&mut self) {
+    fn session_ref(&self, label: &str) -> &ReadStateSession {
+        self.session
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: session not available for state check"))
+    }
+
+    fn ensure_pulling(&mut self, until_caught_up: bool) {
         if self.pending.is_none()
             && let Some(mut session) = self.session.take()
         {
-            self.pending = Some(tokio::spawn(async move {
-                let item = session.next_record().await;
-                (session, item)
-            }));
+            self.pending = Some((
+                until_caught_up,
+                tokio::spawn(async move {
+                    let item = session.next_record(until_caught_up).await;
+                    (session, item)
+                }),
+            ));
         }
     }
 
-    async fn pull(&mut self, label: &str) -> Option<Result<SequencedRecord, ReadSessionError>> {
-        if let Some(handle) = self.pending.take() {
+    async fn pull(
+        &mut self,
+        label: &str,
+        until_caught_up: bool,
+    ) -> Option<Result<SequencedRecord, ReadError>> {
+        if let Some((pending_cu, handle)) = self.pending.take() {
+            assert_eq!(
+                pending_cu, until_caught_up,
+                "{label}: pending pull mode mismatch (pending until_caught_up={pending_cu}, expected {until_caught_up})"
+            );
             let (session, item) = tokio::time::timeout(Duration::from_secs(3), handle)
                 .await
                 .unwrap_or_else(|_| panic!("{label}: pending pull timed out"))
@@ -1959,15 +1989,14 @@ impl ReadStateSessionSlot {
                 .session
                 .as_mut()
                 .unwrap_or_else(|| panic!("{label}: pull called without active session"));
-            tokio::time::timeout(Duration::from_secs(3), session.next_record())
+            tokio::time::timeout(Duration::from_secs(3), session.next_record(until_caught_up))
                 .await
                 .unwrap_or_else(|_| panic!("{label}: pull timed out"))
         }
     }
 
     async fn close(&mut self) {
-        self.closed_by_caller = true;
-        if let Some(handle) = self.pending.take() {
+        if let Some((_, handle)) = self.pending.take() {
             handle.abort();
             let _ = handle.await;
         }
@@ -2030,7 +2059,9 @@ fn case_supports_batch_view(case: &ReadStateCase) -> bool {
             ReadStateStep::ReceiveBatch { records, .. } if records.len() > 1 => {
                 pending_multi = true;
             }
-            ReadStateStep::Pull { expect } if pending_multi => {
+            ReadStateStep::Pull { expect } | ReadStateStep::PullUntilCaughtUp { expect }
+                if pending_multi =>
+            {
                 let is_error = match expect {
                     StepExpect::Direct(e) => {
                         matches!(e.iteration, Some(IterationExpect::Error(_)))
@@ -2058,30 +2089,26 @@ fn pos_tuple(pos: s2_sdk::types::StreamPosition) -> (u64, u64) {
     (pos.seq_num, pos.timestamp)
 }
 
-fn assert_read_session_error_kind(label: &str, err: &ReadSessionError, expected: &str) {
+fn assert_read_error_kind(label: &str, err: &ReadError, expected: &str) {
     match expected {
         "ProtocolError" => assert!(
-            matches!(err, ReadSessionError::Protocol(_)),
+            matches!(err, ReadError::Protocol(_)),
             "{label}: expected ProtocolError, got {err:?}"
         ),
         "ReadUnwrittenError" => assert!(
-            matches!(err, ReadSessionError::ReadUnwritten(_)),
+            matches!(err, ReadError::ReadUnwritten(_)),
             "{label}: expected ReadUnwrittenError, got {err:?}"
         ),
         "ServerError" => assert!(
-            matches!(err, ReadSessionError::Server(_)),
+            matches!(err, ReadError::Server(_)),
             "{label}: expected ServerError, got {err:?}"
         ),
-        "SessionClosedError" => assert!(
-            matches!(err, ReadSessionError::SessionClosed(e) if e.failure().is_none()),
-            "{label}: expected clean SessionClosedError, got {err:?}"
-        ),
         "AbortedError" => assert!(
-            matches!(err, ReadSessionError::Aborted(_)),
+            matches!(err, ReadError::Aborted(_)),
             "{label}: expected AbortedError, got {err:?}"
         ),
         "ConnectionLostError" => assert!(
-            matches!(err, ReadSessionError::ConnectionLost(_)),
+            matches!(err, ReadError::ConnectionLost(_)),
             "{label}: expected ConnectionLostError, got {err:?}"
         ),
         other => panic!("{label}: unexpected error type {other:?}"),
@@ -2115,13 +2142,10 @@ fn assert_expect_request(
 
 struct ReadStateHarness {
     client: S2,
-    state: ReadSessionState,
     slot: ReadStateSessionSlot,
     attempts: Vec<AttemptControl>,
     server_attempt: Arc<AtomicUsize>,
     expects_initial_request: bool,
-    pending_cu: Option<CaughtUp>,
-    resolved_cus: Vec<(CaughtUp, (u64, u64))>,
     target_attempt: usize,
 }
 
@@ -2153,126 +2177,36 @@ impl ReadStateHarness {
             .expect("opened_rx not yet consumed")
     }
 
-    async fn assert_expect(&mut self, label: &str, expect: &ReadStateExpect) {
+    fn assert_expect(&self, label: &str, expect: &ReadStateExpect) {
         self.assert_no_unexpected_requests(label);
+        let session = self.slot.session_ref(label);
         let expected_next: Option<u64> = expect.next_seq_num.as_deref().map(|s| s.parse().unwrap());
         let expected_tail = expect.last_observed_tail.as_ref().map(ReadStatePos::parse);
 
         assert_eq!(
-            self.state.next_seq_num(),
+            session.next_seq_num(),
             expected_next,
             "{label}: next_seq_num"
         );
         assert_eq!(
-            self.state.last_observed_tail().map(pos_tuple),
+            session.last_observed_tail().map(pos_tuple),
             expected_tail,
             "{label}: last_observed_tail"
         );
         assert_eq!(
-            self.state.is_caught_up(),
+            session.is_caught_up(),
             expect.is_caught_up,
             "{label}: is_caught_up"
         );
-
-        match &expect.caught_up {
-            CaughtUpExpect::Pending => {
-                let cu = self
-                    .pending_cu
-                    .get_or_insert_with(|| self.state.caught_up());
-                assert!(
-                    futures_util::poll!(Pin::new(cu)).is_pending(),
-                    "{label}: retained pending caught_up must remain pending"
-                );
-                let mut fresh = self.state.caught_up();
-                assert!(
-                    futures_util::poll!(Pin::new(&mut fresh)).is_pending(),
-                    "{label}: fresh caught_up must be pending"
-                );
-            }
-            CaughtUpExpect::Resolved(pos) => {
-                let expected_pos = pos.parse();
-                if let Some(mut cu) = self.pending_cu.take() {
-                    let actual = tokio::time::timeout(Duration::from_secs(1), &mut cu)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("{label}: retained pending caught_up did not resolve")
-                        })
-                        .unwrap_or_else(|e| {
-                            panic!("{label}: retained pending caught_up failed unexpectedly: {e:?}")
-                        });
-                    assert_eq!(
-                        pos_tuple(actual),
-                        expected_pos,
-                        "{label}: retained pending caught_up tail"
-                    );
-                    self.resolved_cus.push((cu, expected_pos));
-                }
-                let mut fresh = self.state.caught_up();
-                let actual = tokio::time::timeout(Duration::from_secs(1), &mut fresh)
-                    .await
-                    .unwrap_or_else(|_| panic!("{label}: fresh caught_up did not resolve"))
-                    .unwrap_or_else(|e| {
-                        panic!("{label}: fresh caught_up failed unexpectedly: {e:?}")
-                    });
-                assert_eq!(
-                    pos_tuple(actual),
-                    expected_pos,
-                    "{label}: fresh caught_up tail"
-                );
-                self.resolved_cus.push((fresh, expected_pos));
-            }
-            CaughtUpExpect::Error(err_name) => {
-                if let Some(cu) = self.pending_cu.take() {
-                    let err = tokio::time::timeout(Duration::from_secs(1), cu)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("{label}: retained pending caught_up did not fail")
-                        })
-                        .expect_err(&format!(
-                            "{label}: retained pending caught_up should fail with {err_name}"
-                        ));
-                    assert_read_session_error_kind(label, &err, err_name);
-                }
-                let fresh_err =
-                    tokio::time::timeout(Duration::from_secs(1), self.state.caught_up())
-                        .await
-                        .unwrap_or_else(|_| panic!("{label}: fresh caught_up did not fail"))
-                        .expect_err(&format!(
-                            "{label}: fresh caught_up should fail with {err_name}"
-                        ));
-                assert_read_session_error_kind(label, &fresh_err, err_name);
-            }
-        }
-
-        // R8a: every previously resolved CaughtUp future retains its original resolved tail
-        // forever (verify both direct re-poll of the original and polling a clone).
-        for (cu, expected_pos) in &mut self.resolved_cus {
-            let direct = Pin::new(&mut *cu).await.unwrap_or_else(|e| {
-                panic!("{label}: previously resolved caught_up changed on re-poll to {e:?}")
-            });
-            assert_eq!(
-                pos_tuple(direct),
-                *expected_pos,
-                "{label}: previously resolved caught_up tail mutated on re-poll (R8a)"
-            );
-            let cloned = cu.clone().await.unwrap_or_else(|e| {
-                panic!("{label}: previously resolved caught_up clone changed to {e:?}")
-            });
-            assert_eq!(
-                pos_tuple(cloned),
-                *expected_pos,
-                "{label}: previously resolved caught_up clone tail mutated (R8a)"
-            );
-        }
     }
 
     async fn await_replacement_request(
         &mut self,
         label: &str,
+        until_caught_up: bool,
         expect_request: Option<&ExpectRequest>,
-        expect: Option<&ReadStateExpect>,
     ) {
-        self.slot.ensure_pulling();
+        self.slot.ensure_pulling(until_caught_up);
         let opened_rx = self.take_opened_rx(self.target_attempt);
         let params = tokio::time::timeout(Duration::from_secs(3), opened_rx)
             .await
@@ -2281,9 +2215,6 @@ impl ReadStateHarness {
         self.assert_no_unexpected_requests(label);
         if let Some(req_exp) = expect_request {
             assert_expect_request(label, &params, req_exp);
-        }
-        if let Some(exp) = expect {
-            self.assert_expect(label, exp).await;
         }
     }
 }
@@ -2474,17 +2405,12 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
                 .unwrap_or_else(|e| panic!("{case_label}: failed to open session: {e:?}")),
         )
     };
-    let state = session.state();
-    let pending_cu = Some(state.caught_up());
     let mut h = ReadStateHarness {
         client,
-        state,
         slot: ReadStateSessionSlot::new(session),
         attempts,
         server_attempt,
         expects_initial_request,
-        pending_cu,
-        resolved_cus: Vec::new(),
         target_attempt: 0,
     };
 
@@ -2493,7 +2419,7 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
 
         match step {
             ReadStateStep::Check { expect } => {
-                h.assert_expect(&label, expect.resolve(representable)).await;
+                h.assert_expect(&label, expect.resolve(representable));
             }
             ReadStateStep::ReceiveBatch {
                 records,
@@ -2521,7 +2447,6 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
             ReadStateStep::ReceiveHeartbeat {
                 tail,
                 reconnect_advised,
-                expect,
             } => {
                 let tail = tail.parse();
                 h.push_action(ReadStateAction::Batch {
@@ -2529,23 +2454,6 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
                     tail: Some(tail),
                     reconnect_advised: *reconnect_advised,
                 });
-                if let Some(exp) = expect {
-                    assert!(
-                        !h.state.is_caught_up(),
-                        "{label}: receive_heartbeat with expect must transition is_caught_up false -> true"
-                    );
-                    let synced = h.state.caught_up();
-                    h.slot.ensure_pulling();
-                    tokio::time::timeout(Duration::from_secs(3), synced)
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("{label}: timed out waiting for heartbeat catch-up")
-                        })
-                        .unwrap_or_else(|e| {
-                            panic!("{label}: heartbeat catch-up failed unexpectedly: {e:?}")
-                        });
-                    h.assert_expect(&label, exp.resolve(representable)).await;
-                }
             }
             ReadStateStep::ReceiveCleanEnd => {
                 h.push_action(ReadStateAction::CleanEnd);
@@ -2567,65 +2475,57 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
                 h.push_action(ReadStateAction::Disconnect);
             }
             ReadStateStep::NextRequest {
-                expect,
+                until_caught_up,
                 expect_request,
             } => {
                 h.target_attempt += 1;
-                h.await_replacement_request(
-                    &label,
-                    expect_request.as_ref(),
-                    expect.as_ref().map(|e| e.resolve(representable)),
-                )
-                .await;
+                h.await_replacement_request(&label, *until_caught_up, expect_request.as_ref())
+                    .await;
             }
-            ReadStateStep::Pull { expect } => {
+            ReadStateStep::Pull { expect } | ReadStateStep::PullUntilCaughtUp { expect } => {
+                let until_caught_up = matches!(step, ReadStateStep::PullUntilCaughtUp { .. });
                 let exp = expect.resolve(representable);
-                if !h.slot.closed_by_caller {
-                    let outcome = h.slot.pull(&label).await;
-                    match exp
-                        .iteration
-                        .as_ref()
-                        .expect("pull expect must carry iteration")
-                    {
-                        IterationExpect::Clean => assert!(
-                            outcome.is_none(),
-                            "{label}: expected clean end, got {outcome:?}"
-                        ),
-                        IterationExpect::Record(rec_seq) => {
-                            let expected_seq: u64 = rec_seq.parse().unwrap();
-                            let rec = outcome
-                                .unwrap_or_else(|| {
-                                    panic!("{label}: expected record {expected_seq}, got clean end")
-                                })
-                                .unwrap_or_else(|e| {
-                                    panic!(
-                                        "{label}: expected record {expected_seq}, got error {e:?}"
-                                    )
-                                });
-                            assert_eq!(rec.seq_num, expected_seq, "{label}: record seq_num");
-                        }
-                        IterationExpect::Error(err_name) => {
-                            let err = outcome
-                                .unwrap_or_else(|| {
-                                    panic!("{label}: expected error {err_name}, got clean end")
-                                })
-                                .expect_err(&format!("{label}: expected error {err_name}"));
-                            assert_read_session_error_kind(&label, &err, err_name);
-                        }
+                let outcome = h.slot.pull(&label, until_caught_up).await;
+                match exp
+                    .iteration
+                    .as_ref()
+                    .expect("pull expect must carry iteration")
+                {
+                    IterationExpect::Clean => assert!(
+                        outcome.is_none(),
+                        "{label}: expected clean end, got {outcome:?}"
+                    ),
+                    IterationExpect::Record(rec_seq) => {
+                        let expected_seq: u64 = rec_seq.parse().unwrap();
+                        let rec = outcome
+                            .unwrap_or_else(|| {
+                                panic!("{label}: expected record {expected_seq}, got clean end")
+                            })
+                            .unwrap_or_else(|e| {
+                                panic!("{label}: expected record {expected_seq}, got error {e:?}")
+                            });
+                        assert_eq!(rec.seq_num, expected_seq, "{label}: record seq_num");
+                    }
+                    IterationExpect::Error(err_name) => {
+                        let err = outcome
+                            .unwrap_or_else(|| {
+                                panic!("{label}: expected error {err_name}, got clean end")
+                            })
+                            .expect_err(&format!("{label}: expected error {err_name}"));
+                        assert_read_error_kind(&label, &err, err_name);
                     }
                 }
-                h.assert_expect(&label, exp).await;
+                h.assert_expect(&label, exp);
             }
-            ReadStateStep::Close { expect } => {
+            ReadStateStep::Close { .. } => {
+                // Rust has no post-drop ReadSession handle (`R9b`); dropping closes the session.
                 h.slot.close().await;
-                if let Some(exp) = expect {
-                    h.assert_expect(&label, exp.resolve(representable)).await;
-                }
+                break;
             }
             ReadStateStep::Abort { expect } => {
                 h.client.close();
                 if let Some(exp) = expect {
-                    h.assert_expect(&label, exp.resolve(representable)).await;
+                    h.assert_expect(&label, exp.resolve(representable));
                 }
             }
         }
@@ -2637,7 +2537,7 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
     h.assert_no_unexpected_requests(&case_label);
 }
 
-// spec: r1 D4, R1, R6, R6a, R7, R7a, R7b, R7c, R8, R8a, R8c, R8d, R9, R9a, R9b, R9c, R9d, R10a
+// spec: r1 D4, R1, R6, R6a, R7, R7a, R7b, R7c, R8, R8a, R8b, R8c, R9, R9a, R9b, R9c, R9d, R10a
 // spec: r1 R10b, R10c, T6a, T6b
 #[tokio::test]
 async fn spec_vectors_read_state() {
