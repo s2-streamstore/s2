@@ -9,14 +9,11 @@ use crate::{
     batching::{BatcherConfig, validate_record_size},
     error::{AppendSessionError, ValidationError},
     session::{
-        AppendPermit, ProducerSessionOptions, SessionShared, StreamHeaders, define_submit_ticket,
+        AppendPermit, SessionShared, StreamHeaders, define_submit_ticket,
         validate_max_unacked_bytes, validate_reserve_bytes,
     },
     types::{AppendAck, AppendRecord, FencingToken, ONE_MIB, StreamConfig, StreamName},
 };
-
-const EXPLICIT_ABORT_MSG: &str = "producer aborted";
-const DROPPED_ABORT_MSG: &str = "producer dropped without calling close";
 
 define_submit_ticket! {
     /// A [`Future`] that resolves to a [`RecordAck`] once the record is appended.
@@ -244,21 +241,7 @@ impl Producer {
     ) -> Self {
         debug_assert!(config.validate().is_ok());
         let max_batch_bytes = config.max_batch_bytes();
-        let shared = SessionShared::spawn_producer(
-            client,
-            stream,
-            headers,
-            ProducerSessionOptions {
-                max_unacked_bytes: config.max_unacked_bytes,
-                max_batch_records: config.max_batch_records(),
-                max_batch_bytes,
-                linger: config.linger(),
-                fencing_token: config.fencing_token().cloned(),
-                match_seq_num: config.match_seq_num(),
-                explicit_abort_msg: EXPLICIT_ABORT_MSG,
-                dropped_abort_msg: DROPPED_ABORT_MSG,
-            },
-        );
+        let shared = SessionShared::spawn_producer(client, stream, headers, config);
         Self {
             shared,
             max_batch_bytes,
@@ -292,8 +275,11 @@ impl Producer {
         let bytes = record.metered_bytes();
         validate_record_size(bytes, self.max_batch_bytes)
             .map_err(|e| self.shared.context().format_validation(e))?;
-        let permit = self.reserve(bytes).await?;
-        permit.submit_validated(record, bytes)
+        let permit = self.shared.reserve(bytes).await?;
+        RecordSubmitPermit {
+            append_permit: permit,
+        }
+        .submit_validated(record, bytes)
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.
@@ -314,10 +300,7 @@ impl Producer {
     pub async fn reserve(&self, bytes: usize) -> Result<RecordSubmitPermit, AppendSessionError> {
         validate_reserve_bytes(bytes, self.max_batch_bytes, self.shared.context())?;
         let append_permit = self.shared.reserve(bytes).await?;
-        Ok(RecordSubmitPermit {
-            append_permit,
-            shared: self.shared.clone(),
-        })
+        Ok(RecordSubmitPermit { append_permit })
     }
 
     /// Return whether the producer is open and accepting new records.
@@ -417,7 +400,6 @@ impl Drop for Producer {
 #[must_use = "a permit reserves producer capacity; call `.submit(...)` to enqueue the record"]
 pub struct RecordSubmitPermit {
     append_permit: AppendPermit,
-    shared: Arc<SessionShared>,
 }
 
 impl fmt::Debug for RecordSubmitPermit {
@@ -452,7 +434,7 @@ impl RecordSubmitPermit {
         let record = record.into();
         record
             .validate_for_write()
-            .map_err(|e| self.shared.context().format_validation(e))?;
+            .map_err(|e| self.append_permit.shared().context().format_validation(e))?;
         let metered = record.metered_bytes();
         self.submit_validated(record, metered)
     }
@@ -462,9 +444,11 @@ impl RecordSubmitPermit {
         record: AppendRecord,
         metered: usize,
     ) -> Result<RecordSubmitTicket, AppendSessionError> {
-        let ticket = self
-            .shared
-            .accept_record(self.append_permit, record, metered)?;
+        let ticket = self.append_permit.shared().clone().accept_record(
+            self.append_permit,
+            record,
+            metered,
+        )?;
         Ok(RecordSubmitTicket(ticket))
     }
 }

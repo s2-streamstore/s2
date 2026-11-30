@@ -598,6 +598,34 @@ impl BatchAccumulator {
     }
 }
 
+/// Lazily-boxed Tokio [`Sleep`] that rebinds cleanly if moved across Tokio runtimes.
+///
+/// Boxing keeps caller-owned `Send` streams (`Batcher`, `TryBatcher`, `ReadSession`) `Unpin`, and
+/// checking `Handle::current().id()` prevents resetting a timer bound to a dropped runtime's wheel.
+#[derive(Default)]
+pub(crate) struct ReusableSleep {
+    pub(crate) sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
+}
+
+impl ReusableSleep {
+    pub(crate) fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
+        if Instant::now() >= deadline {
+            return Poll::Ready(());
+        }
+        let runtime_id = tokio::runtime::Handle::current().id();
+        if self.sleep.as_ref().is_some_and(|(id, _)| *id != runtime_id) {
+            self.sleep = None;
+        }
+        let (_, sleep) = self
+            .sleep
+            .get_or_insert_with(|| (runtime_id, Box::pin(tokio::time::sleep_until(deadline))));
+        if sleep.deadline() != deadline {
+            sleep.as_mut().reset(deadline);
+        }
+        sleep.as_mut().poll(cx)
+    }
+}
+
 /// Reusable linger timer shared by [`BatcherCore`] and [`Producer`](crate::producer::Producer).
 ///
 /// Tracks the logical deadline separately from the Tokio timer wheel so records arriving before
@@ -605,7 +633,7 @@ impl BatchAccumulator {
 pub(crate) struct Linger {
     duration: Duration,
     deadline: Option<Instant>,
-    sleep: Option<Pin<Box<Sleep>>>,
+    sleep: ReusableSleep,
 }
 
 impl Linger {
@@ -613,7 +641,7 @@ impl Linger {
         Self {
             duration,
             deadline: None,
-            sleep: None,
+            sleep: ReusableSleep::default(),
         }
     }
 
@@ -643,26 +671,9 @@ impl Linger {
         self.deadline.is_some_and(|d| now >= d)
     }
 
-    fn ensure_sleep(&mut self) -> Option<Pin<&mut Sleep>> {
-        let deadline = self.deadline?;
-        let sleep = self
-            .sleep
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-        if sleep.deadline() != deadline {
-            sleep.as_mut().reset(deadline);
-        }
-        Some(sleep.as_mut())
-    }
-
     pub(crate) fn poll_sleep(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(deadline) = self.deadline else {
-            return false;
-        };
-        if Instant::now() >= deadline {
-            return true;
-        }
-        self.ensure_sleep()
-            .is_some_and(|sleep| sleep.poll(cx).is_ready())
+        self.deadline
+            .is_some_and(|dl| self.sleep.poll_until(dl, cx).is_ready())
     }
 
     pub(crate) fn is_armed(&self) -> bool {
@@ -670,10 +681,14 @@ impl Linger {
     }
 
     pub(crate) async fn wait(&mut self) {
-        match self.ensure_sleep() {
-            Some(sleep) => sleep.await,
-            None => std::future::pending().await,
-        }
+        std::future::poll_fn(|cx| {
+            if self.poll_sleep(cx) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
@@ -964,5 +979,40 @@ mod tests {
         let second = next_fut.await.unwrap()?;
         assert_eq!(second.records().len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn batcher_linger_rebinds_across_tokio_runtimes() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input = futures_util::stream::once(std::future::ready(AppendRecord::new("a").unwrap()))
+            .chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            input,
+            BatcherConfig::new().with_linger(Duration::from_millis(40)),
+        )
+        .unwrap();
+
+        rt1.block_on(async {
+            let next = batcher.next();
+            tokio::pin!(next);
+            assert!(futures_util::poll!(next.as_mut()).is_pending());
+        });
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt2.block_on(async {
+            let batch = tokio::time::timeout(Duration::from_secs(1), batcher.next())
+                .await
+                .expect("linger timer must rebind to the new Tokio runtime")
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.records().len(), 1);
+        });
     }
 }

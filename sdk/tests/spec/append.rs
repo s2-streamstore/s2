@@ -23,7 +23,7 @@ use crate::support::*;
 
 const ONE_MIB: usize = 1024 * 1024;
 
-// spec: r1 A2, A2a, A2b, A2c, A2d, A4, A5, E7
+// spec: r1 A2, A2a, A2b, A2c, A2d, A3a, A4, A5, E7
 #[tokio::test]
 async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
     let mut srv = ScriptedServer::start().await;
@@ -448,7 +448,11 @@ async fn spec_a6_e5_backoff_abort_coalesced_ack_412_and_wrapper_methods() {
         let mut attempt = srv.accept().await;
         let _ = attempt.recv().await;
         attempt.terminal(503, br#"{"code":"server_draining","message":"draining"}"#);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = drain_until_cancel(
+            &mut attempt.body,
+            "Attempt 1 must end after terminal 503 before aborting during retry backoff",
+        )
+        .await;
         sess.abort();
 
         assert_eq!(err_kind(&ta.await.unwrap_err()), "SessionClosed(Aborted)");
@@ -624,19 +628,45 @@ async fn spec_a8_a9_held_permits_zero_unacked_bytes_on_close_and_do_not_keep_ses
         assert_eq!(handle.unacked_bytes(), 3072);
         assert_eq!(handle.unacked_count(), 0);
 
-        tokio::time::timeout(Duration::from_secs(1), handle.close())
-            .await
-            .expect("close must not wait on held permits")
-            .unwrap();
+        let mut close_fut = Box::pin(handle.close());
+        // First poll starts clean close synchronously on an empty session and immediately zeroes
+        // held-permit bytes before yielding (`A8a`, `A9`).
+        let _ = futures_util::poll!(close_fut.as_mut());
         assert!(!handle.is_open());
         assert_eq!(handle.unacked_bytes(), 0);
         assert_eq!(handle.unacked_count(), 0);
+        tokio::time::timeout(Duration::from_secs(1), close_fut)
+            .await
+            .expect("close must not wait on held permits")
+            .unwrap();
         assert_eq!(
             err_kind(&p1.submit_sample().unwrap_err()),
             "SessionClosed(None)"
         );
         drop(p2);
         assert_eq!(handle.unacked_bytes(), 0);
+
+        // Held permit + pending batch: final ack during `Closing` zeroes held-permit bytes
+        // atomically before `close()` completes.
+        let handle = AppendHandle::open(mode, &stream);
+        let held = handle.reserve(1024).await.unwrap();
+        let ticket = handle.submit_sample().await.unwrap();
+        let mut attempt = srv.accept().await;
+        let _ = attempt.recv().await;
+        let mut close_fut = Box::pin(handle.close());
+        assert!(futures_util::poll!(close_fut.as_mut()).is_pending());
+        assert!(handle.unacked_bytes() > 1024);
+        attempt.ack(0, 1);
+        tokio::time::timeout(Duration::from_secs(1), close_fut)
+            .await
+            .expect("close must finish once final ack commits")
+            .unwrap();
+        assert_eq!(handle.unacked_bytes(), 0);
+        assert_eq!(ticket.await.unwrap(), 0);
+        assert_eq!(
+            err_kind(&held.submit_sample().unwrap_err()),
+            "SessionClosed(None)"
+        );
 
         // Permits and tickets do NOT keep the handle open when dropped.
         let handle = AppendHandle::open_with_linger(mode, &stream, Duration::from_secs(60));
@@ -688,9 +718,12 @@ async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
     let mut attempt = srv.accept().await;
     let _ = attempt.recv().await;
 
-    let mut canceled = Box::pin(sess.flush());
-    assert!(futures_util::poll!(canceled.as_mut()).is_pending());
-    drop(canceled);
+    // Repeated canceled flush() waits stay bounded without disturbing the session (`T8`).
+    for _ in 0..64 {
+        let mut canceled = Box::pin(sess.flush());
+        assert!(futures_util::poll!(canceled.as_mut()).is_pending());
+        drop(canceled);
+    }
     assert!(sess.is_open());
 
     let mut second = Box::pin(sess.flush());
@@ -702,6 +735,27 @@ async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
 
     drop(held);
     sess.close().await.unwrap();
+
+    // Producer: canceling flush() after polling preserves the cut command so the lingering batch
+    // still sends immediately without waiting for the 60 s linger (`A7`, `T8`).
+    let prod = srv
+        .stream(no_retry_config())
+        .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
+        .unwrap();
+    let rec_ticket = prod
+        .submit(AppendRecord::new("cut").unwrap())
+        .await
+        .unwrap();
+    {
+        let mut canceled_flush = Box::pin(prod.flush());
+        assert!(futures_util::poll!(canceled_flush.as_mut()).is_pending());
+    }
+    let mut prod_attempt = srv.accept().await;
+    let batch = prod_attempt.recv().await;
+    assert_eq!(batch.records.len(), 1);
+    prod_attempt.ack(0, 1);
+    assert_eq!(rec_ticket.await.unwrap().seq_num, 0);
+    prod.close().await.unwrap();
 }
 
 // spec: r1 A4c, A6a, A8c, E6
@@ -998,6 +1052,103 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
         let prod_t_err = prod_ticket.await.unwrap_err();
         assert_eq!(err_kind(&prod_t_err), "SessionClosed(Aborted)");
         assert!(prod_t_err.has_no_side_effects());
+
+        // Part 2: drop a runtime AFTER session tasks have been polled — covering idle session
+        // (clean Ok), lingering Producer (definite SessionClosed(Aborted)), and an active HTTP/2
+        // Attempt with sent vs unsent batches (indefinite Aborted vs definite
+        // SessionClosed(Aborted), all settled before close() wakes).
+        let mut srv = ScriptedServer::start().await;
+        let stream = srv.stream(no_retry_config());
+        let worker_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (idle_sess, linger_prod, mut linger_ticket, active_sess, mut t_sent, mut t_unsent) = {
+            let _guard = worker_rt.enter();
+            let idle_sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+            let linger_prod = stream
+                .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
+                .unwrap();
+            let linger_ticket = linger_prod
+                .submit(AppendRecord::new("lingering").unwrap())
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            let active_sess = stream
+                .append_session(AppendSessionConfig::new().with_max_unacked_batches(3))
+                .unwrap();
+            let t_sent = active_sess
+                .submit(sized_append_input(40 * 1024))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            let _t_partial = active_sess
+                .submit(sized_append_input(40 * 1024))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            let t_unsent = active_sess
+                .submit(sized_append_input(1024))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            (
+                idle_sess,
+                linger_prod,
+                linger_ticket,
+                active_sess,
+                t_sent,
+                t_unsent,
+            )
+        };
+        // Drive `worker_rt` on a background thread until the active session opens its HTTP/2
+        // attempt and fills the 64 KiB initial window (leaving `t_sent` Sent and `t_unsent`
+        // unsent), then shut down `worker_rt` abruptly while the tasks are actively suspended.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let worker_thread = std::thread::spawn(move || {
+            worker_rt.block_on(async move {
+                // Poll all tasks and keep the runtime spinning briefly until signaled to drop.
+                while stop_rx.try_recv().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            drop(worker_rt);
+        });
+        let mut attempt = srv.accept().await;
+        let _ = read_exact_h2_bytes(&mut attempt.body, 50 * 1024).await;
+        let _ = stop_tx.send(());
+        worker_thread.join().unwrap();
+
+        // Idle polled session closes cleanly (`Ok(())`), never `Aborted`.
+        idle_sess.close().await.unwrap();
+        assert!(!idle_sess.is_open() && idle_sess.unacked_bytes() == 0);
+
+        // Lingering Producer settles with Aborted on close() and definite SessionClosed(Aborted)
+        // on the record ticket BEFORE close() wakes.
+        assert_eq!(err_kind(&linger_prod.close().await.unwrap_err()), "Aborted");
+        let lt_err = linger_ticket
+            .try_ack()
+            .expect("lingering ticket must be settled before close() wakes")
+            .unwrap_err();
+        assert_eq!(err_kind(&lt_err), "SessionClosed(Aborted)");
+        assert!(lt_err.has_no_side_effects());
+
+        // Active Attempt settles sent batch as indefinite Aborted and unsent batch as definite
+        // SessionClosed(Aborted), both BEFORE close() wakes.
+        assert_eq!(err_kind(&active_sess.close().await.unwrap_err()), "Aborted");
+        assert!(!active_sess.is_open() && active_sess.unacked_bytes() == 0);
+        let sent_err = t_sent
+            .try_ack()
+            .expect("sent batch must be settled before close() wakes")
+            .unwrap_err();
+        assert_eq!(err_kind(&sent_err), "Aborted");
+        assert!(!sent_err.has_no_side_effects());
+        let unsent_err = t_unsent
+            .try_ack()
+            .expect("unsent batch must be settled before close() wakes")
+            .unwrap_err();
+        assert_eq!(err_kind(&unsent_err), "SessionClosed(Aborted)");
+        assert!(unsent_err.has_no_side_effects());
     });
 }
 
@@ -1746,9 +1897,7 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
                     client.close();
                 }
                 assert!(!sess.is_open());
-                if !matches!(trigger, WakeTrigger::Close) {
-                    assert_eq!(sess.unacked_bytes(), 0);
-                }
+                assert_eq!(sess.unacked_bytes(), 0);
                 let _ = (sess.acked_batches(), sess.unacked_bytes());
             }
         });

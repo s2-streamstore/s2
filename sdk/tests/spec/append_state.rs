@@ -7,9 +7,9 @@ use s2_api::v1::stream::proto::{
 };
 use s2_sdk::{
     S2,
-    append_session::{AppendSession, AppendSessionConfig, BatchSubmitTicket},
+    append_session::{AppendSessionConfig, BatchSubmitTicket},
     error::{AppendSessionError, S2Error},
-    producer::{Producer, ProducerConfig, RecordAck, RecordSubmitTicket},
+    producer::{ProducerConfig, RecordAck, RecordSubmitTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRecordBatch, AppendRetryPolicy, FencingToken,
         S2Config, S2Endpoints, StreamPosition,
@@ -305,46 +305,6 @@ struct ActiveAttempt {
     server_ended_response: bool,
 }
 
-enum AppendHandle {
-    Session(Arc<AppendSession>),
-    Producer(Arc<Producer>),
-}
-
-struct HandleState {
-    is_open: bool,
-    unacked_bytes: usize,
-    unacked_batches: Option<usize>,
-    acked_batches: Option<u64>,
-    unacked_records: Option<usize>,
-    acked_records: Option<u64>,
-    last_ack: Option<AppendAck>,
-}
-
-impl AppendHandle {
-    fn state(&self) -> HandleState {
-        match self {
-            Self::Session(s) => HandleState {
-                is_open: s.is_open(),
-                unacked_bytes: s.unacked_bytes(),
-                unacked_batches: Some(s.unacked_batches()),
-                acked_batches: Some(s.acked_batches()),
-                unacked_records: None,
-                acked_records: None,
-                last_ack: s.last_ack(),
-            },
-            Self::Producer(p) => HandleState {
-                is_open: p.is_open(),
-                unacked_bytes: p.unacked_bytes(),
-                unacked_batches: None,
-                acked_batches: None,
-                unacked_records: Some(p.unacked_records()),
-                acked_records: Some(p.acked_records()),
-                last_ack: p.last_ack(),
-            },
-        }
-    }
-}
-
 enum Ticket {
     Batch(BatchSubmitTicket),
     Record(RecordSubmitTicket),
@@ -497,26 +457,32 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
 }
 
 fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
-    let state = handle.state();
-    assert_eq!(state.is_open, exp.is_open, "{label}: is_open");
+    assert_eq!(handle.is_open(), exp.is_open, "{label}: is_open");
     assert_eq!(
-        state.unacked_bytes, exp.unacked_bytes,
+        handle.unacked_bytes(),
+        exp.unacked_bytes,
         "{label}: unacked_bytes"
     );
-    if let (Some(actual), Some(expected)) = (state.unacked_batches, exp.unacked_batches) {
-        assert_eq!(actual, expected, "{label}: unacked_batches");
-    }
-    if let (Some(actual), Some(expected)) = (state.acked_batches, exp.acked_batches) {
-        assert_eq!(actual, expected, "{label}: acked_batches");
-    }
-    if let (Some(actual), Some(expected)) = (state.unacked_records, exp.unacked_records) {
-        assert_eq!(actual, expected, "{label}: unacked_records");
-    }
-    if let (Some(actual), Some(expected)) = (state.acked_records, exp.acked_records) {
-        assert_eq!(actual, expected, "{label}: acked_records");
+    match handle {
+        AppendHandle::Session(s) => {
+            if let Some(expected) = exp.unacked_batches {
+                assert_eq!(s.unacked_batches(), expected, "{label}: unacked_batches");
+            }
+            if let Some(expected) = exp.acked_batches {
+                assert_eq!(s.acked_batches(), expected, "{label}: acked_batches");
+            }
+        }
+        AppendHandle::Producer(p) => {
+            if let Some(expected) = exp.unacked_records {
+                assert_eq!(p.unacked_records(), expected, "{label}: unacked_records");
+            }
+            if let Some(expected) = exp.acked_records {
+                assert_eq!(p.acked_records(), expected, "{label}: acked_records");
+            }
+        }
     }
     assert_eq!(
-        state.last_ack,
+        handle.last_ack(),
         exp.last_ack.as_ref().map(AckSpec::to_ack),
         "{label}: last_ack"
     );
@@ -566,7 +532,7 @@ struct AppendStateRunner {
     case_label: String,
     mock_server: Option<MockH2Server>,
     req_rx: mpsc::UnboundedReceiver<IncomingRequest>,
-    handle: AppendHandle,
+    handle: Arc<AppendHandle>,
     active: Option<ActiveAttempt>,
     prev_conn_id: Option<usize>,
     pending_submits: HashMap<String, PendingSubmitFuture>,
@@ -620,7 +586,7 @@ impl AppendStateRunner {
         let (basin_name, stream_name) = test_basin_and_stream();
         let stream = client.basin(basin_name).stream(stream_name);
 
-        let handle = match case.mode.as_str() {
+        let handle = Arc::new(match case.mode.as_str() {
             "session" => {
                 let mut cfg = AppendSessionConfig::new();
                 if let Some(b) = case.max_unacked_bytes {
@@ -629,11 +595,11 @@ impl AppendStateRunner {
                 if let Some(n) = case.max_unacked_batches {
                     cfg = cfg.with_max_unacked_batches(n);
                 }
-                AppendHandle::Session(Arc::new(
+                AppendHandle::Session(
                     stream
                         .append_session(cfg)
                         .unwrap_or_else(|e| panic!("{case_label}: open session failed: {e:?}")),
-                ))
+                )
             }
             "producer" => {
                 let mut cfg = ProducerConfig::new().with_linger(Duration::from_secs(60));
@@ -652,14 +618,14 @@ impl AppendStateRunner {
                 if let Some(seq) = case.match_seq_num {
                     cfg = cfg.with_match_seq_num(seq.0);
                 }
-                AppendHandle::Producer(Arc::new(
+                AppendHandle::Producer(
                     stream
                         .producer(cfg)
                         .unwrap_or_else(|e| panic!("{case_label}: open producer failed: {e:?}")),
-                ))
+                )
             }
             other => panic!("{case_label}: unknown mode {other:?}"),
-        };
+        });
 
         Self {
             case_label,
@@ -822,10 +788,7 @@ impl AppendStateRunner {
                 self.step_session_op(&label, true, id, *pending, expect.as_ref(), state.as_ref())
                     .await;
             }
-            AppendStateStep::Abort => match &self.handle {
-                AppendHandle::Session(s) => s.abort(),
-                AppendHandle::Producer(p) => p.abort(),
-            },
+            AppendStateStep::Abort => self.handle.abort(),
             AppendStateStep::Await { id, expect, state } => {
                 self.step_await(&label, id, expect, state.as_ref()).await;
             }
@@ -844,8 +807,8 @@ impl AppendStateRunner {
         fencing_token: Option<&str>,
         expect: &SubmitExpect,
     ) {
-        let built: Result<PendingSubmitFuture, AppendSessionError> = match &self.handle {
-            AppendHandle::Session(sess) => {
+        let built: Result<PendingSubmitFuture, AppendSessionError> = match &*self.handle {
+            AppendHandle::Session(_) => {
                 let rec_specs =
                     records.unwrap_or_else(|| panic!("{label}: session submit requires records"));
                 let build_batch = || -> Result<AppendInput, AppendSessionError> {
@@ -868,12 +831,16 @@ impl AppendStateRunner {
                     Ok(input)
                 };
                 build_batch().map(|input| {
-                    let sess = sess.clone();
-                    Box::pin(async move { sess.submit(input).await.map(Ticket::Batch) })
-                        as PendingSubmitFuture
+                    let handle = self.handle.clone();
+                    Box::pin(async move {
+                        let AppendHandle::Session(sess) = &*handle else {
+                            unreachable!();
+                        };
+                        sess.submit(input).await.map(Ticket::Batch)
+                    }) as PendingSubmitFuture
                 })
             }
-            AppendHandle::Producer(prod) => {
+            AppendHandle::Producer(_) => {
                 let len = body_len
                     .unwrap_or_else(|| panic!("{label}: producer submit requires body_len"));
                 let build_rec = || -> Result<AppendRecord, AppendSessionError> {
@@ -884,9 +851,13 @@ impl AppendStateRunner {
                     Ok(rec)
                 };
                 build_rec().map(|rec| {
-                    let prod = prod.clone();
-                    Box::pin(async move { prod.submit(rec).await.map(Ticket::Record) })
-                        as PendingSubmitFuture
+                    let handle = self.handle.clone();
+                    Box::pin(async move {
+                        let AppendHandle::Producer(prod) = &*handle else {
+                            unreachable!();
+                        };
+                        prod.submit(rec).await.map(Ticket::Record)
+                    }) as PendingSubmitFuture
                 })
             }
         };
@@ -1044,23 +1015,11 @@ impl AppendStateRunner {
         state: Option<&StateExpect>,
     ) {
         let op_name = if is_close { "close" } else { "flush" };
-        let mut fut: PendingOpFuture = match (&self.handle, is_close) {
-            (AppendHandle::Session(s), false) => {
-                let s = s.clone();
-                Box::pin(async move { s.flush().await })
-            }
-            (AppendHandle::Producer(p), false) => {
-                let p = p.clone();
-                Box::pin(async move { p.flush().await })
-            }
-            (AppendHandle::Session(s), true) => {
-                let s = s.clone();
-                Box::pin(async move { s.close().await })
-            }
-            (AppendHandle::Producer(p), true) => {
-                let p = p.clone();
-                Box::pin(async move { p.close().await })
-            }
+        let handle = self.handle.clone();
+        let mut fut: PendingOpFuture = if is_close {
+            Box::pin(async move { handle.close().await })
+        } else {
+            Box::pin(async move { handle.flush().await })
         };
 
         if pending {
@@ -1171,7 +1130,7 @@ async fn run_append_state_case(case: &AppendStateCase) {
     runner.finish();
 }
 
-// spec: r1 A1, A2, A3, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e,
+// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e,
 // E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {

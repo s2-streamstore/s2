@@ -12,7 +12,7 @@ use futures_core::{FusedFuture, FusedStream, Stream};
 use s2_api::v1::stream::{ReadEnd, ReadStart, proto};
 use tokio::{
     sync::{Notify, futures::OwnedNotified},
-    time::{Instant, Sleep},
+    time::Instant,
 };
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span, debug, debug_span};
@@ -597,35 +597,7 @@ enum DriverPhase {
     },
 }
 
-/// Lazily-boxed Tokio [`Sleep`] owned by a single driver phase (`ActiveAttempt` for `T7d`
-/// heartbeat waits, or `DriverPhase::Backoff` for retry backoff).
-///
-/// Boxing keeps [`ReadSession`] and [`ReadBatchSession`] `Unpin` (since `Sleep` is `!Unpin`),
-/// reusing a single allocation via [`Sleep::reset`] avoids per-wait heap churn within an attempt,
-/// and phase ownership structurally stops any armed timer whenever its phase ends (`T10`).
-#[derive(Default)]
-struct ReusableSleep {
-    sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
-}
-
-impl ReusableSleep {
-    fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
-        if Instant::now() >= deadline {
-            return Poll::Ready(());
-        }
-        let runtime_id = tokio::runtime::Handle::current().id();
-        if self.sleep.as_ref().is_some_and(|(id, _)| *id != runtime_id) {
-            self.sleep = None;
-        }
-        let (_, sleep) = self
-            .sleep
-            .get_or_insert_with(|| (runtime_id, Box::pin(tokio::time::sleep_until(deadline))));
-        if sleep.deadline() != deadline {
-            sleep.as_mut().reset(deadline);
-        }
-        sleep.as_mut().poll(cx)
-    }
-}
+use crate::batching::ReusableSleep;
 
 struct DecodedBatch {
     batch: ReadBatch,
@@ -2431,7 +2403,7 @@ mod tests {
                 .heartbeat_sleep
                 .sleep
                 .as_ref()
-                .map(|(_, s)| s.as_ref().get_ref() as *const Sleep as usize)
+                .map(|(_, s)| s.as_ref().get_ref() as *const tokio::time::Sleep as usize)
         };
 
         let (mut session, tx, _chunks) = test_session_with_retry(

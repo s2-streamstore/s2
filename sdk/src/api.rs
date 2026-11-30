@@ -394,7 +394,7 @@ impl BaseClient {
             let _guard = self.inner.close_lock.lock().unwrap();
             self.inner.session_close.close_all()
         };
-        // `Pool::close` serializes socket teardown internally (`teardown_lock`), so running it
+        // `Pool::close` serializes socket teardown internally (`CloseRegistry`), so running it
         // outside `close_lock` ensures no caller waker fires while `close_lock` is held.
         self.inner.client.close();
         for wake in wakes {
@@ -517,7 +517,13 @@ impl BaseClient {
             .client
             .init_streaming(request)
             .await
-            .map_err(|e| E::from_http(e, context))?;
+            .map_err(|e| {
+                if self.is_closed() {
+                    AbortedError::new_with_context("client closed", context).into()
+                } else {
+                    E::from_http(e, context)
+                }
+            })?;
         Ok((response, access_token))
     }
 
@@ -535,7 +541,14 @@ impl BaseClient {
             .client
             .execute_unary(request)
             .await
-            .map_err(|e| E::from_http(e, scope.context(attempts)))?;
+            .map_err(|e| {
+                let ctx = scope.context(attempts);
+                if self.is_closed() {
+                    AbortedError::new_with_context("client closed", ctx).into()
+                } else {
+                    E::from_http(e, ctx)
+                }
+            })?;
         Ok((response, access_token))
     }
 
