@@ -23,7 +23,7 @@ use crate::{
         ReadError, TimeoutError, TransportError, ValidationError,
     },
     reconnect::AdvisedReconnects,
-    retry::{RetryBackoff, RetrySleep},
+    retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     types::{BasinName, ReadBatch, ReadInput, SequencedRecord, StreamName, StreamPosition},
 };
@@ -656,122 +656,113 @@ impl ReadSessionCore {
     ) -> Poll<BatchPoll> {
         let _entered = self.span.clone().entered();
         loop {
-            if let Err(closed) = self.abort_if_shutdown() {
-                return Poll::Ready(BatchPoll::Closed(closed));
+            match self.step_next_batch(cx, stop_on_caught_up) {
+                Ok(Some(poll)) => return poll,
+                Ok(None) => {}
+                Err(closed) => return Poll::Ready(BatchPoll::Closed(closed)),
             }
+        }
+    }
 
-            match &mut self.active_mut().phase {
-                DriverPhase::Idle => {
-                    self.start_open_attempt();
-                }
-                DriverPhase::Opening(handle) => match Pin::new(handle).poll(cx) {
-                    Poll::Pending => return self.pending_or_abort(cx),
-                    Poll::Ready(join_res) => {
-                        self.active_mut().phase = DriverPhase::Idle;
-                        if let Err(closed) = self.abort_if_shutdown() {
-                            return Poll::Ready(BatchPoll::Closed(closed));
+    fn step_next_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        stop_on_caught_up: bool,
+    ) -> Result<Option<Poll<BatchPoll>>, TerminalClose> {
+        self.abort_if_shutdown()?;
+
+        match &mut self.active_mut().phase {
+            DriverPhase::Idle => {
+                self.start_open_attempt();
+            }
+            DriverPhase::Opening(handle) => match Pin::new(handle).poll(cx) {
+                Poll::Pending => return Ok(Some(self.pending_or_abort(cx))),
+                Poll::Ready(join_res) => {
+                    self.active_mut().phase = DriverPhase::Idle;
+                    self.abort_if_shutdown()?;
+                    let res = match join_res {
+                        Ok(res) => res,
+                        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                        // A non-panic `JoinError` means the spawning Tokio runtime shut down
+                        // while opening; surface a non-retryable abort rather than retrying.
+                        Err(_) => Err(SessionOpenError {
+                            error: ReadError::Aborted(AbortedError::new_with_context(
+                                "read session open task cancelled",
+                                self.attempt_context(),
+                            )),
+                            retry_after: None,
+                        }),
+                    };
+                    match res {
+                        Ok(stream) => {
+                            self.active_mut().phase =
+                                DriverPhase::Active(ActiveAttempt::new(stream));
                         }
-                        let res = match join_res {
-                            Ok(res) => res,
-                            Err(err) if err.is_panic() => {
-                                std::panic::resume_unwind(err.into_panic())
-                            }
-                            // A non-panic `JoinError` means the spawning Tokio runtime shut down
-                            // while opening; surface a non-retryable abort rather than retrying.
-                            Err(_) => Err(SessionOpenError {
-                                error: ReadError::Aborted(AbortedError::new_with_context(
-                                    "read session open task cancelled",
-                                    self.attempt_context(),
-                                )),
-                                retry_after: None,
-                            }),
-                        };
-                        match res {
-                            Ok(stream) => {
-                                self.active_mut().phase =
-                                    DriverPhase::Active(ActiveAttempt::new(stream));
-                            }
-                            Err(SessionOpenError { error, retry_after }) => {
-                                if let Err(closed) = self.schedule_retry_or_fail(error, retry_after)
-                                {
-                                    return Poll::Ready(BatchPoll::Closed(closed));
-                                }
-                            }
+                        Err(SessionOpenError { error, retry_after }) => {
+                            self.schedule_retry_or_fail(error, retry_after)?;
                         }
                     }
-                },
-                DriverPhase::Backoff(sleep) => match sleep.poll(cx) {
-                    Poll::Pending => return self.pending_or_abort(cx),
-                    Poll::Ready(()) => self.active_mut().phase = DriverPhase::Idle,
-                },
-                DriverPhase::Active(attempt) => {
-                    // T7d: always poll the transport BEFORE checking the heartbeat timer so any
-                    // messages already buffered by HTTP/2 are read before timing out.
-                    match Pin::new(&mut attempt.stream).poll_next(cx) {
-                        Poll::Ready(Some(Ok(frame))) => {
-                            attempt.record_chunk_progress();
-                            let batch = ReadBatch::from_proto(frame.msg);
-                            let reconnect_advised = frame.reconnect_advised;
-                            match self.handle_decoded_batch(batch, reconnect_advised) {
-                                Ok(Some(decoded)) => return Poll::Ready(BatchPoll::Batch(decoded)),
-                                Ok(None) => {
-                                    if stop_on_caught_up && self.state.is_caught_up() {
-                                        return Poll::Ready(BatchPoll::CaughtUp);
-                                    }
-                                }
-                                Err(closed) => return Poll::Ready(BatchPoll::Closed(closed)),
-                            }
+                }
+            },
+            DriverPhase::Backoff(sleep) => match sleep.poll(cx) {
+                Poll::Pending => return Ok(Some(self.pending_or_abort(cx))),
+                Poll::Ready(()) => self.active_mut().phase = DriverPhase::Idle,
+            },
+            DriverPhase::Active(attempt) => {
+                // T7d: always poll the transport BEFORE checking the heartbeat timer so any
+                // messages already buffered by HTTP/2 are read before timing out.
+                match Pin::new(&mut attempt.stream).poll_next(cx) {
+                    Poll::Ready(Some(Ok(frame))) => {
+                        attempt.record_chunk_progress();
+                        let batch = ReadBatch::from_proto(frame.msg);
+                        let reconnect_advised = frame.reconnect_advised;
+                        if let Some(decoded) =
+                            self.handle_decoded_batch(batch, reconnect_advised)?
+                        {
+                            return Ok(Some(Poll::Ready(BatchPoll::Batch(decoded))));
                         }
-                        Poll::Ready(Some(Err(err))) => {
-                            let made_progress = attempt.made_progress;
-                            self.active_mut().phase = DriverPhase::Idle;
-                            if let Err(closed) = self.abort_if_shutdown() {
-                                return Poll::Ready(BatchPoll::Closed(closed));
-                            }
-                            if let Err(closed) = self.handle_stream_error(err, made_progress) {
-                                return Poll::Ready(BatchPoll::Closed(closed));
-                            }
+                        if stop_on_caught_up && self.state.is_caught_up() {
+                            return Ok(Some(Poll::Ready(BatchPoll::CaughtUp)));
                         }
-                        Poll::Ready(None) => {
-                            let fetched_record = attempt.fetched_record;
-                            self.active_mut().phase = DriverPhase::Idle;
-                            if let Err(closed) = self.abort_if_shutdown() {
-                                return Poll::Ready(BatchPoll::Closed(closed));
-                            }
-                            if let Err(closed) = self.handle_eof(fetched_record) {
-                                return Poll::Ready(BatchPoll::Closed(closed));
-                            }
-                        }
-                        Poll::Pending => {
-                            // Forward transport byte progress on an incomplete (e.g.
-                            // flow-controlled) frame counts as liveness so resuming a parked
-                            // session mid-frame does not falsely time out (`T7d`).
-                            attempt.record_chunk_progress();
-                            let deadline = *attempt
-                                .heartbeat_deadline
-                                .get_or_insert_with(|| Instant::now() + HEARTBEAT_TIMEOUT);
-                            match attempt.heartbeat_sleep.poll_until(deadline, cx) {
-                                Poll::Pending => return self.pending_or_abort(cx),
-                                Poll::Ready(()) => {
-                                    attempt.stream.retire_connection();
-                                    self.active_mut().phase = DriverPhase::Idle;
-                                    if let Err(closed) = self.abort_if_shutdown() {
-                                        return Poll::Ready(BatchPoll::Closed(closed));
-                                    }
-                                    let err = ReadError::Timeout(TimeoutError::new_with_context(
-                                        "heartbeat timeout",
-                                        self.context.clone(),
-                                    ));
-                                    if let Err(closed) = self.schedule_retry_or_fail(err, None) {
-                                        return Poll::Ready(BatchPoll::Closed(closed));
-                                    }
-                                }
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        let made_progress = attempt.made_progress;
+                        self.active_mut().phase = DriverPhase::Idle;
+                        self.abort_if_shutdown()?;
+                        self.handle_stream_error(err, made_progress)?;
+                    }
+                    Poll::Ready(None) => {
+                        let fetched_record = attempt.fetched_record;
+                        self.active_mut().phase = DriverPhase::Idle;
+                        self.abort_if_shutdown()?;
+                        self.handle_eof(fetched_record)?;
+                    }
+                    Poll::Pending => {
+                        // Forward transport byte progress on an incomplete (e.g.
+                        // flow-controlled) frame counts as liveness so resuming a parked
+                        // session mid-frame does not falsely time out (`T7d`).
+                        attempt.record_chunk_progress();
+                        let deadline = *attempt
+                            .heartbeat_deadline
+                            .get_or_insert_with(|| Instant::now() + HEARTBEAT_TIMEOUT);
+                        match attempt.heartbeat_sleep.poll_until(deadline, cx) {
+                            Poll::Pending => return Ok(Some(self.pending_or_abort(cx))),
+                            Poll::Ready(()) => {
+                                attempt.stream.retire_connection();
+                                self.active_mut().phase = DriverPhase::Idle;
+                                self.abort_if_shutdown()?;
+                                let err = ReadError::Timeout(TimeoutError::new_with_context(
+                                    "heartbeat timeout",
+                                    self.context.clone(),
+                                ));
+                                self.schedule_retry_or_fail(err, None)?;
                             }
                         }
                     }
                 }
             }
         }
+        Ok(None)
     }
 }
 
@@ -807,19 +798,11 @@ impl BufferedBatch {
 ///
 /// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
 /// cancel safe and have identical behavior.
+#[derive(Debug)]
 #[must_use = "streams do nothing unless polled"]
 pub struct UntilCaughtUp<'a, S> {
     session: &'a mut S,
     done: bool,
-}
-
-impl<S: fmt::Debug> fmt::Debug for UntilCaughtUp<'_, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UntilCaughtUp")
-            .field("session", &self.session)
-            .field("done", &self.done)
-            .finish()
-    }
 }
 
 impl<S> UntilCaughtUp<'_, S> {
@@ -1391,7 +1374,7 @@ fn retry_delay(
         ReadSessionRetryPolicy::Unbounded => Some(backoffs.next_unbounded()),
     };
     if let Some(backoff) = backoff {
-        let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
+        let delay = apply_retry_after(backoff, retry_after);
         let retries_remaining = match retry_policy {
             ReadSessionRetryPolicy::Budgeted => Some(backoffs.remaining()),
             ReadSessionRetryPolicy::Unbounded => None,

@@ -35,7 +35,7 @@ use crate::{
         AbortedError, AppendSessionError, ClientClosedError, ConnectionLostError, ErrorCode,
         ErrorContext, OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
-    retry::{RetryBackoff, RetrySleep},
+    retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -634,7 +634,7 @@ impl<'a> UnaryCall<'a> {
                 && is_safe_to_retry(&err, self.retry_safety)
                 && let Some(backoff) = retry_backoff.next()
             {
-                let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
+                let delay = apply_retry_after(backoff, retry_after);
                 debug!(
                     err = %err,
                     attempt = attempts,

@@ -10,50 +10,39 @@ use tokio::time::Instant;
 
 use crate::{batching::ReusableSleep, types::RetryConfig};
 
-/// Maximum single `Instant + Duration` step (~30 years, matching Tokio's `Instant::far_future()`)
-/// so extreme retry delays or `retry-after-ms` values never overflow `Instant + Duration` while
-/// still honoring the full requested delay (`T3`).
-const MAX_SLEEP_STEP: Duration = Duration::from_secs(86_400 * 365 * 30);
+/// Apply an optional `retry-after-ms` floor to a computed backoff delay (`T3`: raises the delay
+/// to at least `retry-after-ms`, uncapped by `max_base_delay`).
+pub(crate) fn apply_retry_after(backoff: Duration, retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(backoff, |ra| ra.max(backoff))
+}
 
-/// Sleep for an arbitrary `Duration` (including values exceeding `MAX_SLEEP_STEP`) without
-/// overflowing `Instant + Duration`.
+/// Sleep for a retry delay (`T3`), safely handling extreme durations (such as `Duration::MAX` or
+/// `retry-after-ms` values beyond `Instant`'s representable range) without panicking or firing
+/// early.
 ///
 /// Usable both as a [`Future`] (for unary and append-session retries) and via [`Self::poll`] (for
 /// `ReadSession`'s `DriverPhase::Backoff`), cleanly migrating across Tokio runtimes through
 /// [`ReusableSleep`].
 pub(crate) struct RetrySleep {
-    remaining: Duration,
-    step_deadline: Option<Instant>,
+    /// `None` when `Instant::now() + delay` overflows `Instant` (an unreachable future deadline
+    /// that stays pending until cancelled or aborted).
+    deadline: Option<Instant>,
     sleep: ReusableSleep,
 }
 
 impl RetrySleep {
-    pub(crate) fn new(mut delay: Duration) -> Self {
-        let step_deadline = arm_sleep_step(&mut delay);
+    pub(crate) fn new(delay: Duration) -> Self {
         Self {
-            remaining: delay,
-            step_deadline,
+            deadline: Instant::now().checked_add(delay),
             sleep: ReusableSleep::default(),
         }
     }
 
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        loop {
-            if let Some(deadline) = self.step_deadline {
-                match self.sleep.poll_until(deadline, cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        let overshoot = Instant::now().saturating_duration_since(deadline);
-                        self.remaining = self.remaining.saturating_sub(overshoot);
-                        self.step_deadline = None;
-                    }
-                }
-            }
-            let Some(next_deadline) = arm_sleep_step(&mut self.remaining) else {
-                return Poll::Ready(());
-            };
-            self.step_deadline = Some(next_deadline);
-        }
+        let Some(deadline) = self.deadline else {
+            return Poll::Pending;
+        };
+        self.sleep.poll_until(deadline, cx)
     }
 
     #[cfg(test)]
@@ -68,26 +57,6 @@ impl Future for RetrySleep {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         RetrySleep::poll(&mut self, cx)
     }
-}
-
-fn arm_sleep_step(remaining: &mut Duration) -> Option<Instant> {
-    if remaining.is_zero() {
-        return None;
-    }
-    let now = Instant::now();
-    let mut step = (*remaining).min(MAX_SLEEP_STEP);
-    let deadline = loop {
-        if let Some(deadline) = now.checked_add(step) {
-            break deadline;
-        }
-        step /= 2;
-        if step.is_zero() {
-            *remaining = Duration::ZERO;
-            return Some(now);
-        }
-    };
-    *remaining -= step;
-    Some(deadline)
 }
 
 pub(crate) struct RetryBackoff {
@@ -231,23 +200,24 @@ mod tests {
 
     // spec: r1 T3
     #[tokio::test(start_paused = true)]
-    async fn retry_sleep_preserves_full_delay_beyond_single_step_cap() {
+    async fn retry_sleep_preserves_full_delay_beyond_far_future() {
         use futures_util::poll;
 
         assert!(poll!(std::pin::pin!(RetrySleep::new(Duration::ZERO))).is_ready());
 
-        // 1_000_000_000_000 ms (~31.7 years) exceeds `MAX_SLEEP_STEP` (30 years) and must not
-        // fire early after 30 years.
+        // 1_000_000_000_000 ms (~31.7 years) exceeds Tokio's 30-year `far_future` fallback and
+        // must wait the full duration without firing early.
+        let thirty_years = Duration::from_secs(86_400 * 365 * 30);
         let total = Duration::from_millis(1_000_000_000_000);
-        let remainder = total - MAX_SLEEP_STEP;
+        let remainder = total - thirty_years;
         let mut sleep = std::pin::pin!(RetrySleep::new(total));
 
         assert!(poll!(sleep.as_mut()).is_pending());
 
-        tokio::time::advance(MAX_SLEEP_STEP).await;
+        tokio::time::advance(thirty_years).await;
         assert!(
             poll!(sleep.as_mut()).is_pending(),
-            "T3: sleep must not fire after the first 30-year step"
+            "T3: sleep must not fire early at 30 years"
         );
 
         tokio::time::advance(remainder - Duration::from_secs(1)).await;
@@ -262,8 +232,8 @@ mod tests {
             "T3: sleep must complete once the full delay elapses"
         );
 
-        // Jumping across the entire multi-step duration at once (e.g. a paused read session
-        // resumed after the full delay) accounts for overshoot and completes immediately.
+        // Jumping across the entire duration at once (e.g. a paused read session resumed after
+        // the full delay) completes immediately.
         let mut jump_sleep = std::pin::pin!(RetrySleep::new(total));
         assert!(poll!(jump_sleep.as_mut()).is_pending());
         tokio::time::advance(total).await;
@@ -272,10 +242,11 @@ mod tests {
             "T3: single jump past full delay must complete immediately"
         );
 
-        // Extreme `Duration::MAX` must not overflow or panic, and must stay pending past 30 years.
+        // Extreme `Duration::MAX` overflows `Instant + Duration`, must not panic, and stays
+        // pending indefinitely until cancelled or aborted.
         let mut extreme = std::pin::pin!(RetrySleep::new(Duration::MAX));
         assert!(poll!(extreme.as_mut()).is_pending());
-        tokio::time::advance(MAX_SLEEP_STEP).await;
+        tokio::time::advance(thirty_years).await;
         assert!(poll!(extreme.as_mut()).is_pending());
     }
 }
