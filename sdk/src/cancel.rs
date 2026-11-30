@@ -30,8 +30,9 @@ impl CancelFlag {
 }
 
 /// Wrapper around [`tokio_util::sync::CancellationToken`] with a lock-free `is_cancelled()` fast
-/// path (`tokio_util`'s `is_cancelled()` acquires an internal `std::sync::Mutex` shared across all
-/// sessions on a client).
+/// path (`tokio_util`'s `is_cancelled()` acquires its internal node mutex, so keeping checks
+/// lock-free avoids contention on the shared root client token and prevents lock nesting inside
+/// leaf session mutexes).
 #[derive(Clone)]
 pub(crate) struct CancellationToken {
     inner: tokio_util::sync::CancellationToken,
@@ -57,21 +58,10 @@ impl CancellationToken {
         }
     }
 
-    /// Mark this token cancelled lock-free (`Release`) without running cancellation wakers yet.
-    ///
-    /// Used when sealing state under a mutex so lock-free readers (`is_cancelled()`) observe
-    /// cancellation immediately before the mutex is released and [`cancel`](Self::cancel) wakes
-    /// waiters outside the lock.
-    pub(crate) fn mark_cancelled(&self) {
-        self.flag.cancelled.store(true, Ordering::Release);
-    }
-
     pub(crate) fn cancel(&self) {
         // Store `Release` before cancelling `inner` so any task woken by `cancelled()` /
-        // `cancelled_owned()` is guaranteed to observe `is_cancelled() == true`. Note that this
-        // guarantee is one-way: a caller observing `is_cancelled() == true` may momentarily poll
-        // `cancelled()` as `Pending` until `inner.cancel()` finishes.
-        self.mark_cancelled();
+        // `cancelled_owned()` is guaranteed to observe `is_cancelled() == true`.
+        self.flag.cancelled.store(true, Ordering::Release);
         self.inner.cancel();
     }
 

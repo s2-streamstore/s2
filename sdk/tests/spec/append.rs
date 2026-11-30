@@ -34,11 +34,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
     //    shrinks the reservation immediately to wake a blocked waiter.
     {
         let sess = stream
-            .append_session(
-                AppendSessionConfig::new()
-                    .with_max_unacked_bytes(ONE_MIB)
-                    .with_max_unacked_batches(2),
-            )
+            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(ONE_MIB))
             .unwrap();
 
         for bad in [0usize, 7, ONE_MIB + 1] {
@@ -220,7 +216,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
 
     // 3. Invalid session/producer configs fail at open time with E7 context.
     let err = stream
-        .append_session(AppendSessionConfig::new().with_max_unacked_batches(0))
+        .append_session(AppendSessionConfig::new().with_max_unacked_bytes(0))
         .unwrap_err();
     assert_eq!(err_kind(&err), "Validation");
     assert!(err.has_no_side_effects() && !err.is_retryable());
@@ -402,17 +398,16 @@ async fn spec_a5_a5a_producer_positive_linger_expiry_and_coalescing() {
     })
     .await;
 
-    // Waiting past `linger` before submitting record 2 lets record 1's linger expire, so the two
-    // records are emitted as separate 1-record batches (`A5`, `A5a`).
+    // Waiting for record 1's ack proves its linger expired before submitting record 2, so the two
+    // records are emitted as separate 1-record batches (`A5`, `A5a`) without wall-clock sleeps.
     {
         let prod = server
             .stream(no_retry_config())
-            .producer(ProducerConfig::new().with_linger(Duration::from_millis(25)))
+            .producer(ProducerConfig::new().with_linger(Duration::from_millis(20)))
             .unwrap();
         let t1 = prod.submit(AppendRecord::new("a").unwrap()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let t2 = prod.submit(AppendRecord::new("b").unwrap()).await.unwrap();
         assert_eq!(t1.await.unwrap().seq_num, 0);
+        let t2 = prod.submit(AppendRecord::new("b").unwrap()).await.unwrap();
         assert_eq!(t2.await.unwrap().seq_num, 1);
         prod.close().await.unwrap();
         assert_eq!(
@@ -427,7 +422,7 @@ async fn spec_a5_a5a_producer_positive_linger_expiry_and_coalescing() {
     {
         let prod = server
             .stream(no_retry_config())
-            .producer(ProducerConfig::new().with_linger(Duration::from_millis(50)))
+            .producer(ProducerConfig::new().with_linger(Duration::from_millis(200)))
             .unwrap();
         let t1 = prod.submit(AppendRecord::new("e").unwrap()).await.unwrap();
         let t2 = prod.submit(AppendRecord::new("f").unwrap()).await.unwrap();
@@ -823,7 +818,7 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
     //    repeated abort() is a no-op.
     {
         let sess = stream
-            .append_session(AppendSessionConfig::new().with_max_unacked_batches(3))
+            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(ONE_MIB))
             .unwrap();
         let ta = sess.submit(sized_append_input(40 * 1024)).await.unwrap();
         let tb = sess.submit(sized_append_input(40 * 1024)).await.unwrap();
@@ -831,7 +826,7 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
         let mut attempt = srv.accept().await;
         let _ = read_exact_h2_bytes(&mut attempt.body, 50 * 1024).await;
 
-        let mut waiting = Box::pin(sess.reserve(16));
+        let mut waiting = Box::pin(sess.reserve(ONE_MIB));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 
         sess.abort();
@@ -980,13 +975,13 @@ async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
     {
         let sess = srv
             .stream(no_retry_config())
-            .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(ONE_MIB))
             .unwrap();
         let t1 = sess.submit(sample_append_input()).await.unwrap();
         let mut attempt = srv.accept().await;
         let _ = attempt.recv().await;
 
-        let mut waiting = Box::pin(sess.reserve(64));
+        let mut waiting = Box::pin(sess.reserve(ONE_MIB));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 
         // `close()` transitions `Open -> Closing` and wakes `waiting` to fail with clean
@@ -1171,9 +1166,7 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
                 .now_or_never()
                 .unwrap()
                 .unwrap();
-            let active_sess = stream
-                .append_session(AppendSessionConfig::new().with_max_unacked_batches(3))
-                .unwrap();
+            let active_sess = stream.append_session(AppendSessionConfig::new()).unwrap();
             let t_sent = active_sess
                 .submit(sized_append_input(40 * 1024))
                 .now_or_never()
@@ -1922,10 +1915,10 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
     ] {
         let sess = Arc::new(
             stream
-                .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+                .append_session(AppendSessionConfig::new().with_max_unacked_bytes(ONE_MIB))
                 .unwrap(),
         );
-        let _held = sess.reserve(64).await.unwrap();
+        let _held = sess.reserve(ONE_MIB).await.unwrap();
         let mut waiting = Box::pin(sess.reserve(64));
         let (waker, woken, _) = inspect_waker({
             let sess = sess.clone();
@@ -1985,17 +1978,17 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
         impl Drop for DropCheckWake {
             fn drop(&mut self) {
                 assert!(self.sess.is_open());
-                assert_eq!(self.sess.unacked_bytes(), 64);
+                assert_eq!(self.sess.unacked_bytes(), ONE_MIB);
                 self.dropped.store(true, Ordering::SeqCst);
             }
         }
 
         let sess = Arc::new(
             srv.stream(no_retry_config())
-                .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+                .append_session(AppendSessionConfig::new().with_max_unacked_bytes(ONE_MIB))
                 .unwrap(),
         );
-        let held = sess.reserve(64).await.unwrap();
+        let held = sess.reserve(ONE_MIB).await.unwrap();
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let mut waiting = Box::pin(sess.reserve(64));
@@ -2206,9 +2199,9 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                     let sess = client
                         .basin(basin)
                         .stream(stream_name)
-                        .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+                        .append_session(AppendSessionConfig::new().with_max_unacked_bytes(ONE_MIB))
                         .unwrap();
-                    let held = sess.reserve(64).await.unwrap();
+                    let held = sess.reserve(ONE_MIB).await.unwrap();
                     (sess, held)
                 });
                 (sess, held, rt_a)
@@ -2426,5 +2419,122 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                 }
             }
         }
+    }
+}
+
+// spec: r1 C11, A9
+#[tokio::test]
+async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
+    use std::sync::atomic::AtomicBool;
+
+    use bytes::Bytes;
+
+    struct InspectOnDrop<F: Fn() + Send + Sync + 'static> {
+        buf: &'static [u8],
+        dropped: Arc<AtomicBool>,
+        on_drop: F,
+    }
+
+    impl<F: Fn() + Send + Sync + 'static> AsRef<[u8]> for InspectOnDrop<F> {
+        fn as_ref(&self) -> &[u8] {
+            self.buf
+        }
+    }
+
+    impl<F: Fn() + Send + Sync + 'static> Drop for InspectOnDrop<F> {
+        fn drop(&mut self) {
+            (self.on_drop)();
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let srv = auto_ack_s2s_server().await;
+    let stream = srv.stream(no_retry_config());
+
+    // 1. AppendSession: caller-owned `Bytes::from_owner` is encoded and dropped strictly outside
+    //    `SessionShared::state`, on both open submit and closed-session rejection.
+    {
+        let sess = Arc::new(stream.append_session(AppendSessionConfig::new()).unwrap());
+        let dropped_ok = Arc::new(AtomicBool::new(false));
+        let body = Bytes::from_owner(InspectOnDrop {
+            buf: b"session-ok",
+            dropped: dropped_ok.clone(),
+            on_drop: {
+                let sess = sess.clone();
+                move || {
+                    let _ = (sess.is_open(), sess.unacked_bytes());
+                }
+            },
+        });
+        let ticket = sess.submit(AppendRecord::new(body).unwrap()).await.unwrap();
+        assert!(dropped_ok.load(Ordering::SeqCst));
+        assert_eq!(ticket.await.unwrap().end.seq_num, 1);
+
+        let permit = sess.reserve(64).await.unwrap();
+        sess.close().await.unwrap();
+
+        let dropped_err = Arc::new(AtomicBool::new(false));
+        let body = Bytes::from_owner(InspectOnDrop {
+            buf: b"session-closed",
+            dropped: dropped_err.clone(),
+            on_drop: {
+                let sess = sess.clone();
+                move || {
+                    assert!(!sess.is_open());
+                    assert_eq!(sess.unacked_bytes(), 0);
+                }
+            },
+        });
+        let err = permit.submit(AppendRecord::new(body).unwrap()).unwrap_err();
+        assert_eq!(err_kind(&err), "SessionClosed(None)");
+        assert!(dropped_err.load(Ordering::SeqCst));
+    }
+
+    // 2. Producer: `Bytes::from_owner` drops strictly outside `SessionShared::state` on open
+    //    submit, `match_seq_num` overflow rejection, and closed-session rejection.
+    {
+        let prod = Arc::new(
+            stream
+                .producer(
+                    ProducerConfig::new()
+                        .with_linger(Duration::ZERO)
+                        .with_match_seq_num(u64::MAX),
+                )
+                .unwrap(),
+        );
+        let permit = prod.reserve(64).await.unwrap();
+        let dropped_ovf = Arc::new(AtomicBool::new(false));
+        let body = Bytes::from_owner(InspectOnDrop {
+            buf: b"prod-overflow",
+            dropped: dropped_ovf.clone(),
+            on_drop: {
+                let prod = prod.clone();
+                move || {
+                    assert!(prod.is_open());
+                    assert_eq!(prod.unacked_bytes(), 0);
+                }
+            },
+        });
+        let err = permit.submit(AppendRecord::new(body).unwrap()).unwrap_err();
+        assert_eq!(err_kind(&err), "Validation");
+        assert!(dropped_ovf.load(Ordering::SeqCst));
+
+        let permit = prod.reserve(64).await.unwrap();
+        prod.close().await.unwrap();
+        let dropped_closed = Arc::new(AtomicBool::new(false));
+        let body = Bytes::from_owner(InspectOnDrop {
+            buf: b"prod-closed",
+            dropped: dropped_closed.clone(),
+            on_drop: {
+                let prod = prod.clone();
+                move || {
+                    assert!(!prod.is_open());
+                    assert_eq!(prod.unacked_bytes(), 0);
+                }
+            },
+        });
+        let err = permit.submit(AppendRecord::new(body).unwrap()).unwrap_err();
+        assert_eq!(err_kind(&err), "SessionClosed(None)");
+        assert!(dropped_closed.load(Ordering::SeqCst));
     }
 }

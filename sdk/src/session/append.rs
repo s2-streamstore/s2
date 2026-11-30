@@ -240,7 +240,6 @@ define_submit_ticket! {
 #[must_use]
 pub struct AppendSessionConfig {
     max_unacked_bytes: usize,
-    max_unacked_batches: Option<usize>,
     stream_config: Option<StreamConfig>,
 }
 
@@ -248,7 +247,6 @@ impl Default for AppendSessionConfig {
     fn default() -> Self {
         Self {
             max_unacked_bytes: 5 * ONE_MIB,
-            max_unacked_batches: None,
             stream_config: None,
         }
     }
@@ -264,12 +262,6 @@ impl AppendSessionConfig {
     #[must_use]
     pub fn max_unacked_bytes(&self) -> usize {
         self.max_unacked_bytes
-    }
-
-    /// Return the limit on number of unacknowledged [`AppendInput`]s held in memory, if set.
-    #[must_use]
-    pub fn max_unacked_batches(&self) -> Option<usize> {
-        self.max_unacked_batches
     }
 
     /// Return the stream configuration to apply if the stream is created on append, if set.
@@ -291,19 +283,6 @@ impl AppendSessionConfig {
         }
     }
 
-    /// Set the limit on number of unacknowledged [`AppendInput`]s held in memory.
-    ///
-    /// Must be at least `1`; passing `0` fails with [`ValidationError`] in
-    /// [`S2Stream::append_session`](crate::S2Stream::append_session).
-    ///
-    /// Defaults to no limit.
-    pub fn with_max_unacked_batches(self, max_unacked_batches: usize) -> Self {
-        Self {
-            max_unacked_batches: Some(max_unacked_batches),
-            ..self
-        }
-    }
-
     /// Set the stream configuration to apply if the stream is created on append.
     ///
     /// Unset fields inherit the basin's default stream configuration. Ignored if the stream
@@ -321,16 +300,9 @@ impl AppendSessionConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `max_unacked_bytes < 1 MiB` or
-    /// `max_unacked_batches == Some(0)`.
+    /// Returns [`ValidationError`] if `max_unacked_bytes < 1 MiB`.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_max_unacked_bytes(self.max_unacked_bytes)?;
-        if let Some(max_unacked_batches) = self.max_unacked_batches
-            && max_unacked_batches == 0
-        {
-            return Err("max_unacked_batches must be at least 1".into());
-        }
-        Ok(())
+        validate_max_unacked_bytes(self.max_unacked_bytes)
     }
 }
 
@@ -378,7 +350,6 @@ struct PermitWaiter {
 }
 
 struct PermitsState {
-    available_batches: Option<usize>,
     total_bytes: usize,
     available_bytes: usize,
     next_waiter_id: u64,
@@ -386,9 +357,8 @@ struct PermitsState {
 }
 
 impl PermitsState {
-    fn new(count_permits: Option<usize>, bytes_permits: usize) -> Self {
+    fn new(bytes_permits: usize) -> Self {
         Self {
-            available_batches: count_permits,
             total_bytes: bytes_permits,
             available_bytes: bytes_permits,
             next_waiter_id: 0,
@@ -401,13 +371,10 @@ impl PermitsState {
     }
 
     /// Returns `(count, remaining_bytes)` for the longest leading prefix of `waiters` that fits
-    /// simultaneously in the currently available batch slots and byte capacity (`A4a`).
+    /// simultaneously in `available_bytes` (`A4a`).
     fn fitting_prefix(&self) -> (usize, usize) {
         let mut remaining = self.available_bytes;
         for (idx, waiter) in self.waiters.iter().enumerate() {
-            if self.available_batches.is_some_and(|c| c <= idx) {
-                return (idx, remaining);
-            }
             let Some(next) = remaining.checked_sub(waiter.bytes) else {
                 return (idx, remaining);
             };
@@ -421,33 +388,24 @@ impl PermitsState {
         self.fitting_prefix().0 < self.waiters.len()
     }
 
-    /// True iff the head FIFO waiter fits in the currently available capacity (`A4a`).
+    /// True iff the head FIFO waiter fits in `available_bytes` (`A4a`).
     fn has_eligible_waiter(&self) -> bool {
-        self.waiters.front().is_some_and(|head| {
-            self.available_batches.is_none_or(|c| c > 0) && head.bytes <= self.available_bytes
-        })
+        self.waiters
+            .front()
+            .is_some_and(|head| head.bytes <= self.available_bytes)
     }
 
     /// True iff a newly arriving `bytes` request fits behind all existing waiters (`A4a`).
     fn can_satisfy_new(&self, bytes: usize) -> bool {
         let (fit, remaining) = self.fitting_prefix();
-        fit == self.waiters.len()
-            && self.available_batches.is_none_or(|c| c > fit)
-            && bytes <= remaining
+        fit == self.waiters.len() && bytes <= remaining
     }
 
     fn take_permit(&mut self, bytes: usize, shared: &Arc<SessionShared>) -> AppendPermit {
-        let has_batch_slot = if let Some(c) = self.available_batches.as_mut() {
-            *c -= 1;
-            true
-        } else {
-            false
-        };
         self.available_bytes -= bytes;
         AppendPermit {
             shared: shared.clone(),
             bytes,
-            has_batch_slot,
         }
     }
 
@@ -469,10 +427,7 @@ impl PermitsState {
         post.notify_permits |= self.has_eligible_waiter();
     }
 
-    fn release(&mut self, bytes: usize, has_batch_slot: bool, post: &mut PostLock) {
-        if has_batch_slot && let Some(c) = self.available_batches.as_mut() {
-            *c += 1;
-        }
+    fn release(&mut self, bytes: usize, post: &mut PostLock) {
         self.available_bytes += bytes;
         self.notify_if_eligible(post);
     }
@@ -494,12 +449,11 @@ impl PermitsState {
 
 /// Owning RAII capacity permit backed by [`SessionShared`].
 ///
-/// Because every debited byte and batch slot lives inside an `AppendPermit`, dropping an unused,
-/// rejected, or unread granted permit always refunds capacity automatically outside locks.
+/// Because every debited byte lives inside an `AppendPermit`, dropping an unused, rejected, or
+/// unread granted permit always refunds capacity automatically outside locks.
 pub(crate) struct AppendPermit {
     shared: Arc<SessionShared>,
     bytes: usize,
-    has_batch_slot: bool,
 }
 
 impl fmt::Debug for AppendPermit {
@@ -542,25 +496,21 @@ impl AppendPermit {
         if new_bytes < self.bytes {
             let excess = self.bytes - new_bytes;
             self.bytes = new_bytes;
-            permits.available_bytes += excess;
-            permits.notify_if_eligible(post);
+            permits.release(excess, post);
         }
     }
 
     /// Release this permit while `SessionShared::state` is already locked.
     fn release_locked(&mut self, permits: &mut PermitsState, post: &mut PostLock) {
         let bytes = std::mem::take(&mut self.bytes);
-        let has_batch_slot = std::mem::take(&mut self.has_batch_slot);
-        if bytes == 0 && !has_batch_slot {
-            return;
+        if bytes > 0 {
+            permits.release(bytes, post);
         }
-        permits.release(bytes, has_batch_slot, post);
     }
 
-    /// Merge another byte-only permit from the same session into `self` without locking.
+    /// Merge another permit from the same session into `self` without locking.
     fn merge(&mut self, mut other: AppendPermit) {
         debug_assert!(Arc::ptr_eq(&self.shared, &other.shared));
-        debug_assert!(!self.has_batch_slot && !other.has_batch_slot);
         self.bytes = self
             .bytes
             .checked_add(other.bytes)
@@ -568,14 +518,18 @@ impl AppendPermit {
         other.bytes = 0;
     }
 
-    fn enqueue<T: Clone, S>(
+    fn enqueue<T: Clone, P, S>(
         mut self,
         metered: usize,
+        payload: P,
         claim: impl FnOnce(&mut SessionMutexState) -> Result<S, AppendSessionError>,
-        build_cmd: impl FnOnce(S, AppendPermit, TicketSender<T>) -> SessionCommand,
+        build_cmd: impl FnOnce(P, S, AppendPermit, TicketSender<T>) -> SessionCommand,
     ) -> Result<SubmitTicket<T>, AppendSessionError> {
+        // Keep `payload` outside the lock closure so error-path drops (including caller-owned
+        // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
+        let mut payload = Some(payload);
         let shared = self.shared.clone();
-        let slot = shared.with_state(|state, post| {
+        let res = shared.with_state(|state, post| {
             if !state.phase.is_open() {
                 self.release_locked(&mut state.permits, post);
                 return Err(shared.closed_err_locked(state));
@@ -589,14 +543,18 @@ impl AppendPermit {
                     let (ack_tx, slot) = ticket_channel();
                     self.shrink_locked(metered, &mut state.permits, post);
                     debug_assert_eq!(self.bytes, metered);
-                    state.commands.push_back(build_cmd(claimed, self, ack_tx));
+                    let payload = payload.take().expect("payload moved once");
+                    state
+                        .commands
+                        .push_back(build_cmd(payload, claimed, self, ack_tx));
                     state.last_accepted_id += 1;
                     post.notify_task = true;
                     Ok(slot)
                 }
             }
-        })?;
-        Ok(SubmitTicket::new(slot))
+        });
+        drop(payload);
+        Ok(SubmitTicket::new(res?))
     }
 
     fn accept_batch(
@@ -605,15 +563,20 @@ impl AppendPermit {
         input: AppendInput,
     ) -> Result<BatchSubmitTicket, AppendSessionError> {
         self.check_fits(metered, "batch", &self.shared.context)?;
-        let compression = self.shared.compression;
+        // Encode and consume caller-owned `AppendInput` buffers before acquiring
+        // `SessionShared::state` so compression never blocks the mutex and custom `Bytes` owners
+        // never drop under the lock (`C11`, `A9`).
+        let encoded = encode_append_batch(self.shared.compression, input);
         let ticket = self.enqueue(
             metered,
+            encoded,
             |_| Ok(()),
-            |(), permit, ack_tx| {
-                SessionCommand::Batch(InflightAppend::new(
-                    compression,
-                    input,
-                    BatchSettlement::Session { ack_tx, permit },
+            |(frame, meta), (), permit, ack_tx| {
+                SessionCommand::Batch(InflightAppend::from_encoded(
+                    frame,
+                    meta,
+                    permit,
+                    BatchSettlement::Session(ack_tx),
                 ))
             },
         )?;
@@ -629,6 +592,7 @@ impl AppendPermit {
         let context = self.shared.context.clone();
         self.enqueue(
             metered,
+            record,
             |state| {
                 // A5: claim the next sequence number, failing on u64::MAX overflow.
                 state
@@ -636,7 +600,7 @@ impl AppendPermit {
                     .claim_next()
                     .map_err(|e| context.format_validation(e).into())
             },
-            |match_seq_num, permit, ack_tx| {
+            |record, match_seq_num, permit, ack_tx| {
                 SessionCommand::Record(ProducerSubmit {
                     record,
                     match_seq_num,
@@ -650,11 +614,11 @@ impl AppendPermit {
 
 impl Drop for AppendPermit {
     fn drop(&mut self) {
-        if self.bytes == 0 && !self.has_batch_slot {
+        if self.bytes == 0 {
             return;
         }
         self.shared.with_state(|state, post| {
-            state.permits.release(self.bytes, self.has_batch_slot, post);
+            state.permits.release(self.bytes, post);
         });
     }
 }
@@ -677,27 +641,6 @@ pub(crate) enum SessionKind {
     Append(AppendSessionConfig),
     Producer(ProducerConfig),
 }
-
-struct SessionLabels {
-    op: &'static str,
-    explicit_abort_msg: &'static str,
-    dropped_abort_msg: &'static str,
-    is_producer: bool,
-}
-
-const APPEND_LABELS: SessionLabels = SessionLabels {
-    op: "append_session",
-    explicit_abort_msg: "append session aborted",
-    dropped_abort_msg: "append session dropped without calling close",
-    is_producer: false,
-};
-
-const PRODUCER_LABELS: SessionLabels = SessionLabels {
-    op: "producer",
-    explicit_abort_msg: "producer aborted",
-    dropped_abort_msg: "producer dropped without calling close",
-    is_producer: true,
-};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -751,7 +694,7 @@ pub(crate) struct SessionShared {
     stream: StreamName,
     compression: s2s::CompressionAlgorithm,
     context: ErrorContext,
-    labels: &'static SessionLabels,
+    is_producer: bool,
     state: StdMutex<SessionMutexState>,
     task_notify: Notify,
     permit_notify: Notify,
@@ -768,17 +711,10 @@ impl SessionShared {
     ) -> Arc<Self> {
         let basin = client.name.clone();
         let compression = client.base().compression().into_api();
-        let (labels, count_permits, bytes_permits, match_seq_num, batcher) = match kind {
-            SessionKind::Append(cfg) => (
-                &APPEND_LABELS,
-                cfg.max_unacked_batches,
-                cfg.max_unacked_bytes,
-                None,
-                None,
-            ),
+        let (is_producer, bytes_permits, match_seq_num, batcher) = match kind {
+            SessionKind::Append(cfg) => (false, cfg.max_unacked_bytes, None, None),
             SessionKind::Producer(cfg) => (
-                &PRODUCER_LABELS,
-                None,
+                true,
                 cfg.max_unacked_bytes(),
                 cfg.match_seq_num(),
                 Some(ProducerBatcher::new(
@@ -789,14 +725,19 @@ impl SessionShared {
                 )),
             ),
         };
-        let context = ErrorContext::stream(labels.op, basin.as_ref(), stream.as_ref(), false);
+        let op = if is_producer {
+            "producer"
+        } else {
+            "append_session"
+        };
+        let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
         let (progress, _) = watch::channel(SessionProgress::default());
         let shared = Arc::new(Self {
             basin,
             stream: stream.clone(),
             compression,
             context,
-            labels,
+            is_producer,
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
@@ -804,7 +745,7 @@ impl SessionShared {
                 acked_count: 0,
                 last_ack: None,
                 match_seq: MatchSeqState(match_seq_num),
-                permits: PermitsState::new(count_permits, bytes_permits),
+                permits: PermitsState::new(bytes_permits),
                 commands: VecDeque::new(),
             }),
             task_notify: Notify::new(),
@@ -814,7 +755,7 @@ impl SessionShared {
         });
         let span = debug_span!(
             "append_session",
-            op = labels.op,
+            op = shared.op(),
             basin = %shared.basin,
             stream = %stream,
         );
@@ -831,6 +772,14 @@ impl SessionShared {
         shared
     }
 
+    fn op(&self) -> &'static str {
+        if self.is_producer {
+            "producer"
+        } else {
+            "append_session"
+        }
+    }
+
     pub(crate) fn basin(&self) -> &BasinName {
         &self.basin
     }
@@ -843,12 +792,23 @@ impl SessionShared {
         &self.context
     }
 
+    /// Acquire `state`, lazily folding a parent `S2::close()` (`C12`) into `Phase::Sealed` so
+    /// every reader and mutator observes one authoritative `state.phase` (every waiter already
+    /// listens on `abort_token.cancelled()`, and `PermitWaiter` holds no `Waker`s).
     fn lock(&self) -> MutexGuard<'_, SessionMutexState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
+            let failure = (state.last_accepted_id > state.acked_count)
+                .then(|| self.aborted_err("client closed"));
+            state.phase = Phase::Sealed;
+            state.terminal_err = failure;
+            state.permits.waiters.clear();
+        }
+        state
     }
 
     /// Execute `f` under the state mutex and dispatch all deferred notifications strictly outside.
-    fn with_state_raw<R>(&self, f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R) -> R {
+    fn with_state<R>(&self, f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R) -> R {
         let mut post = PostLock::default();
         let res = {
             let mut state = self.lock();
@@ -856,25 +816,6 @@ impl SessionShared {
         };
         post.finish(self);
         res
-    }
-
-    /// Mutating state entry point: lazily folds a parent `S2::close()` (`C12`) into `Phase::Sealed`
-    /// before running `f`, then dispatches all deferred notifications outside the mutex.
-    fn with_state<R>(&self, f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R) -> R {
-        self.with_state_raw(|state, post| {
-            if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
-                self.abort_locked(state, "client closed", post);
-            }
-            f(state, post)
-        })
-    }
-
-    fn effective_phase_locked(&self, state: &SessionMutexState) -> Phase {
-        if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
-            Phase::Sealed
-        } else {
-            state.phase
-        }
     }
 
     fn is_finished(&self) -> bool {
@@ -897,12 +838,12 @@ impl SessionShared {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.effective_phase_locked(&self.lock()).is_open()
+        self.lock().phase.is_open()
     }
 
     pub(crate) fn unacked_bytes(&self) -> usize {
         let state = self.lock();
-        if self.effective_phase_locked(&state).is_sealed() {
+        if state.phase.is_sealed() {
             0
         } else {
             state.permits.in_flight_bytes()
@@ -911,7 +852,7 @@ impl SessionShared {
 
     pub(crate) fn unacked_count(&self) -> usize {
         let state = self.lock();
-        if self.effective_phase_locked(&state).is_sealed() {
+        if state.phase.is_sealed() {
             0
         } else {
             state.last_accepted_id.saturating_sub(state.acked_count) as usize
@@ -927,7 +868,7 @@ impl SessionShared {
     }
 
     fn phase(&self) -> Phase {
-        self.effective_phase_locked(&self.lock())
+        self.lock().phase
     }
 
     /// Reserve capacity FIFO (`A4a`, `A4c`, `E6`).
@@ -958,7 +899,7 @@ impl SessionShared {
                 let Some(id) = self.waiter_id.take() else {
                     return;
                 };
-                self.shared.with_state_raw(|state, post| {
+                self.shared.with_state(|state, post| {
                     state.permits.remove_waiter(id, post);
                 });
             }
@@ -991,7 +932,7 @@ impl SessionShared {
                     return Some(Ok(state.permits.take_permit(bytes, self)));
                 }
                 guard.waiter_id = Some(state.permits.enqueue_waiter(bytes));
-                post.notify_task = self.labels.is_producer;
+                post.notify_task = self.is_producer;
                 None
             });
             if let Some(res) = res {
@@ -1007,7 +948,7 @@ impl SessionShared {
     }
 
     pub(crate) async fn flush(&self) -> Result<(), AppendSessionError> {
-        let target_id = self.with_state_raw(|state, post| {
+        let target_id = self.with_state(|state, post| {
             let target_id = state.last_accepted_id;
             // Ticket publication and `acked_count` advancement happen atomically under `state`,
             // so `acked_count >= target_id` guarantees every covered ticket is already settled
@@ -1015,8 +956,8 @@ impl SessionShared {
             if state.acked_count >= target_id {
                 return None;
             }
-            if self.labels.is_producer
-                && !self.effective_phase_locked(state).is_sealed()
+            if self.is_producer
+                && !state.phase.is_sealed()
                 && !matches!(state.commands.back(), Some(SessionCommand::FlushCut))
             {
                 state.commands.push_back(SessionCommand::FlushCut);
@@ -1078,38 +1019,19 @@ impl SessionShared {
         self.wait_closed().await
     }
 
-    /// Seal the session on abort (`A8c`, `C12`).
-    fn abort_locked(
-        &self,
-        state: &mut SessionMutexState,
-        reason: &'static str,
-        post: &mut PostLock,
-    ) {
-        if state.phase.is_sealed() {
-            return;
-        }
-        let failure =
-            (state.last_accepted_id > state.acked_count).then(|| self.aborted_err(reason));
-        state.seal(failure, post);
-        // Publish lock-free cancellation before unlocking `state` so `write_chunk` / `run_attempt`
-        // observe `abort_token.is_cancelled() == true` before any caller sees `is_open() == false`.
-        self.abort_token.mark_cancelled();
-        post.cancel_abort = true;
-        post.notify_task = true;
-    }
-
-    fn abort_with_reason(&self, reason: &'static str) {
-        self.with_state(|state, post| self.abort_locked(state, reason, post));
-    }
-
     /// Abort the session (`A8c`). Linearizes with `try_settle_ack` and `close_session` under
     /// `state`, sealing immediately so A9 counters drop to `0` and dispatching all notifications
     /// strictly outside the lock (`T10`).
-    pub(crate) fn abort(&self, explicit: bool) {
-        self.abort_with_reason(if explicit {
-            self.labels.explicit_abort_msg
-        } else {
-            self.labels.dropped_abort_msg
+    pub(crate) fn abort(&self, reason: &'static str) {
+        self.with_state(|state, post| {
+            if state.phase.is_sealed() {
+                return;
+            }
+            let failure =
+                (state.last_accepted_id > state.acked_count).then(|| self.aborted_err(reason));
+            state.seal(failure, post);
+            post.cancel_abort = true;
+            post.notify_task = true;
         });
     }
 
@@ -1230,7 +1152,7 @@ impl AppendSession {
             .map_err(|e| self.shared.context.format_validation(e))?;
         let bytes = input.metered_bytes();
         let append_permit = self.shared.reserve(bytes).await?;
-        BatchSubmitPermit { append_permit }.submit_validated(input, bytes)
+        append_permit.accept_batch(bytes, input)
     }
 
     /// Reserve capacity for a batch of up to `bytes` metered bytes to be submitted.
@@ -1333,13 +1255,13 @@ impl AppendSession {
     /// [`AbortedError`], and other pending batches fail with [`SessionClosedError`]. Calling
     /// `abort()` after the session has already closed is a no-op.
     pub fn abort(&self) {
-        self.shared.abort(true);
+        self.shared.abort("aborted");
     }
 }
 
 impl Drop for AppendSession {
     fn drop(&mut self) {
-        self.shared.abort(false);
+        self.shared.abort("dropped without calling close");
     }
 }
 
@@ -1381,14 +1303,6 @@ impl BatchSubmitPermit {
             .validate_for_write()
             .map_err(|e| self.append_permit.shared().context.format_validation(e))?;
         let metered = input.metered_bytes();
-        self.submit_validated(input, metered)
-    }
-
-    fn submit_validated(
-        self,
-        input: AppendInput,
-        metered: usize,
-    ) -> Result<BatchSubmitTicket, AppendSessionError> {
         self.append_permit.accept_batch(metered, input)
     }
 }
@@ -1403,38 +1317,40 @@ struct BatchMeta {
     match_seq_num: Option<u64>,
 }
 
+fn encode_append_batch(
+    compression: s2s::CompressionAlgorithm,
+    input: AppendInput,
+) -> (Bytes, BatchMeta) {
+    // Every A2-validated batch (<= 1 MiB) fits well within the 16 MiB S2S frame ceiling, and
+    // compressing into a Vec is infallible.
+    let meta = BatchMeta {
+        record_count: input.records().len() as u64,
+        match_seq_num: input.match_seq_num(),
+    };
+    let api_input = input.into_proto();
+    let frame = s2s::SessionMessage::regular(compression, &api_input)
+        .expect("validated append batch fits within s2s frame limits")
+        .encode();
+    (frame, meta)
+}
+
 enum BatchSettlement {
-    Session {
-        ack_tx: TicketSender<AppendAck>,
-        permit: AppendPermit,
-    },
-    Producer {
-        ack_txs: Vec<TicketSender<RecordAck>>,
-        permit: AppendPermit,
-    },
+    Session(TicketSender<AppendAck>),
+    Producer(Vec<TicketSender<RecordAck>>),
 }
 
 impl BatchSettlement {
     fn ack_count(&self) -> usize {
         match self {
-            Self::Session { .. } => 1,
-            Self::Producer { ack_txs, .. } => ack_txs.len(),
+            Self::Session(_) => 1,
+            Self::Producer(ack_txs) => ack_txs.len(),
         }
     }
 
-    fn publish_ok_locked(
-        &mut self,
-        ack: AppendAck,
-        permits: &mut PermitsState,
-        post: &mut PostLock,
-    ) {
+    fn publish_ok_locked(&self, ack: AppendAck, post: &mut PostLock) {
         match self {
-            Self::Session { ack_tx, permit } => {
-                permit.release_locked(permits, post);
-                post.wakers.extend(ack_tx.publish(Ok(ack)));
-            }
-            Self::Producer { ack_txs, permit } => {
-                permit.release_locked(permits, post);
+            Self::Session(ack_tx) => post.wakers.extend(ack_tx.publish(Ok(ack))),
+            Self::Producer(ack_txs) => {
                 post.wakers
                     .extend(ack_txs.iter().enumerate().filter_map(|(offset, ack_tx)| {
                         let seq_num = ack.start.seq_num + offset as u64;
@@ -1446,12 +1362,8 @@ impl BatchSettlement {
 
     fn settle_err(self, err: AppendSessionError) {
         match self {
-            Self::Session { ack_tx, permit } => {
-                drop(permit);
-                ack_tx.send(Err(err));
-            }
-            Self::Producer { ack_txs, permit } => {
-                drop(permit);
+            Self::Session(ack_tx) => ack_tx.send(Err(err)),
+            Self::Producer(ack_txs) => {
                 for ack_tx in ack_txs {
                     ack_tx.send(Err(err.clone()));
                 }
@@ -1464,6 +1376,7 @@ struct InflightAppend {
     /// Pre-encoded and compressed S2S frame; cloning on resend is O(1).
     frame: Bytes,
     meta: BatchMeta,
+    permit: AppendPermit,
     settlement: BatchSettlement,
     /// Whether this batch was `Sent` during an attempt that ended with an indefinite error
     /// (including an active attempt ended by an abort) (`Terms`, `A6a`, `E5`).
@@ -1471,24 +1384,16 @@ struct InflightAppend {
 }
 
 impl InflightAppend {
-    fn new(
-        compression: s2s::CompressionAlgorithm,
-        input: AppendInput,
+    fn from_encoded(
+        frame: Bytes,
+        meta: BatchMeta,
+        permit: AppendPermit,
         settlement: BatchSettlement,
     ) -> Self {
-        // Every A2-validated batch (<= 1 MiB) fits well within the 16 MiB S2S frame ceiling, and
-        // compressing into a Vec is infallible.
-        let meta = BatchMeta {
-            record_count: input.records().len() as u64,
-            match_seq_num: input.match_seq_num(),
-        };
-        let api_input = input.into_proto();
-        let frame = s2s::SessionMessage::regular(compression, &api_input)
-            .expect("validated append batch fits within s2s frame limits")
-            .encode();
         Self {
             frame,
             meta,
+            permit,
             settlement,
             may_have_been_appended: false,
         }
@@ -1565,10 +1470,12 @@ impl ProducerBatcher {
             .permit
             .take()
             .expect("non-empty ProducerBatcher must hold a permit");
-        inflight.push_back(InflightAppend::new(
-            compression,
-            input,
-            BatchSettlement::Producer { ack_txs, permit },
+        let (frame, meta) = encode_append_batch(compression, input);
+        inflight.push_back(InflightAppend::from_encoded(
+            frame,
+            meta,
+            permit,
+            BatchSettlement::Producer(ack_txs),
         ));
     }
 
@@ -1745,7 +1652,7 @@ impl Drop for AppendSessionTask {
             let (_, unacked_sent) = attempt.end();
             self.mark_sent_may_have_been_appended(unacked_sent);
         }
-        self.shared.abort_with_reason("session task terminated");
+        self.shared.abort("session task terminated");
         self.close_session(None);
     }
 }
@@ -1763,12 +1670,12 @@ impl AppendSessionTask {
         let was_empty = self.inflight_appends.is_empty();
         let (cmds, closing, has_blocked_waiter) = {
             let mut state = self.shared.lock();
-            match self.shared.effective_phase_locked(&state) {
+            match state.phase {
                 Phase::Sealed => return Err(Sealed),
                 Phase::Open => (
                     std::mem::take(&mut state.commands),
                     false,
-                    state.permits.has_blocked_waiter(),
+                    self.batcher.is_some() && state.permits.has_blocked_waiter(),
                 ),
                 Phase::Closing => (std::mem::take(&mut state.commands), true, false),
             }
@@ -2002,10 +1909,7 @@ impl AppendSessionTask {
         for cmd in queued {
             match cmd {
                 SessionCommand::Batch(append) => append.settlement.settle_err(closed_err.clone()),
-                SessionCommand::Record(sub) => {
-                    drop(sub.permit);
-                    sub.ack_tx.send(Err(closed_err.clone()));
-                }
+                SessionCommand::Record(sub) => sub.ack_tx.send(Err(closed_err.clone())),
                 SessionCommand::FlushCut => {}
             }
         }
@@ -2021,12 +1925,9 @@ impl AppendSessionTask {
         if self.shared.abort_token.is_cancelled() {
             return AttemptOutcome::Sealed;
         }
-        let connect_fut = self.client.append_session(
-            self.shared.labels.op,
-            &self.stream,
-            &self.headers,
-            attempt_num,
-        );
+        let connect_fut =
+            self.client
+                .append_session(self.shared.op(), &self.stream, &self.headers, attempt_num);
 
         let (acks, send_stream) = tokio::select! {
             biased;
@@ -2271,11 +2172,10 @@ fn on_ack(
                 .pop_front()
                 .expect("inflight front checked during validation");
             // Release permit capacity and publish ticket outcomes under `state`, deferring caller
-            // wakers into `post` and slot drops until after unlocking (`A7`, `A8c`, `A9`).
-            append
-                .settlement
-                .publish_ok_locked(ack, &mut state.permits, post);
-            settled = Some(append.settlement);
+            // wakers into `post` and slot/frame drops until after unlocking (`A7`, `A8c`, `A9`).
+            append.permit.release_locked(&mut state.permits, post);
+            append.settlement.publish_ok_locked(ack, post);
+            settled = Some(append);
             attempt.acked += 1;
             attempt.phase_since = Instant::now();
         })
@@ -2333,8 +2233,8 @@ mod tests {
     use tokio::sync::{Notify, watch};
 
     use super::{
-        APPEND_LABELS, AppendSessionError, MatchSeqState, PermitsState, Phase, PostLock,
-        SessionMutexState, SessionProgress, SessionShared, should_retry_append_session,
+        AppendSessionError, MatchSeqState, PermitsState, Phase, PostLock, SessionMutexState,
+        SessionProgress, SessionShared, should_retry_append_session,
     };
     use crate::{
         cancel::CancellationToken,
@@ -2342,7 +2242,7 @@ mod tests {
         types::{AppendRetryPolicy, BasinName, StreamName},
     };
 
-    fn test_shared(count_permits: Option<usize>, bytes_permits: usize) -> Arc<SessionShared> {
+    fn test_shared(bytes_permits: usize) -> Arc<SessionShared> {
         let basin: BasinName = "test-basin".parse().unwrap();
         let stream: StreamName = "test-stream".parse().unwrap();
         let (progress, _) = watch::channel(SessionProgress::default());
@@ -2351,7 +2251,7 @@ mod tests {
             stream,
             compression: s2s::CompressionAlgorithm::None,
             context: ErrorContext::default(),
-            labels: &APPEND_LABELS,
+            is_producer: false,
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
@@ -2359,7 +2259,7 @@ mod tests {
                 acked_count: 0,
                 last_ack: None,
                 match_seq: MatchSeqState(None),
-                permits: PermitsState::new(count_permits, bytes_permits),
+                permits: PermitsState::new(bytes_permits),
                 commands: VecDeque::new(),
             }),
             task_notify: Notify::new(),
@@ -2427,7 +2327,7 @@ mod tests {
 
     #[tokio::test]
     async fn append_permits_strict_joint_fifo_and_cancel() {
-        let shared = test_shared(Some(2), 100);
+        let shared = test_shared(100);
 
         let p1 = shared.reserve(80).await.unwrap();
         // A waiter needing 60 bytes blocks at the head of the FIFO queue.
@@ -2441,7 +2341,7 @@ mod tests {
         drop(p1);
         let p_large = large_fut.await.unwrap();
         let p_extra = shared.reserve(20).await.unwrap();
-        let mut cancel_fut = Box::pin(shared.reserve(10));
+        let mut cancel_fut = Box::pin(shared.reserve(30));
         assert!(poll!(cancel_fut.as_mut()).is_pending());
         drop(cancel_fut);
 
@@ -2450,7 +2350,7 @@ mod tests {
         let full = shared
             .reserve(100)
             .now_or_never()
-            .expect("all 100 bytes and batch slots should be restored")
+            .expect("all 100 bytes should be restored")
             .unwrap();
         drop(full);
     }
@@ -2462,7 +2362,7 @@ mod tests {
         // 1. Releasing capacity wakes W1 without prematurely debiting capacity; dropping W1 before
         //    or after `post.finish()` leaves `unacked_bytes() == 0` and unblocks subsequent
         //    callers.
-        let shared = test_shared(Some(1), 100);
+        let shared = test_shared(100);
         let mut p1 = shared.reserve(100).await.unwrap();
         let mut w1 = Box::pin(shared.reserve(100));
         assert!(poll!(w1.as_mut()).is_pending());
@@ -2482,27 +2382,27 @@ mod tests {
         let p2 = shared
             .reserve(100)
             .now_or_never()
-            .expect("capacity and batch slot must be immediately available")
+            .expect("capacity must be immediately available")
             .unwrap();
         drop(p2);
 
         // 2. Woken-but-unpolled waiter across `Open -> Closing` never inflates `unacked_bytes()`
         //    during `Closing` (`A9a`) and fails with clean `SessionClosed(None)` on poll (`A4c`).
-        let shared = test_shared(Some(2), 100);
-        let p1 = shared.reserve(10).await.unwrap();
-        let p2 = shared.reserve(10).await.unwrap();
+        let shared = test_shared(100);
+        let p1 = shared.reserve(50).await.unwrap();
+        let p2 = shared.reserve(50).await.unwrap();
         {
             // Simulate one accepted pending batch so `start_close()` enters `Phase::Closing`.
             shared.lock().last_accepted_id = 1;
         }
-        let mut w3 = Box::pin(shared.reserve(10));
+        let mut w3 = Box::pin(shared.reserve(50));
         assert!(poll!(w3.as_mut()).is_pending());
         drop(p1); // wakes `w3`, but do NOT poll `w3` yet!
-        assert_eq!(shared.unacked_bytes(), 10);
+        assert_eq!(shared.unacked_bytes(), 50);
         shared.start_close();
         assert_eq!(
             shared.unacked_bytes(),
-            10,
+            50,
             "unpolled woken waiter must not inflate unacked_bytes during Closing"
         );
         let err = w3
@@ -2526,7 +2426,7 @@ mod tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        let shared = test_shared(Some(1), 100);
+        let shared = test_shared(100);
         let _p1 = shared.reserve(100).await.unwrap();
         let mut parked = Box::pin(shared.reserve(100));
         let flag = Arc::new(FlagWake(AtomicBool::new(false)));
@@ -2572,7 +2472,7 @@ mod tests {
             }
         }
 
-        let shared = test_shared(Some(1), 100);
+        let shared = test_shared(100);
         let drops = Arc::new(AtomicUsize::new(0));
         let make_waker = || {
             Waker::from(Arc::new(DropInspectWake {
@@ -2629,7 +2529,7 @@ mod tests {
 
     #[test]
     fn append_permits_prefix_checks_are_overflow_safe() {
-        let mut permits = PermitsState::new(None, 100);
+        let mut permits = PermitsState::new(100);
         let _ = permits.enqueue_waiter(usize::MAX);
         let _ = permits.enqueue_waiter(usize::MAX);
 
@@ -2678,7 +2578,7 @@ mod tests {
         static VTABLE: RawWakerVTable =
             RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
 
-        let shared = test_shared(Some(1), 100);
+        let shared = test_shared(100);
         let p1 = shared.reserve(100).await.unwrap();
         let make_raw_waker = || {
             let state = Arc::new(ReentrantRawState {
@@ -2720,30 +2620,25 @@ mod tests {
     }
 
     #[test]
-    fn client_close_beats_unsealed_terminal_failure_at_seal_boundary() {
-        let shared = test_shared(None, 100);
+    fn client_close_folds_into_sealed_on_lock() {
+        let shared = test_shared(100);
         shared.lock().last_accepted_id = 1;
         shared.abort_token.cancel();
 
-        let (session_failure, final_err) = shared.with_state(|state, post| {
-            if state.phase.is_sealed() {
-                (state.terminal_err.clone(), state.terminal_err.clone())
-            } else {
-                let err = server_error(StatusCode::PRECONDITION_FAILED, "seq_num_mismatch");
-                state.seal(Some(err.clone()), post);
-                (Some(err.clone()), Some(err))
-            }
-        });
+        let state = shared.lock();
+        assert!(state.phase.is_sealed());
         assert!(matches!(
-            session_failure,
+            state.terminal_err,
             Some(AppendSessionError::Aborted(_))
         ));
-        assert!(matches!(final_err, Some(AppendSessionError::Aborted(_))));
+        drop(state);
+        assert!(!shared.is_open());
+        assert_eq!(shared.unacked_bytes(), 0);
     }
 
     #[test]
     fn append_permit_merge_combines_bytes_without_leaking() {
-        let shared = test_shared(None, 100);
+        let shared = test_shared(100);
         let mut p1 = shared.reserve(30).now_or_never().unwrap().unwrap();
         let p2 = shared.reserve(40).now_or_never().unwrap().unwrap();
         assert_eq!(shared.unacked_bytes(), 70);

@@ -2932,3 +2932,87 @@ async fn spec_c12_unary_custom_waker_calling_client_close_does_not_deadlock() {
         );
     }
 }
+
+// spec: r1 C11, C12
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_c11_c12_concurrent_checkout_and_h2_waker_close_never_deadlocks() {
+    use std::task::Context;
+
+    // Hammer concurrent pooled checkouts (`HostPool.state` + `ConnShared.permits` +
+    // `h2::SendRequest`) against an h2-invoked custom waker calling `S2::close()` across multiple
+    // iterations.
+    for iter in 0..20 {
+        let req_seen = Arc::new(tokio::sync::Notify::new());
+        let release_headers = Arc::new(tokio::sync::Notify::new());
+        let first_req = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let server = MockH2Server::start({
+            let req_seen = req_seen.clone();
+            let release_headers = release_headers.clone();
+            let first_req = first_req.clone();
+            move |_conn_id, _req, respond| {
+                let req_seen = req_seen.clone();
+                let release_headers = release_headers.clone();
+                let first_req = first_req.clone();
+                async move {
+                    if first_req.swap(false, Ordering::SeqCst) {
+                        req_seen.notify_one();
+                        release_headers.notified().await;
+                    }
+                    send_json(respond, 200, r#"{"tail":{"seq_num":1,"timestamp":100}}"#);
+                }
+            }
+        })
+        .await;
+
+        let client = server.client(no_retry_config());
+        let (basin, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin).stream(stream_name);
+        let mut fut = Box::pin(stream.check_tail());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                res = &mut fut => panic!("iter {iter}: first request must pause: {res:?}"),
+                () = req_seen.notified() => {}
+            }
+        })
+        .await
+        .expect("first request must reach server");
+
+        let (waker, woken, notify) = inspect_waker({
+            let client = client.clone();
+            move || client.close()
+        });
+        let mut cx = Context::from_waker(&waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+        // Spawn concurrent callers hammering the same pooled connection while `fut`'s h2 waker
+        // triggers `S2::close()`.
+        let hammer = tokio::spawn({
+            let stream = stream.clone();
+            async move {
+                loop {
+                    if stream.check_tail().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        release_headers.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .unwrap_or_else(|_| panic!("iter {iter}: h2 waker S2::close() deadlocked"));
+        assert!(woken.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(2), hammer)
+            .await
+            .unwrap_or_else(|_| panic!("iter {iter}: concurrent checkout deadlocked"))
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .unwrap_or_else(|_| panic!("iter {iter}: parked check_tail did not settle"))
+            .unwrap_err();
+        assert!(matches!(err, ReadError::Aborted(_)), "iter {iter}: {err:?}");
+    }
+}

@@ -1473,17 +1473,11 @@ impl PooledConnection {
     }
 }
 
-enum Checkout {
-    Ready {
-        id: ConnectionId,
-        sender: H2SendRequest,
-        permit: RequestPermit,
-    },
-    Connecting {
-        id: ConnectionId,
-        rx: watch::Receiver<DialOutcome>,
-        permit: RequestPermit,
-    },
+struct Checkout {
+    id: ConnectionId,
+    rx: watch::Receiver<DialOutcome>,
+    permit: RequestPermit,
+    reused: bool,
 }
 
 struct SentStream {
@@ -1577,17 +1571,16 @@ where
                 continue;
             }
             if let Some(permit) = pooled.try_acquire_permit() {
-                return Some(match &*pooled.dial.borrow() {
-                    DialOutcome::Ready(sender) => Checkout::Ready {
-                        id: pooled.id,
-                        sender: sender.clone(),
-                        permit,
-                    },
-                    _ => Checkout::Connecting {
-                        id: pooled.id,
-                        rx: pooled.dial.clone(),
-                        permit,
-                    },
+                // Only clone the `watch::Receiver` under `HostPool.state` — never clone
+                // `H2SendRequest` here, because cloning `h2::client::SendRequest` acquires h2's
+                // streams mutex and would invert locks with `S2::close()` called from an h2 waker
+                // (`C11`, `C12`).
+                let reused = matches!(&*pooled.dial.borrow(), DialOutcome::Ready(_));
+                return Some(Checkout {
+                    id: pooled.id,
+                    rx: pooled.dial.clone(),
+                    permit,
+                    reused,
                 });
             }
         }
@@ -1605,13 +1598,24 @@ where
             }
         }
 
+        let mut evicted = Vec::new();
         let mut state = self.state.write().unwrap();
         if state.detached {
             return None;
         }
-        // Evict closed/failed connections before checking capacity or dialing.
-        state.connections.retain(PooledConnection::is_live);
+        // Evict closed/failed connections before checking capacity or dialing, dropping them
+        // strictly outside `self.state` so `H2SendRequest::drop` never runs under the pool lock.
+        let mut i = 0;
+        while i < state.connections.len() {
+            if state.connections[i].is_live() {
+                i += 1;
+            } else {
+                evicted.push(state.connections.remove(i));
+            }
+        }
         if let Some(checkout) = Self::try_checkout_existing(&state.connections) {
+            drop(state);
+            drop(evicted);
             return Some(checkout);
         }
 
@@ -1626,10 +1630,16 @@ where
         let shared = pooled.shared.clone();
         state.connections.push(pooled);
         drop(state);
+        drop(evicted);
 
         self.spawn_connection(id, tx, shared);
 
-        Some(Checkout::Connecting { id, rx, permit })
+        Some(Checkout {
+            id,
+            rx,
+            permit,
+            reused: false,
+        })
     }
 
     fn spawn_connection(
@@ -1720,30 +1730,38 @@ where
     /// Reap connections idle for at least `idle_timeout` and return the earliest
     /// future deadline among remaining idle connections (`C13c`).
     fn reap_idle(&self, now: Instant, idle_timeout: Duration) -> Option<Instant> {
-        let mut state = self.state.write().unwrap();
-        let before = state.connections.len();
+        let mut evicted = Vec::new();
         let mut next_deadline: Option<Instant> = None;
-        state.connections.retain(|conn| {
-            if !conn.is_live() {
-                return false;
-            }
-            if let Some(deadline) = conn.idle_deadline(idle_timeout) {
-                if deadline <= now {
-                    return false;
+        let (reaped, remaining) = {
+            let mut state = self.state.write().unwrap();
+            let before = state.connections.len();
+            let mut i = 0;
+            while i < state.connections.len() {
+                let conn = &state.connections[i];
+                if !conn.is_live() {
+                    evicted.push(state.connections.remove(i));
+                    continue;
                 }
-                next_deadline = Some(match next_deadline {
-                    Some(earliest) => earliest.min(deadline),
-                    None => deadline,
-                });
+                if let Some(deadline) = conn.idle_deadline(idle_timeout) {
+                    if deadline <= now {
+                        evicted.push(state.connections.remove(i));
+                        continue;
+                    }
+                    next_deadline = Some(match next_deadline {
+                        Some(earliest) => earliest.min(deadline),
+                        None => deadline,
+                    });
+                }
+                i += 1;
             }
-            true
-        });
-        let reaped = before - state.connections.len();
+            (before - state.connections.len(), state.connections.len())
+        };
+        drop(evicted);
         if reaped > 0 {
             tracing::debug!(
                 origin = %self.origin,
                 reaped,
-                remaining = state.connections.len(),
+                remaining,
                 "reaped idle HTTP/2 connections"
             );
         }
@@ -2150,20 +2168,23 @@ where
             if self.shutdown.is_cancelled() {
                 return Err(HttpError::Closed);
             }
-            let (pool, checkout) = self.checkout_for_origin(&uri)?;
-            let (id, mut sender, permit, reused) = match checkout {
-                Checkout::Ready { id, sender, permit } => (id, sender, permit, true),
-                Checkout::Connecting { id, mut rx, permit } => {
-                    let sender = match wait_for_dial(&mut rx, &self.shutdown).await {
-                        Ok(sender) => sender,
-                        Err(err) => {
-                            pool.remove(id);
-                            return Err(err);
-                        }
-                    };
-                    (id, sender, permit, false)
+            let (
+                pool,
+                Checkout {
+                    id,
+                    mut rx,
+                    permit,
+                    reused,
+                },
+            ) = self.checkout_for_origin(&uri)?;
+            let mut sender = match wait_for_dial(&mut rx, &self.shutdown).await {
+                Ok(sender) => sender,
+                Err(err) => {
+                    pool.remove(id);
+                    return Err(err);
                 }
             };
+            drop(rx);
 
             // Probe the fresh `SendRequest` clone before consuming `http_request` so stale pooled
             // connections are evicted and redialed transparently (`C13`). In `h2 0.4`, a cloned
@@ -2188,18 +2209,21 @@ where
                 let limit = permit.0.effective_limit();
                 if reused { limit } else { limit.max(1) }
             };
-            let send_res = {
+            // Check retirement / peer stream cap and release `permits` BEFORE calling
+            // `sender.send_request` so we never hold `ConnShared.permits` across h2's streams
+            // mutex (`C11`, `C12`).
+            let should_retry_checkout = {
                 let state = permit.0.permits.lock().unwrap();
-                if state.retired || state.active_requests > send_limit {
-                    drop(state);
-                    drop(permit);
-                    continue 'checkout;
-                }
-                let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
-                sender
-                    .send_request(http_request, end_of_stream)
-                    .map(|pair| (pair, deadline))
+                state.retired || state.active_requests > send_limit
             };
+            if should_retry_checkout {
+                drop(permit);
+                continue 'checkout;
+            }
+            let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
+            let send_res = sender
+                .send_request(http_request, end_of_stream)
+                .map(|pair| (pair, deadline));
 
             let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
             let retire_handle = RetireHandle::new(weak, id);
@@ -2712,14 +2736,11 @@ mod tests {
         origin: &str,
     ) -> (ConnectionId, RequestPermit) {
         let uri: Uri = origin.parse().unwrap();
-        let (_host_pool, checkout) = pool.checkout_for_origin(&uri).unwrap();
-        match checkout {
-            Checkout::Ready { id, permit, .. } => (id, permit),
-            Checkout::Connecting { id, mut rx, permit } => {
-                wait_for_dial(&mut rx, &pool.shutdown).await.unwrap();
-                (id, permit)
-            }
-        }
+        let (_host_pool, mut checkout) = pool.checkout_for_origin(&uri).unwrap();
+        wait_for_dial(&mut checkout.rx, &pool.shutdown)
+            .await
+            .unwrap();
+        (checkout.id, checkout.permit)
     }
 
     #[test]

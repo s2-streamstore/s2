@@ -276,10 +276,7 @@ impl Producer {
         validate_record_size(bytes, self.max_batch_bytes)
             .map_err(|e| self.shared.context().format_validation(e))?;
         let permit = self.shared.reserve(bytes).await?;
-        RecordSubmitPermit {
-            append_permit: permit,
-        }
-        .submit_validated(record, bytes)
+        Ok(RecordSubmitTicket(permit.accept_record(record, bytes)?))
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.
@@ -386,13 +383,13 @@ impl Producer {
     /// the handle is shared behind an `Arc`). Calling `abort()` after the producer has already
     /// closed is a no-op.
     pub fn abort(&self) {
-        self.shared.abort(true);
+        self.shared.abort("aborted");
     }
 }
 
 impl Drop for Producer {
     fn drop(&mut self) {
-        self.shared.abort(false);
+        self.shared.abort("dropped without calling close");
     }
 }
 
@@ -436,14 +433,6 @@ impl RecordSubmitPermit {
             .validate_for_write()
             .map_err(|e| self.append_permit.shared().context().format_validation(e))?;
         let metered = record.metered_bytes();
-        self.submit_validated(record, metered)
-    }
-
-    fn submit_validated(
-        self,
-        record: AppendRecord,
-        metered: usize,
-    ) -> Result<RecordSubmitTicket, AppendSessionError> {
         Ok(RecordSubmitTicket(
             self.append_permit.accept_record(record, metered)?,
         ))

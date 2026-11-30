@@ -654,21 +654,6 @@ async fn spec_vectors_numbers() {
                     }
                     Err(_) => skip_unrepresentable(),
                 },
-                "session.max_unacked_batches" => match raw.parse::<usize>() {
-                    Ok(v) => {
-                        let sess_cfg = AppendSessionConfig::new().with_max_unacked_batches(v);
-                        assert_eq!(sess_cfg.validate().is_ok(), expect_valid, "{label}");
-                        let res = stream.append_session(sess_cfg);
-                        assert_eq!(res.is_ok(), expect_valid, "{label}");
-                        if !expect_valid {
-                            assert!(
-                                matches!(res, Err(AppendSessionError::Validation(_))),
-                                "{label}"
-                            );
-                        }
-                    }
-                    Err(_) => skip_unrepresentable(),
-                },
                 "batching.max_batch_records" => match raw.parse::<usize>() {
                     Ok(v) => {
                         assert_batching_cfg(

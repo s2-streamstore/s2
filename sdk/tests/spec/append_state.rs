@@ -50,8 +50,6 @@ struct AppendStateCase {
     #[serde(default)]
     max_unacked_bytes: Option<usize>,
     #[serde(default)]
-    max_unacked_batches: Option<usize>,
-    #[serde(default)]
     max_batch_bytes: Option<usize>,
     #[serde(default)]
     max_batch_records: Option<usize>,
@@ -618,9 +616,6 @@ impl AppendStateRunner {
                 let mut cfg = AppendSessionConfig::new();
                 if let Some(b) = case.max_unacked_bytes {
                     cfg = cfg.with_max_unacked_bytes(b);
-                }
-                if let Some(n) = case.max_unacked_batches {
-                    cfg = cfg.with_max_unacked_batches(n);
                 }
                 AppendHandle::Session(
                     stream
