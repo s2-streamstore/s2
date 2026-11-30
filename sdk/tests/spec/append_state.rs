@@ -1099,8 +1099,8 @@ impl AppendStateRunner {
                 }
                 _ => panic!("{label}: unexpected await expect for pending submit {id:?}"),
             }
-        } else if let Some(ticket) = self.tickets.remove(id) {
-            let outcome = step_timeout(label, &format!("ticket {id:?}"), async move {
+        } else if let Some(ticket) = self.tickets.get_mut(id) {
+            let outcome = step_timeout(label, &format!("ticket {id:?}"), async {
                 match ticket {
                     Ticket::Batch(t) => TicketOutcome::Batch(t.await),
                     Ticket::Record(t) => TicketOutcome::Record(t.await),

@@ -23,7 +23,7 @@ use crate::support::*;
 
 const ONE_MIB: usize = 1024 * 1024;
 
-// spec: r1 A2, A2a, A2b, A2c, A2d, A3a, A4, A5, E7
+// spec: r1 A2, A2a, A2b, A2c, A2d, A2e, A3a, A4, A5, E7
 #[tokio::test]
 async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
     let mut srv = ScriptedServer::start().await;
@@ -66,6 +66,24 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
                 && msg.contains("test-stream"),
             "E7 context missing: {msg}"
         );
+        assert_eq!(sess.unacked_bytes(), 0);
+
+        // A2e overflow via BatchSubmitPermit::submit() rejects with ValidationError, releases the
+        // reservation immediately to wake a blocked FIFO waiter, and leaves the session open.
+        let ovf_permit = sess.reserve(700 * 1024).await.unwrap();
+        let mut ovf_waiter = Box::pin(sess.reserve(700 * 1024));
+        assert!(futures_util::poll!(ovf_waiter.as_mut()).is_pending());
+        let err = ovf_permit
+            .submit(sample_append_input().with_match_seq_num(u64::MAX))
+            .unwrap_err();
+        assert_eq!(err_kind(&err), "Validation");
+        assert!(err.has_no_side_effects());
+        let p_after_ovf = tokio::time::timeout(Duration::from_secs(1), ovf_waiter)
+            .await
+            .expect("A2e permit.submit() rejection must release reservation to wake FIFO waiter")
+            .unwrap();
+        drop(p_after_ovf);
+        assert!(sess.is_open());
         assert_eq!(sess.unacked_bytes(), 0);
 
         // Over-reserved permit (700 KiB) blocks a second 700 KiB waiter on a 1 MiB budget;
@@ -1366,7 +1384,7 @@ async fn spec_t7c_oldest_batch_and_idle_rebase_ack_timeout() {
 
 // spec: r1 T7c
 #[tokio::test]
-async fn spec_t7c_upload_watchdog_stall_and_retry() {
+async fn spec_t7c_ack_watchdog_stall_and_retry() {
     // 1. Stalled upload mid-batch times out, retires the wedged HTTP/2 connection, and recovers on
     //    a fresh connection.
     {
@@ -1553,6 +1571,67 @@ async fn spec_t7c_a3_a5a_delayed_worker_reconciles_timers_and_timestamps() {
         assert_eq!(ta.await.unwrap().seq_num, 1);
         assert_eq!(tb.await.unwrap().seq_num, 2);
         prod.close().await.unwrap();
+    }
+
+    // 3. Established idle Producer with long linger: record 1 (600 KiB) lingers at 89.0s, a second
+    //    caller blocks in reserve(600 KiB) at 89.8s triggering `A5a`, then the single runtime
+    //    thread stalls for 300ms past both `89.8s + 100ms` (`T7c`) and `90.0s` (`A3` idle). Must
+    //    timestamp the capacity-triggered cut at the waiter's enqueue time (`89.8s`) and fail
+    //    Attempt 1 with `TimeoutError` rather than ending as idle and opening a fresh attempt.
+    {
+        let mut srv = ScriptedServer::start().await;
+        let stream = srv.stream_with(|cfg| {
+            cfg.with_request_timeout(Duration::from_millis(100))
+                .with_retry(no_retry_config())
+        });
+        let prod = stream
+            .producer(
+                ProducerConfig::new()
+                    .with_max_unacked_bytes(ONE_MIB)
+                    .with_max_batch_bytes(ONE_MIB)
+                    .with_linger(Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let t0 = prod
+            .submit(AppendRecord::new("seed").unwrap())
+            .await
+            .unwrap();
+        advance_virtual_time(Duration::from_secs(60)).await;
+        let mut attempt = srv.accept().await;
+        let _ = attempt.recv().await;
+        attempt.ack(0, 1);
+        assert_eq!(t0.await.unwrap().seq_num, 0);
+
+        for _ in 0..8 {
+            advance_virtual_time(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        advance_virtual_time(Duration::from_secs(9)).await;
+
+        let t1 = prod
+            .submit(AppendRecord::new(vec![b'a'; 600 * 1024]).unwrap())
+            .await
+            .unwrap();
+        // Let the worker drain record 1 into its lingering partial batch while idle.
+        tokio::task::yield_now().await;
+        advance_virtual_time(Duration::from_millis(800)).await;
+
+        let mut waiting = Box::pin(prod.reserve(600 * 1024));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert_eq!(err_kind(&t1.await.unwrap_err()), "SessionClosed(Timeout)");
+        assert_eq!(
+            err_kind(&waiting.await.unwrap_err()),
+            "SessionClosed(Timeout)"
+        );
+        assert_eq!(err_kind(&prod.close().await.unwrap_err()), "Timeout");
+        assert_eq!(
+            srv.server.request_count(),
+            1,
+            "A5a capacity-cut batch must use waiter enqueue time so idle timer cannot bypass T7c"
+        );
     }
 }
 
@@ -2013,11 +2092,64 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
             }
             WakeTrigger::ClientClose => {
                 client.close();
-                sess.close().await.unwrap();
-                assert!(woken.load(Ordering::SeqCst));
+                assert!(
+                    woken.load(Ordering::SeqCst),
+                    "S2::close() must wake parked reserve() synchronously via ShutdownWait"
+                );
                 assert_eq!(err_kind(&waiting.await.unwrap_err()), "SessionClosed(None)");
+                sess.close().await.unwrap();
             }
         }
+    }
+
+    // 3. Dropping a canceled reserve() whose custom Waker destructor inspects session state must
+    //    never deadlock (displaced wakers are dropped strictly outside `SessionShared::state`).
+    {
+        struct DropCheckWake {
+            sess: Arc<s2_sdk::append_session::AppendSession>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl std::task::Wake for DropCheckWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.sess.is_open();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let _ = self.sess.is_open();
+            }
+        }
+        impl Drop for DropCheckWake {
+            fn drop(&mut self) {
+                assert!(self.sess.is_open());
+                assert_eq!(self.sess.unacked_bytes(), 64);
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let sess = Arc::new(
+            srv.stream(no_retry_config())
+                .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+                .unwrap(),
+        );
+        let held = sess.reserve(64).await.unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut waiting = Box::pin(sess.reserve(64));
+            let waker = std::task::Waker::from(Arc::new(DropCheckWake {
+                sess: sess.clone(),
+                dropped: dropped.clone(),
+            }));
+            assert!(
+                waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker);
+            drop(waiting);
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+        drop(held);
+        sess.close().await.unwrap();
     }
 }
 
@@ -2193,25 +2325,46 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
 
     let mut srv = ScriptedServer::start().await;
 
-    // 1. S2::close() wakes an idle backpressured reserve() waiter with SessionClosed(None).
+    // 1. S2::close() wakes an idle backpressured reserve() waiter with SessionClosed(None), even
+    //    when the session's spawning runtime is parked and cannot poll `AppendSessionTask`.
     {
         let client = srv.client(no_retry_config());
         let (basin, stream_name) = test_basin_and_stream();
-        let sess = client
-            .basin(basin)
-            .stream(stream_name)
-            .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
-            .unwrap();
-        let _held = sess.reserve(64).await.unwrap();
+        let (sess, _held, rt_a) = tokio::task::spawn_blocking({
+            let client = client.clone();
+            move || {
+                let rt_a = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (sess, held) = rt_a.block_on(async {
+                    let sess = client
+                        .basin(basin)
+                        .stream(stream_name)
+                        .append_session(AppendSessionConfig::new().with_max_unacked_batches(1))
+                        .unwrap();
+                    let held = sess.reserve(64).await.unwrap();
+                    (sess, held)
+                });
+                (sess, held, rt_a)
+            }
+        })
+        .await
+        .unwrap();
+
         let mut waiting = Box::pin(sess.reserve(64));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 
         client.close();
         let err = tokio::time::timeout(Duration::from_secs(2), waiting)
             .await
-            .expect("S2::close() must wake backpressured reserve() immediately")
+            .expect("S2::close() must wake backpressured reserve() without polling session task")
             .unwrap_err();
         assert_eq!(err_kind(&err), "SessionClosed(None)");
+        drop(sess);
+        tokio::task::spawn_blocking(move || drop(rt_a))
+            .await
+            .unwrap();
     }
 
     // 2. Deterministic post-ack immediate Producer::abort() stays cleanly settled.
@@ -2370,7 +2523,21 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                                 !immediate_any_ok,
                                 "{ctx}: aborted session cannot have Ok ticket"
                             );
-                            assert_eq!(err_kind(&ticket_res.unwrap_err()), "Aborted", "{ctx}");
+                            let ticket_kind = err_kind(&ticket_res.unwrap_err());
+                            if event == ServerEvent::Terminal412 {
+                                // If the definite 412 ended the attempt just before abort() won
+                                // sealing, batch 0 was confirmed not appended so it settles with
+                                // SessionClosed(Aborted) rather than indefinite Aborted (`A6a`).
+                                assert!(
+                                    matches!(
+                                        ticket_kind.as_str(),
+                                        "Aborted" | "SessionClosed(Aborted)"
+                                    ),
+                                    "{ctx}: unexpected ticket error {ticket_kind}"
+                                );
+                            } else {
+                                assert_eq!(ticket_kind, "Aborted", "{ctx}");
+                            }
                             assert_eq!(err_kind(&held_err), "SessionClosed(Aborted)", "{ctx}");
                             assert_eq!(handle.acked_count(), 0, "{ctx}");
                             assert!(handle.last_ack().is_none(), "{ctx}");

@@ -21,7 +21,7 @@ use tracing::{Instrument, debug, debug_span};
 use crate::{
     api::{BasinClient, Streaming},
     batching::{BatchAccumulator, Linger, MatchSeqState, RECORD_BATCH_MIN},
-    cancel::CancellationToken,
+    cancel::{CancellationToken, ShutdownWait},
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
         AbortedError, AppendSessionError, ConnectionLostError, ErrorContext, ProtocolError,
@@ -75,17 +75,21 @@ struct TicketSlot<T> {
 }
 
 /// Two-phase ticket sender separating lock-free outcome publication from `Waker::wake` so caller
-/// wakers never execute while [`SessionShared`]'s state mutex is held.
+/// wakers never execute or drop while [`SessionShared`]'s state mutex is held.
 struct TicketSender<T> {
-    slot: Option<Arc<TicketSlot<T>>>,
+    slot: Arc<TicketSlot<T>>,
 }
 
 impl<T> TicketSender<T> {
     /// Publish the outcome into the lock-free slot and return any registered waiter's [`Waker`].
-    fn publish(mut self, res: Result<T, AppendSessionError>) -> Option<Waker> {
-        let slot = self.slot.take().expect("TicketSender published once");
-        let _ = slot.outcome.set(res);
-        slot.waker.take()
+    ///
+    /// Takes `&self` so callers holding [`SessionShared::state`] can keep `TicketSender` alive
+    /// until after unlocking, ensuring `Arc<TicketSlot<T>>` (and any concurrently registered
+    /// `AtomicWaker`) never drops inside the mutex.
+    fn publish(&self, res: Result<T, AppendSessionError>) -> Option<Waker> {
+        let set = self.slot.outcome.set(res);
+        debug_assert!(set.is_ok(), "TicketSender published once");
+        self.slot.waker.take()
     }
 
     /// Publish and immediately wake waiters (must only be called outside mutexes).
@@ -98,20 +102,22 @@ impl<T> TicketSender<T> {
 
 impl<T> Drop for TicketSender<T> {
     fn drop(&mut self) {
+        if self.slot.outcome.get().is_some() {
+            return;
+        }
         debug_assert!(
-            self.slot.is_none() || std::thread::panicking(),
+            std::thread::panicking(),
             "TicketSender dropped without publishing outcome"
         );
-        if let Some(slot) = self.slot.take() {
-            // Only reachable during a panic unwind; publish a fallback error so awaiting tickets
-            // never hang indefinitely.
-            let _ = slot
-                .outcome
-                .set(Err(AppendSessionError::Aborted(AbortedError::new(
-                    "session task terminated",
-                ))));
-            slot.waker.wake();
-        }
+        // Only reachable during a panic unwind; publish a fallback error so awaiting tickets
+        // never hang indefinitely.
+        let _ = self
+            .slot
+            .outcome
+            .set(Err(AppendSessionError::Aborted(AbortedError::new(
+                "session task terminated",
+            ))));
+        self.slot.waker.wake();
     }
 }
 
@@ -120,12 +126,7 @@ fn ticket_channel<T>() -> (TicketSender<T>, Arc<TicketSlot<T>>) {
         outcome: OnceLock::new(),
         waker: AtomicWaker::new(),
     });
-    (
-        TicketSender {
-            slot: Some(slot.clone()),
-        },
-        slot,
-    )
+    (TicketSender { slot: slot.clone() }, slot)
 }
 
 pub(crate) struct SubmitTicket<T> {
@@ -185,7 +186,8 @@ macro_rules! define_submit_ticket {
         impl $name {
             #[doc = $try_ack_doc]
             ///
-            /// Returns `None` if the outcome is still pending or was already consumed.
+            /// Returns `None` if the outcome is still pending or was already retrieved via
+            /// `try_ack` or polling (awaiting the ticket again still returns the cached outcome).
             #[must_use]
             pub fn try_ack(&mut self) -> Option<Result<$ack, $crate::error::AppendSessionError>> {
                 self.0.try_ack()
@@ -336,14 +338,15 @@ impl AppendSessionConfig {
 // Single-mutex session state, RAII permits, and PostLock wake discipline
 // ---------------------------------------------------------------------------
 
-/// Deferred wakeups collected while mutating [`SessionShared::state`].
+/// Deferred wakeups and waker drops collected while mutating [`SessionShared::state`].
 ///
 /// Enforces one uniform lock discipline across the entire session layer: caller wakers NEVER
-/// execute while any SDK mutex is held.
+/// execute or drop while any SDK mutex is held.
 #[must_use]
 #[derive(Default)]
 struct PostLock {
     wakers: Vec<Waker>,
+    drop_waker: Option<Waker>,
     publish_acked: Option<u64>,
     notify_task: bool,
     cancel_abort: bool,
@@ -351,14 +354,15 @@ struct PostLock {
 
 impl PostLock {
     fn finish(self, shared: &SessionShared) {
+        if self.cancel_abort {
+            shared.abort_token.cancel();
+        }
         for waker in self.wakers {
             waker.wake();
         }
+        drop(self.drop_waker);
         if let Some(acked) = self.publish_acked {
             shared.progress.send_modify(|p| p.acked_count = acked);
-        }
-        if self.cancel_abort {
-            shared.abort_token.cancel();
         }
         if self.notify_task {
             shared.task_notify.notify_one();
@@ -369,6 +373,7 @@ impl PostLock {
 struct PermitWaiter {
     id: u64,
     bytes: usize,
+    enqueued_at: Instant,
     waker: Option<Waker>,
 }
 
@@ -377,19 +382,17 @@ struct PermitsState {
     available_batches: Option<usize>,
     total_bytes: usize,
     available_bytes: usize,
-    notify_on_waiter: bool,
     next_waiter_id: u64,
     waiters: VecDeque<PermitWaiter>,
 }
 
 impl PermitsState {
-    fn new(count_permits: Option<usize>, bytes_permits: usize, notify_on_waiter: bool) -> Self {
+    fn new(count_permits: Option<usize>, bytes_permits: usize) -> Self {
         Self {
             closed: false,
             available_batches: count_permits,
             total_bytes: bytes_permits,
             available_bytes: bytes_permits,
-            notify_on_waiter,
             next_waiter_id: 0,
             waiters: VecDeque::new(),
         }
@@ -399,21 +402,39 @@ impl PermitsState {
         self.total_bytes - self.available_bytes
     }
 
-    fn has_blocked_waiter(&self) -> bool {
-        !self.waiters.is_empty()
-            && (self
-                .available_batches
-                .is_some_and(|c| c < self.waiters.len())
-                || self.waiters.iter().map(|w| w.bytes).sum::<usize>() > self.available_bytes)
+    /// Earliest enqueue timestamp among waiters that cannot currently fit in available capacity
+    /// (`A5a`).
+    fn first_blocked_waiter_at(&self) -> Option<Instant> {
+        let mut remaining = self.available_bytes;
+        for (idx, waiter) in self.waiters.iter().enumerate() {
+            if self.available_batches.is_some_and(|c| c <= idx) {
+                return Some(waiter.enqueued_at);
+            }
+            let Some(next) = remaining.checked_sub(waiter.bytes) else {
+                return Some(waiter.enqueued_at);
+            };
+            remaining = next;
+        }
+        None
     }
 
     /// True iff every waiter ahead of `idx` plus `bytes` (and 1 batch slot) fits simultaneously,
     /// preserving strict joint FIFO fairness without debiting permits before a waiter polls
     /// (`A4a`).
     fn can_satisfy_at(&self, idx: usize, bytes: usize) -> bool {
-        let prior_bytes: usize = self.waiters.iter().take(idx).map(|w| w.bytes).sum();
-        self.available_batches.is_none_or(|c| c > idx)
-            && self.available_bytes >= prior_bytes.saturating_add(bytes)
+        if self.available_batches.is_some_and(|c| c <= idx) {
+            return false;
+        }
+        let Some(mut remaining) = self.available_bytes.checked_sub(bytes) else {
+            return false;
+        };
+        for waiter in self.waiters.iter().take(idx) {
+            let Some(next) = remaining.checked_sub(waiter.bytes) else {
+                return false;
+            };
+            remaining = next;
+        }
+        true
     }
 
     fn take_permit(&mut self, bytes: usize, shared: &Arc<SessionShared>) -> AppendPermit {
@@ -431,44 +452,58 @@ impl PermitsState {
         }
     }
 
-    fn enqueue_waiter(&mut self, bytes: usize, waker: Waker) -> (u64, bool) {
+    fn enqueue_waiter(&mut self, bytes: usize, waker: Waker) -> u64 {
         let id = self.next_waiter_id;
         self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
         self.waiters.push_back(PermitWaiter {
             id,
             bytes,
+            enqueued_at: Instant::now(),
             waker: Some(waker),
         });
-        (id, self.notify_on_waiter)
+        id
     }
 
-    fn try_take_waiter(&mut self, id: u64, shared: &Arc<SessionShared>) -> Option<AppendPermit> {
+    fn try_take_waiter(
+        &mut self,
+        id: u64,
+        shared: &Arc<SessionShared>,
+        post: &mut PostLock,
+    ) -> Option<AppendPermit> {
         let pos = self.waiters.iter().position(|w| w.id == id)?;
         let bytes = self.waiters[pos].bytes;
         if !self.can_satisfy_at(pos, bytes) {
             return None;
         }
-        self.waiters.remove(pos);
+        if let Some(removed) = self.waiters.remove(pos) {
+            debug_assert!(post.drop_waker.is_none());
+            post.drop_waker = removed.waker;
+        }
         Some(self.take_permit(bytes, shared))
     }
 
-    fn update_waker(&mut self, id: u64, waker: &Waker) {
+    fn update_waker(&mut self, id: u64, waker: &Waker, post: &mut PostLock) {
         if let Some(waiter) = self.waiters.iter_mut().find(|w| w.id == id) {
             match &mut waiter.waker {
-                Some(existing) => existing.clone_from(waker),
-                slot @ None => *slot = Some(waker.clone()),
+                Some(existing) if existing.will_wake(waker) => {}
+                slot => {
+                    debug_assert!(post.drop_waker.is_none());
+                    post.drop_waker = slot.replace(waker.clone());
+                }
             }
         }
     }
 
     fn wake_eligible(&mut self, post: &mut PostLock) {
-        let mut need_bytes: usize = 0;
+        let mut remaining = self.available_bytes;
         for (idx, waiter) in self.waiters.iter_mut().enumerate() {
-            need_bytes = need_bytes.saturating_add(waiter.bytes);
-            if self.available_batches.is_some_and(|c| c <= idx) || need_bytes > self.available_bytes
-            {
+            if self.available_batches.is_some_and(|c| c <= idx) {
                 break;
             }
+            let Some(next) = remaining.checked_sub(waiter.bytes) else {
+                break;
+            };
+            remaining = next;
             if let Some(waker) = waiter.waker.take() {
                 post.wakers.push(waker);
             }
@@ -488,7 +523,10 @@ impl PermitsState {
 
     fn remove_waiter(&mut self, id: u64, post: &mut PostLock) {
         if let Some(pos) = self.waiters.iter().position(|w| w.id == id) {
-            self.waiters.remove(pos);
+            if let Some(removed) = self.waiters.remove(pos) {
+                debug_assert!(post.drop_waker.is_none());
+                post.drop_waker = removed.waker;
+            }
             self.wake_eligible(post);
         }
     }
@@ -560,7 +598,7 @@ impl AppendPermit {
     }
 
     /// Release this permit while `SessionShared::state` is already locked.
-    fn release_locked(mut self, permits: &mut PermitsState, post: &mut PostLock) {
+    fn release_locked(&mut self, permits: &mut PermitsState, post: &mut PostLock) {
         let bytes = std::mem::take(&mut self.bytes);
         let has_batch_slot = std::mem::take(&mut self.has_batch_slot);
         if bytes == 0 && !has_batch_slot {
@@ -685,6 +723,15 @@ struct SessionMutexState {
     commands: VecDeque<SessionCommand>,
 }
 
+impl SessionMutexState {
+    fn seal(&mut self, phase: Phase, failure: Option<AppendSessionError>, post: &mut PostLock) {
+        debug_assert!(phase.is_sealed());
+        self.phase = phase;
+        self.terminal_err = failure;
+        self.permits.close(&mut post.wakers);
+    }
+}
+
 /// Single shared state authority for both [`AppendSession`] and
 /// [`Producer`](crate::producer::Producer).
 ///
@@ -764,7 +811,7 @@ impl SessionShared {
                 acked_count: 0,
                 last_ack: None,
                 match_seq: MatchSeqState::from_option(match_seq_num),
-                permits: PermitsState::new(count_permits, bytes_permits, labels.is_producer),
+                permits: PermitsState::new(count_permits, bytes_permits),
                 commands: VecDeque::new(),
             }),
             task_notify: Notify::new(),
@@ -815,11 +862,20 @@ impl SessionShared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn effective_phase_locked(&self, state: &SessionMutexState) -> Phase {
+        if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
+            Phase::Aborted
+        } else {
+            state.phase
+        }
+    }
+
     pub(crate) fn debug_snapshot(&self) -> DebugSnapshot {
         let state = self.lock();
-        let sealed = state.phase.is_sealed() || self.abort_token.is_cancelled();
+        let phase = self.effective_phase_locked(&state);
+        let sealed = phase.is_sealed();
         DebugSnapshot {
-            is_open: state.phase.is_open() && !self.abort_token.is_cancelled(),
+            is_open: phase.is_open(),
             unacked_bytes: if sealed {
                 0
             } else {
@@ -866,12 +922,12 @@ impl SessionShared {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.lock().phase.is_open() && !self.abort_token.is_cancelled()
+        self.effective_phase_locked(&self.lock()).is_open()
     }
 
     pub(crate) fn unacked_bytes(&self) -> usize {
         let state = self.lock();
-        if state.phase.is_sealed() || self.abort_token.is_cancelled() {
+        if self.effective_phase_locked(&state).is_sealed() {
             0
         } else {
             state.permits.in_flight_bytes()
@@ -880,7 +936,7 @@ impl SessionShared {
 
     pub(crate) fn unacked_count(&self) -> usize {
         let state = self.lock();
-        if state.phase.is_sealed() || self.abort_token.is_cancelled() {
+        if self.effective_phase_locked(&state).is_sealed() {
             0
         } else {
             state.last_accepted_id.saturating_sub(state.acked_count) as usize
@@ -896,12 +952,7 @@ impl SessionShared {
     }
 
     fn phase(&self) -> Phase {
-        let phase = self.lock().phase;
-        if !phase.is_sealed() && self.abort_token.is_cancelled() {
-            Phase::Aborted
-        } else {
-            phase
-        }
+        self.effective_phase_locked(&self.lock())
     }
 
     async fn sleep_or_abort(&self, duration: Duration) -> bool {
@@ -946,6 +997,7 @@ impl SessionShared {
             shared: self,
             waiter_id: None,
         };
+        let mut shutdown_wait = ShutdownWait::default();
         std::future::poll_fn(|cx| {
             let (outcome, post) = {
                 let mut state = self.lock();
@@ -955,11 +1007,11 @@ impl SessionShared {
                     guard.waiter_id = None;
                     Poll::Ready(Err(self.closed_err_locked(&state)))
                 } else if let Some(id) = guard.waiter_id {
-                    if let Some(permit) = state.permits.try_take_waiter(id, self) {
+                    if let Some(permit) = state.permits.try_take_waiter(id, self, &mut post) {
                         guard.waiter_id = None;
                         Poll::Ready(Ok(permit))
                     } else {
-                        state.permits.update_waker(id, cx.waker());
+                        state.permits.update_waker(id, cx.waker(), &mut post);
                         Poll::Pending
                     }
                 } else if state
@@ -968,14 +1020,27 @@ impl SessionShared {
                 {
                     Poll::Ready(Ok(state.permits.take_permit(bytes, self)))
                 } else {
-                    let (id, notify_task) = state.permits.enqueue_waiter(bytes, cx.waker().clone());
+                    let id = state.permits.enqueue_waiter(bytes, cx.waker().clone());
                     guard.waiter_id = Some(id);
-                    post.notify_task = notify_task;
+                    post.notify_task = self.labels.is_producer;
                     Poll::Pending
                 };
                 (outcome, post)
             };
             post.finish(self);
+            // Register with `abort_token` lazily when parked so `S2::close()` wakes this waiter
+            // immediately even if the session worker is not currently being polled (`C12`, `A4c`).
+            if outcome.is_pending() && shutdown_wait.poll(&self.abort_token, cx) {
+                let (err, post) = {
+                    let mut state = self.lock();
+                    let mut post = PostLock::default();
+                    self.sync_client_abort_locked(&mut state, &mut post);
+                    guard.waiter_id = None;
+                    (self.closed_err_locked(&state), post)
+                };
+                post.finish(self);
+                return Poll::Ready(Err(err));
+            }
             outcome
         })
         .await
@@ -1055,7 +1120,7 @@ impl SessionShared {
             permit,
             metered,
             |state| {
-                // A5: check sequence-number overflow at acceptance AFTER the closed check.
+                // A5: claim the next sequence number, failing on u64::MAX overflow.
                 state
                     .match_seq
                     .claim_next()
@@ -1085,8 +1150,7 @@ impl SessionShared {
                 return Ok(());
             }
             let notify = if self.labels.is_producer
-                && !state.phase.is_sealed()
-                && !self.abort_token.is_cancelled()
+                && !self.effective_phase_locked(&state).is_sealed()
                 && !matches!(state.commands.back(), Some(SessionCommand::FlushCut(_)))
             {
                 state
@@ -1108,17 +1172,13 @@ impl SessionShared {
             .await
             .expect("progress watch owned by SessionShared");
         if guard.acked_count >= target_id {
-            return Ok(());
-        }
-        match guard.closed.as_ref().expect("wait_for guarantees closed") {
-            Err(err) => Err(err.clone()),
-            Ok(()) => {
-                debug_assert!(
-                    false,
-                    "session closed cleanly before accepted flush target was acked"
-                );
-                let state = self.lock();
-                Err(self.closed_err_locked(&state))
+            Ok(())
+        } else {
+            match guard.closed.as_ref() {
+                Some(Err(err)) => Err(err.clone()),
+                _ => {
+                    unreachable!("clean close cannot finish before accepted flush target is acked")
+                }
             }
         }
     }
@@ -1144,8 +1204,7 @@ impl SessionShared {
             if state.phase.is_open() {
                 if state.last_accepted_id == state.acked_count {
                     // A8a: nothing pending -> seal cleanly immediately and zero held permits.
-                    state.phase = Phase::Closed;
-                    state.permits.close(&mut post.wakers);
+                    state.seal(Phase::Closed, None, &mut post);
                 } else {
                     state.phase = Phase::Closing(Instant::now());
                     state.permits.reject_waiters(&mut post.wakers);
@@ -1172,11 +1231,12 @@ impl SessionShared {
         if state.phase.is_sealed() {
             return false;
         }
-        state.phase = Phase::Aborted;
-        if state.last_accepted_id > state.acked_count {
-            state.terminal_err = Some(self.aborted_err(reason, state.attempts_made));
-        }
-        state.permits.close(&mut post.wakers);
+        let failure = (state.last_accepted_id > state.acked_count)
+            .then(|| self.aborted_err(reason, state.attempts_made));
+        state.seal(Phase::Aborted, failure, post);
+        // Publish lock-free cancellation before unlocking `state` so `write_chunk` / `run_attempt`
+        // observe `abort_token.is_cancelled() == true` before any caller sees `is_open() == false`.
+        self.abort_token.mark_cancelled();
         post.cancel_abort = true;
         post.notify_task = true;
         true
@@ -1213,14 +1273,10 @@ impl SessionShared {
     ) -> AckCommit {
         let (outcome, post) = {
             let mut state = self.lock();
-            match state.phase {
+            match self.effective_phase_locked(&state) {
                 Phase::Closed => return AckCommit::CleanClose,
                 Phase::Aborted => return AckCommit::Aborted,
-                Phase::Open | Phase::Closing(_) => {
-                    if self.abort_token.is_cancelled() {
-                        return AckCommit::Aborted;
-                    }
-                }
+                Phase::Open | Phase::Closing(_) => {}
             }
             if let Some(ref prev) = state.last_ack
                 && let Err(e) = ack.validate_monotonic(prev)
@@ -1239,8 +1295,7 @@ impl SessionShared {
                 && state.acked_count == state.last_accepted_id
             {
                 // A8a: final ack completes clean close atomically and zeroes held permits.
-                state.phase = Phase::Closed;
-                state.permits.close(&mut post.wakers);
+                state.seal(Phase::Closed, None, &mut post);
                 AckCommit::CleanClose
             } else {
                 AckCommit::Settled
@@ -1272,9 +1327,7 @@ impl SessionShared {
                 (failure.clone(), failure)
             } else {
                 let (session_failure, final_err) = compute_unsealed(&state);
-                state.phase = sealed_phase;
-                state.terminal_err = session_failure.clone();
-                state.permits.close(&mut post.wakers);
+                state.seal(sealed_phase, session_failure.clone(), &mut post);
                 (session_failure, final_err)
             };
             (
@@ -1584,7 +1637,12 @@ impl BatchSettlement {
         }
     }
 
-    fn publish_ok_locked(self, ack: AppendAck, permits: &mut PermitsState, post: &mut PostLock) {
+    fn publish_ok_locked(
+        &mut self,
+        ack: AppendAck,
+        permits: &mut PermitsState,
+        post: &mut PostLock,
+    ) {
         match self {
             Self::Session { ack_tx, permit } => {
                 permit.release_locked(permits, post);
@@ -1593,15 +1651,10 @@ impl BatchSettlement {
             Self::Producer { ack_txs, permit } => {
                 permit.release_locked(permits, post);
                 post.wakers
-                    .extend(
-                        ack_txs
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(offset, ack_tx)| {
-                                let seq_num = ack.start.seq_num + offset as u64;
-                                ack_tx.publish(Ok(RecordAck::new(seq_num, ack.clone())))
-                            }),
-                    );
+                    .extend(ack_txs.iter().enumerate().filter_map(|(offset, ack_tx)| {
+                        let seq_num = ack.start.seq_num + offset as u64;
+                        ack_tx.publish(Ok(RecordAck::new(seq_num, ack.clone())))
+                    }));
             }
         }
     }
@@ -1780,10 +1833,6 @@ impl Attempt {
             .map(|a| a.frame.len().min(H2_SEND_CHUNK_BYTES))
     }
 
-    fn half_close_send(&mut self) {
-        self.send_stream.close_gracefully();
-    }
-
     fn stop_sending(&mut self) {
         self.send_stream.stop_writing();
         self.writing = None;
@@ -1792,8 +1841,8 @@ impl Attempt {
     fn start_draining_for_reconnect(&mut self) {
         self.draining_for_reconnect = true;
         if self.writing.is_none() {
-            // T6a: no partial frame in progress — half-close immediately before settling the ack.
-            self.half_close_send();
+            // T6a: no partial frame in progress — half-close immediately.
+            self.send_stream.close_gracefully();
         }
     }
 
@@ -1866,7 +1915,6 @@ enum AttemptExit {
         /// `ProtocolError`) that are never dropped under `T9`.
         t9_droppable: bool,
     },
-    CleanEnd,
 }
 
 enum AttemptResult {
@@ -1937,9 +1985,9 @@ fn drain_session_commands(
     batcher: &mut Option<ProducerBatcher>,
 ) -> DrainStatus {
     let was_empty = inflight_appends.is_empty();
-    let (cmds, closing_at, has_blocked_waiter) = {
+    let (cmds, closing_at, blocked_waiter_at, drained_at) = {
         let mut state = shared.lock();
-        match state.phase {
+        match shared.effective_phase_locked(&state) {
             Phase::Aborted => return DrainStatus::Aborted,
             Phase::Closed => {
                 debug_assert!(
@@ -1948,15 +1996,18 @@ fn drain_session_commands(
                 );
                 return DrainStatus::CleanClose;
             }
-            Phase::Open | Phase::Closing(_) if shared.abort_token.is_cancelled() => {
-                return DrainStatus::Aborted;
-            }
             Phase::Open => (
                 std::mem::take(&mut state.commands),
                 None,
-                state.permits.has_blocked_waiter(),
+                state.permits.first_blocked_waiter_at(),
+                Instant::now(),
             ),
-            Phase::Closing(at) => (std::mem::take(&mut state.commands), Some(at), false),
+            Phase::Closing(at) => (
+                std::mem::take(&mut state.commands),
+                Some(at),
+                None,
+                Instant::now(),
+            ),
         }
     };
 
@@ -1979,23 +2030,35 @@ fn drain_session_commands(
     }
 
     // After draining all accepted commands:
-    // - If `linger == 0`, closing, or `linger` already elapsed, cut with the logical completion
-    //   timestamp (`A5a`, `T7c`).
-    // - `A5a`: if a caller is blocked waiting for capacity and no batch is currently in flight,
-    //   flush the lingering partial batch immediately to prevent a linger deadlock.
+    // - If `linger == 0`, cut with the last coalesced record's acceptance timestamp.
+    // - Otherwise, pick the earliest logical cut timestamp among closing, linger elapsed before
+    //   `drained_at` (snapshotted under lock so concurrent pre-deadline records are never cut ahead
+    //   of), or `A5a` capacity backpressure with no batch in flight.
     if let Some(b) = batcher.as_mut()
         && !b.partial.acc.is_empty()
     {
+        let last_accepted = b.partial.last_accepted_at.unwrap_or(drained_at);
         let cut_at = if b.linger.is_zero() {
-            Some(b.partial.last_accepted_at.unwrap_or_else(Instant::now))
-        } else if let Some(close_at) = closing_at {
-            Some(b.linger.deadline().map_or(close_at, |d| d.min(close_at)))
-        } else if b.linger.elapsed() {
-            Some(b.linger.deadline().unwrap_or_else(Instant::now))
-        } else if inflight_appends.is_empty() && has_blocked_waiter {
-            Some(Instant::now())
+            Some(last_accepted)
         } else {
-            None
+            let mut earliest: Option<Instant> = None;
+            let mut consider = |t: Instant| {
+                earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
+            };
+            if let Some(close_at) = closing_at {
+                consider(close_at.max(last_accepted));
+            }
+            if b.linger.elapsed_at(drained_at)
+                && let Some(dl) = b.linger.deadline()
+            {
+                consider(dl);
+            }
+            if inflight_appends.is_empty()
+                && let Some(blocked_at) = blocked_waiter_at
+            {
+                consider(blocked_at.max(last_accepted));
+            }
+            earliest
         };
         if let Some(pending_since) = cut_at {
             cut_partial_batch_at(b, inflight_appends, shared.compression, pending_since);
@@ -2285,6 +2348,9 @@ impl AppendSessionTask {
         advised_reconnects: &mut AdvisedReconnects,
         attempt_num: u32,
     ) -> AttemptResult {
+        if self.shared.abort_token.is_cancelled() {
+            return AttemptResult::Aborted { unacked_sent: 0 };
+        }
         let connect_fut = self.client.append_session(
             self.shared.labels.op,
             &self.stream,
@@ -2443,7 +2509,21 @@ impl AppendSessionTask {
                                 },
                             );
                         }
-                        None => return exit_if_sealed_or(shared, AttemptExit::CleanEnd),
+                        None => {
+                            return exit_if_sealed_or(
+                                shared,
+                                AttemptExit::Error {
+                                    err: AppendSessionError::ConnectionLost(
+                                        ConnectionLostError::new_with_context(
+                                            "response stream closed early while appends in flight",
+                                            false,
+                                            shared.context.clone(),
+                                        ),
+                                    ),
+                                    t9_droppable: true,
+                                },
+                            );
+                        }
                     }
                 }
 
@@ -2544,19 +2624,6 @@ impl AppendSessionTask {
                     make_err(err)
                 }
             }
-            AttemptExit::CleanEnd => {
-                if drop_under_t9 {
-                    AttemptResult::Ended("clean end without in-flight batches")
-                } else {
-                    make_err(AppendSessionError::ConnectionLost(
-                        ConnectionLostError::new_with_context(
-                            "response stream closed early while appends in flight",
-                            false,
-                            self.shared.context.clone(),
-                        ),
-                    ))
-                }
-            }
         }
     }
 }
@@ -2574,25 +2641,35 @@ fn apply_validated_ack(
         .expect("inflight front checked during validation")
         .settlement
         .ack_count();
-    shared.try_settle_ack(ack_count, ack.clone(), |state, post| {
-        let InflightAppend { settlement, .. } = inflight_appends
+    let mut settled = None;
+    let commit = shared.try_settle_ack(ack_count, ack.clone(), |state, post| {
+        let mut append = inflight_appends
             .pop_front()
             .expect("inflight front checked during validation");
         // Release permit capacity and publish ticket outcomes under `state`, deferring caller
-        // wakers into `post` until after unlocking (`A7`, `A8c`, `A9`).
-        settlement.publish_ok_locked(ack, &mut state.permits, post);
+        // wakers into `post` and slot drops until after unlocking (`A7`, `A8c`, `A9`).
+        append
+            .settlement
+            .publish_ok_locked(ack, &mut state.permits, post);
+        settled = Some(append.settlement);
+    });
+    drop(settled);
+    if matches!(commit, AckCommit::Settled | AckCommit::CleanClose) {
         attempt.on_valid_ack();
-
-        // T6a: stop starting new batches (and half-close if no partial frame is in progress)
-        // BEFORE settling the advice-carrying ack's tickets.
-        if reconnect_advised
+        // T6a: stop starting new batches (and half-close if no partial frame is in progress).
+        // `AppendSessionTask` is the sole writer on `attempt`, so no subsequent batch can start
+        // before this runs strictly outside `SessionShared::state`.
+        if matches!(commit, AckCommit::Settled)
+            && !shared.abort_token.is_cancelled()
+            && reconnect_advised
             && !attempt.draining_for_reconnect
             && advised_reconnects.should_reconnect()
         {
             advised_reconnects.record();
             attempt.start_draining_for_reconnect();
         }
-    })
+    }
+    commit
 }
 
 fn validate_proto_ack(
@@ -2635,7 +2712,12 @@ fn should_retry_append_session(
 mod tests {
     use std::{
         collections::VecDeque,
-        sync::{Arc, Mutex as StdMutex},
+        future::Future,
+        sync::{
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        task::{Context, Wake, Waker},
     };
 
     use futures_util::{FutureExt, poll};
@@ -2671,7 +2753,7 @@ mod tests {
                 acked_count: 0,
                 last_ack: None,
                 match_seq: MatchSeqState::from_option(None),
-                permits: PermitsState::new(count_permits, bytes_permits, false),
+                permits: PermitsState::new(count_permits, bytes_permits),
                 commands: VecDeque::new(),
             }),
             task_notify: Notify::new(),
@@ -2774,7 +2856,7 @@ mod tests {
         //    or after `post.finish()` leaves `unacked_bytes() == 0` and unblocks subsequent
         //    callers.
         let shared = test_shared(Some(1), 100);
-        let p1 = shared.reserve(100).await.unwrap();
+        let mut p1 = shared.reserve(100).await.unwrap();
         let mut w1 = Box::pin(shared.reserve(100));
         assert!(poll!(w1.as_mut()).is_pending());
 
@@ -2784,6 +2866,7 @@ mod tests {
             p1.release_locked(&mut state.permits, &mut post);
             post
         };
+        drop(p1);
         assert_eq!(shared.unacked_bytes(), 0);
         drop(w1);
         post.finish(&shared);
@@ -2825,13 +2908,33 @@ mod tests {
         ));
         drop(p2);
 
-        // 3. Cancelling the client shutdown token immediately marks the session closed (`C12`) so
-        //    polling a parked waiter rejects immediately without waiting on background task.
+        // 3. Cancelling the client shutdown token synchronously wakes a parked waiter even with no
+        //    background session task running (`C12`, `A4c`).
+        struct FlagWake(AtomicBool);
+        impl Wake for FlagWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
         let shared = test_shared(Some(1), 100);
         let _p1 = shared.reserve(100).await.unwrap();
         let mut parked = Box::pin(shared.reserve(100));
-        assert!(poll!(parked.as_mut()).is_pending());
+        let flag = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        assert!(
+            parked
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
         shared.abort_token.cancel();
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "abort_token.cancel() must wake parked reserve() synchronously without a worker task"
+        );
         assert!(!shared.is_open());
         assert_eq!(shared.unacked_bytes(), 0);
         let err = parked
@@ -2839,6 +2942,97 @@ mod tests {
             .expect("parked waiter must reject immediately once client shutdown cancels token")
             .unwrap_err();
         assert!(matches!(err, AppendSessionError::SessionClosed(_)));
+    }
+
+    #[tokio::test]
+    async fn append_permits_displaced_waker_drop_reentrancy_does_not_deadlock() {
+        struct DropInspectWake {
+            shared: Arc<SessionShared>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Wake for DropInspectWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.shared.is_open();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let _ = self.shared.is_open();
+            }
+        }
+        impl Drop for DropInspectWake {
+            fn drop(&mut self) {
+                let _ = (self.shared.is_open(), self.shared.unacked_bytes());
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let shared = test_shared(Some(1), 100);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let make_waker = || {
+            Waker::from(Arc::new(DropInspectWake {
+                shared: shared.clone(),
+                drops: drops.clone(),
+            }))
+        };
+
+        // 1. Canceling a parked reserve() drops its last Waker outside the mutex
+        //    (`ReserveGuard::drop`).
+        let p1 = shared.reserve(100).await.unwrap();
+        {
+            let mut parked = Box::pin(shared.reserve(100));
+            let waker = make_waker();
+            assert!(
+                parked
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker); // Only the waiter queue + ShutdownWait hold the Arc now.
+            drop(parked);
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // 2. Replacing a parked waiter's Waker (`update_waker`) drops the old Waker outside the
+        //    mutex.
+        let mut parked = Box::pin(shared.reserve(100));
+        {
+            let w1 = make_waker();
+            assert!(
+                parked
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&w1))
+                    .is_pending()
+            );
+        }
+        {
+            let w2 = make_waker();
+            assert!(
+                parked
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&w2))
+                    .is_pending()
+            );
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // 3. Granting capacity (`try_take_waiter`) drops any stored Waker outside the mutex.
+        drop(p1);
+        let p2 = parked.await.unwrap();
+        drop(p2);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn append_permits_prefix_checks_are_overflow_safe() {
+        let mut permits = PermitsState::new(None, 100);
+        let waker = Waker::noop().clone();
+        let _ = permits.enqueue_waiter(usize::MAX, waker.clone());
+        let _ = permits.enqueue_waiter(usize::MAX, waker);
+
+        assert!(!permits.can_satisfy_at(2, 1));
+        assert!(permits.first_blocked_waiter_at().is_some());
+        let mut post = PostLock::default();
+        permits.wake_eligible(&mut post);
+        assert!(post.wakers.is_empty());
     }
 
     #[test]

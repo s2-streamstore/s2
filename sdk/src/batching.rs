@@ -69,40 +69,28 @@ pub(crate) fn validate_record_size(
 /// Tracks automatic `match_seq_num` advancement across records and batches (`A5`).
 ///
 /// Accepting a record at `seq_num = n` produces a batch whose `end` sequence number is at least
-/// `n + 1`, so `n` must be strictly less than `u64::MAX` (`A5`, `D5`).
+/// `n + 1`, so `n` must be strictly less than `u64::MAX` (`A5`, `D5`). `None` disables chaining
+/// and `Some(u64::MAX)` represents exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MatchSeqState {
-    Unset,
-    Next(u64),
-    Exhausted,
-}
+pub(crate) struct MatchSeqState(Option<u64>);
 
 impl MatchSeqState {
     pub(crate) fn from_option(seq: Option<u64>) -> Self {
-        match seq {
-            Some(u64::MAX) => Self::Exhausted,
-            Some(n) => Self::Next(n),
-            None => Self::Unset,
-        }
+        Self(seq)
     }
 
     /// Claim the sequence number for the next record and advance state (`A5`).
     pub(crate) fn claim_next(&mut self) -> Result<Option<u64>, ValidationError> {
-        match *self {
-            Self::Unset => Ok(None),
-            Self::Next(n) => {
-                let end = n + 1;
-                *self = if end == u64::MAX {
-                    Self::Exhausted
-                } else {
-                    Self::Next(end)
-                };
-                Ok(Some(n))
-            }
-            Self::Exhausted => Err(ValidationError(
+        let Some(n) = self.0 else {
+            return Ok(None);
+        };
+        let Some(next) = n.checked_add(1) else {
+            return Err(ValidationError(
                 "match_seq_num overflow: batch end sequence number exceeds u64::MAX".into(),
-            )),
-        }
+            ));
+        };
+        self.0 = Some(next);
+        Ok(Some(n))
     }
 }
 

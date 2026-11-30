@@ -57,12 +57,21 @@ impl CancellationToken {
         }
     }
 
+    /// Mark this token cancelled lock-free (`Release`) without running cancellation wakers yet.
+    ///
+    /// Used when sealing state under a mutex so lock-free readers (`is_cancelled()`) observe
+    /// cancellation immediately before the mutex is released and [`cancel`](Self::cancel) wakes
+    /// waiters outside the lock.
+    pub(crate) fn mark_cancelled(&self) {
+        self.flag.cancelled.store(true, Ordering::Release);
+    }
+
     pub(crate) fn cancel(&self) {
         // Store `Release` before cancelling `inner` so any task woken by `cancelled()` /
         // `cancelled_owned()` is guaranteed to observe `is_cancelled() == true`. Note that this
         // guarantee is one-way: a caller observing `is_cancelled() == true` may momentarily poll
         // `cancelled()` as `Pending` until `inner.cancel()` finishes.
-        self.flag.cancelled.store(true, Ordering::Release);
+        self.mark_cancelled();
         self.inner.cancel();
     }
 
