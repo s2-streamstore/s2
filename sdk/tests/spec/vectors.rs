@@ -623,14 +623,21 @@ async fn spec_vectors_numbers() {
                     Ok(v) => {
                         let sess = stream
                             .append_session(AppendSessionConfig::new().with_max_unacked_bytes(v));
-                        let prod = stream.producer(ProducerConfig::new().with_max_unacked_bytes(v));
                         assert_eq!(sess.is_ok(), expect_valid, "{label}");
-                        assert_eq!(prod.is_ok(), expect_valid, "{label}");
                         if !expect_valid {
                             assert!(
                                 matches!(sess, Err(AppendSessionError::Validation(_))),
                                 "{label}"
                             );
+                        }
+                    }
+                    Err(_) => skip_unrepresentable(),
+                },
+                "producer.max_unacked_bytes" => match raw.parse::<usize>() {
+                    Ok(v) => {
+                        let prod = stream.producer(ProducerConfig::new().with_max_unacked_bytes(v));
+                        assert_eq!(prod.is_ok(), expect_valid, "{label}");
+                        if !expect_valid {
                             assert!(
                                 matches!(prod, Err(AppendSessionError::Validation(_))),
                                 "{label}"

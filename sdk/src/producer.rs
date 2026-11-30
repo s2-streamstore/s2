@@ -115,8 +115,8 @@ impl ProducerConfig {
 
     /// Set the limit on total metered bytes of unacknowledged [`AppendRecord`]s held in memory.
     ///
-    /// Must be at least `1 MiB`; smaller values fail with [`ValidationError`] in
-    /// [`S2Stream::producer`](crate::S2Stream::producer).
+    /// Must be at least `max(1 MiB, 2 × max_batch_bytes)`; smaller values fail with
+    /// [`ValidationError`] in [`S2Stream::producer`](crate::S2Stream::producer).
     ///
     /// Defaults to `5 MiB`.
     pub fn with_max_unacked_bytes(self, max_unacked_bytes: usize) -> Self {
@@ -198,7 +198,16 @@ impl ProducerConfig {
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         validate_max_unacked_bytes(self.max_unacked_bytes)?;
-        self.batching.validate()
+        self.batching.validate()?;
+        let min_bytes = self.batching.max_batch_bytes().saturating_mul(2);
+        if self.max_unacked_bytes < min_bytes {
+            return Err(format!(
+                "max_unacked_bytes ({}) must be at least 2 * max_batch_bytes ({min_bytes})",
+                self.max_unacked_bytes
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 

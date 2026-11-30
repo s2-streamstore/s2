@@ -1061,7 +1061,7 @@ impl AppendHandle {
                     .producer(
                         ProducerConfig::new()
                             .with_max_unacked_bytes(bytes)
-                            .with_max_batch_bytes(bytes)
+                            .with_max_batch_bytes((1024 * 1024).min(bytes / 2))
                             .with_linger(Duration::ZERO),
                     )
                     .expect("open producer"),

@@ -147,12 +147,13 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .producer(
                 ProducerConfig::new()
                     .with_max_unacked_bytes(ONE_MIB)
-                    .with_max_batch_bytes(ONE_MIB)
+                    .with_max_batch_bytes(512 * 1024)
                     .with_linger(Duration::from_secs(60)),
             )
             .unwrap();
-        let big = prod_shrink.reserve(700 * 1024).await.unwrap();
-        let mut waiting = Box::pin(prod_shrink.reserve(700 * 1024));
+        let hold = prod_shrink.reserve(512 * 1024).await.unwrap();
+        let big = prod_shrink.reserve(512 * 1024).await.unwrap();
+        let mut waiting = Box::pin(prod_shrink.reserve(256 * 1024));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         let t = big.submit(AppendRecord::new("tiny").unwrap()).unwrap();
         let p2 = tokio::time::timeout(Duration::from_secs(1), waiting)
@@ -160,6 +161,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .expect("Producer permit.submit() shrink must wake blocked waiter immediately")
             .unwrap();
         drop(p2);
+        drop(hold);
         let close_fut = prod_shrink.close();
         let server_task = tokio::spawn(async move {
             let mut attempt = srv.accept().await;
@@ -172,14 +174,14 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         assert_eq!(t.await.unwrap().seq_num, 0);
         let (mut srv, _attempt) = server_task.await.unwrap();
 
-        // A5 overflow via split reserve(700 KiB) + permit.submit() releases full 700 KiB and
-        // immediately wakes a blocked 700 KiB waiter without closing the producer.
+        // A5 overflow via split reserve(512 KiB) + permit.submit() releases full 512 KiB and
+        // immediately wakes a blocked waiter without closing the producer.
         let prod_ovf = srv
             .stream(no_retry_config())
             .producer(
                 ProducerConfig::new()
                     .with_max_unacked_bytes(ONE_MIB)
-                    .with_max_batch_bytes(ONE_MIB)
+                    .with_max_batch_bytes(512 * 1024)
                     .with_max_batch_records(1)
                     .with_linger(Duration::from_secs(60))
                     .with_match_seq_num(u64::MAX - 1),
@@ -195,8 +197,9 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         attempt.ack(u64::MAX - 1, u64::MAX);
         assert_eq!(t0.await.unwrap().seq_num, u64::MAX - 1);
 
-        let p_ovf = prod_ovf.reserve(700 * 1024).await.unwrap();
-        let mut waiter = Box::pin(prod_ovf.reserve(700 * 1024));
+        let hold = prod_ovf.reserve(512 * 1024).await.unwrap();
+        let p_ovf = prod_ovf.reserve(512 * 1024).await.unwrap();
+        let mut waiter = Box::pin(prod_ovf.reserve(256 * 1024));
         assert!(futures_util::poll!(waiter.as_mut()).is_pending());
         let err = p_ovf
             .submit(AppendRecord::new("overflow").unwrap())
@@ -208,13 +211,15 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .expect("A5 overflow must release the full oversized permit reservation")
             .unwrap();
         drop(p_woken);
+        drop(hold);
         assert!(prod_ovf.is_open());
         assert_eq!(prod_ovf.unacked_bytes(), 0);
         prod_ovf.close().await.unwrap();
         prod.close().await.unwrap();
     }
 
-    // 3. Invalid session/producer configs fail at open time with E7 context.
+    // 3. Invalid session/producer configs fail at open time with E7 context (including Producer's
+    //    C2 static bound `max_unacked_bytes >= 2 * max_batch_bytes`).
     let err = stream
         .append_session(AppendSessionConfig::new().with_max_unacked_bytes(0))
         .unwrap_err();
@@ -226,47 +231,68 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         "{msg}"
     );
 
-    let err = stream
-        .producer(ProducerConfig::new().with_max_batch_records(0))
-        .unwrap_err();
-    assert_eq!(err_kind(&err), "Validation");
-    assert!(err.has_no_side_effects() && !err.is_retryable());
-    let msg = err.to_string();
-    assert!(
-        msg.contains("producer") && msg.contains("test-basin") && msg.contains("test-stream"),
-        "{msg}"
-    );
+    for bad_cfg in [
+        ProducerConfig::new().with_max_batch_records(0),
+        ProducerConfig::new().with_max_unacked_bytes(ONE_MIB),
+        ProducerConfig::new()
+            .with_max_batch_bytes(600 * 1024)
+            .with_max_unacked_bytes(1_200 * 1024 - 1),
+    ] {
+        let err = stream.producer(bad_cfg).unwrap_err();
+        assert_eq!(err_kind(&err), "Validation");
+        assert!(err.has_no_side_effects() && !err.is_retryable());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("producer") && msg.contains("test-basin") && msg.contains("test-stream"),
+            "{msg}"
+        );
+    }
 }
 
-// spec: r1 A5, A5a
+// spec: r1 A5, A5a, C2
 #[tokio::test]
-async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
+async fn spec_a5a_producer_immediate_submit_and_coalescing() {
     let cfg = || {
         ProducerConfig::new()
             .with_max_unacked_bytes(ONE_MIB)
-            .with_max_batch_bytes(ONE_MIB)
+            .with_max_batch_bytes(512 * 1024)
             .with_linger(Duration::MAX)
     };
 
-    // 1. Split reserve-vs-submit race: Task X acquires 600 KiB before Task Y blocks in reserve(600
-    //    KiB); submitting Task X while session is idle must flush immediately (`A5a`).
+    // 1. A5 / A5a: with `max_unacked_bytes >= 2 * max_batch_bytes`, an arriving record that cannot
+    //    fit completes and immediately submits the preceding batch even with `linger =
+    //    Duration::MAX`, while the overflow record stays lingering until flushed/closed.
     {
-        let srv = auto_ack_s2s_server().await;
+        let mut srv = ScriptedServer::start().await;
         let prod = srv.stream(no_retry_config()).producer(cfg()).unwrap();
-        let rec = AppendRecord::new(vec![b'x'; 600 * 1024]).unwrap();
-        let px = prod.reserve(rec.metered_bytes()).await.unwrap();
-        let mut ry = Box::pin(prod.reserve(rec.metered_bytes()));
-        assert!(futures_util::poll!(ry.as_mut()).is_pending());
+        let rec = AppendRecord::new(vec![b'x'; 300 * 1024]).unwrap();
+        let t0 = prod.submit(rec.clone()).await.unwrap();
+        let t1 = prod.submit(rec).await.unwrap();
 
-        let tx = px.submit(rec.clone()).unwrap();
-        let py = tokio::time::timeout(Duration::from_secs(2), ry)
+        let mut attempt = srv.accept().await;
+        let f0 = tokio::time::timeout(Duration::from_secs(2), attempt.recv())
             .await
-            .expect("A5a: partial batch must flush immediately when another caller is waiting")
-            .unwrap();
-        assert_eq!(tx.await.unwrap().seq_num, 0);
-        let ty = py.submit(rec).unwrap();
-        prod.close().await.unwrap();
-        assert_eq!(ty.await.unwrap().seq_num, 1);
+            .expect("A5a: completed batch must submit immediately without waiting for linger");
+        assert_eq!(f0.records.len(), 1);
+        attempt.ack(0, 1);
+        assert_eq!(t0.await.unwrap().seq_num, 0);
+
+        // Record 1 stays lingering until close() flushes it.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                read_append_input(&mut attempt.body, &mut attempt.buf),
+            )
+            .await
+            .is_err(),
+            "overflow record must stay lingering while partial"
+        );
+        let close_task = tokio::spawn(async move { prod.close().await });
+        let f1 = attempt.recv().await;
+        assert_eq!(f1.records.len(), 1);
+        attempt.ack(1, 2);
+        close_task.await.unwrap().unwrap();
+        assert_eq!(t1.await.unwrap().seq_num, 1);
     }
 
     // 2. While Batch 1 is in flight, partial batch MUST NOT cut prematurely; once Batch 1 acks, a
@@ -279,7 +305,7 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
                 .unwrap(),
         );
         let t1 = prod
-            .submit(AppendRecord::new(vec![b'a'; 300 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'a'; 500 * 1024]).unwrap())
             .await
             .unwrap();
         let flush1 = tokio::spawn({
@@ -290,10 +316,10 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
         assert_eq!(attempt.recv().await.records.len(), 1);
 
         let t2 = prod
-            .submit(AppendRecord::new(vec![b'b'; 400 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'b'; 200 * 1024]).unwrap())
             .await
             .unwrap();
-        let mut ry = Box::pin(prod.reserve(500 * 1024));
+        let mut ry = Box::pin(prod.reserve(400 * 1024));
         assert!(futures_util::poll!(ry.as_mut()).is_pending());
 
         assert!(
@@ -315,7 +341,7 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
             .expect("reserve must unblock after Batch 1 acks")
             .unwrap();
         let t3 = py
-            .submit(AppendRecord::new(vec![b'c'; 500 * 1024 - 8]).unwrap())
+            .submit(AppendRecord::new(vec![b'c'; 200 * 1024]).unwrap())
             .unwrap();
         let flush2 = tokio::spawn({
             let prod = prod.clone();
@@ -330,42 +356,6 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
         flush2.await.unwrap().unwrap();
         assert_eq!(t2.await.unwrap().seq_num, 1);
         assert_eq!(t3.await.unwrap().seq_num, 2);
-        prod.close().await.unwrap();
-    }
-
-    // 3. Already-accepted records coalesce before an idle-session waiter triggers `A5a` flush.
-    {
-        let mut srv = ScriptedServer::start().await;
-        let prod = srv
-            .stream(no_retry_config())
-            .producer(cfg().with_linger(Duration::from_secs(3600)))
-            .unwrap();
-        let p1 = prod.reserve(600 * 1024).await.unwrap();
-        let p2 = prod.reserve(300 * 1024).await.unwrap();
-        let mut r3 = Box::pin(prod.reserve(500 * 1024));
-        assert!(futures_util::poll!(r3.as_mut()).is_pending());
-
-        let t1 = p1
-            .submit(AppendRecord::new(vec![b'a'; 600 * 1024 - 8]).unwrap())
-            .unwrap();
-        let t2 = p2
-            .submit(AppendRecord::new(vec![b'b'; 300 * 1024 - 8]).unwrap())
-            .unwrap();
-
-        let mut attempt = srv.accept().await;
-        assert_eq!(
-            attempt.recv().await.records.len(),
-            2,
-            "A5/A5a: already-accepted records must coalesce before waiter-triggered flush"
-        );
-        attempt.ack(0, 2);
-        assert_eq!(t1.await.unwrap().seq_num, 0);
-        assert_eq!(t2.await.unwrap().seq_num, 1);
-        let p3 = tokio::time::timeout(Duration::from_secs(2), r3)
-            .await
-            .expect("waiting reserve must unblock")
-            .unwrap();
-        drop(p3);
         prod.close().await.unwrap();
     }
 }
@@ -862,7 +852,7 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
                 .producer(
                     ProducerConfig::new()
                         .with_max_unacked_bytes(ONE_MIB)
-                        .with_max_batch_bytes(ONE_MIB)
+                        .with_max_batch_bytes(512 * 1024)
                         .with_linger(Duration::from_secs(60)),
                 )
                 .unwrap(),
@@ -2136,14 +2126,15 @@ async fn spec_a4c_a9_multithreaded_terminal_rejection_observes_zero_unacked() {
                 &srv.stream(no_retry_config()),
                 ONE_MIB,
             ));
-            let _t1 = handle.submit_sized(600 * 1024).await.unwrap();
+            let _hold = handle.reserve(500 * 1024).await.unwrap();
+            let _t1 = handle.submit_sized(300 * 1024).await.unwrap();
             let mut attempt = srv.accept().await;
             let _ = attempt.recv().await;
 
             let waiter = tokio::spawn({
                 let handle = handle.clone();
                 async move {
-                    let res = handle.submit_sized(600 * 1024).await;
+                    let res = handle.submit_sized(400 * 1024).await;
                     (
                         res,
                         handle.is_open(),

@@ -378,11 +378,6 @@ impl PermitsState {
         (self.waiters.len(), remaining)
     }
 
-    /// True iff any waiter cannot currently fit in available capacity (`A5a`).
-    fn has_blocked_waiter(&self) -> bool {
-        self.fitting_prefix().0 < self.waiters.len()
-    }
-
     /// True iff the head FIFO waiter fits in `available_bytes` (`A4a`).
     fn has_eligible_waiter(&self) -> bool {
         self.waiters
@@ -871,16 +866,14 @@ impl SessionShared {
         bytes: usize,
     ) -> Result<AppendPermit, AppendSessionError> {
         // Uncontested fast path: 1 mutex acquisition, zero `Notify` / `CancellationToken` setup.
-        if let Some(res) = self.with_state(|state, _| {
+        {
+            let mut state = self.lock();
             if !state.phase.is_open() {
-                Some(Err(self.closed_err_locked(state)))
-            } else if state.permits.can_satisfy_new(bytes) {
-                Some(Ok(state.permits.take_permit(bytes, self)))
-            } else {
-                None
+                return Err(self.closed_err_locked(&state));
             }
-        }) {
-            return res;
+            if state.permits.can_satisfy_new(bytes) {
+                return Ok(state.permits.take_permit(bytes, self));
+            }
         }
 
         struct ReserveGuard<'a> {
@@ -910,27 +903,22 @@ impl SessionShared {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let res = self.with_state(|state, post| {
+            {
+                let mut state = self.lock();
                 if !state.phase.is_open() {
                     guard.waiter_id = None;
-                    return Some(Err(self.closed_err_locked(state)));
+                    return Err(self.closed_err_locked(&state));
                 }
                 if let Some(id) = guard.waiter_id {
                     if let Some(permit) = state.permits.try_take_waiter(id, self) {
                         guard.waiter_id = None;
-                        return Some(Ok(permit));
+                        return Ok(permit);
                     }
-                    return None;
+                } else if state.permits.can_satisfy_new(bytes) {
+                    return Ok(state.permits.take_permit(bytes, self));
+                } else {
+                    guard.waiter_id = Some(state.permits.enqueue_waiter(bytes));
                 }
-                if state.permits.can_satisfy_new(bytes) {
-                    return Some(Ok(state.permits.take_permit(bytes, self)));
-                }
-                guard.waiter_id = Some(state.permits.enqueue_waiter(bytes));
-                post.notify_task = self.is_producer;
-                None
-            });
-            if let Some(res) = res {
-                return res;
             }
 
             tokio::select! {
@@ -1658,16 +1646,12 @@ impl AppendSessionTask {
     /// mutex acquisition, returning `Ok(grew_inflight)` or `Err(Sealed)` if the session sealed.
     fn drain_commands(&mut self) -> Result<bool, Sealed> {
         let was_empty = self.inflight_appends.is_empty();
-        let (cmds, closing, has_blocked_waiter) = {
+        let (cmds, closing) = {
             let mut state = self.shared.lock();
             match state.phase {
                 Phase::Sealed => return Err(Sealed),
-                Phase::Open => (
-                    std::mem::take(&mut state.commands),
-                    false,
-                    self.batcher.is_some() && state.permits.has_blocked_waiter(),
-                ),
-                Phase::Closing => (std::mem::take(&mut state.commands), true, false),
+                Phase::Open => (std::mem::take(&mut state.commands), false),
+                Phase::Closing => (std::mem::take(&mut state.commands), true),
             }
         };
 
@@ -1698,9 +1682,7 @@ impl AppendSessionTask {
 
         if let Some(b) = self.batcher.as_mut()
             && !b.is_empty()
-            && (b.linger.is_zero()
-                || closing
-                || (self.inflight_appends.is_empty() && has_blocked_waiter))
+            && (b.linger.is_zero() || closing)
         {
             b.cut(&mut self.inflight_appends, compression);
         }
@@ -2506,7 +2488,6 @@ mod tests {
         let _ = permits.enqueue_waiter(usize::MAX);
 
         assert!(!permits.can_satisfy_new(1));
-        assert!(permits.has_blocked_waiter());
         let mut post = PostLock::default();
         permits.notify_if_eligible(&mut post);
         assert!(!post.notify_permits);

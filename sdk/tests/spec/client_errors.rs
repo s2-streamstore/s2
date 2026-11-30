@@ -2178,6 +2178,7 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
         .producer(
             ProducerConfig::new()
                 .with_max_unacked_bytes(max_unacked)
+                .with_max_batch_bytes(512 * 1024)
                 .with_linger(Duration::from_secs(60)),
         )
         .expect("open producer");
