@@ -373,7 +373,6 @@ impl PostLock {
 struct PermitWaiter {
     id: u64,
     bytes: usize,
-    enqueued_at: Instant,
     waker: Option<Waker>,
 }
 
@@ -402,20 +401,19 @@ impl PermitsState {
         self.total_bytes - self.available_bytes
     }
 
-    /// Earliest enqueue timestamp among waiters that cannot currently fit in available capacity
-    /// (`A5a`).
-    fn first_blocked_waiter_at(&self) -> Option<Instant> {
+    /// True iff any waiter cannot currently fit in available capacity (`A5a`).
+    fn has_blocked_waiter(&self) -> bool {
         let mut remaining = self.available_bytes;
         for (idx, waiter) in self.waiters.iter().enumerate() {
             if self.available_batches.is_some_and(|c| c <= idx) {
-                return Some(waiter.enqueued_at);
+                return true;
             }
             let Some(next) = remaining.checked_sub(waiter.bytes) else {
-                return Some(waiter.enqueued_at);
+                return true;
             };
             remaining = next;
         }
-        None
+        false
     }
 
     /// True iff every waiter ahead of `idx` plus `bytes` (and 1 batch slot) fits simultaneously,
@@ -458,7 +456,6 @@ impl PermitsState {
         self.waiters.push_back(PermitWaiter {
             id,
             bytes,
-            enqueued_at: Instant::now(),
             waker: Some(waker),
         });
         id
@@ -640,7 +637,6 @@ impl Drop for AppendPermit {
 struct ProducerSubmit {
     record: AppendRecord,
     record_bytes: usize,
-    accepted_at: Instant,
     match_seq_num: Option<u64>,
     ack_tx: TicketSender<RecordAck>,
     permit: AppendPermit,
@@ -649,8 +645,8 @@ struct ProducerSubmit {
 enum SessionCommand {
     Batch(InflightAppend),
     Record(ProducerSubmit),
-    /// Cut marker pushed by `Producer::flush()` carrying the flush timestamp (`A7`, `T7c`, `T8`).
-    FlushCut(Instant),
+    /// Cut marker pushed by `Producer::flush()` (`A7`, `T8`).
+    FlushCut,
 }
 
 enum SessionKind {
@@ -682,7 +678,7 @@ const PRODUCER_LABELS: SessionLabels = SessionLabels {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Open,
-    Closing(Instant),
+    Closing,
     Closed,
     Aborted,
 }
@@ -714,7 +710,6 @@ pub(crate) struct DebugSnapshot {
 struct SessionMutexState {
     phase: Phase,
     terminal_err: Option<AppendSessionError>,
-    attempts_made: u32,
     last_accepted_id: u64,
     acked_count: u64,
     last_ack: Option<AppendAck>,
@@ -806,7 +801,6 @@ impl SessionShared {
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
-                attempts_made: 1,
                 last_accepted_id: 0,
                 acked_count: 0,
                 last_ack: None,
@@ -895,11 +889,8 @@ impl SessionShared {
         self.progress.borrow().closed.is_some()
     }
 
-    fn aborted_err(&self, reason: &'static str, attempts_made: u32) -> AppendSessionError {
-        AppendSessionError::Aborted(AbortedError::new_with_context(
-            reason,
-            self.context.clone().with_attempts(attempts_made),
-        ))
+    fn aborted_err(&self, reason: &'static str) -> AppendSessionError {
+        AppendSessionError::Aborted(AbortedError::new_with_context(reason, self.context.clone()))
     }
 
     fn session_closed_err(&self, failure: Option<AppendSessionError>) -> AppendSessionError {
@@ -961,11 +952,6 @@ impl SessionShared {
             _ = self.abort_token.cancelled() => true,
             _ = tokio::time::sleep(duration) => false,
         }
-    }
-
-    fn set_attempts_made(&self, attempts: u32) {
-        debug_assert!(attempts >= 1);
-        self.lock().attempts_made = attempts;
     }
 
     /// Reserve capacity FIFO (`A4a`, `A4c`, `E6`).
@@ -1101,7 +1087,6 @@ impl SessionShared {
                     frame,
                     meta,
                     settlement: BatchSettlement::Session { ack_tx, permit },
-                    pending_since: Instant::now(),
                     may_have_been_appended: false,
                 })
             },
@@ -1130,7 +1115,6 @@ impl SessionShared {
                 SessionCommand::Record(ProducerSubmit {
                     record,
                     record_bytes: metered,
-                    accepted_at: Instant::now(),
                     match_seq_num,
                     ack_tx,
                     permit,
@@ -1151,11 +1135,9 @@ impl SessionShared {
             }
             let notify = if self.labels.is_producer
                 && !self.effective_phase_locked(&state).is_sealed()
-                && !matches!(state.commands.back(), Some(SessionCommand::FlushCut(_)))
+                && !matches!(state.commands.back(), Some(SessionCommand::FlushCut))
             {
-                state
-                    .commands
-                    .push_back(SessionCommand::FlushCut(Instant::now()));
+                state.commands.push_back(SessionCommand::FlushCut);
                 true
             } else {
                 false
@@ -1206,7 +1188,7 @@ impl SessionShared {
                     // A8a: nothing pending -> seal cleanly immediately and zero held permits.
                     state.seal(Phase::Closed, None, &mut post);
                 } else {
-                    state.phase = Phase::Closing(Instant::now());
+                    state.phase = Phase::Closing;
                     state.permits.reject_waiters(&mut post.wakers);
                 }
                 post.notify_task = true;
@@ -1231,8 +1213,8 @@ impl SessionShared {
         if state.phase.is_sealed() {
             return false;
         }
-        let failure = (state.last_accepted_id > state.acked_count)
-            .then(|| self.aborted_err(reason, state.attempts_made));
+        let failure =
+            (state.last_accepted_id > state.acked_count).then(|| self.aborted_err(reason));
         state.seal(Phase::Aborted, failure, post);
         // Publish lock-free cancellation before unlocking `state` so `write_chunk` / `run_attempt`
         // observe `abort_token.is_cancelled() == true` before any caller sees `is_open() == false`.
@@ -1276,7 +1258,7 @@ impl SessionShared {
             match self.effective_phase_locked(&state) {
                 Phase::Closed => return AckCommit::CleanClose,
                 Phase::Aborted => return AckCommit::Aborted,
-                Phase::Open | Phase::Closing(_) => {}
+                Phase::Open | Phase::Closing => {}
             }
             if let Some(ref prev) = state.last_ack
                 && let Err(e) = ack.validate_monotonic(prev)
@@ -1287,19 +1269,17 @@ impl SessionShared {
             }
             state.acked_count += count as u64;
             state.last_ack = Some(ack);
-            state.attempts_made = 1;
             let mut post = PostLock::default();
             on_commit(&mut state, &mut post);
             post.publish_acked = Some(state.acked_count);
-            let outcome = if matches!(state.phase, Phase::Closing(_))
-                && state.acked_count == state.last_accepted_id
-            {
-                // A8a: final ack completes clean close atomically and zeroes held permits.
-                state.seal(Phase::Closed, None, &mut post);
-                AckCommit::CleanClose
-            } else {
-                AckCommit::Settled
-            };
+            let outcome =
+                if state.phase == Phase::Closing && state.acked_count == state.last_accepted_id {
+                    // A8a: final ack completes clean close atomically and zeroes held permits.
+                    state.seal(Phase::Closed, None, &mut post);
+                    AckCommit::CleanClose
+                } else {
+                    AckCommit::Settled
+                };
             (outcome, post)
         };
         post.finish(self);
@@ -1680,8 +1660,6 @@ struct InflightAppend {
     frame: Bytes,
     meta: BatchMeta,
     settlement: BatchSettlement,
-    /// Instant when this batch became pending in the append session (`T7c`).
-    pending_since: Instant,
     /// Whether this batch was `Sent` during an attempt that ended with an indefinite error
     /// (including an active attempt ended by an abort) (`Terms`, `A6a`, `E5`).
     may_have_been_appended: bool,
@@ -1691,7 +1669,6 @@ struct PartialBatch {
     acc: BatchAccumulator,
     permit: Option<AppendPermit>,
     ack_txs: Vec<TicketSender<RecordAck>>,
-    last_accepted_at: Option<Instant>,
 }
 
 impl PartialBatch {
@@ -1709,7 +1686,6 @@ impl PartialBatch {
             ),
             permit: None,
             ack_txs: Vec::new(),
-            last_accepted_at: None,
         }
     }
 
@@ -1721,7 +1697,6 @@ impl PartialBatch {
             None => self.permit = Some(sub.permit),
         }
         self.ack_txs.push(sub.ack_tx);
-        self.last_accepted_at = Some(sub.accepted_at);
     }
 
     fn take(&mut self) -> Option<(AppendInput, Vec<TicketSender<RecordAck>>, AppendPermit)> {
@@ -1734,14 +1709,12 @@ impl PartialBatch {
             .permit
             .take()
             .expect("non-empty PartialBatch must hold a permit");
-        self.last_accepted_at = None;
         Some((input, ack_txs, permit))
     }
 
     fn drain_acks(&mut self) -> Vec<TicketSender<RecordAck>> {
         self.acc.clear();
         self.permit = None;
-        self.last_accepted_at = None;
         std::mem::take(&mut self.ack_txs)
     }
 }
@@ -1751,11 +1724,10 @@ struct ProducerBatcher {
     linger: Linger,
 }
 
-fn cut_partial_batch_at(
+fn cut_partial_batch(
     batcher: &mut ProducerBatcher,
     inflight: &mut VecDeque<InflightAppend>,
     compression: s2s::CompressionAlgorithm,
-    pending_since: Instant,
 ) {
     batcher.linger.disarm();
     let Some((input, ack_txs, permit)) = batcher.partial.take() else {
@@ -1766,7 +1738,6 @@ fn cut_partial_batch_at(
         frame,
         meta,
         settlement: BatchSettlement::Producer { ack_txs, permit },
-        pending_since,
         may_have_been_appended: false,
     });
 }
@@ -1948,7 +1919,7 @@ fn exit_if_sealed_or(shared: &SessionShared, fallback: AttemptExit) -> AttemptEx
     match shared.phase() {
         Phase::Closed => AttemptExit::CloseComplete,
         Phase::Aborted => AttemptExit::Aborted,
-        Phase::Open | Phase::Closing(_) => fallback,
+        Phase::Open | Phase::Closing => fallback,
     }
 }
 
@@ -1958,34 +1929,28 @@ fn push_producer_record(
     compression: s2s::CompressionAlgorithm,
     sub: ProducerSubmit,
 ) {
-    if !batcher.partial.acc.is_empty() {
-        if !batcher.linger.is_zero() && batcher.linger.elapsed_at(sub.accepted_at) {
-            let cut_at = batcher.linger.deadline().unwrap_or(sub.accepted_at);
-            cut_partial_batch_at(batcher, inflight, compression, cut_at);
-        } else if batcher.partial.acc.would_overflow(sub.record_bytes) {
-            cut_partial_batch_at(batcher, inflight, compression, sub.accepted_at);
-        }
+    if !batcher.partial.acc.is_empty() && batcher.partial.acc.would_overflow(sub.record_bytes) {
+        cut_partial_batch(batcher, inflight, compression);
     }
-    let accepted_at = sub.accepted_at;
     let was_empty = batcher.partial.acc.is_empty();
     batcher.partial.push(sub);
     if batcher.partial.acc.is_full() {
-        cut_partial_batch_at(batcher, inflight, compression, accepted_at);
+        cut_partial_batch(batcher, inflight, compression);
     } else if was_empty {
-        batcher.linger.arm_at(accepted_at);
+        batcher.linger.arm_now();
     }
 }
 
 /// Drain all queued commands in FIFO order (`A4b`, `A5`, `A5a`, `A7`, `A8a`) in a single
-/// mutex acquisition, coalescing pre-deadline timestamped records before cutting any elapsed
-/// linger, close, zero-linger, or capacity-blocked partial batch.
+/// mutex acquisition, cutting any elapsed linger, close, zero-linger, or capacity-blocked partial
+/// batch on the worker's monotonic clock (`A3`).
 fn drain_session_commands(
     shared: &SessionShared,
     inflight_appends: &mut VecDeque<InflightAppend>,
     batcher: &mut Option<ProducerBatcher>,
 ) -> DrainStatus {
     let was_empty = inflight_appends.is_empty();
-    let (cmds, closing_at, blocked_waiter_at, drained_at) = {
+    let (cmds, closing, has_blocked_waiter) = {
         let mut state = shared.lock();
         match shared.effective_phase_locked(&state) {
             Phase::Aborted => return DrainStatus::Aborted,
@@ -1998,18 +1963,20 @@ fn drain_session_commands(
             }
             Phase::Open => (
                 std::mem::take(&mut state.commands),
-                None,
-                state.permits.first_blocked_waiter_at(),
-                Instant::now(),
+                false,
+                state.permits.has_blocked_waiter(),
             ),
-            Phase::Closing(at) => (
-                std::mem::take(&mut state.commands),
-                Some(at),
-                None,
-                Instant::now(),
-            ),
+            Phase::Closing => (std::mem::take(&mut state.commands), true, false),
         }
     };
+
+    if let Some(b) = batcher.as_mut()
+        && !b.partial.acc.is_empty()
+        && !b.linger.is_zero()
+        && b.linger.elapsed()
+    {
+        cut_partial_batch(b, inflight_appends, shared.compression);
+    }
 
     for cmd in cmds {
         match cmd {
@@ -2020,49 +1987,19 @@ fn drain_session_commands(
                     .expect("Record command requires ProducerBatcher");
                 push_producer_record(b, inflight_appends, shared.compression, sub);
             }
-            SessionCommand::FlushCut(flush_at) => {
+            SessionCommand::FlushCut => {
                 if let Some(b) = batcher.as_mut() {
-                    let cut_at = b.linger.deadline().map_or(flush_at, |d| d.min(flush_at));
-                    cut_partial_batch_at(b, inflight_appends, shared.compression, cut_at);
+                    cut_partial_batch(b, inflight_appends, shared.compression);
                 }
             }
         }
     }
 
-    // After draining all accepted commands:
-    // - If `linger == 0`, cut with the last coalesced record's acceptance timestamp.
-    // - Otherwise, pick the earliest logical cut timestamp among closing, linger elapsed before
-    //   `drained_at` (snapshotted under lock so concurrent pre-deadline records are never cut ahead
-    //   of), or `A5a` capacity backpressure with no batch in flight.
     if let Some(b) = batcher.as_mut()
         && !b.partial.acc.is_empty()
+        && (b.linger.is_zero() || closing || (inflight_appends.is_empty() && has_blocked_waiter))
     {
-        let last_accepted = b.partial.last_accepted_at.unwrap_or(drained_at);
-        let cut_at = if b.linger.is_zero() {
-            Some(last_accepted)
-        } else {
-            let mut earliest: Option<Instant> = None;
-            let mut consider = |t: Instant| {
-                earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
-            };
-            if let Some(close_at) = closing_at {
-                consider(close_at.max(last_accepted));
-            }
-            if b.linger.elapsed_at(drained_at)
-                && let Some(dl) = b.linger.deadline()
-            {
-                consider(dl);
-            }
-            if inflight_appends.is_empty()
-                && let Some(blocked_at) = blocked_waiter_at
-            {
-                consider(blocked_at.max(last_accepted));
-            }
-            earliest
-        };
-        if let Some(pending_since) = cut_at {
-            cut_partial_batch_at(b, inflight_appends, shared.compression, pending_since);
-        }
+        cut_partial_batch(b, inflight_appends, shared.compression);
     }
 
     DrainStatus::Continue {
@@ -2119,7 +2056,7 @@ impl AppendSessionTask {
             match self.shared.phase() {
                 Phase::Aborted => return CloseCause::Aborted,
                 Phase::Closed => return CloseCause::Clean,
-                Phase::Open | Phase::Closing(_) => {}
+                Phase::Open | Phase::Closing => {}
             }
 
             // Lazy open (`A3`, `T6`): do not open a request until a batch is ready to send.
@@ -2130,7 +2067,6 @@ impl AppendSessionTask {
             }
 
             let attempt_num = retry_backoff.attempt_number();
-            self.shared.set_attempts_made(attempt_num);
             debug!(
                 attempt = attempt_num,
                 inflight = self.inflight_appends.len(),
@@ -2144,7 +2080,6 @@ impl AppendSessionTask {
                 }
                 AttemptResult::Ended(reason) => {
                     retry_backoff.reset();
-                    self.shared.set_attempts_made(1);
                     debug!(
                         reason,
                         inflight = self.inflight_appends.len(),
@@ -2168,7 +2103,6 @@ impl AppendSessionTask {
                     }
 
                     if err.is_server_draining() && made_progress {
-                        self.shared.set_attempts_made(1);
                         debug!(
                             inflight = self.inflight_appends.len(),
                             "reconnecting append session while server drains"
@@ -2180,7 +2114,6 @@ impl AppendSessionTask {
                     err = err.mark_unsent_connection_lost(unacked_sent == 0);
 
                     let attempts = retry_backoff.attempt_number();
-                    self.shared.set_attempts_made(attempts);
                     let err =
                         err.with_context(&self.shared.context.clone().with_attempts(attempts));
                     let attempt_may_have_side_effects =
@@ -2249,8 +2182,6 @@ impl AppendSessionTask {
                 biased;
                 _ = shared.abort_token.cancelled() => return Some(CloseCause::Aborted),
                 _ = notified => {}
-                // Loop back to `drain_commands()` so pre-deadline arrivals coalesce and the
-                // elapsed linger batch is cut with its logical deadline timestamp (`A5a`, `T7c`).
                 _ = wait_linger, if linger_active => {}
             }
         }
@@ -2287,7 +2218,7 @@ impl AppendSessionTask {
                     } else {
                         "session task terminated"
                     };
-                    let aborted = self.shared.aborted_err(reason, state.attempts_made);
+                    let aborted = self.shared.aborted_err(reason);
                     (Some(aborted.clone()), Some(aborted))
                 } else {
                     (None, None)
@@ -2336,7 +2267,7 @@ impl AppendSessionTask {
                     drop(sub.permit);
                     sub.ack_tx.send(Err(closed_err.clone()));
                 }
-                SessionCommand::FlushCut(_) => {}
+                SessionCommand::FlushCut => {}
             }
         }
 
@@ -2400,16 +2331,8 @@ impl AppendSessionTask {
                 DrainStatus::CleanClose => return AttemptExit::CloseComplete,
                 DrainStatus::Continue { grew_inflight } => {
                     if grew_inflight {
-                        // T7c: start the watchdog at the later of when the attempt became idle
-                        // (last ack) and when the new oldest batch became pending, so delayed
-                        // worker polling never grants an extra full timeout interval.
-                        let oldest_since = self
-                            .inflight_appends
-                            .front()
-                            .expect("grew_inflight implies non-empty")
-                            .pending_since;
-                        let attempt = self.attempt.as_mut().expect("attempt active");
-                        attempt.phase_since = attempt.phase_since.max(oldest_since);
+                        // T7c / A3: start a fresh watchdog when the idle attempt receives work.
+                        self.attempt.as_mut().expect("attempt active").phase_since = Instant::now();
                     }
                 }
             }
@@ -2533,30 +2456,7 @@ impl AppendSessionTask {
                     }
                 }, if armed_deadline.is_some() => {
                     if inflight_appends.is_empty() {
-                        // Reconcile any batches/records accepted before the idle deadline so a
-                        // delayed worker cannot bypass `T7c` or the retry budget (`A3`, `T7c`).
-                        match drain_session_commands(shared, inflight_appends, batcher) {
-                            DrainStatus::Aborted => return AttemptExit::Aborted,
-                            DrainStatus::CleanClose => return AttemptExit::CloseComplete,
-                            DrainStatus::Continue { .. } => {}
-                        }
-                        let idle_deadline = armed_deadline.expect("idle timer armed");
-                        match inflight_appends.front() {
-                            None => return AttemptExit::Ended("idle timeout"),
-                            Some(oldest) if oldest.pending_since >= idle_deadline => {
-                                return AttemptExit::Ended("idle timeout");
-                            }
-                            Some(oldest) => {
-                                attempt.phase_since = attempt.phase_since.max(oldest.pending_since);
-                            }
-                        }
-                    }
-                    if let Some(dl) = attempt.oldest_deadline()
-                        && dl > Instant::now()
-                    {
-                        timer.as_mut().reset(dl);
-                        armed_deadline = Some(dl);
-                        continue;
+                        return AttemptExit::Ended("idle timeout");
                     }
                     attempt.acks.retire_connection();
                     return AttemptExit::Error {
@@ -2568,8 +2468,6 @@ impl AppendSessionTask {
                     };
                 }
 
-                // Loop back to `drain_commands()` so pre-deadline timestamped records coalesce
-                // before the elapsed linger batch is cut (`A5a`, `T7c`).
                 _ = wait_linger, if linger_active => {}
 
                 cap = async {
@@ -2748,7 +2646,6 @@ mod tests {
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
-                attempts_made: 1,
                 last_accepted_id: 0,
                 acked_count: 0,
                 last_ack: None,
@@ -3029,7 +2926,7 @@ mod tests {
         let _ = permits.enqueue_waiter(usize::MAX, waker);
 
         assert!(!permits.can_satisfy_at(2, 1));
-        assert!(permits.first_blocked_waiter_at().is_some());
+        assert!(permits.has_blocked_waiter());
         let mut post = PostLock::default();
         permits.wake_eligible(&mut post);
         assert!(post.wakers.is_empty());

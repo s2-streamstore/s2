@@ -376,7 +376,7 @@ async fn spec_a5a_producer_flush_partial_batch_on_backpressure() {
 
 // spec: r1 A5, A5a
 #[tokio::test]
-async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
+async fn spec_a5_a5a_producer_positive_linger_expiry_and_coalescing() {
     let batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
     let server = MockH2Server::start({
         let batch_sizes = batch_sizes.clone();
@@ -402,16 +402,15 @@ async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
     })
     .await;
 
-    // On a current-thread runtime, submit() completes synchronously without yielding to the
-    // session task when capacity is available. Sleeping past `linger` before submitting record 2
-    // means record 1's acceptance-time linger has already elapsed, so they MUST NOT coalesce.
+    // Waiting past `linger` before submitting record 2 lets record 1's linger expire, so the two
+    // records are emitted as separate 1-record batches (`A5`, `A5a`).
     {
         let prod = server
             .stream(no_retry_config())
             .producer(ProducerConfig::new().with_linger(Duration::from_millis(25)))
             .unwrap();
         let t1 = prod.submit(AppendRecord::new("a").unwrap()).await.unwrap();
-        std::thread::sleep(Duration::from_millis(60));
+        tokio::time::sleep(Duration::from_millis(60)).await;
         let t2 = prod.submit(AppendRecord::new("b").unwrap()).await.unwrap();
         assert_eq!(t1.await.unwrap().seq_num, 0);
         assert_eq!(t2.await.unwrap().seq_num, 1);
@@ -419,28 +418,26 @@ async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
         assert_eq!(
             *batch_sizes.lock().unwrap(),
             vec![1, 1],
-            "record accepted after previous record's linger deadline must start a new batch"
+            "record submitted after previous record's linger expires must start a new batch"
         );
     }
 
-    // Delayed wakeup after acceptance: both records accepted BEFORE record 1's linger deadline,
-    // then the task wakes AFTER the deadline has elapsed -> must still coalesce into one batch.
+    // Two records submitted within the same linger window coalesce into a single 2-record batch.
     batch_sizes.lock().unwrap().clear();
     {
         let prod = server
             .stream(no_retry_config())
-            .producer(ProducerConfig::new().with_linger(Duration::from_millis(150)))
+            .producer(ProducerConfig::new().with_linger(Duration::from_millis(50)))
             .unwrap();
         let t1 = prod.submit(AppendRecord::new("e").unwrap()).await.unwrap();
         let t2 = prod.submit(AppendRecord::new("f").unwrap()).await.unwrap();
-        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(t1.await.unwrap().seq_num, 0);
         assert_eq!(t2.await.unwrap().seq_num, 1);
         prod.close().await.unwrap();
         assert_eq!(
             *batch_sizes.lock().unwrap(),
             vec![2],
-            "records accepted within the same linger window must coalesce even when the task wakes late"
+            "records submitted within the same linger window must coalesce"
         );
     }
 }
@@ -1014,38 +1011,86 @@ async fn spec_a4c_e6_close_then_abort_reserve_surfaces_aborted_cause() {
 
 // spec: r1 E7, A8c
 #[tokio::test]
-async fn spec_e7_append_abort_after_retry_includes_attempt_count() {
+async fn spec_e7_append_retry_failure_includes_attempt_count_and_abort_includes_context() {
     let mut srv = ScriptedServer::start().await;
-    let sess = srv
-        .stream(fast_retry_config(3))
-        .append_session(AppendSessionConfig::new())
-        .unwrap();
-    let held = sess.reserve(64).await.unwrap();
-    let ticket = sess.submit(sample_append_input()).await.unwrap();
 
-    let mut a1 = srv.accept().await;
-    let _ = a1.recv().await;
-    a1.reset(h2::Reason::INTERNAL_ERROR);
+    // 1. Attempt failure on attempt 2 includes operation, basin, stream, and attempt count (`E7`).
+    {
+        let sess = srv
+            .stream(fast_retry_config(3))
+            .append_session(AppendSessionConfig::new())
+            .unwrap();
+        let held = sess.reserve(64).await.unwrap();
+        let ticket = sess.submit(sample_append_input()).await.unwrap();
 
-    let mut a2 = srv.accept().await;
-    let _ = a2.recv().await;
+        let mut a1 = srv.accept().await;
+        let _ = a1.recv().await;
+        a1.reset(h2::Reason::INTERNAL_ERROR);
 
-    sess.abort();
-    // Synchronous held-permit submit BEFORE `close().await` must preserve attempt count (`E7`).
-    let permit_err = held.submit(sample_append_input()).unwrap_err();
-    assert_eq!(err_kind(&permit_err), "SessionClosed(Aborted)");
-    assert!(
-        permit_err.to_string().contains("after 2 attempts"),
-        "E7 attempt count missing: {permit_err}"
-    );
+        let mut a2 = srv.accept().await;
+        let _ = a2.recv().await;
+        a2.terminal(412, br#"{"seq_num_mismatch":9}"#);
 
-    let close_err = sess.close().await.unwrap_err();
-    assert_eq!(err_kind(&close_err), "Aborted");
-    assert!(
-        close_err.to_string().contains("after 2 attempts"),
-        "E7 attempt count missing: {close_err}"
-    );
-    let _ = ticket.await;
+        let close_err = sess.close().await.unwrap_err();
+        let permit_err = held.submit(sample_append_input()).unwrap_err();
+        let ticket_err = ticket.await.unwrap_err();
+        assert_eq!(err_kind(&close_err), "Indefinite(SeqNumMismatch)");
+        assert_eq!(
+            err_kind(&permit_err),
+            "SessionClosed(Indefinite(SeqNumMismatch))"
+        );
+        assert_eq!(err_kind(&ticket_err), "Indefinite(SeqNumMismatch)");
+        for msg in [
+            close_err.to_string(),
+            permit_err.to_string(),
+            ticket_err.to_string(),
+        ] {
+            assert!(
+                msg.contains("append_session")
+                    && msg.contains("test-basin")
+                    && msg.contains("test-stream")
+                    && msg.contains("after 2 attempts"),
+                "E7 context/attempt count missing: {msg}"
+            );
+        }
+    }
+
+    // 2. Out-of-band abort includes operation/basin/stream context and stays attempt-agnostic (`E7`
+    //    scopes attempt counts strictly to attempt failures).
+    {
+        let sess = srv
+            .stream(fast_retry_config(3))
+            .append_session(AppendSessionConfig::new())
+            .unwrap();
+        let held = sess.reserve(64).await.unwrap();
+        let ticket = sess.submit(sample_append_input()).await.unwrap();
+
+        let mut a1 = srv.accept().await;
+        let _ = a1.recv().await;
+        a1.reset(h2::Reason::INTERNAL_ERROR);
+
+        let mut a2 = srv.accept().await;
+        let _ = a2.recv().await;
+
+        sess.abort();
+        let permit_err = held.submit(sample_append_input()).unwrap_err();
+        assert_eq!(err_kind(&permit_err), "SessionClosed(Aborted)");
+        let close_err = sess.close().await.unwrap_err();
+        assert_eq!(err_kind(&close_err), "Aborted");
+        for msg in [permit_err.to_string(), close_err.to_string()] {
+            assert!(
+                msg.contains("append_session")
+                    && msg.contains("test-basin")
+                    && msg.contains("test-stream"),
+                "E7 context missing: {msg}"
+            );
+            assert!(
+                !msg.contains("attempts"),
+                "out-of-band abort error should stay attempt-agnostic: {msg}"
+            );
+        }
+        let _ = ticket.await;
+    }
 }
 
 // spec: r1 A6a, A8
@@ -1452,186 +1497,6 @@ async fn spec_t7c_ack_watchdog_stall_and_retry() {
             .expect("close must not hang")
             .unwrap_err();
         assert_eq!(err_kind(&close_err), "Timeout");
-    }
-}
-
-// spec: r1 A3, A5a, T7c
-#[tokio::test]
-async fn spec_t7c_a3_a5a_delayed_worker_reconciles_timers_and_timestamps() {
-    use futures_util::FutureExt;
-
-    // 1. AppendSession & Producer (max_batch_records = 1) on an established idle attempt: accept at
-    //    idle second 89.8 (request_timeout = 100ms, max_attempts = 1), block the worker past both
-    //    the 89.9s T7c deadline and the 90.0s idle timer (to 90.1s) so both `&mut timer` and
-    //    `notified` are ready simultaneously. Must fail Attempt 1 with TimeoutError rather than
-    //    ending as idle and opening a fresh attempt.
-    for is_producer in [false, true] {
-        let mut srv = ScriptedServer::start().await;
-        let stream = srv.stream_with(|cfg| {
-            cfg.with_request_timeout(Duration::from_millis(100))
-                .with_retry(no_retry_config())
-        });
-        let handle = if is_producer {
-            AppendHandle::Producer(
-                stream
-                    .producer(
-                        ProducerConfig::new()
-                            .with_linger(Duration::from_secs(5))
-                            .with_max_batch_records(1),
-                    )
-                    .unwrap(),
-            )
-        } else {
-            AppendHandle::open(HandleMode::Session, &stream)
-        };
-
-        let t0 = handle.submit_sample().await.unwrap();
-        let mut attempt = srv.accept().await;
-        let _ = attempt.recv().await;
-        attempt.ack(0, 1);
-        assert_eq!(t0.await.unwrap(), 0);
-
-        // Advance in 10s steps with a brief real-time yield so loopback h2 answers keep-alive
-        // PINGs on the established idle connection up to idle second 89.8 (200ms before idle).
-        for _ in 0..8 {
-            advance_virtual_time(Duration::from_secs(10)).await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        advance_virtual_time(Duration::from_millis(9_800)).await;
-
-        // Accept at ~89.8s without yielding to the session worker, then block the single runtime
-        // thread for 300ms past both the 100ms T7c deadline and the 90s idle timeout.
-        let t1 = handle
-            .submit_sample()
-            .now_or_never()
-            .expect("submit with free capacity completes synchronously")
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-
-        let err = t1.await.unwrap_err();
-        assert_eq!(
-            err_kind(&err),
-            "SessionClosed(Timeout)",
-            "is_producer={is_producer}"
-        );
-        assert_eq!(
-            err_kind(&handle.close().await.unwrap_err()),
-            "Timeout",
-            "is_producer={is_producer}"
-        );
-        assert_eq!(
-            srv.server.request_count(),
-            1,
-            "is_producer={is_producer}: idle timer must not reopen a fresh attempt bypassing T7c"
-        );
-    }
-
-    // 2. Established Producer with positive linger: record A arms linger at t=0 (deadline 100ms),
-    //    record B is accepted at ~30ms without yielding, then the single runtime thread is blocked
-    //    for 120ms past the deadline so both `wait_linger` and `notified` are ready simultaneously
-    //    -> must coalesce A and B into 1 batch.
-    {
-        let mut srv = ScriptedServer::start().await;
-        let prod = srv
-            .stream(no_retry_config())
-            .producer(ProducerConfig::new().with_linger(Duration::from_millis(100)))
-            .unwrap();
-
-        let t0 = prod
-            .submit(AppendRecord::new("seed").unwrap())
-            .await
-            .unwrap();
-        advance_virtual_time(Duration::from_millis(110)).await;
-        let mut attempt = srv.accept().await;
-        let b0 = attempt.recv().await;
-        assert_eq!(b0.records.len(), 1);
-        attempt.ack(0, 1);
-        assert_eq!(t0.await.unwrap().seq_num, 0);
-
-        // Now the attempt is established and idle. Record A arms linger (deadline +100ms).
-        let ta = prod.submit(AppendRecord::new("a").unwrap()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        // Accept record B at ~30ms (before A's 100ms deadline) without yielding, then block the
-        // worker past A's deadline so both linger timer and command notification are ready.
-        let tb = prod
-            .submit(AppendRecord::new("b").unwrap())
-            .now_or_never()
-            .expect("submit with free capacity completes synchronously")
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(120));
-
-        let coalesced = attempt.recv().await;
-        assert_eq!(
-            coalesced.records.len(),
-            2,
-            "records accepted before linger deadline on an established attempt must coalesce"
-        );
-        attempt.ack(1, 3);
-        assert_eq!(ta.await.unwrap().seq_num, 1);
-        assert_eq!(tb.await.unwrap().seq_num, 2);
-        prod.close().await.unwrap();
-    }
-
-    // 3. Established idle Producer with long linger: record 1 (600 KiB) lingers at 89.0s, a second
-    //    caller blocks in reserve(600 KiB) at 89.8s triggering `A5a`, then the single runtime
-    //    thread stalls for 300ms past both `89.8s + 100ms` (`T7c`) and `90.0s` (`A3` idle). Must
-    //    timestamp the capacity-triggered cut at the waiter's enqueue time (`89.8s`) and fail
-    //    Attempt 1 with `TimeoutError` rather than ending as idle and opening a fresh attempt.
-    {
-        let mut srv = ScriptedServer::start().await;
-        let stream = srv.stream_with(|cfg| {
-            cfg.with_request_timeout(Duration::from_millis(100))
-                .with_retry(no_retry_config())
-        });
-        let prod = stream
-            .producer(
-                ProducerConfig::new()
-                    .with_max_unacked_bytes(ONE_MIB)
-                    .with_max_batch_bytes(ONE_MIB)
-                    .with_linger(Duration::from_secs(60)),
-            )
-            .unwrap();
-
-        let t0 = prod
-            .submit(AppendRecord::new("seed").unwrap())
-            .await
-            .unwrap();
-        advance_virtual_time(Duration::from_secs(60)).await;
-        let mut attempt = srv.accept().await;
-        let _ = attempt.recv().await;
-        attempt.ack(0, 1);
-        assert_eq!(t0.await.unwrap().seq_num, 0);
-
-        for _ in 0..8 {
-            advance_virtual_time(Duration::from_secs(10)).await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        advance_virtual_time(Duration::from_secs(9)).await;
-
-        let t1 = prod
-            .submit(AppendRecord::new(vec![b'a'; 600 * 1024]).unwrap())
-            .await
-            .unwrap();
-        // Let the worker drain record 1 into its lingering partial batch while idle.
-        tokio::task::yield_now().await;
-        advance_virtual_time(Duration::from_millis(800)).await;
-
-        let mut waiting = Box::pin(prod.reserve(600 * 1024));
-        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-        std::thread::sleep(Duration::from_millis(300));
-
-        assert_eq!(err_kind(&t1.await.unwrap_err()), "SessionClosed(Timeout)");
-        assert_eq!(
-            err_kind(&waiting.await.unwrap_err()),
-            "SessionClosed(Timeout)"
-        );
-        assert_eq!(err_kind(&prod.close().await.unwrap_err()), "Timeout");
-        assert_eq!(
-            srv.server.request_count(),
-            1,
-            "A5a capacity-cut batch must use waiter enqueue time so idle timer cannot bypass T7c"
-        );
     }
 }
 

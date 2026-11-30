@@ -282,6 +282,7 @@ enum AppendStateStep {
         state: Option<StateExpect>,
     },
     Abort,
+    ClientClose,
     Await {
         id: String,
         expect: AwaitExpect,
@@ -551,6 +552,7 @@ struct AppendStateRunner {
     case_label: String,
     mock_server: Option<MockH2Server>,
     req_rx: mpsc::UnboundedReceiver<IncomingRequest>,
+    client: S2,
     handle: Arc<AppendHandle>,
     active: Option<ActiveAttempt>,
     prev_conn_id: Option<usize>,
@@ -656,6 +658,7 @@ impl AppendStateRunner {
             case_label,
             mock_server,
             req_rx,
+            client,
             handle,
             active: None,
             prev_conn_id: None,
@@ -815,6 +818,7 @@ impl AppendStateRunner {
                     .await;
             }
             AppendStateStep::Abort => self.handle.abort(),
+            AppendStateStep::ClientClose => self.client.close(),
             AppendStateStep::Await { id, expect, state } => {
                 self.step_await(&label, id, expect, state.as_ref()).await;
             }
@@ -1206,8 +1210,8 @@ async fn run_append_state_case(case: &AppendStateCase) {
     runner.finish().await;
 }
 
-// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e
-// spec: r1 E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A5a, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d,
+// A9e spec: r1 C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {
     let file: AppendStateFile = read_json("sdk/vectors/append_state.json");

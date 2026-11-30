@@ -635,12 +635,8 @@ impl Linger {
     }
 
     pub(crate) fn arm_now(&mut self) {
-        self.arm_at(Instant::now());
-    }
-
-    pub(crate) fn arm_at(&mut self, arrived_at: Instant) {
         if !self.duration.is_zero() {
-            self.deadline = arrived_at.checked_add(self.duration);
+            self.deadline = Instant::now().checked_add(self.duration);
         }
     }
 
@@ -649,11 +645,7 @@ impl Linger {
     }
 
     pub(crate) fn elapsed(&self) -> bool {
-        self.elapsed_at(Instant::now())
-    }
-
-    pub(crate) fn elapsed_at(&self, now: Instant) -> bool {
-        self.deadline.is_some_and(|d| now >= d)
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     pub(crate) fn poll_sleep(&mut self, cx: &mut Context<'_>) -> bool {
@@ -663,10 +655,6 @@ impl Linger {
 
     pub(crate) fn is_armed(&self) -> bool {
         self.deadline.is_some()
-    }
-
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.deadline
     }
 
     pub(crate) async fn wait(&mut self) {
