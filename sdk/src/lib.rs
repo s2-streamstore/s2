@@ -99,20 +99,19 @@ Choose the append surface that matches your workload:
   [`ReadBatchSession`](read_session::ReadBatchSession). Both open synchronously, expose an
   inherent `.next().await` method (as well as [`futures_core::Stream`]), reconnect automatically
   according to [`ReadSessionConfig`](read_session::ReadSessionConfig), and provide
-  [`ReadSessionState`](read_session::ReadSessionState) / [`caught_up`](read_session::ReadSession::caught_up)
-  for concurrent progress observation. (Note: [`caught_up`](read_session::ReadSession::caught_up)
-  only observes session progress and does not drive reading; always poll `.next()` concurrently.)
+  [`until_caught_up`](read_session::ReadSession::until_caught_up) for pull-driven catch-up before
+  switching to live tailing.
 
 ## Error Handling
 
 Every operation returns the narrowest flat error enum for its surface:
 
 * [`RequestError`](error::RequestError) — account, basin, stream-management, and metrics ops
-* [`ReadError`](error::ReadError) / [`ReadSessionError`](error::ReadSessionError) — `check_tail`, unary reads, and opening/iterating continuous read sessions
+* [`ReadError`](error::ReadError) — `check_tail`, unary reads, and opening/iterating continuous read sessions
 * [`AppendError`](error::AppendError) / [`AppendSessionError`](error::AppendSessionError) — unary appends, and opening/using append sessions and producers
 * [`ValidationError`](error::ValidationError) — returned by client constructors, [`with_retry`](S2::with_retry), standalone batchers, and validated value types
 
-All of these convert into [`S2Error`]; [`S2Error`] and the five operation error enums expose
+All of these convert into [`S2Error`]; [`S2Error`] and the four operation error enums expose
 [`is_retryable`](S2Error::is_retryable),
 [`has_no_side_effects`](S2Error::has_no_side_effects),
 [`server_error`](S2Error::server_error), [`known_code`](S2Error::known_code), and
@@ -228,7 +227,6 @@ pub mod append_session {
 /// [`ReadBatchSession`](read_session::ReadBatchSession).
 pub mod read_session {
     pub use crate::session::read::{
-        CaughtUp, ReadBatchSession, ReadSession, ReadSessionConfig, ReadSessionRetryPolicy,
-        ReadSessionState,
+        ReadBatchSession, ReadSession, ReadSessionConfig, ReadSessionRetryPolicy, UntilCaughtUp,
     };
 }

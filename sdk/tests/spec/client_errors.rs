@@ -23,9 +23,9 @@ use s2_api::v1::{
 use s2_sdk::{
     S2, S2Basin, S2Stream,
     append_session::{AppendSession, AppendSessionConfig},
-    error::{AppendError, AppendSessionError, ReadError, ReadSessionError, RequestError, S2Error},
+    error::{AppendError, AppendSessionError, ReadError, RequestError, S2Error},
     producer::{Producer, ProducerConfig},
-    read_session::{ReadBatchSession, ReadSession, ReadSessionConfig, ReadSessionState},
+    read_session::{ReadBatchSession, ReadSession, ReadSessionConfig, UntilCaughtUp},
     types::{
         AccessTokenScope, AppendInput, AppendRecord, AppendRecordBatch, AppendRetryPolicy,
         Compression, CreateBasinInput, CreateStreamInput, EncryptionKey, Header, Http2Config,
@@ -535,8 +535,8 @@ async fn spec_e2_e6_s2s_terminal_frames_end_to_end() {
         .await
         .expect("expected terminal error item")
         .expect_err("expected terminal error");
-    let ReadSessionError::ReadUnwritten(e) = &read_err else {
-        panic!("expected ReadSessionError::ReadUnwritten, got {read_err:?}");
+    let ReadError::ReadUnwritten(e) = &read_err else {
+        panic!("expected ReadError::ReadUnwritten, got {read_err:?}");
     };
     assert_eq!(e.tail.seq_num, 5);
     assert_eq!(e.tail.timestamp, 1234);
@@ -610,7 +610,6 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
             ReadSessionConfig::default(),
         )
         .expect("open read session");
-    let caught_up = read_session.caught_up();
 
     let append_ticket = append_session
         .submit(sample_append_input())
@@ -708,14 +707,9 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .unwrap()
         .expect("read session yields AbortedError");
     assert!(
-        matches!(read_item, Err(ReadSessionError::Aborted(_))),
+        matches!(read_item, Err(ReadError::Aborted(_))),
         "{read_item:?}"
     );
-    let cu_err = tokio::time::timeout(Duration::from_secs(1), caught_up)
-        .await
-        .expect("caught_up must fail promptly")
-        .expect_err("caught_up must fail");
-    assert!(matches!(cu_err, ReadSessionError::Aborted(_)), "{cu_err:?}");
 
     // New calls on closed client or handles fail immediately with ClientClosedError.
     assert!(matches!(
@@ -743,14 +737,14 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
             ReadInput::new(ReadStart::TAIL),
             ReadSessionConfig::default()
         ),
-        Err(ReadSessionError::ClientClosed(_))
+        Err(ReadError::ClientClosed(_))
     ));
     assert!(matches!(
         stream.read_batch_session(
             ReadInput::new(ReadStart::TAIL),
             ReadSessionConfig::default()
         ),
-        Err(ReadSessionError::ClientClosed(_))
+        Err(ReadError::ClientClosed(_))
     ));
     // C12: stateless input/option validation precedes `ClientClosedError` uniformly across all
     // client and handle methods (`A2`, `C2`, `C9`, `D4`, `D5`, `R2`).
@@ -786,14 +780,14 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
             ReadInput::new(ReadStart::TAIL).with_count(0),
             ReadSessionConfig::default()
         ),
-        Err(ReadSessionError::Validation(_))
+        Err(ReadError::Validation(_))
     ));
     assert!(matches!(
         stream.read_batch_session(
             ReadInput::new(ReadStart::TAIL).with_bytes(0),
             ReadSessionConfig::default()
         ),
-        Err(ReadSessionError::Validation(_))
+        Err(ReadError::Validation(_))
     ));
     assert!(matches!(
         stream.append_session(AppendSessionConfig::new().with_max_unacked_bytes(0)),
@@ -1094,7 +1088,7 @@ async fn spec_t4_s2_attempt_header_unary_and_sessions() {
         .expect("should terminate with server_draining")
         .expect_err("must exhaust budget on immediate server_draining");
     assert!(
-        matches!(err, ReadSessionError::Server(ref se) if se.code.as_deref() == Some("server_draining")),
+        matches!(err, ReadError::Server(ref se) if se.code.as_deref() == Some("server_draining")),
         "{err:?}"
     );
     assert_eq!(
@@ -1220,7 +1214,7 @@ async fn spec_t6_connection_retirement_on_server_draining_and_hot_server() {
         .expect("must fail after hot_server consumes budget")
         .expect_err("hot_server must exhaust budget");
     assert!(
-        matches!(err, ReadSessionError::Server(ref se) if se.code.as_deref() == Some("hot_server")),
+        matches!(err, ReadError::Server(ref se) if se.code.as_deref() == Some("hot_server")),
         "{err:?}"
     );
     let conns = session_conns.lock().unwrap().clone();
@@ -1290,10 +1284,10 @@ async fn spec_c5_c7_c10_c11_d1_a1_transport_user_agent_inputs_concurrency_and_bi
     assert_send_sync::<S2Stream>();
     assert_send_sync::<AppendSession>();
     assert_send_sync::<Producer>();
-    assert_send_sync::<ReadSessionState>();
     assert_send_sync::<ReadSession>();
     assert_send_sync::<ReadBatchSession>();
-    assert_send_sync::<s2_sdk::read_session::CaughtUp>();
+    assert_send_sync::<UntilCaughtUp<'_, ReadSession>>();
+    assert_send_sync::<UntilCaughtUp<'_, ReadBatchSession>>();
 
     let seen_user_agents = Arc::new(Mutex::new(Vec::<String>::new()));
     let stored = Arc::new(Mutex::new(Vec::<api::stream::proto::AppendRecord>::new()));
@@ -1816,7 +1810,7 @@ async fn spec_t2_t7_t7b_m1_retry_safety_request_tokens_and_timeouts() {
         )
         .unwrap();
     let err = sess.next().await.unwrap().unwrap_err();
-    assert!(matches!(err, ReadSessionError::Timeout(_)), "{err:?}");
+    assert!(matches!(err, ReadError::Timeout(_)), "{err:?}");
     assert!(err.is_retryable());
 }
 
@@ -1994,7 +1988,7 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
     assert!(s2_err.is_retryable());
     assert!(!s2_err.has_no_side_effects());
 
-    // E8: AppendSession ticket dropped unawaited, plus ReadSession caught_up dropped unawaited.
+    // E8: AppendSession ticket dropped unawaited, and ReadSession error delivered cleanly.
     let append_sess = stream.append_session(AppendSessionConfig::new()).unwrap();
     let unawaited_ticket = append_sess
         .submit(AppendInput::new(
@@ -2012,8 +2006,6 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let unawaited_cu = read_sess.caught_up();
-    drop(unawaited_cu);
     let read_err = read_sess.next().await.unwrap().unwrap_err();
     assert!(read_err.is_retryable());
     assert!(read_err.has_no_side_effects());
@@ -2242,15 +2234,13 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
         StatusCode::RANGE_NOT_SATISFIABLE
     );
     assert!(unwritten.server_error().has_no_side_effects());
-    let read_unwritten: ReadError = unwritten.clone().into();
+    let read_unwritten: ReadError = unwritten.into();
     assert!(!read_unwritten.is_retryable() && read_unwritten.has_no_side_effects());
     assert_eq!(
         read_unwritten.server_error().unwrap().status,
         StatusCode::RANGE_NOT_SATISFIABLE
     );
-    let read_sess_unwritten: ReadSessionError = unwritten.into();
-    assert!(!read_sess_unwritten.is_retryable() && read_sess_unwritten.has_no_side_effects());
-    let s2_unwritten = S2Error::from(read_sess_unwritten);
+    let s2_unwritten = S2Error::from(read_unwritten);
     assert!(!s2_unwritten.is_retryable() && s2_unwritten.has_no_side_effects());
     assert_eq!(
         s2_unwritten.server_error().unwrap().status,
@@ -2300,8 +2290,7 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
     assert!(lost_indef.is_retryable() && !lost_indef.has_no_side_effects());
     assert!(!AppendError::from(lost_indef.clone()).has_no_side_effects());
     assert!(ReadError::from(lost_indef.clone()).has_no_side_effects());
-    assert!(S2Error::from(ReadError::from(lost_indef.clone())).has_no_side_effects());
-    assert!(S2Error::from(ReadSessionError::from(lost_indef)).has_no_side_effects());
+    assert!(S2Error::from(ReadError::from(lost_indef)).has_no_side_effects());
 
     let lost_def = ConnectionLostError::new("refused").with_no_side_effects(true);
     assert!(lost_def.is_retryable() && lost_def.has_no_side_effects());
@@ -2310,7 +2299,7 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
     let timeout = TimeoutError::new("ack timeout");
     assert!(timeout.is_retryable() && !timeout.has_no_side_effects());
     assert!(!AppendSessionError::from(timeout.clone()).has_no_side_effects());
-    assert!(S2Error::from(ReadSessionError::from(timeout)).has_no_side_effects());
+    assert!(S2Error::from(ReadError::from(timeout)).has_no_side_effects());
 
     let proto_indef = ProtocolError::new("bad frame");
     assert!(!proto_indef.is_retryable() && !proto_indef.has_no_side_effects());
@@ -2326,9 +2315,9 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
     let aborted = AbortedError::new("client closed");
     assert!(!aborted.is_retryable() && !aborted.has_no_side_effects());
     assert!(!AppendError::from(aborted.clone()).has_no_side_effects());
-    assert!(S2Error::from(ReadSessionError::from(aborted)).has_no_side_effects());
+    assert!(S2Error::from(ReadError::from(aborted)).has_no_side_effects());
 
-    // 3. Wrappers preserve source(), predicates, and nested read-only upcasts.
+    // 3. Wrappers preserve source(), predicates, and nested upcasts.
     let rate_limited = AppendError::from(
         ServerError::new(StatusCode::TOO_MANY_REQUESTS, "slow down")
             .with_code(ErrorCode::RateLimited),
@@ -2351,20 +2340,20 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
     let clean_closed_err = AppendSessionError::from(clean_closed);
     assert!(!clean_closed_err.is_retryable() && clean_closed_err.has_no_side_effects());
 
-    let read_closed = SessionClosedError::new(Some(ReadSessionError::Timeout(TimeoutError::new(
-        "heartbeat timeout",
-    ))));
+    let failed_closed = SessionClosedError::new(Some(AppendSessionError::Timeout(
+        TimeoutError::new("ack timeout"),
+    )));
     assert!(
-        read_closed
+        failed_closed
             .source()
-            .and_then(|s| s.downcast_ref::<ReadSessionError>())
+            .and_then(|s| s.downcast_ref::<AppendSessionError>())
             .is_some()
     );
-    let read_closed_err = ReadSessionError::from(read_closed);
-    assert!(!read_closed_err.is_retryable() && read_closed_err.has_no_side_effects());
-    let s2_read_closed: S2Error = read_closed_err.into();
-    assert!(!s2_read_closed.is_retryable() && s2_read_closed.has_no_side_effects());
-    assert!(s2_read_closed.failure().unwrap().has_no_side_effects());
+    let failed_closed_err = AppendSessionError::from(failed_closed);
+    assert!(!failed_closed_err.is_retryable() && failed_closed_err.has_no_side_effects());
+    let s2_failed_closed: S2Error = failed_closed_err.into();
+    assert!(!s2_failed_closed.is_retryable() && s2_failed_closed.has_no_side_effects());
+    assert!(!s2_failed_closed.failure().unwrap().has_no_side_effects());
 }
 
 #[tokio::test]
@@ -2621,26 +2610,23 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     );
 
     // 7. Closing base_s2 immediately aborts derived handles and their active sessions (C12/R9d).
-    //    Per R7/R8, an already-caught-up session preserves `is_caught_up == true` and resolved
-    //    `caught_up()` while iteration still fails with `AbortedError`; an open, non-caught-up
-    //    session fails its pending `caught_up()` immediately with `AbortedError`.
+    //    Per R7c/R8a, an already-caught-up session preserves `is_caught_up == true` and
+    //    `until_caught_up()` ends cleanly while normal iteration still fails with `AbortedError`;
+    //    an open, non-caught-up session fails both `until_caught_up()` and `next()` with
+    //    `AbortedError`.
     let mut live_rs = all_stream
         .read_session(
             ReadInput::new(ReadStart::SeqNum(0)),
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let mut live_cu = live_rs.caught_up();
-    let caught_tail = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::select! {
-            res = &mut live_cu => res.unwrap(),
-            item = live_rs.next() => panic!("unexpected record/end before catchup: {item:?}"),
-        }
-    })
-    .await
-    .expect("read session must catch up while iterating");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), live_rs.until_caught_up().next())
+            .await
+            .expect("read session must catch up via until_caught_up")
+            .is_none()
+    );
     assert!(live_rs.is_caught_up());
-    let live_state = live_rs.state();
 
     let mut pending_rs = all_stream
         .read_session(
@@ -2648,27 +2634,26 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let pending_cu = pending_rs.caught_up();
     assert!(!pending_rs.is_caught_up());
 
     base_s2.close();
     assert!(
-        live_state.is_caught_up(),
+        live_rs.is_caught_up(),
         "R7c/R9d: aborting an already-caught-up session preserves is_caught_up"
     );
-    assert_eq!(live_state.caught_up().await.unwrap(), caught_tail);
-    assert!(matches!(
-        pending_cu.await,
-        Err(ReadSessionError::Aborted(_))
-    ));
+    assert!(
+        live_rs.until_caught_up().next().await.is_none(),
+        "R8a: until_caught_up on already-caught-up session ends cleanly even with pending abort"
+    );
     let abort_err = live_rs.next().await.unwrap().unwrap_err();
     assert!(
-        matches!(abort_err, ReadSessionError::Aborted(_)),
+        matches!(abort_err, ReadError::Aborted(_)),
         "expected AbortedError on derived session after base S2::close(), got {abort_err:?}"
     );
+    assert!(live_rs.is_caught_up());
     assert!(matches!(
-        pending_rs.next().await,
-        Some(Err(ReadSessionError::Aborted(_)))
+        pending_rs.until_caught_up().next().await,
+        Some(Err(ReadError::Aborted(_)))
     ));
     assert!(matches!(
         all_stream.check_tail().await,
@@ -2813,7 +2798,7 @@ async fn spec_s2s_non_200_2xx_handshake_fails_with_protocol_error() {
         .expect("204 handshake must yield an error, not clean end")
         .expect_err("204 handshake must fail ReadSession");
     assert!(
-        matches!(err, ReadSessionError::Protocol(_)),
+        matches!(err, ReadError::Protocol(_)),
         "expected ProtocolError on 204 read session handshake, got {err:?}"
     );
 
@@ -3016,4 +3001,142 @@ async fn spec_c11_c12_concurrent_checkout_and_h2_waker_close_never_deadlocks() {
             .unwrap_err();
         assert!(matches!(err, ReadError::Aborted(_)), "iter {iter}: {err:?}");
     }
+}
+
+// spec: r1 T3
+#[tokio::test]
+async fn spec_t3_session_handshakes_honor_retry_after_ms_uncapped() {
+    use tokio::time::Instant;
+
+    let retry_cfg = RetryConfig::new()
+        .with_max_attempts(3)
+        .with_min_base_delay(Duration::from_millis(5))
+        .with_max_base_delay(Duration::from_millis(10));
+
+    // 1. ReadSession handshake 429 with retry-after-ms=160 (above max_base_delay=10ms), then
+    //    malformed retry-after-ms ignored, then 200 OK.
+    let read_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let read_server = MockH2Server::start({
+        let read_times = read_times.clone();
+        move |_conn_id, _req, mut respond| {
+            let read_times = read_times.clone();
+            async move {
+                let attempt = {
+                    let mut times = read_times.lock().unwrap();
+                    times.push(Instant::now());
+                    times.len()
+                };
+                match attempt {
+                    1 => {
+                        let resp = http::Response::builder()
+                            .status(429)
+                            .header("content-type", "application/json")
+                            .header("retry-after-ms", "160")
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut send) = respond.send_response(resp, false) {
+                            let _ = send.send_data(
+                                Bytes::from_static(
+                                    br#"{"code":"rate_limited","message":"slow down"}"#,
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    2 => {
+                        let resp = http::Response::builder()
+                            .status(429)
+                            .header("content-type", "application/json")
+                            .header("retry-after-ms", "bogus")
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut send) = respond.send_response(resp, false) {
+                            let _ = send.send_data(
+                                Bytes::from_static(
+                                    br#"{"code":"rate_limited","message":"malformed header"}"#,
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(mut s2s) = S2sResponder::open(respond) {
+                            s2s.send_regular(&proto_read_batch(0, 1), false, true);
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let mut rs = read_server
+        .stream(retry_cfg)
+        .read_session(
+            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
+            ReadSessionConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
+    assert!(rs.next().await.is_none());
+    let times = read_times.lock().unwrap().clone();
+    assert_eq!(times.len(), 3);
+    let gap1 = times[1].saturating_duration_since(times[0]);
+    assert!(
+        gap1 >= Duration::from_millis(140),
+        "T3: ReadSession handshake must honor retry-after-ms=160 uncapped by max_base_delay, got {gap1:?}"
+    );
+
+    // 2. AppendSession handshake 429 with retry-after-ms=160 (above max_base_delay=10ms), then 200
+    //    OK with AppendAck.
+    let append_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let append_server = MockH2Server::start({
+        let append_times = append_times.clone();
+        move |_conn_id, req, mut respond| {
+            let append_times = append_times.clone();
+            async move {
+                let attempt = {
+                    let mut times = append_times.lock().unwrap();
+                    times.push(Instant::now());
+                    times.len()
+                };
+                if attempt == 1 {
+                    let resp = http::Response::builder()
+                        .status(429)
+                        .header("content-type", "application/json")
+                        .header("retry-after-ms", "160")
+                        .body(())
+                        .unwrap();
+                    if let Ok(mut send) = respond.send_response(resp, false) {
+                        let _ = send.send_data(
+                            Bytes::from_static(br#"{"code":"rate_limited","message":"slow down"}"#),
+                            true,
+                        );
+                    }
+                } else if let Some(mut s2s) = S2sResponder::open(respond) {
+                    let mut body = req.into_body();
+                    let mut buf = BytesMut::new();
+                    let _ = read_one_s2s_frame(&mut body, &mut buf, true).await;
+                    s2s.send_regular(&proto_append_ack(0, 1), false, true);
+                }
+            }
+        }
+    })
+    .await;
+
+    let sess = append_server
+        .stream(retry_cfg)
+        .append_session(AppendSessionConfig::default())
+        .unwrap();
+    let ticket = sess.submit(sample_append_input()).await.unwrap();
+    let ack = ticket.await.unwrap();
+    assert_eq!(ack.end.seq_num, 1);
+    sess.close().await.unwrap();
+    let times = append_times.lock().unwrap().clone();
+    assert_eq!(times.len(), 2);
+    let gap = times[1].saturating_duration_since(times[0]);
+    assert!(
+        gap >= Duration::from_millis(140),
+        "T3: AppendSession handshake must honor retry-after-ms=160 uncapped by max_base_delay, got {gap:?}"
+    );
 }

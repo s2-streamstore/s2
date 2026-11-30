@@ -33,9 +33,9 @@ use crate::{
     client::{self, StreamingResponse, UnaryResponse},
     error::{
         AbortedError, AppendSessionError, ClientClosedError, ConnectionLostError, ErrorCode,
-        ErrorContext, OpScope, ProtocolError, ReadSessionError, TransportError, ValidationError,
+        ErrorContext, OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
-    retry::RetryBackoff,
+    retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -634,7 +634,7 @@ impl<'a> UnaryCall<'a> {
                 && is_safe_to_retry(&err, self.retry_safety)
                 && let Some(backoff) = retry_backoff.next()
             {
-                let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
+                let delay = apply_retry_after(backoff, retry_after);
                 debug!(
                     err = %err,
                     attempt = attempts,
@@ -651,7 +651,7 @@ impl<'a> UnaryCall<'a> {
                 let aborted = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => true,
-                    _ = tokio::time::sleep(delay) => false,
+                    _ = RetrySleep::new(delay) => false,
                 };
                 if aborted {
                     return Err(AbortedError::new_with_context(
@@ -872,7 +872,7 @@ impl BasinClient {
         headers: &StreamHeaders,
         attempt: u32,
         ctx: ErrorContext,
-    ) -> Result<(client::StreamingResponse, Option<String>), E>
+    ) -> Result<(client::StreamingResponse, Option<String>), SessionOpenError<E>>
     where
         E: TransportError + Send + 'static,
     {
@@ -880,17 +880,19 @@ impl BasinClient {
             .header(CONTENT_TYPE, CONTENT_TYPE_S2S)
             .header(S2_ATTEMPT, attempt_header_value(attempt))
             .build()
-            .map_err(|e| E::from_http(e, ctx.clone()))?;
+            .map_err(|e| SessionOpenError::without_retry_after(E::from_http(e, ctx.clone())))?;
         self.apply_basin_header(&mut request);
         headers.apply(&mut request);
 
         let (response, access_token) = self
             .base
             .init_streaming_authorized::<E>(request, ctx.clone())
-            .await?;
+            .await
+            .map_err(SessionOpenError::without_retry_after)?;
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = parse_retry_after_ms(response.headers());
             let (bytes, retire_handle) = response.into_bytes_with_retire_handle().await;
             let error = E::from_http_response(status, &bytes, ctx);
             if error.should_retire_connection() {
@@ -898,17 +900,19 @@ impl BasinClient {
             }
             self.base
                 .invalidate_access_token_if_rejected(&error, access_token.as_deref());
-            return Err(error);
+            return Err(SessionOpenError { error, retry_after });
         }
         if response.status() != StatusCode::OK {
-            return Err(ProtocolError::new_with_context(
-                format!(
-                    "expected 200 OK for s2s session handshake, got {}",
-                    response.status().as_u16()
-                ),
-                ctx,
-            )
-            .into());
+            return Err(SessionOpenError::without_retry_after(
+                ProtocolError::new_with_context(
+                    format!(
+                        "expected 200 OK for s2s session handshake, got {}",
+                        response.status().as_u16()
+                    ),
+                    ctx,
+                )
+                .into(),
+            ));
         }
 
         Ok((response, access_token))
@@ -1034,7 +1038,7 @@ impl BasinClient {
             Streaming<AppendAck, AppendSessionError>,
             client::H2SendStream,
         ),
-        AppendSessionError,
+        SessionOpenError<AppendSessionError>,
     > {
         // Keep attempts at 1 here; the session task owns retry accounting across budget resets
         // (`T5a`) and attaches the real attempt count when settling an error (`E7`).
@@ -1058,17 +1062,33 @@ impl BasinClient {
         end: ReadEnd,
         headers: &StreamHeaders,
         attempt: u32,
-    ) -> Result<Streaming<ReadBatch, ReadSessionError>, ReadSessionError> {
+    ) -> Result<Streaming<ReadBatch, ReadError>, SessionOpenError<ReadError>> {
         let ctx = self.stream_scope(op, name, true).context(1);
         let builder = self
             .get(stream_records_path(name))
             .query(&start)
             .query(&end);
         let (response, access_token) = self
-            .init_s2s_response::<ReadSessionError>(builder, headers, attempt, ctx.clone())
+            .init_s2s_response::<ReadError>(builder, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, retire_handle) = response.into_stream();
         Ok(self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx))
+    }
+}
+
+/// Error returned when opening an S2S streaming session fails before the `200 OK` handshake
+/// completes, carrying any parsed `retry-after-ms` floor from a non-2xx HTTP response (`T3`).
+pub(crate) struct SessionOpenError<E> {
+    pub(crate) error: E,
+    pub(crate) retry_after: Option<Duration>,
+}
+
+impl<E> SessionOpenError<E> {
+    fn without_retry_after(error: E) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
     }
 }
 

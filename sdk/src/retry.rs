@@ -1,8 +1,63 @@
-use std::time::Duration;
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use rand::{RngExt, rng};
+use tokio::time::Instant;
 
-use crate::types::RetryConfig;
+use crate::{batching::ReusableSleep, types::RetryConfig};
+
+/// Apply an optional `retry-after-ms` floor to a computed backoff delay (`T3`: raises the delay
+/// to at least `retry-after-ms`, uncapped by `max_base_delay`).
+pub(crate) fn apply_retry_after(backoff: Duration, retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(backoff, |ra| ra.max(backoff))
+}
+
+/// Sleep for a retry delay (`T3`), safely handling extreme durations (such as `Duration::MAX` or
+/// `retry-after-ms` values beyond `Instant`'s representable range) without panicking or firing
+/// early.
+///
+/// Usable both as a [`Future`] (for unary and append-session retries) and via [`Self::poll`] (for
+/// `ReadSession`'s `DriverPhase::Backoff`), cleanly migrating across Tokio runtimes through
+/// [`ReusableSleep`].
+pub(crate) struct RetrySleep {
+    /// `None` when `Instant::now() + delay` overflows `Instant` (an unreachable future deadline
+    /// that stays pending until cancelled or aborted).
+    deadline: Option<Instant>,
+    sleep: ReusableSleep,
+}
+
+impl RetrySleep {
+    pub(crate) fn new(delay: Duration) -> Self {
+        Self {
+            deadline: Instant::now().checked_add(delay),
+            sleep: ReusableSleep::default(),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(deadline) = self.deadline else {
+            return Poll::Pending;
+        };
+        self.sleep.poll_until(deadline, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_timer_armed(&self) -> bool {
+        self.sleep.sleep.is_some()
+    }
+}
+
+impl Future for RetrySleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        RetrySleep::poll(&mut self, cx)
+    }
+}
 
 pub(crate) struct RetryBackoff {
     min_base_delay: Duration,
@@ -141,5 +196,57 @@ mod tests {
         // 10ns * 2^32 = ~42.95s < 60s; retry 33 must double past 2^32 and hit 60s cap.
         assert_eq!(backoff.base_delay_for(33), Duration::from_secs(60));
         assert_eq!(backoff.base_delay_for(u32::MAX), Duration::from_secs(60));
+    }
+
+    // spec: r1 T3
+    #[tokio::test(start_paused = true)]
+    async fn retry_sleep_preserves_full_delay_beyond_far_future() {
+        use futures_util::poll;
+
+        assert!(poll!(std::pin::pin!(RetrySleep::new(Duration::ZERO))).is_ready());
+
+        // 1_000_000_000_000 ms (~31.7 years) exceeds Tokio's 30-year `far_future` fallback and
+        // must wait the full duration without firing early.
+        let thirty_years = Duration::from_secs(86_400 * 365 * 30);
+        let total = Duration::from_millis(1_000_000_000_000);
+        let remainder = total - thirty_years;
+        let mut sleep = std::pin::pin!(RetrySleep::new(total));
+
+        assert!(poll!(sleep.as_mut()).is_pending());
+
+        tokio::time::advance(thirty_years).await;
+        assert!(
+            poll!(sleep.as_mut()).is_pending(),
+            "T3: sleep must not fire early at 30 years"
+        );
+
+        tokio::time::advance(remainder - Duration::from_secs(1)).await;
+        assert!(
+            poll!(sleep.as_mut()).is_pending(),
+            "T3: sleep must wait the full remaining delay"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            poll!(sleep.as_mut()).is_ready(),
+            "T3: sleep must complete once the full delay elapses"
+        );
+
+        // Jumping across the entire duration at once (e.g. a paused read session resumed after
+        // the full delay) completes immediately.
+        let mut jump_sleep = std::pin::pin!(RetrySleep::new(total));
+        assert!(poll!(jump_sleep.as_mut()).is_pending());
+        tokio::time::advance(total).await;
+        assert!(
+            poll!(jump_sleep.as_mut()).is_ready(),
+            "T3: single jump past full delay must complete immediately"
+        );
+
+        // Extreme `Duration::MAX` overflows `Instant + Duration`, must not panic, and stays
+        // pending indefinitely until cancelled or aborted.
+        let mut extreme = std::pin::pin!(RetrySleep::new(Duration::MAX));
+        assert!(poll!(extreme.as_mut()).is_pending());
+        tokio::time::advance(thirty_years).await;
+        assert!(poll!(extreme.as_mut()).is_pending());
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     client,
     error::{
         AppendError, AppendSessionError, ClientClosedError, ErrorCode, ErrorContext, OpScope,
-        ReadError, ReadSessionError, RequestError, ValidationError,
+        ReadError, RequestError, ValidationError,
     },
     producer::{Producer, ProducerConfig},
     session::{
@@ -1096,14 +1096,14 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`, or [`ReadSessionError::ClientClosed`] if [`S2::close`] has
+    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has
     /// already been called.
     pub fn read_session(
         &self,
         input: impl Into<ReadInput>,
         config: ReadSessionConfig,
-    ) -> Result<ReadSession, ReadSessionError> {
+    ) -> Result<ReadSession, ReadError> {
         let input = input.into();
         let headers = self.headers(input.stream_config());
         ReadSession::open(
@@ -1124,14 +1124,14 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadSessionError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`, or [`ReadSessionError::ClientClosed`] if [`S2::close`] has
+    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has
     /// already been called.
     pub fn read_batch_session(
         &self,
         input: impl Into<ReadInput>,
         config: ReadSessionConfig,
-    ) -> Result<ReadBatchSession, ReadSessionError> {
+    ) -> Result<ReadBatchSession, ReadError> {
         let input = input.into();
         let headers = self.headers(input.stream_config());
         ReadBatchSession::open(

@@ -5,10 +5,10 @@
 //! return [`ValidationError`]. Every client, basin, stream, and session operation (including
 //! synchronous session/producer openers `append_session`, `producer`, `read_session`, and
 //! `read_batch_session`) returns the narrowest error enum for its surface ([`RequestError`],
-//! [`ReadError`], [`AppendError`], [`AppendSessionError`], or [`ReadSessionError`]), and every
-//! error converts into the catch-all [`S2Error`].
+//! [`ReadError`], [`AppendError`], or [`AppendSessionError`]), and every error converts into the
+//! catch-all [`S2Error`].
 //!
-//! [`S2Error`], the five operation error enums, and leaf error types whose classification varies
+//! [`S2Error`], the four operation error enums, and leaf error types whose classification varies
 //! per instance ([`ServerError`], [`ConnectionLostError`], [`TimeoutError`], [`ProtocolError`],
 //! [`AbortedError`], and [`IndefiniteAppendError`]) expose
 //! [`is_retryable`](S2Error::is_retryable) (whether repeating the operation may succeed) and
@@ -1046,12 +1046,6 @@ impl From<SessionClosedError<AppendSessionError>> for S2Error {
     }
 }
 
-impl From<SessionClosedError<ReadSessionError>> for S2Error {
-    fn from(error: SessionClosedError<ReadSessionError>) -> Self {
-        Self::SessionClosed(error.map(S2Error::from))
-    }
-}
-
 impl<E: fmt::Display> fmt::Display for SessionClosedError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.failure {
@@ -1451,11 +1445,13 @@ impl_error_upcast!(RequestError => S2Error {
     mapped: [],
 });
 
-/// Errors returned by unary read and tail-check operations.
+/// Errors returned by unary reads, tail checks, and continuous read sessions
+/// ([`ReadSession`](crate::read_session::ReadSession),
+/// [`ReadBatchSession`](crate::read_session::ReadBatchSession)).
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
-    /// A non-2xx HTTP response from the server.
+    /// A non-2xx HTTP response from the server (including session terminal frames).
     #[error(transparent)]
     Server(ServerError),
     /// The requested read position has not been written.
@@ -1467,19 +1463,19 @@ pub enum ReadError {
     /// Failed to establish a connection or `connection_timeout` elapsed.
     #[error(transparent)]
     Connect(#[from] ConnectError),
-    /// A request or connection broke, or a response ended prematurely.
+    /// A request, session stream, or connection broke, or ended prematurely.
     #[error(transparent)]
     ConnectionLost(ConnectionLostError),
-    /// The request timed out.
+    /// Request or heartbeat timeout elapsed.
     #[error(transparent)]
     Timeout(TimeoutError),
-    /// A successful response violated protocol checks.
+    /// A response or session frame violated protocol checks.
     #[error(transparent)]
     Protocol(ProtocolError),
     /// A call was made on a closed client.
     #[error(transparent)]
     ClientClosed(#[from] ClientClosedError),
-    /// The in-flight read was aborted (for example by client `close()`).
+    /// The in-flight read or session was aborted (for example by client `close()`).
     #[error(transparent)]
     Aborted(AbortedError),
     #[cfg(feature = "_hidden")]
@@ -1543,6 +1539,23 @@ impl ReadError {
     #[must_use]
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
         self.known_code() == Some(code)
+    }
+
+    pub(crate) fn with_context(self, context: &ErrorContext) -> Self {
+        let context = context.clone().into_read_only();
+        match self {
+            Self::Server(e) => Self::Server(e.with_context(&context)),
+            Self::ReadUnwritten(e) => Self::ReadUnwritten(e.with_context(&context)),
+            Self::Validation(e) => Self::Validation(e),
+            Self::Connect(e) => Self::Connect(e.with_context(&context)),
+            Self::ConnectionLost(e) => Self::ConnectionLost(e.with_context(&context)),
+            Self::Timeout(e) => Self::Timeout(e.with_context(&context)),
+            Self::Protocol(e) => Self::Protocol(e.with_context(&context)),
+            Self::ClientClosed(e) => Self::ClientClosed(e.with_context(&context)),
+            Self::Aborted(e) => Self::Aborted(e.with_context(&context)),
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(e) => Self::AccessTokenProvider(e),
+        }
     }
 }
 
@@ -1894,172 +1907,7 @@ impl_error_upcast!(AppendSessionError => S2Error {
     mapped: [IndefiniteAppend, SessionClosed],
 });
 
-/// Errors returned by [`ReadSession`](crate::read_session::ReadSession),
-/// [`ReadBatchSession`](crate::read_session::ReadBatchSession), and their
-/// [`caught_up`](crate::read_session::ReadSession::caught_up) future.
-#[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum ReadSessionError {
-    /// A non-2xx HTTP response from the server (including session terminal frames).
-    #[error(transparent)]
-    Server(ServerError),
-    /// The requested read position has not been written.
-    #[error(transparent)]
-    ReadUnwritten(#[from] ReadUnwrittenError),
-    /// The session closed cleanly before catching up (surfaced by `caught_up()`).
-    #[error(transparent)]
-    SessionClosed(#[from] SessionClosedError<Self>),
-    /// Input validation failed.
-    #[error(transparent)]
-    Validation(#[from] ValidationError),
-    /// Failed to establish a connection or `connection_timeout` elapsed.
-    #[error(transparent)]
-    Connect(#[from] ConnectError),
-    /// The session stream or connection broke, or ended prematurely.
-    #[error(transparent)]
-    ConnectionLost(ConnectionLostError),
-    /// Request or heartbeat timeout elapsed.
-    #[error(transparent)]
-    Timeout(TimeoutError),
-    /// A response or session frame violated protocol checks.
-    #[error(transparent)]
-    Protocol(ProtocolError),
-    /// A call was made on a closed client.
-    #[error(transparent)]
-    ClientClosed(#[from] ClientClosedError),
-    /// The session was aborted (for example by client `close()`).
-    #[error(transparent)]
-    Aborted(AbortedError),
-    #[cfg(feature = "_hidden")]
-    #[doc(hidden)]
-    #[error("access token provider failed: {0}")]
-    AccessTokenProvider(#[source] crate::types::AccessTokenProviderError),
-}
-
-impl_read_only_from!(ReadSessionError {
-    Server(ServerError),
-    ConnectionLost(ConnectionLostError),
-    Timeout(TimeoutError),
-    Protocol(ProtocolError),
-    Aborted(AbortedError),
-});
-
-impl ReadSessionError {
-    /// Whether retrying the operation may succeed.
-    #[must_use]
-    pub fn is_retryable(&self) -> bool {
-        delegate_is_retryable!(
-            self,
-            [
-                Server,
-                ReadUnwritten,
-                SessionClosed,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
-    }
-
-    /// Whether the failed attempt certainly had no side effects (always `true` for reads).
-    #[must_use]
-    pub fn has_no_side_effects(&self) -> bool {
-        true
-    }
-
-    /// Return the underlying [`ServerError`], including for [`ReadUnwritten`](Self::ReadUnwritten).
-    ///
-    /// Returns `None` for [`SessionClosed`](Self::SessionClosed); inspect
-    /// [`failure`](Self::failure) or [`root_cause`](Self::root_cause) instead.
-    #[must_use]
-    pub fn server_error(&self) -> Option<&ServerError> {
-        match self {
-            Self::Server(e) => Some(e),
-            Self::ReadUnwritten(e) => Some(&e.server),
-            _ => None,
-        }
-    }
-
-    /// Return the recognized server [`ErrorCode`] if this is a direct server error with a known
-    /// code paired with its defined HTTP status.
-    #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
-        self.server_error().and_then(ServerError::known_code)
-    }
-
-    /// Whether this is a direct server error matching `code` (paired with its defined HTTP status).
-    #[must_use]
-    pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
-    }
-
-    /// Return the session failure if this is [`SessionClosed`](Self::SessionClosed).
-    #[must_use]
-    pub fn failure(&self) -> Option<&Self> {
-        match self {
-            Self::SessionClosed(e) => e.failure(),
-            _ => None,
-        }
-    }
-
-    /// Recursively unwrap [`SessionClosed`](Self::SessionClosed) wrappers to return the underlying
-    /// root error.
-    ///
-    /// Stops at a clean [`SessionClosed`](Self::SessionClosed) (`failure() == None`) or any
-    /// non-wrapper error.
-    ///
-    /// Check [`is_retryable`](Self::is_retryable) on the **outer** error rather than the returned
-    /// root cause: wrapper errors carry retry semantics that the unwrapped error does not.
-    #[must_use]
-    pub fn root_cause(&self) -> &Self {
-        let mut err = self;
-        while let Self::SessionClosed(e) = err {
-            match e.failure() {
-                Some(failure) => err = failure,
-                None => break,
-            }
-        }
-        err
-    }
-
-    pub(crate) fn with_context(self, context: &ErrorContext) -> Self {
-        let context = context.clone().into_read_only();
-        match self {
-            Self::Server(e) => Self::Server(e.with_context(&context)),
-            Self::ReadUnwritten(e) => Self::ReadUnwritten(e.with_context(&context)),
-            Self::SessionClosed(e) => {
-                Self::SessionClosed(e.with_context(&context, Self::with_context))
-            }
-            Self::Validation(e) => Self::Validation(e),
-            Self::Connect(e) => Self::Connect(e.with_context(&context)),
-            Self::ConnectionLost(e) => Self::ConnectionLost(e.with_context(&context)),
-            Self::Timeout(e) => Self::Timeout(e.with_context(&context)),
-            Self::Protocol(e) => Self::Protocol(e.with_context(&context)),
-            Self::ClientClosed(e) => Self::ClientClosed(e.with_context(&context)),
-            Self::Aborted(e) => Self::Aborted(e.with_context(&context)),
-            #[cfg(feature = "_hidden")]
-            Self::AccessTokenProvider(e) => Self::AccessTokenProvider(e),
-        }
-    }
-}
-
-impl_error_upcast!(ReadError => ReadSessionError {
-    direct: [ReadUnwritten, Validation, Connect, ClientClosed],
-    read_only: [Server, ConnectionLost, Timeout, Protocol, Aborted],
-    mapped: [],
-});
-
-impl_error_upcast!(ReadSessionError => S2Error {
-    direct: [ReadUnwritten, Validation, Connect, ClientClosed],
-    read_only: [Server, ConnectionLost, Timeout, Protocol, Aborted],
-    mapped: [SessionClosed],
-});
-
-/// Internal transport-layer error abstraction implemented directly by the five public operation
+/// Internal transport-layer error abstraction implemented directly by the four public operation
 /// error enums, allowing `api.rs` unary and streaming paths to construct the exact return type
 /// without an intermediate `ApiError` wrapper.
 pub(crate) trait TransportError:
@@ -2259,11 +2107,6 @@ impl_transport_error!(
 );
 impl_transport_error!(
     ReadError,
-    from_http_response: parse_read_response,
-    read_only: true,
-);
-impl_transport_error!(
-    ReadSessionError,
     from_http_response: parse_read_response,
     read_only: true,
 );
@@ -2495,31 +2338,6 @@ mod tests {
         assert!(matches!(
             three_layer_s2.root_cause(),
             S2Error::SeqNumMismatch(e) if e.assignable_seq_num == 42
-        ));
-
-        // 5. ReadSessionError clean close vs failure wrapper.
-        let read_clean = ReadSessionError::SessionClosed(SessionClosedError::new(None));
-        assert!(matches!(
-            read_clean.root_cause(),
-            ReadSessionError::SessionClosed(c) if c.failure().is_none()
-        ));
-        let read_clean_s2: S2Error = read_clean.into();
-        assert!(matches!(
-            read_clean_s2.root_cause(),
-            S2Error::SessionClosed(c) if c.failure().is_none()
-        ));
-        let read_wrapped = ReadSessionError::SessionClosed(SessionClosedError::new(Some(
-            ReadSessionError::ReadUnwritten(ReadUnwrittenError::new(StreamPosition::new(9, 100))),
-        )));
-        assert!(read_wrapped.server_error().is_none());
-        assert!(matches!(
-            read_wrapped.root_cause(),
-            ReadSessionError::ReadUnwritten(e) if e.tail.seq_num == 9
-        ));
-        let read_wrapped_s2: S2Error = read_wrapped.into();
-        assert!(matches!(
-            read_wrapped_s2.root_cause(),
-            S2Error::ReadUnwritten(e) if e.tail.seq_num == 9
         ));
     }
 

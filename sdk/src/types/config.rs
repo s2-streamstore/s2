@@ -870,8 +870,9 @@ impl Http2Config {
     /// bodies finish or are dropped. Additional requests use another pooled
     /// connection.
     ///
-    /// Must be between 1 and [`Self::MAX_CONCURRENT_REQUESTS`]; out-of-range
-    /// values fail with [`ValidationError`] in [`S2::new`](crate::S2::new).
+    /// Must be between 1 and [`Self::MAX_CONCURRENT_REQUESTS`], and when set, its product with
+    /// the effective per-stream receive window must not exceed [`Self::MAX_RECEIVE_WINDOW`];
+    /// out-of-range values fail with [`ValidationError`] in [`S2::new`](crate::S2::new).
     /// Requests beyond the server's stream limit would queue on the connection
     /// instead of spilling over to another one.
     pub fn with_max_concurrent_requests(self, max_concurrent_requests: usize) -> Self {
@@ -937,13 +938,23 @@ impl Http2Config {
             .max_concurrent_requests
             .unwrap_or(crate::client::DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION);
         let required_conn_window = (max_concurrent as u64).saturating_mul(u64::from(stream_window));
-        if let Some(conn_window) = self.connection_receive_window
-            && u64::from(conn_window) < required_conn_window
+        if let Some(conn_window) = self.connection_receive_window {
+            if u64::from(conn_window) < required_conn_window {
+                return Err(format!(
+                    "HTTP/2 connection receive window ({conn_window} bytes) must be at least \
+                     max_concurrent_requests ({max_concurrent}) * stream_receive_window \
+                     ({stream_window} bytes) = {required_conn_window} bytes"
+                )
+                .into());
+            }
+        } else if self.max_concurrent_requests.is_some()
+            && required_conn_window > u64::from(Self::MAX_RECEIVE_WINDOW)
         {
             return Err(format!(
-                "HTTP/2 connection receive window ({conn_window} bytes) must be at least \
-                 max_concurrent_requests ({max_concurrent}) * stream_receive_window \
-                 ({stream_window} bytes) = {required_conn_window} bytes"
+                "HTTP/2 max_concurrent_requests ({max_concurrent}) * stream_receive_window \
+                 ({stream_window} bytes) = {required_conn_window} bytes exceeds maximum \
+                 connection receive window ({} bytes)",
+                Self::MAX_RECEIVE_WINDOW
             )
             .into());
         }

@@ -717,7 +717,7 @@ fn bench_read_inner(
                 }
                 // Compatibility with older servers that still return an initial 416 instead of
                 // a tail heartbeat for no-wait reads at the tail.
-                Some(Err(s2_sdk::error::ReadSessionError::ReadUnwritten(_)))
+                Some(Err(s2_sdk::error::ReadError::ReadUnwritten(_)))
                     if total_records == 0 =>
                 {
                     break;

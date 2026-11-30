@@ -8,12 +8,35 @@ use std::{
 };
 
 use s2_sdk::{
-    error::{ReadError, ReadSessionError},
-    read_session::{ReadSessionConfig, ReadSessionRetryPolicy},
+    error::ReadError,
+    read_session::{ReadSession, ReadSessionConfig, ReadSessionRetryPolicy},
     types::{EncryptionKey, ReadInput, ReadStart},
 };
 
 use crate::support::*;
+
+async fn poll_until_tail_observed(
+    session: &mut ReadSession,
+    expected_seq_num: u64,
+    expected_timestamp: u64,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while session
+        .last_observed_tail()
+        .map(|t| (t.seq_num, t.timestamp))
+        != Some((expected_seq_num, expected_timestamp))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for heartbeat tail ({expected_seq_num}, {expected_timestamp}), last observed: {:?}",
+            session.last_observed_tail()
+        );
+        match tokio::time::timeout(Duration::from_millis(20), session.next()).await {
+            Err(_) => {}
+            Ok(item) => panic!("heartbeat must not yield an item, got {item:?}"),
+        }
+    }
+}
 
 // spec: r1 R1, R2, R3, R4
 #[tokio::test]
@@ -108,15 +131,15 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
     assert_eq!(log[2].1.get("wait").map(String::as_str), Some("0"));
 }
 
-// spec: r1 R5, R6, R6a, R6b, R6c, R7, R7a, R7b, R7c, R8, R8a, R8b, R8c, R8d
+// spec: r1 R5, R6, R6a, R6b, R6c, R7, R7a, R7b, R7c, R8, R8a, R8b, R8c
 #[tokio::test]
 async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caught_up() {
     use futures_util::FutureExt as _;
 
     let fast_retry = fast_retry_config(3);
 
-    // 1. R5 + R6 + R6c + R7 + R7a + R7b + R7c + R8 + R8a-R8d: Walk the exact on-demand spec Example
-    //    table over loopback HTTP/2 with a concurrent observer task!
+    // 1. R5 + R6 + R6c + R7 + R7a + R7b + R7c + R8 + R8a-R8c: Walk the exact on-demand spec Example
+    //    table over loopback HTTP/2 using `until_caught_up()` and normal iteration!
     let opened_notify = Arc::new(tokio::sync::Notify::new());
     let send_step4_hb = Arc::new(tokio::sync::Notify::new());
     let send_step5_rec5_6 = Arc::new(tokio::sync::Notify::new());
@@ -196,97 +219,74 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
         "R5: opening a read session must not send a request before the first pull"
     );
 
-    // R6c: concurrent ReadSessionState handle observed from another task while iterating.
-    let state = session.state();
-    assert_eq!(state.next_seq_num(), Some(0));
-    assert_eq!(state.last_observed_tail(), None);
-    assert!(!state.is_caught_up());
-    let cu1 = state.caught_up();
+    assert_eq!(session.next_seq_num(), Some(0));
+    assert_eq!(session.last_observed_tail(), None);
+    assert!(!session.is_caught_up());
 
-    // First pull initiates the request (`R5`) and delivers record 0 -> next_seq_num=1,
-    // last_observed_tail=5, is_caught_up=false.
-    let r0 = session.next().await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), opened_notify.notified())
-        .await
-        .expect("R5: first pull must initiate request");
-    assert_eq!(r0.seq_num, 0);
-    assert_eq!(state.next_seq_num(), Some(1));
-    assert_eq!(state.last_observed_tail().unwrap().seq_num, 5);
-    assert!(!state.is_caught_up());
+    // First pull via `until_caught_up()` initiates the request (`R5`/`R8`) and delivers records
+    // 0..=4, then stops cleanly once `is_caught_up` becomes `true` while leaving the session open.
+    {
+        let mut catching_up = session.until_caught_up();
+        let r0 = catching_up.next().await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), opened_notify.notified())
+            .await
+            .expect("R5: first pull must initiate request");
+        assert_eq!(r0.seq_num, 0);
+        assert_eq!(catching_up.session().next_seq_num(), Some(1));
+        assert_eq!(
+            catching_up.session().last_observed_tail().unwrap().seq_num,
+            5
+        );
+        assert!(!catching_up.session().is_caught_up());
 
-    // Deliver records 1..=4 -> next_seq_num=5, last_observed_tail=5, is_caught_up=true
-    for expected in 1..=4 {
-        let rec = session.next().await.unwrap().unwrap();
-        assert_eq!(rec.seq_num, expected);
-    }
-    let concurrent_check = tokio::spawn({
-        let state = state.clone();
-        async move {
-            (
-                state.next_seq_num(),
-                state.last_observed_tail(),
-                state.is_caught_up(),
-            )
+        for expected in 1..=4 {
+            let rec = catching_up.next().await.unwrap().unwrap();
+            assert_eq!(rec.seq_num, expected);
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(concurrent_check.0, Some(5));
-    assert_eq!(concurrent_check.1.unwrap().seq_num, 5);
-    assert!(concurrent_check.2);
-    assert_eq!(cu1.await.unwrap().seq_num, 5);
-    let pinned_cu = state.caught_up();
-    assert_eq!(pinned_cu.clone().await.unwrap().seq_num, 5);
+        assert!(catching_up.session().is_caught_up());
+        assert!(catching_up.next().await.is_none());
+    }
+    assert_eq!(session.next_seq_num(), Some(5));
+    assert_eq!(session.last_observed_tail().unwrap().seq_num, 5);
+    assert!(session.is_caught_up());
+    // R8a: repeated `until_caught_up()` while already caught up ends immediately with zero I/O.
+    assert!(session.until_caught_up().next().await.is_none());
 
     // Step 4: heartbeat tail=5 (ts=2000) is NOT decoded while parked, and IS decoded while
     // pulling at the tail (keeping is_caught_up=true).
     send_step4_hb.notify_one();
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_ne!(
-        state.last_observed_tail().map(|t| t.timestamp),
+        session.last_observed_tail().map(|t| t.timestamp),
         Some(2000),
         "R6b: parked session must not decode heartbeats before pulling"
     );
-    let hb_observed = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut pull = Box::pin(session.next());
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        loop {
-            tokio::select! {
-                _ = &mut pull => panic!("heartbeat must not yield a record"),
-                _ = tick.tick() => {
-                    if state
-                        .last_observed_tail()
-                        .is_some_and(|t| t.seq_num == 5 && t.timestamp == 2000)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-    .await;
-    hb_observed.expect("pulling at tail must decode heartbeat");
-    assert!(state.is_caught_up());
+    // Cancel normal pulls briefly until the queued heartbeat is decoded without yielding a record.
+    poll_until_tail_observed(&mut session, 5, 2000).await;
+    assert!(session.is_caught_up());
 
     // Steps 5–6: server sends records [5, 6] with tail=7 -> pull delivers record 5 ->
-    // next_seq_num=6, last_observed_tail=7, is_caught_up=false; pinned_cu stays 5 (R8a);
-    // then record 6 delivers -> next_seq_num=7, is_caught_up=true.
+    // next_seq_num=6, last_observed_tail=7, is_caught_up=false; then `until_caught_up()` delivers
+    // record 6 and ends cleanly (`R8b`).
     send_step5_rec5_6.notify_one();
     let r5 = session.next().await.unwrap().unwrap();
     assert_eq!(r5.seq_num, 5);
-    assert_eq!(state.next_seq_num(), Some(6));
-    assert_eq!(state.last_observed_tail().unwrap().seq_num, 7);
-    assert!(!state.is_caught_up());
-    assert_eq!(pinned_cu.await.unwrap().seq_num, 5);
+    assert_eq!(session.next_seq_num(), Some(6));
+    assert_eq!(session.last_observed_tail().unwrap().seq_num, 7);
+    assert!(!session.is_caught_up());
 
-    let r6 = session.next().await.unwrap().unwrap();
-    assert_eq!(r6.seq_num, 6);
-    assert_eq!(state.next_seq_num(), Some(7));
-    assert!(state.is_caught_up());
+    {
+        let mut cu = session.until_caught_up();
+        let r6 = cu.next().await.unwrap().unwrap();
+        assert_eq!(r6.seq_num, 6);
+        assert!(cu.next().await.is_none());
+    }
+    assert_eq!(session.next_seq_num(), Some(7));
+    assert!(session.is_caught_up());
 
     // Steps 7–9: active request breaks -> observed while pulling, preserving `is_caught_up = true`
     // (`R7c`); then Attempt 2 sends non-tailing `[7, 8]` (clearing `is_caught_up`), and heartbeat
-    // `tail = 9` catches up again (`R7c`/`R8`).
+    // `tail = 9` catches up again via `until_caught_up()` (`R7c`/`R8b`).
     break_conn.notify_one();
     // While parked, the session does NOT reconnect or mutate state (`R6b`, `R7`).
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -295,92 +295,76 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
         1,
         "R6b: parked session must not reconnect on server reset until pulled"
     );
-    assert!(state.is_caught_up());
+    assert!(session.is_caught_up());
 
-    // Drive iteration so the session observes the reset, opens Attempt 2, and preserves
-    // `is_caught_up = true` across disconnect & retry (`R7c`).
-    let mut r7_pull = Box::pin(session.next());
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        loop {
-            tokio::select! {
-                res = &mut r7_pull => panic!("unexpected result before Attempt 2 responds: {res:?}"),
-                _ = tick.tick() => {
-                    if attempt_num.load(Ordering::SeqCst) >= 2 {
-                        break;
+    // Drive iteration until Attempt 2 opens, then cancel the pull (`T8`) to verify `is_caught_up`
+    // is preserved across disconnect & retry (`R7c`).
+    {
+        let mut r7_pull = Box::pin(session.next());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
+            loop {
+                tokio::select! {
+                    res = &mut r7_pull => panic!("unexpected result before Attempt 2 responds: {res:?}"),
+                    _ = tick.tick() => {
+                        if attempt_num.load(Ordering::SeqCst) >= 2 {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    })
-    .await
-    .expect("session must reconnect onto Attempt 2 after reset");
-    assert_eq!(state.next_seq_num(), Some(7));
-    assert_eq!(state.last_observed_tail().unwrap().seq_num, 7);
+        })
+        .await
+        .expect("session must reconnect onto Attempt 2 after reset");
+        drop(r7_pull);
+    }
+    assert_eq!(session.next_seq_num(), Some(7));
+    assert_eq!(session.last_observed_tail().unwrap().seq_num, 7);
     assert!(
-        state.is_caught_up(),
+        session.is_caught_up(),
         "R7c: disconnect and retry must preserve is_caught_up"
     );
-    assert_eq!(state.caught_up().await.unwrap().seq_num, 7);
+    assert!(session.until_caught_up().next().await.is_none());
 
     // Release Attempt 2's non-tailing batch `[7, 8]` (clears `is_caught_up`) and heartbeat `9`.
     allow_reconnect_hb.notify_one();
-    let r7 = tokio::time::timeout(Duration::from_secs(3), r7_pull)
+    let r7 = tokio::time::timeout(Duration::from_secs(3), session.next())
         .await
         .expect("Attempt 2 must deliver record 7")
         .unwrap()
         .unwrap();
     assert_eq!(r7.seq_num, 7);
-    assert_eq!(state.next_seq_num(), Some(8));
-    assert_eq!(state.last_observed_tail().unwrap().seq_num, 7);
-    assert!(!state.is_caught_up());
+    assert_eq!(session.next_seq_num(), Some(8));
+    assert_eq!(session.last_observed_tail().unwrap().seq_num, 7);
+    assert!(!session.is_caught_up());
 
-    let r8 = session.next().await.unwrap().unwrap();
-    assert_eq!(r8.seq_num, 8);
-    assert_eq!(state.next_seq_num(), Some(9));
-    assert_eq!(state.last_observed_tail().unwrap().seq_num, 7);
-    assert!(!state.is_caught_up());
+    // `until_caught_up()` delivers record 8 and then stops cleanly on heartbeat `9` (`R8`/`R8b`).
+    {
+        let mut cu = session.until_caught_up();
+        let r8 = tokio::time::timeout(Duration::from_secs(3), cu.next())
+            .await
+            .expect("must deliver record 8")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r8.seq_num, 8);
+        assert_eq!(cu.session().next_seq_num(), Some(9));
+        assert_eq!(cu.session().last_observed_tail().unwrap().seq_num, 7);
+        assert!(!cu.session().is_caught_up());
 
-    // A pending `caught_up()` resolves to 9 once pulling decodes Attempt 2's heartbeat `9` (`R8b`).
-    let mut cu_after_non_tailing = state.caught_up();
-    let hb9 = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::select! {
-            tail = &mut cu_after_non_tailing => tail.unwrap(),
-            res = session.next() => panic!("unexpected record/error before heartbeat 9: {res:?}"),
-        }
-    })
-    .await
-    .expect("caught_up must resolve on heartbeat 9 while iterating");
-    assert_eq!(hb9.seq_num, 9);
-    assert!(state.is_caught_up());
-
-    // Dropping an already-caught-up session preserves `is_caught_up` and `caught_up()`
-    // (`R7c`/`R8`).
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), cu.next())
+                .await
+                .expect("until_caught_up must end cleanly on heartbeat 9")
+                .is_none()
+        );
+    }
+    assert_eq!(session.next_seq_num(), Some(9));
+    assert_eq!(session.last_observed_tail().unwrap().seq_num, 9);
+    assert!(session.is_caught_up());
     drop(session);
-    assert!(state.is_caught_up());
-    assert_eq!(state.caught_up().await.unwrap().seq_num, 9);
 
-    // Dropping a non-caught-up session fails `caught_up()` with `SessionClosedError` (`R8d`).
-    let un_caught = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
-        .unwrap();
-    let un_caught_state = un_caught.state();
-    let un_caught_cu = un_caught_state.caught_up();
-    drop(un_caught);
-    assert!(!un_caught_state.is_caught_up());
-    assert!(matches!(
-        un_caught_cu.await,
-        Err(ReadSessionError::SessionClosed(e)) if e.failure().is_none()
-    ));
-    assert!(matches!(
-        un_caught_state.caught_up().await,
-        Err(ReadSessionError::SessionClosed(e)) if e.failure().is_none()
-    ));
-
-    // 2. R6a: ReadBatchSession delivers whole non-empty batches and skips empty heartbeats.
+    // 2. R6a + R8: ReadBatchSession delivers whole non-empty batches, skips empty heartbeats on
+    //    normal iteration, and stops on heartbeat or tailing batch under `until_caught_up()`.
     let batch_server = MockH2Server::start(|_conn_id, _req, respond| async move {
         let Some(mut s2s) = S2sResponder::open(respond) else {
             return;
@@ -398,13 +382,18 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
             ReadSessionConfig::default(),
         )
         .unwrap();
+    // Initial heartbeat catches up at seq 0 under `until_caught_up()` while keeping session open!
+    assert!(batch_session.until_caught_up().next().await.is_none());
+    assert!(batch_session.is_caught_up());
+    assert_eq!(batch_session.next_seq_num(), Some(0));
+
     let b = batch_session.next().await.unwrap().unwrap();
     assert_eq!(b.records.len(), 2);
     assert_eq!(batch_session.next_seq_num(), Some(2));
     assert!(batch_session.is_caught_up());
     assert!(batch_session.next().await.is_none());
     assert!(batch_session.is_caught_up());
-    assert_eq!(batch_session.caught_up().await.unwrap().seq_num, 2);
+    assert!(batch_session.until_caught_up().next().await.is_none());
 
     // 3. R6b: Zero decoded batches ahead + deterministic synchronous draining (`now_or_never`) of
     //    already-buffered frames! All 4 small S2S frames are coalesced into a single HTTP/2 DATA
@@ -559,7 +548,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
         .unwrap();
     let err = no_stop.next().await.unwrap().unwrap_err();
     assert!(
-        matches!(err, ReadSessionError::ConnectionLost(_)),
+        matches!(err, ReadError::ConnectionLost(_)),
         "T9: clean EOF without stop option must fail with ConnectionLostError, got {err:?}"
     );
     assert!(err.has_no_side_effects());
@@ -598,7 +587,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
     assert_eq!(fail_sess.next().await.unwrap().unwrap().seq_num, 1);
     let err = fail_sess.next().await.unwrap().unwrap_err();
     assert!(
-        matches!(err, ReadSessionError::Server(ref s) if s.code.as_deref() == Some("stream_not_found")),
+        matches!(err, ReadError::Server(ref s) if s.code.as_deref() == Some("stream_not_found")),
         "R9c: expected unwrapped ServerError after buffered records, got {err:?}"
     );
     assert!(err.has_no_side_effects());
@@ -658,7 +647,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
     s2_abort.close();
     let abort_err = sess.next().await.unwrap().unwrap_err();
     assert!(
-        matches!(abort_err, ReadSessionError::Aborted(_)),
+        matches!(abort_err, ReadError::Aborted(_)),
         "R9d: client close must drop buffered records and yield AbortedError, got {abort_err:?}"
     );
     assert!(sess.next().await.is_none());
@@ -759,7 +748,6 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
     let send_hb2 = Arc::new(tokio::sync::Notify::new());
     let break_a1 = Arc::new(tokio::sync::Notify::new());
     let break_a2 = Arc::new(tokio::sync::Notify::new());
-    let a1_hb1_sent = Arc::new(tokio::sync::Notify::new());
 
     let server = MockH2Server::start({
         let seen_queries = seen_queries.clone();
@@ -767,14 +755,12 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         let send_hb2 = send_hb2.clone();
         let break_a1 = break_a1.clone();
         let break_a2 = break_a2.clone();
-        let a1_hb1_sent = a1_hb1_sent.clone();
         move |_conn_id, req, respond| {
             let seen_queries = seen_queries.clone();
             let attempt_ctr = attempt_ctr.clone();
             let send_hb2 = send_hb2.clone();
             let break_a1 = break_a1.clone();
             let break_a2 = break_a2.clone();
-            let a1_hb1_sent = a1_hb1_sent.clone();
             async move {
                 let idx = attempt_ctr.fetch_add(1, Ordering::SeqCst) + 1;
                 seen_queries.lock().unwrap().push(query_pairs(req.uri()));
@@ -783,7 +769,6 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
                 };
                 if idx == 1 {
                     s2s.send_regular(&proto_heartbeat(10), false, false);
-                    a1_hb1_sent.notify_one();
                     send_hb2.notified().await;
                     s2s.send_regular(&proto_heartbeat_at(10, 2000), false, false);
                     break_a1.notified().await;
@@ -815,43 +800,20 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         )
         .unwrap();
 
-    // Drive iteration while waiting for hb1 so the on-demand session connects and resolves start!
-    let state = session.state();
-    let mut cu = state.caught_up();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::select! {
-            res = &mut cu => res.unwrap(),
-            item = session.next() => panic!("unexpected item before hb1: {item:?}"),
-        }
-    })
-    .await
-    .expect("client must resolve start from hb1");
-    assert_eq!(state.next_seq_num(), Some(10));
-    let _ = a1_hb1_sent;
+    // Pull until caught up so the on-demand session connects and resolves start from hb1!
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), session.until_caught_up().next())
+            .await
+            .expect("client must resolve start from hb1")
+            .is_none()
+    );
+    assert_eq!(session.next_seq_num(), Some(10));
 
     // Wait 3s, send 2nd heartbeat (decoded while pulling; must NOT reset wait clock!), wait 2.1s
     // more (5.1s total elapsed).
     advance_virtual_time(Duration::from_secs(3)).await;
     send_hb2.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let mut pull = Box::pin(session.next());
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        loop {
-            tokio::select! {
-                item = &mut pull => panic!("unexpected item during hb2: {item:?}"),
-                _ = tick.tick() => {
-                    if state
-                        .last_observed_tail()
-                        .is_some_and(|t| t.seq_num == 10 && t.timestamp == 2000)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .expect("client must decode hb2 while pulling");
+    poll_until_tail_observed(&mut session, 10, 2000).await;
     advance_virtual_time(Duration::from_millis(2_100)).await;
     break_a1.notify_one();
 
@@ -870,9 +832,9 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
             .is_none(),
         "Attempt 3 heartbeat + clean EOF must end cleanly"
     );
-    assert!(state.is_caught_up());
-    assert_eq!(state.last_observed_tail().unwrap().seq_num, 12);
-    assert_eq!(state.caught_up().await.unwrap().seq_num, 12);
+    assert!(session.is_caught_up());
+    assert_eq!(session.last_observed_tail().unwrap().seq_num, 12);
+    assert!(session.until_caught_up().next().await.is_none());
 
     let qs = seen_queries.lock().unwrap().clone();
     assert_eq!(qs.len(), 3, "{qs:?}");
@@ -939,7 +901,7 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         neg_break.notify_one();
         let err = neg_sess.next().await.unwrap().unwrap_err();
         assert!(
-            matches!(err, ReadSessionError::ReadUnwritten(ref e) if e.tail.seq_num == 1),
+            matches!(err, ReadError::ReadUnwritten(ref e) if e.tail.seq_num == 1),
             "T9: resumed 416 must always surface ReadUnwrittenError, got {err:?}"
         );
     }
@@ -1017,33 +979,27 @@ async fn spec_t6a_read_session_reconnect_advice_cooldown() {
         )
         .unwrap();
 
-    let mut cu = session.caught_up();
+    // Pull records 0 and 1 via `until_caught_up()`; record 1 delivers the advised batch's tail
+    // (`is_caught_up = true`) and stops cleanly while deferring handover until the next pull.
+    let (rec0, rec1) = {
+        let mut cu = session.until_caught_up();
+        let rec0 = cu.next().await.unwrap().unwrap();
+        assert_eq!(rec0.seq_num, 0);
+        assert_eq!(cu.session().next_seq_num(), Some(1));
+        assert!(!cu.session().is_caught_up());
 
-    // Record 0: still mid-batch, not yet caught up.
-    let rec0 = session.next().await.unwrap().unwrap();
-    assert_eq!(rec0.seq_num, 0);
-    assert_eq!(session.next_seq_num(), Some(1));
-    assert!(!session.is_caught_up());
-    assert!(futures_util::poll!(std::pin::Pin::new(&mut cu)).is_pending());
-
-    // Waiter created mid-batch also resolves when record 1 delivers the advised batch's tail.
-    let mut mid_cu = session.caught_up();
-    let rec1 = session.next().await.unwrap().unwrap();
-    assert_eq!(rec1.seq_num, 1);
-    assert_eq!(session.next_seq_num(), Some(2));
-    assert!(matches!(
-        futures_util::poll!(std::pin::Pin::new(&mut cu)),
-        std::task::Poll::Ready(Ok(tail)) if tail.seq_num == 2
-    ));
-    assert!(matches!(
-        futures_util::poll!(std::pin::Pin::new(&mut mid_cu)),
-        std::task::Poll::Ready(Ok(tail)) if tail.seq_num == 2
-    ));
+        let rec1 = cu.next().await.unwrap().unwrap();
+        assert_eq!(rec1.seq_num, 1);
+        assert_eq!(cu.session().next_seq_num(), Some(2));
+        assert!(cu.session().is_caught_up());
+        assert!(cu.next().await.is_none());
+        (rec0, rec1)
+    };
     assert!(
         session.is_caught_up(),
         "T6a/R7c: is_caught_up must stay true across advised handover"
     );
-    assert_eq!(session.caught_up().await.unwrap().seq_num, 2);
+    assert!(session.until_caught_up().next().await.is_none());
     assert_eq!(
         server.request_count(),
         1,
@@ -1128,18 +1084,14 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
         )
         .unwrap();
 
-    // Drive iteration while awaiting Attempt 1's heartbeat (`R8b`), which initializes `idle_since`
-    // before resolving caught_up.
-    let mut cu = sess.caught_up();
-    let caught = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::select! {
-            res = &mut cu => res.unwrap(),
-            item = sess.next() => panic!("unexpected item before heartbeat: {item:?}"),
-        }
-    })
-    .await
-    .expect("heartbeat must resolve caught_up while iterating");
-    assert_eq!(caught.seq_num, 0);
+    // Pull until caught up on Attempt 1's heartbeat (`R8`), which initializes `idle_since`.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), sess.until_caught_up().next())
+            .await
+            .expect("heartbeat must finish until_caught_up")
+            .is_none()
+    );
+    assert_eq!(sess.last_observed_tail().unwrap().seq_num, 0);
 
     // Advance virtual clock past 1s so remaining_wait drops from 4s to 3s, then reset Attempt 1.
     advance_virtual_time(Duration::from_millis(1200)).await;
@@ -1212,16 +1164,16 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let mut pretail_cu = pretail_sess.caught_up();
-    let caught = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::select! {
-            res = &mut pretail_cu => res.unwrap(),
-            item = pretail_sess.next() => panic!("unexpected item before heartbeat: {item:?}"),
-        }
-    })
-    .await
-    .expect("heartbeat must resolve caught_up while iterating");
-    assert_eq!(caught.seq_num, 0);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            pretail_sess.until_caught_up().next()
+        )
+        .await
+        .expect("heartbeat must finish until_caught_up")
+        .is_none()
+    );
+    assert_eq!(pretail_sess.last_observed_tail().unwrap().seq_num, 0);
 
     advance_virtual_time(Duration::from_millis(1200)).await;
     pretail_reset.notify_one();
@@ -1285,7 +1237,6 @@ async fn regression_read_session_resumed_tail_heartbeat_416_and_count_exhausted(
         )
         .unwrap();
 
-    let cu = resume_sess.caught_up();
     assert_eq!(resume_sess.next().await.unwrap().unwrap().seq_num, 0);
     assert!(!resume_sess.is_caught_up());
     resume_reset_gate.notify_one();
@@ -1293,8 +1244,7 @@ async fn regression_read_session_resumed_tail_heartbeat_416_and_count_exhausted(
     assert_eq!(resume_sess.next_seq_num(), Some(5));
     assert_eq!(resume_sess.last_observed_tail().unwrap().seq_num, 5);
     assert!(resume_sess.is_caught_up());
-    assert_eq!(cu.await.unwrap().seq_num, 5);
-    assert_eq!(resume_sess.caught_up().await.unwrap().seq_num, 5);
+    assert!(resume_sess.until_caught_up().next().await.is_none());
 
     // 2. T9 + R7: resumed 416 (even with tail >= resume_seq_num or < resume_seq_num) surfaces
     //    ReadUnwrittenError without mutating R7 state (`last_observed_tail`, `is_caught_up`).
@@ -1347,7 +1297,7 @@ async fn regression_read_session_resumed_tail_heartbeat_416_and_count_exhausted(
             .expect("T9: resumed 416 must yield error")
             .expect_err("must be ReadUnwritten");
         assert!(
-            matches!(recreated_err, ReadSessionError::ReadUnwritten(ref e) if e.tail.seq_num == tail_416),
+            matches!(recreated_err, ReadError::ReadUnwritten(ref e) if e.tail.seq_num == tail_416),
             "T9: resumed 416 must surface ReadUnwrittenError, got {recreated_err:?}"
         );
         assert_eq!(
@@ -1432,7 +1382,7 @@ async fn spec_t9_416_after_retry_before_any_response_is_read_unwritten() {
             .expect("T9: 416 must yield ReadUnwrittenError")
             .expect_err("expected ReadUnwrittenError");
         assert!(
-            matches!(err, ReadSessionError::ReadUnwritten(ref e) if e.tail.seq_num == 5),
+            matches!(err, ReadError::ReadUnwritten(ref e) if e.tail.seq_num == 5),
             "T9: expected ReadUnwrittenError with tail=5, got {err:?}"
         );
         assert_eq!(server.request_count(), 2);
@@ -1480,7 +1430,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             .expect("must yield ProtocolError")
             .unwrap_err();
         assert!(
-            matches!(err, ReadSessionError::Protocol(_)),
+            matches!(err, ReadError::Protocol(_)),
             "R6: expected ProtocolError for empty tail-less frame (advised={reconnect_advised}), got {err:?}"
         );
         assert_eq!(
@@ -1500,18 +1450,18 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
         ] {
             assert!(matches!(
                 stream.read_session(bad_input.clone(), ReadSessionConfig::default()),
-                Err(ReadSessionError::Validation(_))
+                Err(ReadError::Validation(_))
             ));
             assert!(matches!(
                 stream.read_batch_session(bad_input, ReadSessionConfig::default()),
-                Err(ReadSessionError::Validation(_))
+                Err(ReadError::Validation(_))
             ));
         }
         assert_eq!(empty_server.request_count(), before);
     }
 
-    // 2. R9c with zero buffered records: iterating observes the terminal 404 and closes immediately
-    //    (failing caught_up() with 404); a subsequent client.close() has no effect.
+    // 2. R9c with zero buffered records: iterating observes the terminal 404 and closes
+    //    immediately; a subsequent client.close() has no effect.
     let err_server = MockH2Server::start(|_conn_id, _req, respond| async move {
         if let Some(mut s2s) = S2sResponder::open(respond) {
             s2s.send_terminal(
@@ -1531,34 +1481,23 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let cu = err_sess.caught_up();
     let next_err = err_sess
+        .until_caught_up()
         .next()
         .await
         .expect("must yield terminal 404 once")
         .unwrap_err();
     assert!(
-        matches!(next_err, ReadSessionError::Server(ref e) if e.status == 404),
-        "R9c: expected 404 on next(), got {next_err:?}"
-    );
-    let cu_err = tokio::time::timeout(Duration::from_secs(2), cu)
-        .await
-        .expect("R9c: caught_up must fail immediately once terminal error is observed")
-        .unwrap_err();
-    assert!(
-        matches!(cu_err, ReadSessionError::Server(ref e) if e.status == 404),
-        "R9c: expected 404 on caught_up, got {cu_err:?}"
+        matches!(next_err, ReadError::Server(ref e) if e.status == 404),
+        "R8c/R9c: expected 404 on until_caught_up(), got {next_err:?}"
     );
     // Session already closed under R9c -> client.close() must have no effect.
     err_client.close();
-    assert!(matches!(
-        err_sess.caught_up().await,
-        Err(ReadSessionError::Server(ref e)) if e.status == 404
-    ));
     assert!(err_sess.next().await.is_none());
+    assert!(err_sess.until_caught_up().next().await.is_none());
 
-    // 3. R9a with zero buffered records: iterating observes clean EOF and closes immediately
-    //    (failing caught_up() with SessionClosedError); a subsequent client.close() has no effect.
+    // 3. R9a with zero buffered records: iterating observes clean EOF and closes immediately; a
+    //    subsequent client.close() has no effect.
     let eof_server = MockH2Server::start(|_conn_id, _req, respond| async move {
         if let Some(mut s2s) = S2sResponder::open(respond) {
             s2s.send_eof();
@@ -1575,16 +1514,8 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let cu_eof_fut = eof_sess.caught_up();
-    assert!(eof_sess.next().await.is_none());
-    let cu_eof = tokio::time::timeout(Duration::from_secs(2), cu_eof_fut)
-        .await
-        .expect("R9a: caught_up must fail immediately when clean stop closes the session")
-        .unwrap_err();
-    assert!(
-        matches!(cu_eof, ReadSessionError::SessionClosed(ref e) if e.failure().is_none()),
-        "R9a: expected clean SessionClosedError on caught_up, got {cu_eof:?}"
-    );
+    assert!(eof_sess.until_caught_up().next().await.is_none());
+    assert!(!eof_sess.is_caught_up());
     eof_client.close();
     assert!(
         eof_sess.next().await.is_none(),
@@ -1592,19 +1523,17 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
     );
 
     // 4. R9a/R9d with buffered records in the current batch (`count = 2`, batch `[0, 1]`, tail=5):
-    //    4a: abort (`client.close()`) while record 1 is still buffered in `current_batch` and the
-    //    session is parked IMMEDIATELY wakes `caught_up()` with AbortedError, drops record 1, and
-    //    fails `next()` with AbortedError! 4b: draining both buffered records locks in `R9a`
-    //    immediately (failing `caught_up()` with clean SessionClosedError); a subsequent
-    //    `client.close()` is a no-op and `next()` returns `None`.
+    //    4a: abort (`client.close()`) while record 1 is still buffered discards record 1 and fails
+    //    iteration with AbortedError! 4b: draining both buffered records locks in `R9a`
+    //    immediately; a subsequent `client.close()` is a no-op and `next()` returns `None`.
     let buffered_server = MockH2Server::start(|_conn_id, _req, respond| async move {
         if let Some(mut s2s) = S2sResponder::open(respond) {
             s2s.send_regular(&proto_read_batch_records(&[0, 1], Some(5)), false, true);
         }
     })
     .await;
-    // 4a: abort while parked with record 1 still buffered -> both caught_up() and next() get
-    // Aborted.
+    // 4a: abort while parked with record 1 still buffered -> until_caught_up() / next() gets
+    // Aborted and discards record 1.
     let c1 = buffered_server.client(no_retry_config());
     let (basin, stream) = test_basin_and_stream();
     let mut s1 = c1
@@ -1615,41 +1544,19 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let cu1 = s1.caught_up();
     assert_eq!(s1.next().await.unwrap().unwrap().seq_num, 0);
-    // Park `cu1` on the shutdown future first (and do NOT poll s1.next()) — verify `c1.close()`
-    // wakes the already-parked `cu1` immediately (`R8d`/`R9d`)!
-    let cu1_polled = Arc::new(tokio::sync::Notify::new());
-    let cu1_task = tokio::spawn({
-        let cu1_polled = cu1_polled.clone();
-        async move {
-            let mut cu = Box::pin(cu1);
-            assert!(futures_util::poll!(cu.as_mut()).is_pending());
-            cu1_polled.notify_one();
-            cu.await
-        }
-    });
-    cu1_polled.notified().await;
-    tokio::task::yield_now().await;
     c1.close();
-    let cu1_err = tokio::time::timeout(Duration::from_secs(1), cu1_task)
-        .await
-        .expect("R8d/R9d: client.close() must wake parked caught_up immediately")
-        .unwrap()
-        .unwrap_err();
-    assert!(
-        matches!(cu1_err, ReadSessionError::Aborted(_)),
-        "R9d: abort while records remain buffered must fail caught_up with AbortedError, got {cu1_err:?}"
-    );
     let next1 = s1
+        .until_caught_up()
         .next()
         .await
         .expect("must yield AbortedError")
         .unwrap_err();
     assert!(
-        matches!(next1, ReadSessionError::Aborted(_)),
-        "R9d: abort while records remain buffered must fail next() with AbortedError, got {next1:?}"
+        matches!(next1, ReadError::Aborted(_)),
+        "R8c/R9d: abort while records remain buffered must fail iteration with AbortedError, got {next1:?}"
     );
+    assert_eq!(s1.next_seq_num(), Some(1));
     assert!(s1.next().await.is_none());
 
     // 4b: drain both buffered records -> R9a locks in immediately, later client.close() is a no-op.
@@ -1663,17 +1570,9 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let cu2 = s2.caught_up();
     assert_eq!(s2.next().await.unwrap().unwrap().seq_num, 0);
     assert_eq!(s2.next().await.unwrap().unwrap().seq_num, 1);
-    let cu2_err = tokio::time::timeout(Duration::from_secs(2), cu2)
-        .await
-        .expect("R9a: caught_up must fail as soon as count-exhausted batch finishes draining")
-        .unwrap_err();
-    assert!(
-        matches!(cu2_err, ReadSessionError::SessionClosed(ref e) if e.failure().is_none()),
-        "R9a: expected clean SessionClosedError on caught_up after drain, got {cu2_err:?}"
-    );
+    assert!(!s2.is_caught_up());
     c2.close();
     assert!(
         s2.next().await.is_none(),
@@ -1727,10 +1626,10 @@ async fn regression_read_session_stops_on_exhausted_count_and_rejects_u64_max_se
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let cu = sess.caught_up();
     let rec = sess.next().await.unwrap().unwrap();
     assert_eq!(rec.seq_num, 0);
-    assert_eq!(cu.await.unwrap().seq_num, 1);
+    assert!(sess.is_caught_up());
+    assert_eq!(sess.last_observed_tail().unwrap().seq_num, 1);
     tokio::time::timeout(Duration::from_secs(2), reset_seen.notified())
         .await
         .expect("T10: client must reset HTTP/2 stream immediately once count=1 is exhausted");
@@ -1776,7 +1675,7 @@ async fn regression_read_session_stops_on_exhausted_count_and_rejects_u64_max_se
         .expect("must yield ProtocolError")
         .unwrap_err();
     assert!(
-        matches!(err, ReadSessionError::Protocol(_)),
+        matches!(err, ReadError::Protocol(_)),
         "expected ProtocolError on u64::MAX seq_num, got {err:?}"
     );
     let rendered = err.to_string();
@@ -1936,7 +1835,7 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
         .expect("must fail with TimeoutError")
         .unwrap_err();
     assert!(
-        matches!(err, ReadSessionError::Timeout(_)),
+        matches!(err, ReadError::Timeout(_)),
         "T7b: late headers after request_timeout while parked must time out, got {err:?}"
     );
 
@@ -1999,8 +1898,7 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
         .unwrap();
     assert_eq!(rec0.seq_num, 0);
 
-    // 3. E7 + R9d: aborting during retry attempt 2 reports "after 2 attempts" on both a parked
-    //    caught_up() waiter and subsequent session.next().
+    // 3. E7 + R9d: aborting during retry attempt 2 reports "after 2 attempts" on session.next().
     let retry_attempt = Arc::new(AtomicUsize::new(0));
     let attempt2_seen = Arc::new(tokio::sync::Notify::new());
     let retry_abort_server = MockH2Server::start({
@@ -2032,7 +1930,6 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
             ReadSessionConfig::default(),
         )
         .unwrap();
-    let cu = abort_sess.caught_up();
     {
         let mut pull = Box::pin(abort_sess.next());
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2045,22 +1942,14 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
         .expect("retry attempt 2 must reach server");
         drop(pull);
     }
-    // Park session on attempt 2, close client -> parked caught_up() commits AbortedError with
-    // attempt count 2 (`E7`).
+    // Park session on attempt 2, close client -> next() surfaces AbortedError with attempt count 2
+    // (`E7`).
     abort_client.close();
-    let cu_err = tokio::time::timeout(Duration::from_secs(2), cu)
-        .await
-        .expect("caught_up must wake on close")
-        .unwrap_err();
-    assert!(
-        matches!(cu_err, ReadSessionError::Aborted(_)),
-        "expected AbortedError, got {cu_err:?}"
-    );
-    assert!(
-        cu_err.to_string().contains("after 2 attempts"),
-        "E7: abort during attempt 2 must report attempt count on caught_up, got: {cu_err}"
-    );
     let next_err = abort_sess.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(next_err, ReadError::Aborted(_)),
+        "expected AbortedError, got {next_err:?}"
+    );
     assert!(
         next_err.to_string().contains("after 2 attempts"),
         "E7: abort during attempt 2 must report attempt count on next(), got: {next_err}"
@@ -2197,8 +2086,8 @@ async fn spec_c12_r9d_client_close_aborts_established_read_session_never_connect
             .expect("C12/R9d: S2::close() must yield AbortedError, not clean None")
             .expect_err("expected error after S2::close()");
         assert!(
-            matches!(err, ReadSessionError::Aborted(_)),
-            "iter {iter}: C12/R9d expected ReadSessionError::Aborted, got {err:?}"
+            matches!(err, ReadError::Aborted(_)),
+            "iter {iter}: C12/R9d expected ReadError::Aborted, got {err:?}"
         );
     }
 }
