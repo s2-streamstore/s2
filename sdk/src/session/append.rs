@@ -29,7 +29,7 @@ use crate::{
     },
     producer::{ProducerConfig, RecordAck},
     reconnect::AdvisedReconnects,
-    retry::{MAX_TIMER_DELAY, RetryBackoff},
+    retry::{RetryBackoff, RetrySleep},
     session::StreamHeaders,
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, FencingToken, ONE_MIB,
@@ -1705,7 +1705,7 @@ impl AppendSessionTask {
         self.close_session(failure);
     }
 
-    async fn run_until_close(&mut self) -> Option<AppendSessionError> {
+    async fn run_until_close(&mut self) -> Option<(AppendSessionError, usize)> {
         let refreshes_tokens = self.client.base().refreshes_tokens();
         let retry_config = self.client.base().retry_config();
         let mut retry_backoff = RetryBackoff::from_config(&retry_config);
@@ -1790,7 +1790,7 @@ impl AppendSessionTask {
                         tokio::select! {
                             biased;
                             _ = self.shared.abort_token.cancelled() => return None,
-                            _ = tokio::time::sleep(delay.min(MAX_TIMER_DELAY)) => {}
+                            _ = RetrySleep::new(delay) => {}
                         }
                     } else {
                         debug!(
@@ -1800,7 +1800,7 @@ impl AppendSessionTask {
                             retries_exhausted = retry_backoff.is_exhausted(),
                             "not retrying append session"
                         );
-                        return Some(err);
+                        return Some((err, unacked_sent));
                     }
                 }
             }
@@ -1837,70 +1837,13 @@ impl AppendSessionTask {
     }
 
     /// Unified session settlement (`A6a`, `A7`, `A8`, `A9`, `E5`).
-    fn close_session(&mut self, failure: Option<AppendSessionError>) {
-        let any_mhba = self
-            .inflight_appends
-            .iter()
-            .any(|a| a.may_have_been_appended);
-        let (queued, acked, session_failure, final_err) = self.shared.with_state(|state, post| {
-            let queued = std::mem::take(&mut state.commands);
-            let acked = state.acked_count;
-            let (session_failure, final_err) = if state.phase.is_sealed() {
-                (state.terminal_err.clone(), state.terminal_err.clone())
-            } else if let Some(err) = failure {
-                let wrapped = err.clone().wrap_if_may_have_been_appended(any_mhba);
-                state.seal(Some(wrapped.clone()), post);
-                (Some(wrapped), Some(err))
-            } else {
-                state.seal(None, post);
-                (None, None)
-            };
-            (queued, acked, session_failure, final_err)
-        });
-
-        debug!(
-            failed = session_failure.is_some(),
-            inflight = self.inflight_appends.len(),
-            "closing append session"
+    fn close_session(&mut self, failure: Option<(AppendSessionError, usize)>) {
+        settle_session(
+            &self.shared,
+            &mut self.inflight_appends,
+            self.batcher.as_mut(),
+            failure,
         );
-
-        let closed_err = self.shared.session_closed_err(session_failure.clone());
-
-        if let Some(final_err) = final_err {
-            let is_definite = final_err.has_no_side_effects();
-            // A6a 4-row table (Acked already settled earlier):
-            // - May have been appended -> Indefinite(E) if E is definite; else E
-            // - Oldest pending batch in AppendSession, when E is definite -> E
-            // - Any other -> SessionClosedError (never wrapped in IndefiniteAppendError, E5)
-            for (i, append) in self.inflight_appends.drain(..).enumerate() {
-                let outcome = if append.may_have_been_appended {
-                    final_err.clone().wrap_if_may_have_been_appended(true)
-                } else if i == 0 && is_definite {
-                    final_err.clone()
-                } else {
-                    closed_err.clone()
-                };
-                append.settlement.settle_err(outcome);
-            }
-        } else {
-            debug_assert!(self.inflight_appends.is_empty());
-        }
-
-        if let Some(ref mut batcher) = self.batcher {
-            for ack_tx in batcher.drain_acks() {
-                ack_tx.send(Err(closed_err.clone()));
-            }
-        }
-
-        for cmd in queued {
-            match cmd {
-                SessionCommand::Batch(append) => append.settlement.settle_err(closed_err.clone()),
-                SessionCommand::Record(sub) => sub.ack_tx.send(Err(closed_err.clone())),
-                SessionCommand::FlushCut => {}
-            }
-        }
-
-        self.shared.finish(acked, session_failure);
     }
 
     async fn run_attempt(
@@ -1948,13 +1891,6 @@ impl AppendSessionTask {
                 AttemptExit::Sealed
             }
             AttemptExit::Ended(reason) => AttemptExit::Ended(reason),
-            AttemptExit::Error { .. } if self.shared.phase().is_sealed() => {
-                // Abort already sealed the session with `AbortedError` (`A8c`, `T10`); any batch
-                // already sent on this attempt must settle as `AbortedError`, never definite
-                // `SessionClosedError`.
-                self.mark_sent_may_have_been_appended(sent_unacked);
-                AttemptExit::Sealed
-            }
             AttemptExit::Error { err, .. }
                 if made_progress
                     && sent_unacked == 0
@@ -2164,6 +2100,96 @@ fn on_ack(
         attempt.start_draining_for_reconnect();
     }
     Ok(())
+}
+
+/// Unified session settlement (`A6a`, `A7`, `A8`, `A9`, `E5`, `T10`).
+///
+/// Commits the winning terminal reason under a single `shared.with_state(...)` acquisition: if
+/// `abort()` already sealed the session before `failure` could commit, any batch sent on that
+/// final attempt (`sent_unacked`) is marked `may_have_been_appended` so tickets and `close()`
+/// always agree on the winning outcome.
+fn settle_session(
+    shared: &SessionShared,
+    inflight_appends: &mut VecDeque<InflightAppend>,
+    batcher: Option<&mut ProducerBatcher>,
+    failure: Option<(AppendSessionError, usize)>,
+) {
+    let any_mhba = inflight_appends.iter().any(|a| a.may_have_been_appended);
+    let (queued, acked, session_failure, final_err, aborted_sent_unacked) =
+        shared.with_state(|state, post| {
+            let queued = std::mem::take(&mut state.commands);
+            let acked = state.acked_count;
+            let (session_failure, final_err, aborted_sent_unacked) = if state.phase.is_sealed() {
+                let sent_unacked = failure.map_or(0, |(_, sent)| sent);
+                (
+                    state.terminal_err.clone(),
+                    state.terminal_err.clone(),
+                    sent_unacked,
+                )
+            } else if let Some((err, _)) = failure {
+                let wrapped = err.clone().wrap_if_may_have_been_appended(any_mhba);
+                state.seal(Some(wrapped.clone()), post);
+                (Some(wrapped), Some(err), 0)
+            } else {
+                state.seal(None, post);
+                (None, None, 0)
+            };
+            (
+                queued,
+                acked,
+                session_failure,
+                final_err,
+                aborted_sent_unacked,
+            )
+        });
+
+    for append in inflight_appends.iter_mut().take(aborted_sent_unacked) {
+        append.may_have_been_appended = true;
+    }
+
+    debug!(
+        failed = session_failure.is_some(),
+        inflight = inflight_appends.len(),
+        "closing append session"
+    );
+
+    let closed_err = shared.session_closed_err(session_failure.clone());
+
+    if let Some(final_err) = final_err {
+        let is_definite = final_err.has_no_side_effects();
+        // A6a 4-row table (Acked already settled earlier):
+        // - May have been appended -> Indefinite(E) if E is definite; else E
+        // - Oldest pending batch in AppendSession, when E is definite -> E
+        // - Any other -> SessionClosedError (never wrapped in IndefiniteAppendError, E5)
+        for (i, append) in inflight_appends.drain(..).enumerate() {
+            let outcome = if append.may_have_been_appended {
+                final_err.clone().wrap_if_may_have_been_appended(true)
+            } else if i == 0 && is_definite {
+                final_err.clone()
+            } else {
+                closed_err.clone()
+            };
+            append.settlement.settle_err(outcome);
+        }
+    } else {
+        debug_assert!(inflight_appends.is_empty());
+    }
+
+    if let Some(batcher) = batcher {
+        for ack_tx in batcher.drain_acks() {
+            ack_tx.send(Err(closed_err.clone()));
+        }
+    }
+
+    for cmd in queued {
+        match cmd {
+            SessionCommand::Batch(append) => append.settlement.settle_err(closed_err.clone()),
+            SessionCommand::Record(sub) => sub.ack_tx.send(Err(closed_err.clone())),
+            SessionCommand::FlushCut => {}
+        }
+    }
+
+    shared.finish(acked, session_failure);
 }
 
 fn should_retry_append_session(
@@ -2653,5 +2679,114 @@ mod tests {
         assert!(matches!(shared.close().now_or_never(), Some(Ok(()))));
         assert!(!shared.is_open());
         assert_eq!(shared.unacked_bytes(), 0);
+    }
+
+    // spec: r1 A6a, A8, A8c, T10
+    #[test]
+    fn settle_session_abort_racing_definite_error_keeps_close_and_tickets_consistent() {
+        use super::{InflightAppend, SessionCommand, settle_session};
+        use crate::{
+            error::SeqNumMismatchError,
+            types::{AppendInput, AppendRecord, AppendRecordBatch},
+        };
+
+        let accept_two = |shared: &Arc<SessionShared>| {
+            let input = || {
+                AppendInput::new(
+                    AppendRecordBatch::try_from_iter([AppendRecord::new("hi").unwrap()]).unwrap(),
+                )
+            };
+            let b0 = input();
+            let b1 = input();
+            let p0 = shared
+                .reserve(b0.metered_bytes())
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            let t0 = p0.accept_batch(b0.metered_bytes(), b0).unwrap();
+            let p1 = shared
+                .reserve(b1.metered_bytes())
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            let t1 = p1.accept_batch(b1.metered_bytes(), b1).unwrap();
+            let inflight: VecDeque<InflightAppend> = std::mem::take(&mut shared.lock().commands)
+                .into_iter()
+                .map(|cmd| match cmd {
+                    SessionCommand::Batch(a) => a,
+                    _ => unreachable!(),
+                })
+                .collect();
+            (t0, t1, inflight)
+        };
+        let definite_412 = || AppendSessionError::SeqNumMismatch(SeqNumMismatchError::new(99));
+
+        // 1. Abort seals the session AFTER the worker observed definite `412` and BEFORE
+        //    `settle_session` locks state: `close()` returns `Aborted`, sent batch 0 settles as
+        //    `Aborted` (never definite `SessionClosed`), unsent batch 1 settles as
+        //    `SessionClosed(Some(Aborted))`.
+        let shared = test_shared(1024);
+        let (t0, t1, mut inflight) = accept_two(&shared);
+        shared.abort("aborted");
+        settle_session(&shared, &mut inflight, None, Some((definite_412(), 1)));
+
+        assert!(matches!(
+            shared.close().now_or_never(),
+            Some(Err(AppendSessionError::Aborted(_)))
+        ));
+        assert!(matches!(
+            t0.now_or_never(),
+            Some(Err(AppendSessionError::Aborted(_)))
+        ));
+        assert!(matches!(
+            t1.now_or_never(),
+            Some(Err(AppendSessionError::SessionClosed(ref e)))
+                if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
+        ));
+
+        // 2. Definite `412` commits BEFORE `abort()`: `close()` returns `SeqNumMismatch`, batch 0
+        //    settles as `SeqNumMismatch`, batch 1 settles as `SessionClosed(Some(SeqNumMismatch))`,
+        //    and the late `abort()` is a no-op.
+        let shared = test_shared(1024);
+        let (t0, t1, mut inflight) = accept_two(&shared);
+        settle_session(&shared, &mut inflight, None, Some((definite_412(), 1)));
+        shared.abort("late abort");
+
+        assert!(matches!(
+            shared.close().now_or_never(),
+            Some(Err(AppendSessionError::SeqNumMismatch(_)))
+        ));
+        assert!(matches!(
+            t0.now_or_never(),
+            Some(Err(AppendSessionError::SeqNumMismatch(_)))
+        ));
+        assert!(matches!(
+            t1.now_or_never(),
+            Some(Err(AppendSessionError::SessionClosed(ref e)))
+                if matches!(e.failure(), Some(AppendSessionError::SeqNumMismatch(_)))
+        ));
+
+        // 3. Abort during retry backoff after a definite retryable error (e.g. `server_draining`):
+        //    `failure` is `None`, so batches from the already-ended definite attempt settle as
+        //    definite `SessionClosed(Some(Aborted))` (`A6a` example row 9).
+        let shared = test_shared(1024);
+        let (t0, t1, mut inflight) = accept_two(&shared);
+        shared.abort("aborted during backoff");
+        settle_session(&shared, &mut inflight, None, None);
+
+        assert!(matches!(
+            shared.close().now_or_never(),
+            Some(Err(AppendSessionError::Aborted(_)))
+        ));
+        assert!(matches!(
+            t0.now_or_never(),
+            Some(Err(AppendSessionError::SessionClosed(ref e)))
+                if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
+        ));
+        assert!(matches!(
+            t1.now_or_never(),
+            Some(Err(AppendSessionError::SessionClosed(ref e)))
+                if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
+        ));
     }
 }

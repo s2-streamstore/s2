@@ -35,7 +35,7 @@ use crate::{
         AbortedError, AppendSessionError, ClientClosedError, ConnectionLostError, ErrorCode,
         ErrorContext, OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
-    retry::{MAX_TIMER_DELAY, RetryBackoff},
+    retry::{RetryBackoff, RetrySleep},
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -651,7 +651,7 @@ impl<'a> UnaryCall<'a> {
                 let aborted = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => true,
-                    _ = tokio::time::sleep(delay.min(MAX_TIMER_DELAY)) => false,
+                    _ = RetrySleep::new(delay) => false,
                 };
                 if aborted {
                     return Err(AbortedError::new_with_context(

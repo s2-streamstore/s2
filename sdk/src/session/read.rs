@@ -23,7 +23,7 @@ use crate::{
         ReadError, TimeoutError, TransportError, ValidationError,
     },
     reconnect::AdvisedReconnects,
-    retry::{MAX_TIMER_DELAY, RetryBackoff},
+    retry::{RetryBackoff, RetrySleep},
     session::StreamHeaders,
     types::{BasinName, ReadBatch, ReadInput, SequencedRecord, StreamName, StreamPosition},
 };
@@ -227,21 +227,11 @@ impl ActiveAttempt {
 type OpenAttemptHandle =
     AbortOnDropHandle<Result<Streaming<proto::ReadBatch, ReadError>, SessionOpenError<ReadError>>>;
 
-fn deadline_after(duration: Duration) -> Instant {
-    let capped = duration.min(MAX_TIMER_DELAY);
-    Instant::now()
-        .checked_add(capped)
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365))
-}
-
 enum DriverPhase {
     Idle,
     Opening(OpenAttemptHandle),
     Active(ActiveAttempt),
-    Backoff {
-        deadline: Instant,
-        sleep: ReusableSleep,
-    },
+    Backoff(RetrySleep),
 }
 
 struct DecodedBatch {
@@ -511,10 +501,7 @@ impl ReadSessionCore {
             self.refreshes_tokens,
             retry_after,
         ) {
-            self.active_mut().phase = DriverPhase::Backoff {
-                deadline: deadline_after(delay),
-                sleep: ReusableSleep::default(),
-            };
+            self.active_mut().phase = DriverPhase::Backoff(RetrySleep::new(delay));
             Ok(())
         } else {
             Err(self.finish_session(TerminalClose::Error(err)))
@@ -713,7 +700,7 @@ impl ReadSessionCore {
                         }
                     }
                 },
-                DriverPhase::Backoff { deadline, sleep } => match sleep.poll_until(*deadline, cx) {
+                DriverPhase::Backoff(sleep) => match sleep.poll(cx) {
                     Poll::Pending => return self.pending_or_abort(cx),
                     Poll::Ready(()) => self.active_mut().phase = DriverPhase::Idle,
                 },
@@ -842,6 +829,32 @@ impl<S> UntilCaughtUp<'_, S> {
     pub fn session(&self) -> &S {
         self.session
     }
+
+    fn poll_catch_up<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        is_caught_up: impl FnOnce(&S) -> bool,
+        poll_next: impl FnOnce(&mut S, &mut Context<'_>) -> Poll<Option<T>>,
+    ) -> Poll<Option<T>> {
+        if self.done || is_caught_up(self.session) {
+            self.done = true;
+            return Poll::Ready(None);
+        }
+        let poll = poll_next(self.session, cx);
+        if matches!(poll, Poll::Ready(None)) {
+            self.done = true;
+        }
+        poll
+    }
+}
+
+impl<S> FusedStream for UntilCaughtUp<'_, S>
+where
+    Self: Stream,
+{
+    fn is_terminated(&self) -> bool {
+        self.done
+    }
 }
 
 impl UntilCaughtUp<'_, ReadSession> {
@@ -867,22 +880,10 @@ impl Stream for UntilCaughtUp<'_, ReadSession> {
     type Item = Result<SequencedRecord, ReadError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.done || this.session.is_caught_up() {
-            this.done = true;
-            return Poll::Ready(None);
-        }
-        let poll = this.session.poll_next_inner(cx, true);
-        if matches!(poll, Poll::Ready(None)) {
-            this.done = true;
-        }
-        poll
-    }
-}
-
-impl FusedStream for UntilCaughtUp<'_, ReadSession> {
-    fn is_terminated(&self) -> bool {
-        self.done
+        self.get_mut()
+            .poll_catch_up(cx, ReadSession::is_caught_up, |s, cx| {
+                s.poll_next_inner(cx, true)
+            })
     }
 }
 
@@ -909,22 +910,10 @@ impl Stream for UntilCaughtUp<'_, ReadBatchSession> {
     type Item = Result<ReadBatch, ReadError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.done || this.session.is_caught_up() {
-            this.done = true;
-            return Poll::Ready(None);
-        }
-        let poll = this.session.poll_next_inner(cx, true);
-        if matches!(poll, Poll::Ready(None)) {
-            this.done = true;
-        }
-        poll
-    }
-}
-
-impl FusedStream for UntilCaughtUp<'_, ReadBatchSession> {
-    fn is_terminated(&self) -> bool {
-        self.done
+        self.get_mut()
+            .poll_catch_up(cx, ReadBatchSession::is_caught_up, |s, cx| {
+                s.poll_next_inner(cx, true)
+            })
     }
 }
 
@@ -1660,7 +1649,7 @@ mod tests {
         assert!(poll!(std::pin::pin!(session.next())).is_pending());
         assert!(matches!(
             session.core.active_mut().phase,
-            DriverPhase::Backoff { .. }
+            DriverPhase::Backoff(_)
         ));
         session.core.active_mut().shutdown.cancel();
         let err = session.next().await.unwrap().unwrap_err();
@@ -2200,7 +2189,7 @@ mod tests {
         assert!(poll!(std::pin::pin!(session.next())).is_pending());
         assert!(matches!(
             &session.core.active_mut().phase,
-            DriverPhase::Backoff { sleep, .. } if sleep.sleep.is_some()
+            DriverPhase::Backoff(sleep) if sleep.is_timer_armed()
         ));
 
         // Closing the session drops the active transport (including backoff Sleep) immediately.
@@ -2232,7 +2221,7 @@ mod tests {
         assert!(poll!(std::pin::pin!(max_session.next())).is_pending());
         assert!(matches!(
             max_session.core.active_mut().phase,
-            DriverPhase::Backoff { .. }
+            DriverPhase::Backoff(_)
         ));
         max_session.core.active_mut().shutdown.cancel();
         assert!(matches!(

@@ -2519,6 +2519,21 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
             }
             ReadStateStep::Close { .. } => {
                 // Rust has no post-drop ReadSession handle (`R9b`); dropping closes the session.
+                // Assert that every trailing step only exercises post-close handle operations so a
+                // future vector with representable post-close expectations cannot be silently
+                // skipped.
+                for trailing in &case.steps[step_idx + 1..] {
+                    assert!(
+                        matches!(
+                            trailing,
+                            ReadStateStep::Pull { .. }
+                                | ReadStateStep::PullUntilCaughtUp { .. }
+                                | ReadStateStep::Close { .. }
+                                | ReadStateStep::Abort { .. }
+                        ),
+                        "{label}: unexpected step after close"
+                    );
+                }
                 h.slot.close().await;
                 break;
             }

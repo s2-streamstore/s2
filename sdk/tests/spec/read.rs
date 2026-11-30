@@ -9,11 +9,34 @@ use std::{
 
 use s2_sdk::{
     error::ReadError,
-    read_session::{ReadSessionConfig, ReadSessionRetryPolicy},
+    read_session::{ReadSession, ReadSessionConfig, ReadSessionRetryPolicy},
     types::{EncryptionKey, ReadInput, ReadStart},
 };
 
 use crate::support::*;
+
+async fn poll_until_tail_observed(
+    session: &mut ReadSession,
+    expected_seq_num: u64,
+    expected_timestamp: u64,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while session
+        .last_observed_tail()
+        .map(|t| (t.seq_num, t.timestamp))
+        != Some((expected_seq_num, expected_timestamp))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for heartbeat tail ({expected_seq_num}, {expected_timestamp}), last observed: {:?}",
+            session.last_observed_tail()
+        );
+        match tokio::time::timeout(Duration::from_millis(20), session.next()).await {
+            Err(_) => {}
+            Ok(item) => panic!("heartbeat must not yield an item, got {item:?}"),
+        }
+    }
+}
 
 // spec: r1 R1, R2, R3, R4
 #[tokio::test]
@@ -238,19 +261,8 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
         Some(2000),
         "R6b: parked session must not decode heartbeats before pulling"
     );
-    // Cancel a normal pull briefly so the queued heartbeat is decoded without yielding a record.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), session.next())
-            .await
-            .is_err(),
-        "heartbeat must not yield a record"
-    );
-    assert_eq!(
-        session
-            .last_observed_tail()
-            .map(|t| (t.seq_num, t.timestamp)),
-        Some((5, 2000))
-    );
+    // Cancel normal pulls briefly until the queued heartbeat is decoded without yielding a record.
+    poll_until_tail_observed(&mut session, 5, 2000).await;
     assert!(session.is_caught_up());
 
     // Steps 5–6: server sends records [5, 6] with tail=7 -> pull delivers record 5 ->
@@ -736,7 +748,6 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
     let send_hb2 = Arc::new(tokio::sync::Notify::new());
     let break_a1 = Arc::new(tokio::sync::Notify::new());
     let break_a2 = Arc::new(tokio::sync::Notify::new());
-    let a1_hb1_sent = Arc::new(tokio::sync::Notify::new());
 
     let server = MockH2Server::start({
         let seen_queries = seen_queries.clone();
@@ -744,14 +755,12 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         let send_hb2 = send_hb2.clone();
         let break_a1 = break_a1.clone();
         let break_a2 = break_a2.clone();
-        let a1_hb1_sent = a1_hb1_sent.clone();
         move |_conn_id, req, respond| {
             let seen_queries = seen_queries.clone();
             let attempt_ctr = attempt_ctr.clone();
             let send_hb2 = send_hb2.clone();
             let break_a1 = break_a1.clone();
             let break_a2 = break_a2.clone();
-            let a1_hb1_sent = a1_hb1_sent.clone();
             async move {
                 let idx = attempt_ctr.fetch_add(1, Ordering::SeqCst) + 1;
                 seen_queries.lock().unwrap().push(query_pairs(req.uri()));
@@ -760,7 +769,6 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
                 };
                 if idx == 1 {
                     s2s.send_regular(&proto_heartbeat(10), false, false);
-                    a1_hb1_sent.notify_one();
                     send_hb2.notified().await;
                     s2s.send_regular(&proto_heartbeat_at(10, 2000), false, false);
                     break_a1.notified().await;
@@ -800,25 +808,12 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
             .is_none()
     );
     assert_eq!(session.next_seq_num(), Some(10));
-    let _ = a1_hb1_sent;
 
     // Wait 3s, send 2nd heartbeat (decoded while pulling; must NOT reset wait clock!), wait 2.1s
     // more (5.1s total elapsed).
     advance_virtual_time(Duration::from_secs(3)).await;
     send_hb2.notify_one();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), session.next())
-            .await
-            .is_err(),
-        "heartbeat hb2 must not yield a record"
-    );
-    assert_eq!(
-        session
-            .last_observed_tail()
-            .map(|t| (t.seq_num, t.timestamp)),
-        Some((10, 2000)),
-        "client must decode hb2 while pulling"
-    );
+    poll_until_tail_observed(&mut session, 10, 2000).await;
     advance_virtual_time(Duration::from_millis(2_100)).await;
     break_a1.notify_one();
 

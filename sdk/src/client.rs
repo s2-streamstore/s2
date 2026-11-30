@@ -2141,21 +2141,11 @@ where
             let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
 
             // Probe the fresh `SendRequest` clone before consuming `http_request` so stale pooled
-            // connections are evicted and redialed transparently (`C13`). Bound `poll_ready` by
-            // `request_timeout` (`T7b`) so a connection stalled at the peer's stream cap never
-            // parks past the attempt deadline.
-            let ready_res =
-                match with_deadline(deadline, std::future::poll_fn(|cx| sender.poll_ready(cx)))
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(_) => {
-                        pool.retire(id);
-                        drop(permit);
-                        return Err(HttpError::Timeout);
-                    }
-                };
-            if let Err(err) = ready_res {
+            // connections are evicted and redialed transparently (`C13`). A freshly cloned
+            // `h2::client::SendRequest` has no pending stream slot, so `poll_ready` completes
+            // immediately without waiting on peer stream limits; any pending-open stall is bounded
+            // by `deadline` when awaiting the response (`T7b`).
+            if let Err(err) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
                 pool.remove(id);
                 drop(permit);
                 if reused {
@@ -3794,7 +3784,7 @@ mod tests {
 
     // spec: r1 T7b
     #[tokio::test]
-    async fn poll_ready_stalled_on_zero_peer_stream_cap_times_out_within_request_timeout() {
+    async fn zero_peer_stream_cap_times_out_within_request_timeout() {
         let mut connector = DuplexH2Connector::new();
         connector.max_concurrent_streams = Some(0);
         let pool = test_pool_with(
