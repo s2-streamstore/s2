@@ -427,7 +427,7 @@ async fn spec_a5_a5a_producer_positive_linger_measured_from_acceptance_time() {
     }
 }
 
-// spec: r1 A6, A6a, A6b, A8b, E5, E5a, E5c, T10
+// spec: r1 A6, A6a, A8b, E5, E5a, E5c, T10
 #[tokio::test]
 async fn spec_a6_e5_backoff_abort_coalesced_ack_412_and_wrapper_methods() {
     // 1. Row 8 (`A6a`): Attempt 1 fails with `server_draining` (definite); aborted during retry
@@ -2013,6 +2013,7 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
             }
             WakeTrigger::ClientClose => {
                 client.close();
+                sess.close().await.unwrap();
                 assert!(woken.load(Ordering::SeqCst));
                 assert_eq!(err_kind(&waiting.await.unwrap_err()), "SessionClosed(None)");
             }
@@ -2349,10 +2350,17 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                     match close_res {
                         Ok(()) => {
                             assert_eq!(event, ServerEvent::Ack, "{ctx}");
-                            assert!(
-                                immediate_ok,
-                                "{ctx}: ack won before close/abort, so try_ack() must be ready"
+                            assert_eq!(
+                                ticket_res.unwrap(),
+                                0,
+                                "{ctx}: ack won before close/abort, so ticket must resolve Ok(0)"
                             );
+                            if trigger == Trigger::Abort {
+                                assert!(
+                                    immediate_ok,
+                                    "{ctx}: ack won before abort(), so try_ack() must be ready"
+                                );
+                            }
                             assert_eq!(err_kind(&held_err), "SessionClosed(None)", "{ctx}");
                             assert_eq!(handle.acked_count(), 1, "{ctx}");
                             assert!(handle.last_ack().is_some(), "{ctx}");

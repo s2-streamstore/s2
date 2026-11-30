@@ -966,7 +966,7 @@ impl S2Stream {
         use prost::Message as _;
 
         let scope = self.client.stream_scope("append", &self.name, false);
-        // Stateless A2 input validation precedes the closed-client check (`A2`, `C12`).
+        // Validate inputs before encoding or sending (`A2`, `C12`).
         input
             .validate_for_write()
             .map_err(|e| scope.context(1).format_validation(e))?;

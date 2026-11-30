@@ -3,7 +3,7 @@ use std::{
     fmt,
     future::Future,
     pin::{Pin, pin},
-    sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak},
+    sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
-    api::{BasinClient, ClientCloseHook, ClientCloseRegistration, Streaming},
+    api::{BasinClient, Streaming},
     batching::{BatchAccumulator, Linger, MatchSeqState, RECORD_BATCH_MIN},
     cancel::CancellationToken,
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
@@ -589,6 +589,7 @@ impl Drop for AppendPermit {
         let post = {
             let mut state = self.shared.lock();
             let mut post = PostLock::default();
+            self.shared.sync_client_abort_locked(&mut state, &mut post);
             state
                 .permits
                 .release(self.bytes, self.has_batch_slot, &mut post);
@@ -701,17 +702,6 @@ pub(crate) struct SessionShared {
     progress: watch::Sender<SessionProgress>,
 }
 
-impl ClientCloseHook for SessionShared {
-    fn on_client_close(&self) -> Vec<Waker> {
-        let mut post = PostLock::default();
-        {
-            let mut state = self.lock();
-            self.abort_locked(&mut state, "client closed", &mut post);
-        }
-        post.wakers
-    }
-}
-
 enum AckCommit {
     Settled,
     CleanClose,
@@ -787,10 +777,7 @@ impl SessionShared {
             basin = %shared.basin,
             stream = %stream,
         );
-        let client_close_reg =
-            client.register_client_close(Arc::downgrade(&shared) as Weak<dyn ClientCloseHook>);
         let task = AppendSessionTask {
-            _client_close_reg: client_close_reg,
             client,
             stream,
             headers,
@@ -830,15 +817,19 @@ impl SessionShared {
 
     pub(crate) fn debug_snapshot(&self) -> DebugSnapshot {
         let state = self.lock();
-        let unacked_count = if state.phase.is_sealed() {
-            0
-        } else {
-            state.last_accepted_id.saturating_sub(state.acked_count) as usize
-        };
+        let sealed = state.phase.is_sealed() || self.abort_token.is_cancelled();
         DebugSnapshot {
-            is_open: state.phase.is_open(),
-            unacked_bytes: state.permits.in_flight_bytes(),
-            unacked_count,
+            is_open: state.phase.is_open() && !self.abort_token.is_cancelled(),
+            unacked_bytes: if sealed {
+                0
+            } else {
+                state.permits.in_flight_bytes()
+            },
+            unacked_count: if sealed {
+                0
+            } else {
+                state.last_accepted_id.saturating_sub(state.acked_count) as usize
+            },
             acked_count: state.acked_count,
             last_ack: state.last_ack.clone(),
         }
@@ -866,17 +857,30 @@ impl SessionShared {
         self.session_closed_err(state.terminal_err.clone())
     }
 
+    /// Lazily seal a client-close abort into `state` when `S2::close()` has cancelled the parent
+    /// shutdown token (`C12`, `A8c`), avoiding any mutex or session registry in `S2::close()`.
+    fn sync_client_abort_locked(&self, state: &mut SessionMutexState, post: &mut PostLock) {
+        if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
+            self.abort_locked(state, "client closed", post);
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
-        self.lock().phase.is_open()
+        self.lock().phase.is_open() && !self.abort_token.is_cancelled()
     }
 
     pub(crate) fn unacked_bytes(&self) -> usize {
-        self.lock().permits.in_flight_bytes()
+        let state = self.lock();
+        if state.phase.is_sealed() || self.abort_token.is_cancelled() {
+            0
+        } else {
+            state.permits.in_flight_bytes()
+        }
     }
 
     pub(crate) fn unacked_count(&self) -> usize {
         let state = self.lock();
-        if state.phase.is_sealed() {
+        if state.phase.is_sealed() || self.abort_token.is_cancelled() {
             0
         } else {
             state.last_accepted_id.saturating_sub(state.acked_count) as usize
@@ -892,7 +896,12 @@ impl SessionShared {
     }
 
     fn phase(&self) -> Phase {
-        self.lock().phase
+        let phase = self.lock().phase;
+        if !phase.is_sealed() && self.abort_token.is_cancelled() {
+            Phase::Aborted
+        } else {
+            phase
+        }
     }
 
     async fn sleep_or_abort(&self, duration: Duration) -> bool {
@@ -906,16 +915,6 @@ impl SessionShared {
     fn set_attempts_made(&self, attempts: u32) {
         debug_assert!(attempts >= 1);
         self.lock().attempts_made = attempts;
-    }
-
-    /// Run `f` under `state` if the session has not been sealed, linearizing outgoing HTTP/2
-    /// writes with synchronous `abort()` and `S2::close()` (`A8c`, `T10`, `C12`).
-    fn run_if_unsealed<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
-        let state = self.lock();
-        if state.phase.is_sealed() {
-            return None;
-        }
-        Some(f())
     }
 
     /// Reserve capacity FIFO (`A4a`, `A4c`, `E6`).
@@ -948,34 +947,36 @@ impl SessionShared {
             waiter_id: None,
         };
         std::future::poll_fn(|cx| {
-            let notify_task = {
+            let (outcome, post) = {
                 let mut state = self.lock();
-                if !state.phase.is_open() {
+                let mut post = PostLock::default();
+                self.sync_client_abort_locked(&mut state, &mut post);
+                let outcome = if !state.phase.is_open() {
                     guard.waiter_id = None;
-                    return Poll::Ready(Err(self.closed_err_locked(&state)));
-                }
-                if let Some(id) = guard.waiter_id {
+                    Poll::Ready(Err(self.closed_err_locked(&state)))
+                } else if let Some(id) = guard.waiter_id {
                     if let Some(permit) = state.permits.try_take_waiter(id, self) {
                         guard.waiter_id = None;
-                        return Poll::Ready(Ok(permit));
+                        Poll::Ready(Ok(permit))
+                    } else {
+                        state.permits.update_waker(id, cx.waker());
+                        Poll::Pending
                     }
-                    state.permits.update_waker(id, cx.waker());
-                    return Poll::Pending;
-                }
-                if state
+                } else if state
                     .permits
                     .can_satisfy_at(state.permits.waiters.len(), bytes)
                 {
-                    return Poll::Ready(Ok(state.permits.take_permit(bytes, self)));
-                }
-                let (id, notify_task) = state.permits.enqueue_waiter(bytes, cx.waker().clone());
-                guard.waiter_id = Some(id);
-                notify_task
+                    Poll::Ready(Ok(state.permits.take_permit(bytes, self)))
+                } else {
+                    let (id, notify_task) = state.permits.enqueue_waiter(bytes, cx.waker().clone());
+                    guard.waiter_id = Some(id);
+                    post.notify_task = notify_task;
+                    Poll::Pending
+                };
+                (outcome, post)
             };
-            if notify_task {
-                self.task_notify.notify_one();
-            }
-            Poll::Pending
+            post.finish(self);
+            outcome
         })
         .await
     }
@@ -987,30 +988,30 @@ impl SessionShared {
         claim: impl FnOnce(&mut SessionMutexState) -> Result<S, AppendSessionError>,
         build_cmd: impl FnOnce(S, AppendPermit, TicketSender<T>) -> SessionCommand,
     ) -> Result<SubmitTicket<T>, AppendSessionError> {
-        let res = {
+        let (res, post) = {
             let mut state = self.lock();
-            if !state.phase.is_open() {
+            let mut post = PostLock::default();
+            self.sync_client_abort_locked(&mut state, &mut post);
+            let res = if !state.phase.is_open() {
                 Err((self.closed_err_locked(&state), permit))
             } else {
                 match claim(&mut state) {
                     Err(err) => Err((err, permit)),
                     Ok(claimed) => {
                         let (ack_tx, slot) = ticket_channel();
-                        let mut post = PostLock::default();
                         permit.shrink_locked(metered, &mut state.permits, &mut post);
                         state.commands.push_back(build_cmd(claimed, permit, ack_tx));
                         state.last_accepted_id += 1;
                         post.notify_task = true;
-                        Ok((slot, post))
+                        Ok(slot)
                     }
                 }
-            }
+            };
+            (res, post)
         };
+        post.finish(self);
         match res {
-            Ok((slot, post)) => {
-                post.finish(self);
-                Ok(SubmitTicket::new(slot))
-            }
+            Ok(slot) => Ok(SubmitTicket::new(slot)),
             Err((err, permit)) => {
                 drop(permit);
                 Err(err)
@@ -1085,6 +1086,7 @@ impl SessionShared {
             }
             let notify = if self.labels.is_producer
                 && !state.phase.is_sealed()
+                && !self.abort_token.is_cancelled()
                 && !matches!(state.commands.back(), Some(SessionCommand::FlushCut(_)))
             {
                 state
@@ -1137,8 +1139,9 @@ impl SessionShared {
     fn start_close(&self) {
         let post = {
             let mut state = self.lock();
+            let mut post = PostLock::default();
+            self.sync_client_abort_locked(&mut state, &mut post);
             if state.phase.is_open() {
-                let mut post = PostLock::default();
                 if state.last_accepted_id == state.acked_count {
                     // A8a: nothing pending -> seal cleanly immediately and zero held permits.
                     state.phase = Phase::Closed;
@@ -1148,14 +1151,10 @@ impl SessionShared {
                     state.permits.reject_waiters(&mut post.wakers);
                 }
                 post.notify_task = true;
-                Some(post)
-            } else {
-                None
             }
+            post
         };
-        if let Some(post) = post {
-            post.finish(self);
-        }
+        post.finish(self);
     }
 
     pub(crate) async fn close(&self) -> Result<(), AppendSessionError> {
@@ -1163,7 +1162,7 @@ impl SessionShared {
         self.wait_closed().await
     }
 
-    /// Synchronously seal the session on abort (`A8c`, `C12`).
+    /// Seal the session on abort (`A8c`, `C12`).
     fn abort_locked(
         &self,
         state: &mut SessionMutexState,
@@ -1183,9 +1182,9 @@ impl SessionShared {
         true
     }
 
-    /// Abort the session (`A8c`). Synchronously linearizes with `try_settle_ack`, outgoing writes,
-    /// and `seal()` under `state`, closes permits so A9 counters drop to `0` immediately, and
-    /// dispatches all caller/worker notifications strictly outside the lock (`T10`).
+    /// Abort the session (`A8c`). Linearizes with `try_settle_ack` and `seal()` under `state`,
+    /// closes permits so A9 counters drop to `0` immediately, and dispatches all caller/worker
+    /// notifications strictly outside the lock (`T10`).
     pub(crate) fn abort(&self, explicit: bool) {
         let post = {
             let mut state = self.lock();
@@ -1204,8 +1203,8 @@ impl SessionShared {
     }
 
     /// Atomically validate monotonicity and commit a validated ack (`A1`, `A8a`, `A8c`, `A9`),
-    /// rejecting any ack after sealing and firing all ticket/permit/flush wakes strictly after
-    /// unlocking.
+    /// rejecting any ack after sealing or client close and firing all ticket/permit/flush wakes
+    /// strictly after unlocking.
     fn try_settle_ack(
         &self,
         count: usize,
@@ -1217,7 +1216,11 @@ impl SessionShared {
             match state.phase {
                 Phase::Closed => return AckCommit::CleanClose,
                 Phase::Aborted => return AckCommit::Aborted,
-                Phase::Open | Phase::Closing(_) => {}
+                Phase::Open | Phase::Closing(_) => {
+                    if self.abort_token.is_cancelled() {
+                        return AckCommit::Aborted;
+                    }
+                }
             }
             if let Some(ref prev) = state.last_ack
                 && let Err(e) = ack.validate_monotonic(prev)
@@ -1796,15 +1799,16 @@ impl Attempt {
 
     /// Write the next flow-controlled chunk (`Terms: Sent`, `T10`).
     ///
-    /// Returns `false` if the session was already aborted before the chunk could enter HTTP/2
-    /// (`A8c`), leaving `batches_started` unchanged so an unsent batch cannot start sending after
-    /// synchronous `abort()` returns.
+    /// Returns `false` if the session was already aborted before the chunk entered HTTP/2 (`A8c`).
     fn write_chunk(
         &mut self,
         cap: usize,
         inflight: &VecDeque<InflightAppend>,
         shared: &SessionShared,
     ) -> bool {
+        if shared.abort_token.is_cancelled() {
+            return false;
+        }
         let is_new_batch = self.writing.is_none();
         let mut rem = match self.writing.take() {
             Some(rem) => rem,
@@ -1813,16 +1817,11 @@ impl Attempt {
         let take = rem.len().min(cap).min(H2_SEND_CHUNK_BYTES);
         let chunk = rem.split_to(take);
         let should_half_close = rem.is_empty() && self.draining_for_reconnect;
-        let Some(send_res) = shared.run_if_unsealed(|| {
-            let res = self.send_stream.send_data(chunk);
-            if res.is_ok() && should_half_close {
-                // T6a: finished partially written frame; half-close request stream immediately.
-                self.send_stream.close_gracefully();
-            }
-            res
-        }) else {
-            return false;
-        };
+        let send_res = self.send_stream.send_data(chunk);
+        if send_res.is_ok() && should_half_close {
+            // T6a: finished partially written frame; half-close request stream immediately.
+            self.send_stream.close_gracefully();
+        }
         if send_res.is_err() {
             // Peer reset or closed stream; keep polling `acks` so buffered acks and the
             // authoritative terminal / stream error surface (`T10`, `A6a`).
@@ -1949,6 +1948,9 @@ fn drain_session_commands(
                 );
                 return DrainStatus::CleanClose;
             }
+            Phase::Open | Phase::Closing(_) if shared.abort_token.is_cancelled() => {
+                return DrainStatus::Aborted;
+            }
             Phase::Open => (
                 std::mem::take(&mut state.commands),
                 None,
@@ -2006,7 +2008,6 @@ fn drain_session_commands(
 }
 
 struct AppendSessionTask {
-    _client_close_reg: ClientCloseRegistration,
     client: BasinClient,
     stream: StreamName,
     headers: StreamHeaders,
@@ -2214,12 +2215,16 @@ impl AppendSessionTask {
                 (Some(failure), Some(err))
             }
             CloseCause::Aborted => {
-                // Only reachable unsealed from `Drop for AppendSessionTask` on runtime shutdown;
-                // every explicit/drop/client abort already sealed `terminal_err` in `abort_locked`.
+                // Explicit/drop aborts already sealed `terminal_err` in `abort_locked`.
+                // Unsealed aborts come from `S2::close()` (`abort_token` cancelled) or runtime
+                // shutdown (`Drop for AppendSessionTask`).
                 if state.last_accepted_id > state.acked_count {
-                    let aborted = self
-                        .shared
-                        .aborted_err("session task terminated", state.attempts_made);
+                    let reason = if self.shared.abort_token.is_cancelled() {
+                        "client closed"
+                    } else {
+                        "session task terminated"
+                    };
+                    let aborted = self.shared.aborted_err(reason, state.attempts_made);
                     (Some(aborted.clone()), Some(aborted))
                 } else {
                     (None, None)
@@ -2765,8 +2770,6 @@ mod tests {
     #[tokio::test]
     async fn append_permits_woken_waiter_never_inflates_unacked_bytes_or_leaks_on_cancel_or_close()
     {
-        use crate::api::ClientCloseHook;
-
         // 1. Releasing capacity wakes W1 without prematurely debiting capacity; dropping W1 before
         //    or after `post.finish()` leaves `unacked_bytes() == 0` and unblocks subsequent
         //    callers.
@@ -2822,21 +2825,20 @@ mod tests {
         ));
         drop(p2);
 
-        // 3. `on_client_close()` seals state before returning deferred wakers, so polling a parked
-        //    waiter immediately observes `SessionClosed` even before wakers run (`C12`).
+        // 3. Cancelling the client shutdown token immediately marks the session closed (`C12`) so
+        //    polling a parked waiter rejects immediately without waiting on background task.
         let shared = test_shared(Some(1), 100);
         let _p1 = shared.reserve(100).await.unwrap();
         let mut parked = Box::pin(shared.reserve(100));
         assert!(poll!(parked.as_mut()).is_pending());
-        let wakers = shared.on_client_close();
+        shared.abort_token.cancel();
+        assert!(!shared.is_open());
+        assert_eq!(shared.unacked_bytes(), 0);
         let err = parked
             .now_or_never()
-            .expect("parked waiter must reject immediately once on_client_close seals state")
+            .expect("parked waiter must reject immediately once client shutdown cancels token")
             .unwrap_err();
         assert!(matches!(err, AppendSessionError::SessionClosed(_)));
-        for waker in wakers {
-            waker.wake();
-        }
     }
 
     #[test]

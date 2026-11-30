@@ -500,7 +500,7 @@ impl Drop for ResetOnDrop {
 
 /// Flow-controlled HTTP/2 request send stream owned directly by a bidirectional streaming attempt.
 ///
-/// Tracks capacity at the actual HTTP/2 send window boundary (`T7c`, `Terms: Sent`). Holds a
+/// Tracks capacity at the actual HTTP/2 send window boundary (`Terms: Sent`, `A1`). Holds a
 /// [`ResetOnDrop`] through half-close (`T6a`) and drop so any unsent `DATA` still queued in `h2`
 /// is cleared when the attempt ends (`T10`, `C13a`).
 pub(crate) struct H2SendStream {

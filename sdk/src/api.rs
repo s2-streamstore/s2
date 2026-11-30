@@ -1,11 +1,10 @@
 use std::{
-    collections::HashMap,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -167,88 +166,9 @@ pub(crate) fn authorization_header(access_token: &str) -> Result<HeaderValue, Va
     Ok(header)
 }
 
-/// Live session hook invoked synchronously during `S2::close()` so in-progress ack commits and
-/// outgoing HTTP/2 writes finish before `S2::close()` returns (`C12`, `A8c`), returning deferred
-/// caller wakers to run after all client locks are released.
-pub(crate) trait ClientCloseHook: Send + Sync {
-    fn on_client_close(&self) -> Vec<Waker>;
-}
-
-#[derive(Default)]
-struct SessionCloseRegistryState {
-    closed: bool,
-    next_id: u64,
-    hooks: HashMap<u64, Weak<dyn ClientCloseHook>>,
-}
-
-#[derive(Clone, Default)]
-struct SessionCloseRegistry {
-    inner: Arc<Mutex<SessionCloseRegistryState>>,
-}
-
-/// Drop guard that unregisters a live session's [`ClientCloseHook`] when its task ends.
-pub(crate) struct ClientCloseRegistration {
-    registry: SessionCloseRegistry,
-    id: Option<u64>,
-}
-
-impl Drop for ClientCloseRegistration {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            self.registry
-                .inner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .hooks
-                .remove(&id);
-        }
-    }
-}
-
-impl SessionCloseRegistry {
-    fn register(&self, hook: Weak<dyn ClientCloseHook>) -> ClientCloseRegistration {
-        let mut wakers = Vec::new();
-        let id = {
-            let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                if let Some(h) = hook.upgrade() {
-                    wakers = h.on_client_close();
-                }
-                None
-            } else {
-                let id = state.next_id;
-                state.next_id += 1;
-                state.hooks.insert(id, hook);
-                Some(id)
-            }
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-        ClientCloseRegistration {
-            registry: self.clone(),
-            id,
-        }
-    }
-
-    fn close_all(&self) -> Vec<Waker> {
-        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
-        let mut wakers = Vec::new();
-        for (_, hook) in state.hooks.drain() {
-            if let Some(h) = hook.upgrade() {
-                wakers.extend(h.on_client_close());
-            }
-        }
-        wakers
-    }
-}
-
 struct BaseClientInner {
     client: Arc<dyn client::RequestExecutor>,
-    closed: AtomicBool,
     shutdown: CancellationToken,
-    session_close: SessionCloseRegistry,
     default_headers: HeaderMap,
     #[cfg(feature = "_hidden")]
     access_token_provider: Option<Arc<dyn crate::types::AccessTokenProvider>>,
@@ -369,9 +289,7 @@ impl BaseClient {
         Self {
             inner: Arc::new(BaseClientInner {
                 client: Arc::new(pool),
-                closed: AtomicBool::new(false),
                 shutdown,
-                session_close: SessionCloseRegistry::default(),
                 default_headers,
                 #[cfg(feature = "_hidden")]
                 access_token_provider: access_token_provider.provider,
@@ -394,27 +312,15 @@ impl BaseClient {
     }
 
     pub(crate) fn close(&self) {
-        self.inner.closed.store(true, Ordering::Release);
-        let wakers = self.inner.session_close.close_all();
         // Publish parent cancellation BEFORE evicting/canceling pool connections so active
-        // `ReadSession`s never classify a pool-teardown disconnect as `ConnectionLostError`
-        // (`C12`, `R9d`), and run pool teardown and caller wakers outside all locks.
+        // sessions never classify a pool-teardown disconnect as `ConnectionLostError`
+        // (`C12`, `A8c`, `R9d`).
         self.inner.shutdown.cancel();
         self.inner.client.close();
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    pub(crate) fn register_client_close(
-        &self,
-        hook: Weak<dyn ClientCloseHook>,
-    ) -> ClientCloseRegistration {
-        self.inner.session_close.register(hook)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire) || self.inner.shutdown.is_cancelled()
+        self.inner.shutdown.is_cancelled()
     }
 
     fn shutdown_token(&self) -> CancellationToken {
@@ -675,9 +581,8 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        // Track whether the request was sent for non-read-only unary calls (first `send_data`
-        // write for body-bearing requests; successful `send_request` for bodyless mutations) so
-        // pre-send `ConnectionLostError` is definite (`Terms`, `E3`, `T2c`). The body is driven
+        // Track whether the request was sent for non-read-only unary calls so pre-send
+        // `ConnectionLostError` is definite (`Terms: Sent`, `E3`, `T2c`). The body is driven
         // inline in `execute_unary_on_stream`, so no frame can be sent after return/drop (`T10`).
         let track_sent = !self.scope.read_only;
 
@@ -929,13 +834,6 @@ impl BasinClient {
 
     pub(crate) fn shutdown_token(&self) -> CancellationToken {
         self.base.shutdown_token()
-    }
-
-    pub(crate) fn register_client_close(
-        &self,
-        hook: Weak<dyn ClientCloseHook>,
-    ) -> ClientCloseRegistration {
-        self.base.register_client_close(hook)
     }
 
     pub(crate) fn uri(&self, path: impl AsRef<str>) -> Uri {
@@ -1367,9 +1265,7 @@ mod tests {
         BaseClient {
             inner: Arc::new(BaseClientInner {
                 client: executor,
-                closed: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
-                session_close: SessionCloseRegistry::default(),
                 default_headers,
                 access_token_provider: access_token_provider.provider,
                 request_timeout: config.request_timeout,
@@ -1705,9 +1601,7 @@ mod tests {
         let client = BaseClient {
             inner: Arc::new(BaseClientInner {
                 client: executor.clone(),
-                closed: AtomicBool::new(false),
                 shutdown: CancellationToken::new(),
-                session_close: SessionCloseRegistry::default(),
                 default_headers: HeaderMap::new(),
                 access_token_provider: Some(provider.clone()),
                 request_timeout: Duration::from_secs(1),
