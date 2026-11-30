@@ -782,10 +782,34 @@ impl AppendAck {
                 self.start.seq_num
             )));
         }
+        if self.end.timestamp < self.start.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack end.timestamp ({}) is less than start.timestamp ({})",
+                self.end.timestamp, self.start.timestamp
+            )));
+        }
+        if expected_records == 1 && self.end.timestamp != self.start.timestamp {
+            return Err(ProtocolError::new(format!(
+                "single-record append ack end.timestamp ({}) does not equal start.timestamp ({})",
+                self.end.timestamp, self.start.timestamp
+            )));
+        }
         if self.tail.seq_num < self.end.seq_num {
             return Err(ProtocolError::new(format!(
                 "append ack tail.seq_num ({}) is less than end.seq_num ({})",
                 self.tail.seq_num, self.end.seq_num
+            )));
+        }
+        if self.tail.timestamp < self.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) is less than end.timestamp ({})",
+                self.tail.timestamp, self.end.timestamp
+            )));
+        }
+        if self.tail.seq_num == self.end.seq_num && self.tail.timestamp != self.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) does not equal end.timestamp ({}) when tail.seq_num == end.seq_num",
+                self.tail.timestamp, self.end.timestamp
             )));
         }
         Ok(())
@@ -798,10 +822,22 @@ impl AppendAck {
                 self.start.seq_num, prev.end.seq_num
             )));
         }
+        if self.start.timestamp < prev.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack start.timestamp ({}) precedes previous ack end.timestamp ({})",
+                self.start.timestamp, prev.end.timestamp
+            )));
+        }
         if self.tail.seq_num < prev.tail.seq_num {
             return Err(ProtocolError::new(format!(
                 "append ack tail.seq_num ({}) regresses below previous ack tail.seq_num ({})",
                 self.tail.seq_num, prev.tail.seq_num
+            )));
+        }
+        if self.tail.timestamp < prev.tail.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) regresses below previous ack tail.timestamp ({})",
+                self.tail.timestamp, prev.tail.timestamp
             )));
         }
         Ok(())
