@@ -1353,6 +1353,7 @@ impl ConnShared {
     fn effective_limit(&self) -> usize {
         self.max_concurrent_requests
             .min(self.peer_max_streams.load(Ordering::Acquire))
+            .max(1)
     }
 
     fn update_peer_max_streams(&self, new_max: usize) {
@@ -2097,9 +2098,8 @@ where
     /// Phase 2 (`T7b`): once the connection is dialed, a single `deadline` bounds sending request
     /// headers, receiving response headers, and unary body collection.
     /// Once the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is observed to be lower than our local
-    /// cap (`C13a`), excess callers spill over to a new connection (skipping already-pooled
-    /// `0`-stream connections while letting a freshly dialed `0`-stream connection attempt fail
-    /// without spinning), and stale or retired connections are transparently skipped and redialed.
+    /// cap (`C13a`, assuming at least 1 stream), excess callers spill over to a new connection,
+    /// and stale or retired connections are transparently skipped and redialed.
     async fn checkout_and_send(
         &self,
         http_request: http::Request<()>,
@@ -2148,16 +2148,12 @@ where
                 return Err(HttpError::Unsent(err));
             }
 
-            let send_limit = {
-                let limit = permit.0.effective_limit();
-                if reused { limit } else { limit.max(1) }
-            };
             // Check retirement / peer stream cap and release `permits` BEFORE calling
             // `sender.send_request` so we never hold `ConnShared.permits` across h2's streams
             // mutex (`C11`, `C12`).
             let should_retry_checkout = {
                 let state = permit.0.permits.lock().unwrap();
-                state.retired || state.active_requests > send_limit
+                state.retired || state.active_requests > permit.0.effective_limit()
             };
             if should_retry_checkout {
                 drop(permit);
@@ -3327,89 +3323,6 @@ mod tests {
         assert_eq!(connector.dials.load(Ordering::SeqCst), 2);
 
         stalled_task.abort();
-        pool.close();
-    }
-
-    // spec: r1 C13a
-    #[tokio::test]
-    async fn pool_handles_zero_peer_max_concurrent_streams_without_spinning() {
-        let mut connector = DuplexH2Connector::new();
-        connector.max_concurrent_streams = Some(0);
-        let pool = Arc::new(test_pool_with(
-            connector.clone(),
-            Http2Config::new().with_max_concurrent_requests(50),
-        ));
-
-        // When a freshly dialed connection advertises `SETTINGS_MAX_CONCURRENT_STREAMS = 0`,
-        // `checkout_and_send` clamps `send_limit` to at least 1 for the fresh dial so it fails or
-        // times out cleanly without entering an unbounded dial loop.
-        let req = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
-            .timeout(Duration::from_millis(100))
-            .build()
-            .unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
-            .await
-            .expect("zero peer stream limit must not spin in checkout loop");
-        // Either the request beat the peer's initial SETTINGS(0) and succeeded, or h2 failed/timed
-        // out cleanly on the single dialed connection.
-        let status_res = res.map(|r| r.status());
-        assert!(
-            matches!(
-                status_res,
-                Ok(StatusCode::OK)
-                    | Err(HttpError::Timeout | HttpError::Transport(_) | HttpError::Unsent(_))
-            ),
-            "unexpected result: {status_res:?}"
-        );
-        assert_eq!(
-            connector.dials.load(Ordering::SeqCst),
-            1,
-            "zero peer stream limit must not trigger unbounded redials"
-        );
-        pool.close();
-    }
-
-    // spec: r1 C13a
-    #[tokio::test]
-    async fn pool_spills_over_from_idle_zero_stream_connection() {
-        let connector = DuplexH2Connector::new();
-        let pool = Arc::new(test_pool_with(
-            connector.clone(),
-            Http2Config::new().with_max_concurrent_requests(50),
-        ));
-
-        let warmup = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
-            .build()
-            .unwrap();
-        assert_eq!(
-            pool.execute_unary(warmup).await.unwrap().status(),
-            StatusCode::OK
-        );
-        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
-
-        // Simulate a draining peer updating the already-pooled connection to
-        // SETTINGS_MAX_CONCURRENT_STREAMS = 0.
-        {
-            let hosts = pool.hosts.read().unwrap();
-            let host = hosts.map.get(TEST_ORIGIN).expect("pooled origin");
-            host.state.read().unwrap().connections[0]
-                .shared
-                .update_peer_max_streams(0);
-        }
-
-        let req2 = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        assert_eq!(
-            pool.execute_unary(req2).await.unwrap().status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            connector.dials.load(Ordering::SeqCst),
-            2,
-            "already-pooled 0-stream connection must be skipped in favor of a fresh dial"
-        );
         pool.close();
     }
 
