@@ -303,6 +303,27 @@ struct ActiveAttempt {
     body: h2::RecvStream,
     buf: BytesMut,
     server_ended_response: bool,
+    saw_expect_send: bool,
+}
+
+impl ActiveAttempt {
+    async fn assert_no_extra_sends(&mut self, label: &str) {
+        if !self.saw_expect_send {
+            return;
+        }
+        if let Some(extra) = step_timeout(
+            label,
+            "request stream to end without unexpected extra AppendInput",
+            read_append_input(&mut self.body, &mut self.buf),
+        )
+        .await
+        {
+            panic!(
+                "{label}: SDK sent unexpected extra AppendInput ({} records) on attempt",
+                extra.records.len()
+            );
+        }
+    }
 }
 
 enum Ticket {
@@ -909,6 +930,10 @@ impl AppendStateRunner {
         new_connection: bool,
         response: Option<&ErrorResponseSpec>,
     ) {
+        if let Some(mut prev) = self.active.take() {
+            prev.assert_no_extra_sends(label).await;
+        }
+
         let req = step_timeout(
             label,
             &format!("HTTP request (attempt {attempt})"),
@@ -941,7 +966,6 @@ impl AppendStateRunner {
                 resp.current_fencing_token.as_deref(),
             );
             send_json(req.respond, resp.status, body);
-            self.active = None;
         } else {
             let s2s = S2sResponder::open(req.respond)
                 .unwrap_or_else(|| panic!("{label}: failed to open 200 s2s response"));
@@ -951,6 +975,7 @@ impl AppendStateRunner {
                 body: req.body,
                 buf: BytesMut::new(),
                 server_ended_response: false,
+                saw_expect_send: false,
             });
         }
     }
@@ -963,6 +988,7 @@ impl AppendStateRunner {
         fencing_token: Option<&str>,
     ) {
         let cur = self.active_mut(label, "expect_send");
+        cur.saw_expect_send = true;
         let input = step_timeout(
             label,
             "AppendInput",
@@ -992,17 +1018,21 @@ impl AppendStateRunner {
             .active
             .take()
             .unwrap_or_else(|| panic!("{label}: expect_attempt_closed with no active attempt"));
-        step_timeout(label, "attempt to close", async {
-            while let Some(Ok(chunk)) = cur.body.data().await {
-                let _ = cur.body.flow_control().release_capacity(chunk.len());
-            }
-            if !cur.server_ended_response
-                && let Some(mut s2s) = cur.s2s.take()
-            {
-                let _ = s2s.wait_reset().await;
-            }
-        })
-        .await;
+        if cur.saw_expect_send {
+            cur.assert_no_extra_sends(label).await;
+        } else {
+            step_timeout(label, "attempt request body to close", async {
+                while let Some(Ok(chunk)) = cur.body.data().await {
+                    let _ = cur.body.flow_control().release_capacity(chunk.len());
+                }
+            })
+            .await;
+        }
+        if !cur.server_ended_response
+            && let Some(mut s2s) = cur.s2s.take()
+        {
+            let _ = step_timeout(label, "attempt stream reset", s2s.wait_reset()).await;
+        }
     }
 
     async fn step_session_op(
@@ -1112,7 +1142,23 @@ impl AppendStateRunner {
         }
     }
 
-    fn finish(mut self) {
+    async fn finish(mut self) {
+        if let Some(mut cur) = self.active.take() {
+            if !self.handle.is_open() {
+                cur.assert_no_extra_sends(&self.case_label).await;
+            } else if cur.saw_expect_send
+                && let Some(Some(extra)) = futures_util::FutureExt::now_or_never(read_append_input(
+                    &mut cur.body,
+                    &mut cur.buf,
+                ))
+            {
+                panic!(
+                    "{}: SDK sent unexpected extra AppendInput ({} records) on attempt",
+                    self.case_label,
+                    extra.records.len()
+                );
+            }
+        }
         assert!(
             self.req_rx.try_recv().is_err(),
             "{}: SDK opened an unexpected extra HTTP request",
@@ -1127,7 +1173,7 @@ async fn run_append_state_case(case: &AppendStateCase) {
     for (step_idx, step) in case.steps.resolve(true).iter().enumerate() {
         runner.run_step(step_idx, step).await;
     }
-    runner.finish();
+    runner.finish().await;
 }
 
 // spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e,
