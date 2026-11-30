@@ -407,10 +407,15 @@ impl PermitsState {
     }
 
     fn try_take_waiter(&mut self, id: u64, shared: &Arc<SessionShared>) -> Option<AppendPermit> {
-        let (fit, _) = self.fitting_prefix();
-        let pos = self.waiters.iter().take(fit).position(|w| w.id == id)?;
-        let removed = self.waiters.remove(pos)?;
-        Some(self.take_permit(removed.bytes, shared))
+        let mut remaining = self.available_bytes;
+        for (pos, waiter) in self.waiters.iter().enumerate() {
+            remaining = remaining.checked_sub(waiter.bytes)?;
+            if waiter.id == id {
+                let removed = self.waiters.remove(pos)?;
+                return Some(self.take_permit(removed.bytes, shared));
+            }
+        }
+        None
     }
 
     fn notify_if_eligible(&self, post: &mut PostLock) {
@@ -532,7 +537,7 @@ impl AppendPermit {
                     state
                         .commands
                         .push_back(build_cmd(payload, claimed, self, ack_tx));
-                    state.last_accepted_id += 1;
+                    state.accepted_count += 1;
                     post.notify_task = true;
                     Ok(slot)
                 }
@@ -653,7 +658,7 @@ struct SessionProgress {
 struct SessionMutexState {
     phase: Phase,
     terminal_err: Option<AppendSessionError>,
-    last_accepted_id: u64,
+    accepted_count: u64,
     acked_count: u64,
     last_ack: Option<AppendAck>,
     match_seq: MatchSeqState,
@@ -672,7 +677,7 @@ impl SessionMutexState {
     /// `abort_token`, so no `permit_notify` wakeup is required.
     fn seal_aborted(&mut self, err: impl FnOnce() -> AppendSessionError) {
         self.phase = Phase::Sealed;
-        self.terminal_err = (self.last_accepted_id > self.acked_count).then(err);
+        self.terminal_err = (self.accepted_count > self.acked_count).then(err);
         self.permits.waiters.clear();
     }
 }
@@ -731,14 +736,14 @@ impl SessionShared {
         let (progress, _) = watch::channel(SessionProgress::default());
         let shared = Arc::new(Self {
             basin,
-            stream: stream.clone(),
+            stream,
             compression,
             context,
             is_producer,
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
-                last_accepted_id: 0,
+                accepted_count: 0,
                 acked_count: 0,
                 last_ack: None,
                 match_seq: MatchSeqState(match_seq_num),
@@ -754,11 +759,10 @@ impl SessionShared {
             "append_session",
             op,
             basin = %shared.basin,
-            stream = %stream,
+            stream = %shared.stream,
         );
         let task = AppendSessionTask {
             client,
-            stream,
             headers,
             shared: shared.clone(),
             inflight_appends: VecDeque::new(),
@@ -844,7 +848,7 @@ impl SessionShared {
         if state.phase.is_sealed() {
             0
         } else {
-            state.last_accepted_id.saturating_sub(state.acked_count) as usize
+            (state.accepted_count - state.acked_count) as usize
         }
     }
 
@@ -931,7 +935,7 @@ impl SessionShared {
 
     pub(crate) async fn flush(&self) -> Result<(), AppendSessionError> {
         let target_id = self.with_state(|state, post| {
-            let target_id = state.last_accepted_id;
+            let target_id = state.accepted_count;
             // Ticket publication and `acked_count` advancement happen atomically under `state`,
             // so `acked_count >= target_id` guarantees every covered ticket is already settled
             // (`A7`, `A9`).
@@ -988,7 +992,7 @@ impl SessionShared {
     fn start_close(&self) {
         self.with_state(|state, post| {
             if state.phase.is_open() {
-                if state.last_accepted_id == state.acked_count {
+                if state.accepted_count == state.acked_count {
                     // A8a: nothing pending -> seal cleanly immediately and zero held permits.
                     state.seal(None, post);
                 } else {
@@ -1042,7 +1046,7 @@ impl SessionShared {
             state.last_ack = Some(ack);
             on_commit(state, post);
             post.publish_acked = Some(state.acked_count);
-            if state.phase == Phase::Closing && state.acked_count == state.last_accepted_id {
+            if state.phase == Phase::Closing && state.acked_count == state.accepted_count {
                 // A8a: final ack completes clean close atomically and zeroes held permits.
                 state.seal(None, post);
                 Ok(false)
@@ -1347,8 +1351,14 @@ impl BatchSettlement {
         match self {
             Self::Session(ack_tx) => ack_tx.send(Err(err)),
             Self::Producer(ack_txs) => {
-                for ack_tx in ack_txs {
-                    ack_tx.send(Err(err.clone()));
+                // Publish every sibling's outcome before waking any waiter so reentrant wakers
+                // observe an atomic batch outcome across sibling tickets (`A6`).
+                let wakers: Vec<_> = ack_txs
+                    .into_iter()
+                    .filter_map(|ack_tx| ack_tx.publish(Err(err.clone())))
+                    .collect();
+                for waker in wakers {
+                    waker.wake();
                 }
             }
         }
@@ -1613,7 +1623,6 @@ struct Sealed;
 
 struct AppendSessionTask {
     client: BasinClient,
-    stream: StreamName,
     headers: StreamHeaders,
     shared: Arc<SessionShared>,
     inflight_appends: VecDeque<InflightAppend>,
@@ -1897,9 +1906,12 @@ impl AppendSessionTask {
         if self.shared.abort_token.is_cancelled() {
             return AttemptOutcome::Sealed;
         }
-        let connect_fut =
-            self.client
-                .append_session(self.shared.op(), &self.stream, &self.headers, attempt_num);
+        let connect_fut = self.client.append_session(
+            self.shared.op(),
+            self.shared.stream(),
+            &self.headers,
+            attempt_num,
+        );
 
         let (acks, send_stream) = tokio::select! {
             biased;
@@ -2031,6 +2043,8 @@ impl AppendSessionTask {
             tokio::select! {
                 biased;
 
+                // Abort seals atomically (`A8`): once observed, end the attempt immediately rather
+                // than processing acks buffered in HTTP/2 after the abort (`Terms`).
                 _ = shared.abort_token.cancelled() => return AttemptExit::Sealed,
 
                 // Process incoming acks / terminal errors / EOF ahead of timers and writes (`T10`).
@@ -2210,7 +2224,7 @@ mod tests {
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
-                last_accepted_id: 0,
+                accepted_count: 0,
                 acked_count: 0,
                 last_ack: None,
                 match_seq: MatchSeqState(None),
@@ -2348,7 +2362,7 @@ mod tests {
         let p2 = shared.reserve(50).await.unwrap();
         {
             // Simulate one accepted pending batch so `start_close()` enters `Phase::Closing`.
-            shared.lock().last_accepted_id = 1;
+            shared.lock().accepted_count = 1;
         }
         let mut w3 = Box::pin(shared.reserve(50));
         assert!(poll!(w3.as_mut()).is_pending());
@@ -2496,7 +2510,7 @@ mod tests {
     #[test]
     fn client_close_folds_into_sealed_on_lock() {
         let shared = test_shared(100);
-        shared.lock().last_accepted_id = 1;
+        shared.lock().accepted_count = 1;
         shared.abort_token.cancel();
 
         let state = shared.lock();
@@ -2508,6 +2522,55 @@ mod tests {
         drop(state);
         assert!(!shared.is_open());
         assert_eq!(shared.unacked_bytes(), 0);
+    }
+
+    #[test]
+    fn producer_batch_error_settlement_publishes_all_siblings_before_waking() {
+        use std::sync::Mutex;
+
+        use super::{BatchSettlement, SubmitTicket, ticket_channel};
+
+        let (tx0, slot0) = ticket_channel();
+        let (tx1, slot1) = ticket_channel();
+        let mut t0 = SubmitTicket::new(slot0);
+        let t1 = Arc::new(Mutex::new(SubmitTicket::new(slot1)));
+        let sibling_ready = Arc::new(AtomicBool::new(false));
+
+        struct CheckSiblingWake {
+            sibling: Arc<Mutex<SubmitTicket<crate::producer::RecordAck>>>,
+            sibling_ready: Arc<AtomicBool>,
+        }
+        impl Wake for CheckSiblingWake {
+            fn wake(self: Arc<Self>) {
+                if self.sibling.lock().unwrap().try_ack().is_some() {
+                    self.sibling_ready.store(true, Ordering::SeqCst);
+                }
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                if self.sibling.lock().unwrap().try_ack().is_some() {
+                    self.sibling_ready.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let waker = Waker::from(Arc::new(CheckSiblingWake {
+            sibling: t1.clone(),
+            sibling_ready: sibling_ready.clone(),
+        }));
+        assert!(
+            std::pin::Pin::new(&mut t0)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let err = server_error(StatusCode::PRECONDITION_FAILED, "seq_num_mismatch");
+        BatchSettlement::Producer(vec![tx0, tx1]).settle_err(err);
+
+        assert!(
+            sibling_ready.load(Ordering::SeqCst),
+            "A6: sibling ticket must already be published before first ticket's waker fires"
+        );
+        assert!(t0.try_ack().is_some());
     }
 
     #[test]

@@ -86,7 +86,7 @@ thiserror = "2.0"
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
 tokio = "1.53"
 tokio-stream = "0.1"
-tokio-util = "0.7"
+tokio-util = "0.7.20"
 toml = "1.1"
 tower-http = "0.7"
 tracing = "0.1"

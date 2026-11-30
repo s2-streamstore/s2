@@ -32,7 +32,6 @@ use tokio::{
     sync::{Notify, watch},
     time::{Instant, timeout, timeout_at},
 };
-use tokio_util::task::AbortOnDropHandle;
 use tower_service::Service;
 
 use crate::{
@@ -1339,6 +1338,12 @@ struct PermitState {
     retired: bool,
 }
 
+enum IdleCheck {
+    Active,
+    NotYet(Instant),
+    Expired,
+}
+
 struct ConnShared {
     max_concurrent_requests: usize,
     permits: Mutex<PermitState>,
@@ -1346,7 +1351,6 @@ struct ConnShared {
     active_notify: Notify,
     peer_max_streams: AtomicUsize,
     closed: AtomicBool,
-    reaper_notify: Arc<Notify>,
 }
 
 impl ConnShared {
@@ -1368,24 +1372,37 @@ impl ConnShared {
     fn mark_retired(&self) {
         self.permits.lock().unwrap().retired = true;
     }
+
+    /// Check whether this connection has been idle for `IDLE_TIMEOUT` (`C13c`).
+    ///
+    /// Atomically marks the connection `retired` under `permits` when expired so no concurrent
+    /// checkout can acquire a permit on an expiring connection.
+    fn check_idle_expiry(&self, now: Instant) -> IdleCheck {
+        let mut state = self.permits.lock().unwrap();
+        if state.active_requests > 0 {
+            return IdleCheck::Active;
+        }
+        let Some(since) = state.idle_since else {
+            return IdleCheck::Active;
+        };
+        let deadline = since + IDLE_TIMEOUT;
+        if deadline <= now {
+            state.retired = true;
+            IdleCheck::Expired
+        } else {
+            IdleCheck::NotYet(deadline)
+        }
+    }
 }
 
 struct RequestPermit(Arc<ConnShared>);
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        let became_idle = {
-            let mut state = self.0.permits.lock().unwrap();
-            state.active_requests = state.active_requests.saturating_sub(1);
-            if state.active_requests == 0 {
-                state.idle_since = Some(Instant::now());
-                true
-            } else {
-                false
-            }
-        };
-        if became_idle {
-            self.0.reaper_notify.notify_one();
+        let mut state = self.0.permits.lock().unwrap();
+        state.active_requests = state.active_requests.saturating_sub(1);
+        if state.active_requests == 0 {
+            state.idle_since = Some(Instant::now());
         }
     }
 }
@@ -1416,7 +1433,6 @@ impl PooledConnection {
         id: ConnectionId,
         max_concurrent_requests: usize,
         dial: watch::Receiver<DialOutcome>,
-        reaper_notify: Arc<Notify>,
     ) -> (Self, RequestPermit) {
         let shared = Arc::new(ConnShared {
             max_concurrent_requests,
@@ -1429,7 +1445,6 @@ impl PooledConnection {
             active_notify: Notify::new(),
             peer_max_streams: AtomicUsize::new(usize::MAX),
             closed: AtomicBool::new(false),
-            reaper_notify,
         });
         let permit = RequestPermit(shared.clone());
         (Self { id, shared, dial }, permit)
@@ -1462,15 +1477,6 @@ impl PooledConnection {
             self.shared.active_notify.notify_one();
         }
         Some(RequestPermit(self.shared.clone()))
-    }
-
-    fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
-        let state = self.shared.permits.lock().unwrap();
-        if state.active_requests == 0 {
-            state.idle_since.map(|since| since + idle_timeout)
-        } else {
-            None
-        }
     }
 }
 
@@ -1505,7 +1511,7 @@ struct HostPool<C> {
     state: StdRwLock<HostPoolState>,
     connector: C,
     shutdown: CancellationToken,
-    reaper_notify: Arc<Notify>,
+    hosts: Weak<StdRwLock<PoolHosts<C>>>,
 }
 
 impl<C> RetireTarget for HostPool<C>
@@ -1525,7 +1531,7 @@ where
 
 impl<C> HostPool<C> {
     fn remove(&self, id: ConnectionId) -> bool {
-        let removed = {
+        let (removed, empty) = {
             let mut state = self.state.write().unwrap();
             let Some(pos) = state.connections.iter().position(|conn| conn.id == id) else {
                 return false;
@@ -1535,10 +1541,26 @@ impl<C> HostPool<C> {
             // a concurrent `retire()` cannot observe `id` already gone while `retired` is still
             // false (`T6`).
             removed.shared.mark_retired();
-            removed
+            (removed, state.connections.is_empty())
         };
         drop(removed);
+        if empty {
+            detach_host_pool_if_empty(&self.hosts, &self.origin);
+        }
         true
+    }
+
+    /// Atomically detach this host pool if it currently has no pooled connections.
+    fn detach_if_empty(&self) -> bool {
+        let Ok(mut state) = self.state.try_write() else {
+            return false;
+        };
+        if state.connections.is_empty() {
+            state.detached = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1558,7 +1580,7 @@ where
             }),
             connector,
             shutdown: pool.shutdown.clone(),
-            reaper_notify: pool.reaper_notify.clone(),
+            hosts: Arc::downgrade(&pool.hosts),
         }
     }
 
@@ -1599,21 +1621,16 @@ where
             }
         }
 
-        let mut evicted = Vec::new();
         let mut state = self.state.write().unwrap();
         if state.detached {
             return None;
         }
         // Evict closed/failed connections before checking capacity or dialing, dropping them
         // strictly outside `self.state` so `H2SendRequest::drop` never runs under the pool lock.
-        let mut i = 0;
-        while i < state.connections.len() {
-            if state.connections[i].is_live() {
-                i += 1;
-            } else {
-                evicted.push(state.connections.remove(i));
-            }
-        }
+        let evicted: Vec<_> = state
+            .connections
+            .extract_if(.., |conn| !conn.is_live())
+            .collect();
         if let Some(checkout) = Self::try_checkout_existing(&state.connections) {
             drop(state);
             drop(evicted);
@@ -1622,12 +1639,8 @@ where
 
         let id = ConnectionId::next();
         let (tx, rx) = watch::channel(DialOutcome::Pending);
-        let (pooled, permit) = PooledConnection::new_connecting(
-            id,
-            self.max_concurrent_requests(),
-            rx.clone(),
-            self.reaper_notify.clone(),
-        );
+        let (pooled, permit) =
+            PooledConnection::new_connecting(id, self.max_concurrent_requests(), rx.clone());
         let shared = pooled.shared.clone();
         state.connections.push(pooled);
         drop(state);
@@ -1727,64 +1740,27 @@ where
         }
         removed
     }
-
-    /// Reap connections idle for at least `idle_timeout` and return the earliest
-    /// future deadline among remaining idle connections (`C13c`).
-    fn reap_idle(&self, now: Instant, idle_timeout: Duration) -> Option<Instant> {
-        let mut evicted = Vec::new();
-        let mut next_deadline: Option<Instant> = None;
-        let (reaped, remaining) = {
-            let mut state = self.state.write().unwrap();
-            let before = state.connections.len();
-            let mut i = 0;
-            while i < state.connections.len() {
-                let conn = &state.connections[i];
-                if !conn.is_live() {
-                    evicted.push(state.connections.remove(i));
-                    continue;
-                }
-                if let Some(deadline) = conn.idle_deadline(idle_timeout) {
-                    if deadline <= now {
-                        evicted.push(state.connections.remove(i));
-                        continue;
-                    }
-                    next_deadline = Some(match next_deadline {
-                        Some(earliest) => earliest.min(deadline),
-                        None => deadline,
-                    });
-                }
-                i += 1;
-            }
-            (before - state.connections.len(), state.connections.len())
-        };
-        drop(evicted);
-        if reaped > 0 {
-            tracing::debug!(
-                origin = %self.origin,
-                reaped,
-                remaining,
-                "reaped idle HTTP/2 connections"
-            );
-        }
-        next_deadline
-    }
-
-    /// Atomically detach this host pool if it currently has no pooled connections.
-    fn detach_if_empty(&self) -> bool {
-        let Ok(mut state) = self.state.try_write() else {
-            return false;
-        };
-        if state.connections.is_empty() {
-            state.detached = true;
-            true
-        } else {
-            false
-        }
-    }
 }
 
-/// Drive an established HTTP/2 connection and its `C13b` keep-alive PING loop until all handles
-/// close, a PING times out, a transport error occurs, or client shutdown fires (`C12`).
+fn detach_host_pool_if_empty<C>(hosts: &Weak<StdRwLock<PoolHosts<C>>>, origin: &str) {
+    let Some(hosts) = hosts.upgrade() else {
+        return;
+    };
+    let removed = {
+        let mut hosts = hosts.write().unwrap();
+        match hosts.map.get(origin) {
+            Some(pool) if pool.detach_if_empty() => hosts.map.remove(origin),
+            _ => None,
+        }
+    };
+    // Drop outside `hosts.write()` so a re-entrant custom connector's `Drop` calling
+    // `Pool::close()` cannot deadlock (`C12`).
+    drop(removed);
+}
+
+/// Drive an established HTTP/2 connection, its `C13b` keep-alive PING loop, and its `C13c`
+/// per-connection 90 s idle timeout until all handles close, idle/PING expiry fires, a transport
+/// error occurs, or client shutdown fires (`C12`).
 async fn drive_connection<T>(
     mut conn: h2::client::Connection<T, Bytes>,
     origin: &str,
@@ -1796,20 +1772,25 @@ async fn drive_connection<T>(
 {
     let mut ping_pong = conn.ping_pong().expect("h2 connection provides ping_pong");
 
-    enum KeepAliveState {
+    enum ConnTimer {
         Idle,
-        WaitingForInterval,
+        WaitingForPing,
         WaitingForPong,
     }
 
-    let mut ka_sleep = pin!(tokio::time::sleep(Duration::ZERO));
-    let mut ka_state = if shared.has_active_requests() {
-        ka_sleep
-            .as_mut()
-            .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-        KeepAliveState::WaitingForInterval
-    } else {
-        KeepAliveState::Idle
+    let mut timer_sleep = pin!(tokio::time::sleep(Duration::ZERO));
+    let mut timer_state = match shared.check_idle_expiry(Instant::now()) {
+        IdleCheck::Active => {
+            timer_sleep
+                .as_mut()
+                .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
+            ConnTimer::WaitingForPing
+        }
+        IdleCheck::NotYet(deadline) => {
+            timer_sleep.as_mut().reset(deadline);
+            ConnTimer::Idle
+        }
+        IdleCheck::Expired => return,
     };
 
     let mut conn = pin!(conn);
@@ -1833,19 +1814,22 @@ async fn drive_connection<T>(
                 break;
             }
             res = std::future::poll_fn(|cx| ping_pong.poll_pong(cx)),
-                if matches!(ka_state, KeepAliveState::WaitingForPong) =>
+                if matches!(timer_state, ConnTimer::WaitingForPong) =>
             {
                 match res {
-                    Ok(_) => {
-                        if shared.has_active_requests() {
-                            ka_sleep
+                    Ok(_) => match shared.check_idle_expiry(Instant::now()) {
+                        IdleCheck::Active => {
+                            timer_sleep
                                 .as_mut()
                                 .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-                            ka_state = KeepAliveState::WaitingForInterval;
-                        } else {
-                            ka_state = KeepAliveState::Idle;
+                            timer_state = ConnTimer::WaitingForPing;
                         }
-                    }
+                        IdleCheck::NotYet(deadline) => {
+                            timer_sleep.as_mut().reset(deadline);
+                            timer_state = ConnTimer::Idle;
+                        }
+                        IdleCheck::Expired => break,
+                    },
                     Err(err) => {
                         tracing::debug!(
                             origin = %origin,
@@ -1857,35 +1841,66 @@ async fn drive_connection<T>(
                     }
                 }
             }
-            // C13b: placed after `conn` and `poll_pong` so an already-arrived PONG always wins
-            // over the 10 s timeout.
-            _ = &mut ka_sleep, if !matches!(ka_state, KeepAliveState::Idle) => {
-                match ka_state {
-                    KeepAliveState::Idle => {}
-                    KeepAliveState::WaitingForInterval => {
-                        if !shared.has_active_requests() {
-                            ka_state = KeepAliveState::Idle;
-                            continue;
+            // C13b / C13c: placed after `conn` and `poll_pong` so an already-arrived PONG always
+            // wins over the 10 s timeout. Because `KEEP_ALIVE_INTERVAL` (20 s) < `IDLE_TIMEOUT`
+            // (90 s), a connection going idle while waiting for a PING transitions to `Idle` on the
+            // next tick and closes at the exact `idle_since + 90 s` deadline without per-request
+            // wakeup overhead.
+            _ = &mut timer_sleep => {
+                let now = Instant::now();
+                match timer_state {
+                    ConnTimer::Idle => match shared.check_idle_expiry(now) {
+                        IdleCheck::Active => {
+                            timer_sleep
+                                .as_mut()
+                                .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
+                            timer_state = ConnTimer::WaitingForPing;
                         }
-                        let now = Instant::now();
-                        let next_ping_at = shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL;
-                        if next_ping_at > now {
-                            ka_sleep.as_mut().reset(next_ping_at);
-                            continue;
+                        IdleCheck::NotYet(deadline) => {
+                            timer_sleep.as_mut().reset(deadline);
                         }
-                        if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
+                        IdleCheck::Expired => {
                             tracing::debug!(
                                 origin = %origin,
                                 connection = id.0,
-                                err = %format_error_chain(&err),
-                                "failed to send HTTP/2 keep-alive PING"
+                                "reaped idle HTTP/2 connection"
                             );
                             break;
                         }
-                        ka_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
-                        ka_state = KeepAliveState::WaitingForPong;
-                    }
-                    KeepAliveState::WaitingForPong => {
+                    },
+                    ConnTimer::WaitingForPing => match shared.check_idle_expiry(now) {
+                        IdleCheck::Active => {
+                            let next_ping_at = shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL;
+                            if next_ping_at > now {
+                                timer_sleep.as_mut().reset(next_ping_at);
+                                continue;
+                            }
+                            if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
+                                tracing::debug!(
+                                    origin = %origin,
+                                    connection = id.0,
+                                    err = %format_error_chain(&err),
+                                    "failed to send HTTP/2 keep-alive PING"
+                                );
+                                break;
+                            }
+                            timer_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
+                            timer_state = ConnTimer::WaitingForPong;
+                        }
+                        IdleCheck::NotYet(deadline) => {
+                            timer_sleep.as_mut().reset(deadline);
+                            timer_state = ConnTimer::Idle;
+                        }
+                        IdleCheck::Expired => {
+                            tracing::debug!(
+                                origin = %origin,
+                                connection = id.0,
+                                "reaped idle HTTP/2 connection"
+                            );
+                            break;
+                        }
+                    },
+                    ConnTimer::WaitingForPong => {
                         tracing::debug!(
                             origin = %origin,
                             connection = id.0,
@@ -1895,12 +1910,12 @@ async fn drive_connection<T>(
                     }
                 }
             }
-            _ = shared.active_notify.notified(), if matches!(ka_state, KeepAliveState::Idle) => {
+            _ = shared.active_notify.notified(), if matches!(timer_state, ConnTimer::Idle) => {
                 if shared.has_active_requests() {
-                    ka_sleep
+                    timer_sleep
                         .as_mut()
                         .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
-                    ka_state = KeepAliveState::WaitingForInterval;
+                    timer_state = ConnTimer::WaitingForPing;
                 }
             }
         }
@@ -2022,8 +2037,6 @@ pub(crate) struct Pool<C> {
     hosts: Arc<StdRwLock<PoolHosts<C>>>,
     connector: C,
     shutdown: CancellationToken,
-    reaper_notify: Arc<Notify>,
-    reaper: Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
 impl<C> Drop for Pool<C> {
@@ -2055,44 +2068,7 @@ where
             hosts,
             connector,
             shutdown,
-            reaper_notify: Arc::new(Notify::new()),
-            reaper: Mutex::new(None),
         }
-    }
-
-    fn ensure_reaper_started(&self) {
-        let mut guard = self.reaper.lock().unwrap();
-        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
-            return;
-        }
-        let hosts = self.hosts.clone();
-        let shutdown = self.shutdown.clone();
-        let notify = self.reaper_notify.clone();
-        *guard = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut shutdown_fut = pin!(shutdown.cancelled());
-            loop {
-                let next_deadline = reap_idle_connections(&hosts, Instant::now(), IDLE_TIMEOUT);
-                match next_deadline {
-                    Some(deadline) => {
-                        // `IDLE_TIMEOUT` is uniform across all connections, so no newly-idle
-                        // connection can expire earlier than `deadline`; sleep until then
-                        // rather than waking on every request completion.
-                        tokio::select! {
-                            biased;
-                            _ = &mut shutdown_fut => break,
-                            _ = tokio::time::sleep_until(deadline) => {}
-                        }
-                    }
-                    None => {
-                        tokio::select! {
-                            biased;
-                            _ = &mut shutdown_fut => break,
-                            _ = notify.notified() => {}
-                        }
-                    }
-                }
-            }
-        })));
     }
 
     fn get_or_create_host_pool(
@@ -2180,9 +2156,6 @@ where
                     reused,
                 },
             ) = self.checkout_for_origin(&uri)?;
-            if !reused {
-                self.ensure_reaper_started();
-            }
             let mut sender = match wait_for_dial(&mut rx, &self.shutdown).await {
                 Ok(sender) => sender,
                 Err(err) => {
@@ -2267,45 +2240,6 @@ where
             }
         }
     }
-}
-
-fn reap_idle_connections<C: Connect>(
-    hosts: &StdRwLock<PoolHosts<C>>,
-    now: Instant,
-    idle_timeout: Duration,
-) -> Option<Instant> {
-    let pools: Vec<Arc<HostPool<C>>> = {
-        let hosts = hosts.read().unwrap();
-        hosts.map.values().cloned().collect()
-    };
-
-    let mut next_deadline: Option<Instant> = None;
-    for pool in pools {
-        if let Some(deadline) = pool.reap_idle(now, idle_timeout) {
-            next_deadline = Some(match next_deadline {
-                Some(earliest) => earliest.min(deadline),
-                None => deadline,
-            });
-        }
-    }
-
-    // Collect removed pools and drop them strictly outside `hosts.write()` so a re-entrant custom
-    // connector's `Drop` calling `Pool::close()` cannot deadlock (`C12`).
-    let mut removed = Vec::new();
-    {
-        let mut hosts = hosts.write().unwrap();
-        hosts.map.retain(|_, pool| {
-            if pool.detach_if_empty() {
-                removed.push(pool.clone());
-                false
-            } else {
-                true
-            }
-        });
-    }
-    drop(removed);
-
-    next_deadline
 }
 
 async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mut Bytes) {
@@ -2917,7 +2851,7 @@ mod tests {
 
     // spec: r1 C13c
     #[test]
-    fn reaper_restarts_on_new_runtime_after_first_runtime_shuts_down() {
+    fn idle_expiry_works_across_overlapping_and_sequential_runtimes() {
         let connector = DuplexH2Connector::new();
         let pool = test_pool_with(connector.clone(), Http2Config::new());
 
@@ -2925,6 +2859,14 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let rt_b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        // Open origin A on runtime A, then origin B on runtime B while A is still alive, then
+        // drop runtime A. Origin B's connection must still expire at 90s on runtime B's driver.
         rt_a.block_on(async {
             let req = RequestBuilder::get("http://localhost:8080/a".parse().unwrap())
                 .build()
@@ -2934,26 +2876,30 @@ mod tests {
                 StatusCode::OK
             );
         });
-        drop(rt_a);
-
-        let rt_b = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
         rt_b.block_on(async {
-            let req = RequestBuilder::get("http://localhost:8080/b".parse().unwrap())
+            let req = RequestBuilder::get("http://localhost:8081/b".parse().unwrap())
                 .build()
                 .unwrap();
             assert_eq!(
                 pool.execute_unary(req).await.unwrap().status(),
                 StatusCode::OK
             );
-            assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
+            assert_eq!(host_connection_count(&pool, "http://localhost:8081"), 1);
+        });
+        drop(rt_a);
 
+        rt_b.block_on(async {
             tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
             connector.wait_active_connections(0).await;
-            assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 0);
+            assert_eq!(host_connection_count(&pool, "http://localhost:8081"), 0);
+            assert!(
+                !pool
+                    .hosts
+                    .read()
+                    .unwrap()
+                    .map
+                    .contains_key("http://localhost:8081")
+            );
         });
     }
 
@@ -3570,8 +3516,7 @@ mod tests {
     #[test]
     fn connecting_entry_is_not_live_after_dial_sender_dropped() {
         let (tx, rx) = watch::channel(DialOutcome::Pending);
-        let (pooled, _permit) =
-            PooledConnection::new_connecting(ConnectionId::next(), 10, rx, Arc::new(Notify::new()));
+        let (pooled, _permit) = PooledConnection::new_connecting(ConnectionId::next(), 10, rx);
         assert!(pooled.is_live());
         drop(tx);
         assert!(!pooled.is_live());
@@ -3891,10 +3836,9 @@ mod tests {
         let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
         drop(host_pool);
 
-        // `reap_idle_connections` removes the empty `HostPool`, whose connector `Drop` re-enters
-        // `pool.close()` (acquiring `hosts.write()`). Must not deadlock.
-        let next = reap_idle_connections(&pool.hosts, Instant::now(), IDLE_TIMEOUT);
-        assert!(next.is_none());
+        // `detach_host_pool_if_empty` removes the empty `HostPool`, whose connector `Drop`
+        // re-enters `pool.close()` (acquiring `hosts.write()`). Must not deadlock.
+        detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
         assert!(dropped.load(Ordering::SeqCst));
     }
 }

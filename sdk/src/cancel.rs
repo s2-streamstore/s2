@@ -60,7 +60,9 @@ impl CancellationToken {
 
     pub(crate) fn cancel(&self) {
         // Store `Release` before cancelling `inner` so any task woken by `cancelled()` /
-        // `cancelled_owned()` is guaranteed to observe `is_cancelled() == true`.
+        // `cancelled_owned()` is guaranteed to observe `is_cancelled() == true`. Note that this
+        // guarantee is one-way: a reader observing `is_cancelled() == true` may briefly poll
+        // `cancelled()` as `Pending` until `inner.cancel()` completes.
         self.flag.cancelled.store(true, Ordering::Release);
         self.inner.cancel();
     }

@@ -413,6 +413,14 @@ impl BaseClient {
         }
     }
 
+    fn http_err<E: TransportError>(&self, err: client::HttpError, context: ErrorContext) -> E {
+        if self.is_closed() {
+            AbortedError::new_with_context("client closed", context).into()
+        } else {
+            E::from_http(err, context)
+        }
+    }
+
     async fn init_streaming_authorized<E: TransportError>(
         &self,
         mut request: client::Request,
@@ -426,13 +434,7 @@ impl BaseClient {
             .client
             .init_streaming(request)
             .await
-            .map_err(|e| {
-                if self.is_closed() {
-                    AbortedError::new_with_context("client closed", context).into()
-                } else {
-                    E::from_http(e, context)
-                }
-            })?;
+            .map_err(|e| self.http_err::<E>(e, context))?;
         Ok((response, access_token))
     }
 
@@ -450,14 +452,7 @@ impl BaseClient {
             .client
             .execute_unary(request)
             .await
-            .map_err(|e| {
-                let ctx = scope.context(attempts);
-                if self.is_closed() {
-                    AbortedError::new_with_context("client closed", ctx).into()
-                } else {
-                    E::from_http(e, ctx)
-                }
-            })?;
+            .map_err(|e| self.http_err::<E>(e, scope.context(attempts)))?;
         Ok((response, access_token))
     }
 
