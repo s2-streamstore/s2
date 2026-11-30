@@ -1168,6 +1168,7 @@ impl AppendStateRunner {
             )
             .await;
         }
+        tokio::task::yield_now().await;
         if let Some(mut cur) = self.active.take() {
             if is_closed || cur.server_ended_response {
                 cur.assert_no_extra_sends(&self.case_label).await;
@@ -1184,7 +1185,6 @@ impl AppendStateRunner {
                 );
             }
         }
-        tokio::task::yield_now().await;
         if let Some(server) = &self.mock_server {
             assert_eq!(
                 server.request_count(),
@@ -1210,8 +1210,8 @@ async fn run_append_state_case(case: &AppendStateCase) {
     runner.finish().await;
 }
 
-// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A5a, A6a, A7, A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d,
-// A9e spec: r1 C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A5a, A6a, A7, A8a, A8b, A8c, A9
+// spec: r1 A9a, A9b, A9c, A9d, A9e, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {
     let file: AppendStateFile = read_json("sdk/vectors/append_state.json");

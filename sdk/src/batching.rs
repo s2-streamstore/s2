@@ -72,13 +72,9 @@ pub(crate) fn validate_record_size(
 /// `n + 1`, so `n` must be strictly less than `u64::MAX` (`A5`, `D5`). `None` disables chaining
 /// and `Some(u64::MAX)` represents exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MatchSeqState(Option<u64>);
+pub(crate) struct MatchSeqState(pub(crate) Option<u64>);
 
 impl MatchSeqState {
-    pub(crate) fn from_option(seq: Option<u64>) -> Self {
-        Self(seq)
-    }
-
     /// Claim the sequence number for the next record and advance state (`A5`).
     pub(crate) fn claim_next(&mut self) -> Result<Option<u64>, ValidationError> {
         let Some(n) = self.0 else {
@@ -283,7 +279,7 @@ where
     let iter = records.into_iter();
     let initial_cap = iter.size_hint().0.min(config.max_batch_records);
     let mut inputs = Vec::new();
-    let mut match_seq = MatchSeqState::from_option(config.match_seq_num);
+    let mut match_seq = MatchSeqState(config.match_seq_num);
     let mut acc = BatchAccumulator::with_capacity(
         config.max_batch_records,
         config.max_batch_bytes,
@@ -682,7 +678,7 @@ struct BatcherCore {
 impl BatcherCore {
     fn new(config: BatcherConfig) -> Result<Self, ValidationError> {
         config.validate()?;
-        let match_seq = MatchSeqState::from_option(config.match_seq_num);
+        let match_seq = MatchSeqState(config.match_seq_num);
         let acc = BatchAccumulator::with_capacity(
             config.max_batch_records,
             config.max_batch_bytes,
@@ -756,7 +752,7 @@ impl BatcherCore {
             // before pulling another input record (without touching the timer wheel per record).
             // For zero linger, poll ready input records first so burst submissions coalesce into a
             // single batch within the same tick.
-            if !self.acc.is_empty() && !self.linger.is_zero() && self.linger.elapsed() {
+            if !self.acc.is_empty() && self.linger.elapsed() {
                 return Poll::Ready(Some(Ok(self.take_batch())));
             }
 

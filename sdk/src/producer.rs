@@ -9,7 +9,7 @@ use crate::{
     batching::{BatcherConfig, validate_record_size},
     error::{AppendSessionError, ValidationError},
     session::{
-        AppendPermit, SessionShared, StreamHeaders, define_submit_ticket,
+        AppendPermit, SessionKind, SessionShared, StreamHeaders, define_submit_ticket,
         validate_max_unacked_bytes, validate_reserve_bytes,
     },
     types::{AppendAck, AppendRecord, FencingToken, ONE_MIB, StreamConfig, StreamName},
@@ -219,16 +219,15 @@ pub struct Producer {
 
 impl fmt::Debug for Producer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let snap = self.shared.debug_snapshot();
         f.debug_struct("Producer")
             .field("basin", self.shared.basin())
             .field("stream", self.shared.stream())
             .field("max_batch_bytes", &self.max_batch_bytes)
-            .field("is_open", &snap.is_open)
-            .field("unacked_bytes", &snap.unacked_bytes)
-            .field("unacked_records", &snap.unacked_count)
-            .field("acked_records", &snap.acked_count)
-            .field("last_ack", &snap.last_ack)
+            .field("is_open", &self.is_open())
+            .field("unacked_bytes", &self.unacked_bytes())
+            .field("unacked_records", &self.unacked_records())
+            .field("acked_records", &self.acked_records())
+            .field("last_ack", &self.last_ack())
             .finish_non_exhaustive()
     }
 }
@@ -242,7 +241,7 @@ impl Producer {
     ) -> Self {
         debug_assert!(config.validate().is_ok());
         let max_batch_bytes = config.max_batch_bytes();
-        let shared = SessionShared::spawn_producer(client, stream, headers, config);
+        let shared = SessionShared::spawn(client, stream, headers, SessionKind::Producer(config));
         Self {
             shared,
             max_batch_bytes,
@@ -445,11 +444,8 @@ impl RecordSubmitPermit {
         record: AppendRecord,
         metered: usize,
     ) -> Result<RecordSubmitTicket, AppendSessionError> {
-        let ticket = self.append_permit.shared().clone().accept_record(
-            self.append_permit,
-            record,
-            metered,
-        )?;
-        Ok(RecordSubmitTicket(ticket))
+        Ok(RecordSubmitTicket(
+            self.append_permit.accept_record(record, metered)?,
+        ))
     }
 }

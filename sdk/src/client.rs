@@ -1367,43 +1367,24 @@ impl ConnShared {
     fn mark_retired(&self) {
         self.permits.lock().unwrap().retired = true;
     }
-
-    fn release_one_locked(&self, state: &mut PermitState) -> bool {
-        state.active_requests = state.active_requests.saturating_sub(1);
-        if state.active_requests == 0 {
-            state.idle_since = Some(Instant::now());
-            true
-        } else {
-            false
-        }
-    }
 }
 
-struct RequestPermit {
-    shared: Arc<ConnShared>,
-    released: bool,
-}
-
-impl RequestPermit {
-    fn new(shared: Arc<ConnShared>) -> Self {
-        Self {
-            shared,
-            released: false,
-        }
-    }
-}
+struct RequestPermit(Arc<ConnShared>);
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        if self.released {
-            return;
-        }
         let became_idle = {
-            let mut state = self.shared.permits.lock().unwrap();
-            self.shared.release_one_locked(&mut state)
+            let mut state = self.0.permits.lock().unwrap();
+            state.active_requests = state.active_requests.saturating_sub(1);
+            if state.active_requests == 0 {
+                state.idle_since = Some(Instant::now());
+                true
+            } else {
+                false
+            }
         };
         if became_idle {
-            self.shared.reaper_notify.notify_one();
+            self.0.reaper_notify.notify_one();
         }
     }
 }
@@ -1423,22 +1404,17 @@ enum DialError {
     Aborted,
 }
 
-enum ConnectionState {
-    Connecting(watch::Receiver<DialOutcome>),
-    Ready(H2SendRequest),
-}
-
 struct PooledConnection {
     id: ConnectionId,
     shared: Arc<ConnShared>,
-    conn: ConnectionState,
+    dial: watch::Receiver<DialOutcome>,
 }
 
 impl PooledConnection {
     fn new_connecting(
         id: ConnectionId,
         max_concurrent_requests: usize,
-        rx: watch::Receiver<DialOutcome>,
+        dial: watch::Receiver<DialOutcome>,
         reaper_notify: Arc<Notify>,
     ) -> (Self, RequestPermit) {
         let shared = Arc::new(ConnShared {
@@ -1454,28 +1430,18 @@ impl PooledConnection {
             closed: AtomicBool::new(false),
             reaper_notify,
         });
-        let permit = RequestPermit::new(shared.clone());
-        (
-            Self {
-                id,
-                shared,
-                conn: ConnectionState::Connecting(rx),
-            },
-            permit,
-        )
+        let permit = RequestPermit(shared.clone());
+        (Self { id, shared, dial }, permit)
     }
 
     fn is_live(&self) -> bool {
         if self.shared.closed.load(Ordering::Acquire) {
             return false;
         }
-        match &self.conn {
-            ConnectionState::Ready(_) => true,
-            ConnectionState::Connecting(rx) => match &*rx.borrow() {
-                DialOutcome::Pending => rx.has_changed().is_ok(),
-                DialOutcome::Ready(_) => true,
-                DialOutcome::Failed(_) | DialOutcome::Aborted => false,
-            },
+        match &*self.dial.borrow() {
+            DialOutcome::Pending => self.dial.has_changed().is_ok(),
+            DialOutcome::Ready(_) => true,
+            DialOutcome::Failed(_) | DialOutcome::Aborted => false,
         }
     }
 
@@ -1494,7 +1460,7 @@ impl PooledConnection {
             self.shared.activity.touch();
             self.shared.active_notify.notify_one();
         }
-        Some(RequestPermit::new(self.shared.clone()))
+        Some(RequestPermit(self.shared.clone()))
     }
 
     fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
@@ -1611,23 +1577,16 @@ where
                 continue;
             }
             if let Some(permit) = pooled.try_acquire_permit() {
-                return Some(match &pooled.conn {
-                    ConnectionState::Ready(sender) => Checkout::Ready {
+                return Some(match &*pooled.dial.borrow() {
+                    DialOutcome::Ready(sender) => Checkout::Ready {
                         id: pooled.id,
                         sender: sender.clone(),
                         permit,
                     },
-                    ConnectionState::Connecting(rx) => match &*rx.borrow() {
-                        DialOutcome::Ready(sender) => Checkout::Ready {
-                            id: pooled.id,
-                            sender: sender.clone(),
-                            permit,
-                        },
-                        _ => Checkout::Connecting {
-                            id: pooled.id,
-                            rx: rx.clone(),
-                            permit,
-                        },
+                    _ => Checkout::Connecting {
+                        id: pooled.id,
+                        rx: pooled.dial.clone(),
+                        permit,
                     },
                 });
             }
@@ -1739,37 +1698,23 @@ where
                 return;
             }
             shared.update_peer_max_streams(conn.max_concurrent_send_streams());
-            if let Some(pool) = weak_pool.upgrade() {
-                pool.promote_ready(id, sender.clone());
-            }
             let _ = tx.send(DialOutcome::Ready(sender));
-            // Drop the watch sender immediately so its stored `SendRequest` is released once
-            // waiting callers finish dialing; otherwise `conn` stays open after idle reaping
-            // or connection retirement.
+            // Drop the watch sender immediately so the pooled `watch::Receiver` owns the stored
+            // `SendRequest` and releases it once evicted or reaped.
             drop(tx);
 
             drive_connection(conn, &origin, id, &shared, &shutdown).await;
         });
     }
 
-    fn promote_ready(&self, id: ConnectionId, sender: H2SendRequest) {
+    fn clear_and_detach(&self) -> Vec<PooledConnection> {
         let mut state = self.state.write().unwrap();
-        if let Some(entry) = state.connections.iter_mut().find(|c| c.id == id) {
-            entry.conn = ConnectionState::Ready(sender);
+        state.detached = true;
+        let removed = std::mem::take(&mut state.connections);
+        for conn in &removed {
+            conn.shared.mark_retired();
         }
-    }
-
-    fn clear_and_detach(&self) {
-        let removed = {
-            let mut state = self.state.write().unwrap();
-            state.detached = true;
-            let removed = std::mem::take(&mut state.connections);
-            for conn in &removed {
-                conn.shared.mark_retired();
-            }
-            removed
-        };
-        drop(removed);
+        removed
     }
 
     /// Reap connections idle for at least `idle_timeout` and return the earliest
@@ -2206,7 +2151,7 @@ where
                 return Err(HttpError::Closed);
             }
             let (pool, checkout) = self.checkout_for_origin(&uri)?;
-            let (id, mut sender, mut permit, reused) = match checkout {
+            let (id, mut sender, permit, reused) = match checkout {
                 Checkout::Ready { id, sender, permit } => (id, sender, permit, true),
                 Checkout::Connecting { id, mut rx, permit } => {
                     let sender = match wait_for_dial(&mut rx, &self.shutdown).await {
@@ -2240,18 +2185,14 @@ where
             }
 
             let send_limit = {
-                let limit = permit.shared.effective_limit();
+                let limit = permit.0.effective_limit();
                 if reused { limit } else { limit.max(1) }
             };
             let send_res = {
-                let mut state = permit.shared.permits.lock().unwrap();
+                let state = permit.0.permits.lock().unwrap();
                 if state.retired || state.active_requests > send_limit {
-                    permit.released = true;
-                    let became_idle = permit.shared.release_one_locked(&mut state);
                     drop(state);
-                    if became_idle {
-                        permit.shared.reaper_notify.notify_one();
-                    }
+                    drop(permit);
                     continue 'checkout;
                 }
                 let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
@@ -2574,8 +2515,20 @@ where
         // request classifies teardown as `HttpError::Closed` (`AbortedError`), never a retryable
         // `ConnectionLostError`.
         self.shutdown.cancel();
-        for pool in pools {
-            pool.clear_and_detach();
+        let mut removed = Vec::new();
+        for pool in &pools {
+            removed.extend(pool.clear_and_detach());
+        }
+        // Drop `H2SendRequest`s and `HostPool`s off the caller's stack when running inside Tokio
+        // so calling `S2::close()` from an `h2`-invoked custom waker cannot re-enter `h2`'s
+        // streams mutex (`C12`).
+        if (!removed.is_empty() || !pools.is_empty())
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                drop(removed);
+                drop(pools);
+            });
         }
     }
 }

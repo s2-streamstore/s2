@@ -2831,3 +2831,104 @@ async fn spec_s2s_non_200_2xx_handshake_fails_with_protocol_error() {
     );
     assert!(ticket.await.is_err());
 }
+
+// spec: r1 C12
+#[tokio::test]
+async fn spec_c12_unary_custom_waker_calling_client_close_does_not_deadlock() {
+    use std::task::Context;
+
+    // Cover both headers readiness and body readiness when a custom waker registered with h2
+    // synchronously calls `S2::close()` while h2 holds its internal streams mutex.
+    for close_on_body in [false, true] {
+        let req_seen = Arc::new(tokio::sync::Notify::new());
+        let release_headers = Arc::new(tokio::sync::Notify::new());
+        let release_body = Arc::new(tokio::sync::Notify::new());
+
+        let server = MockH2Server::start({
+            let req_seen = req_seen.clone();
+            let release_headers = release_headers.clone();
+            let release_body = release_body.clone();
+            move |_conn_id, _req, mut respond| {
+                let req_seen = req_seen.clone();
+                let release_headers = release_headers.clone();
+                let release_body = release_body.clone();
+                async move {
+                    req_seen.notify_one();
+                    release_headers.notified().await;
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(())
+                        .unwrap();
+                    let Ok(mut send) = respond.send_response(resp, false) else {
+                        return;
+                    };
+                    if close_on_body {
+                        release_body.notified().await;
+                    }
+                    let _ = send.send_data(
+                        bytes::Bytes::from_static(br#"{"tail":{"seq_num":1,"timestamp":100}}"#),
+                        true,
+                    );
+                }
+            }
+        })
+        .await;
+
+        let client = server.client(no_retry_config());
+        let (basin, stream_name) = test_basin_and_stream();
+        let stream = client.basin(basin).stream(stream_name);
+        let mut fut = Box::pin(stream.check_tail());
+
+        // Drive `fut` until the request reaches the server and is parked on `h2::ResponseFuture`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                res = &mut fut => panic!("check_tail must wait for server headers: {res:?}"),
+                () = req_seen.notified() => {}
+            }
+        })
+        .await
+        .expect("request must reach server");
+
+        let (waker, woken, notify) = inspect_waker({
+            let client = client.clone();
+            move || client.close()
+        });
+        let mut cx = Context::from_waker(&waker);
+
+        if !close_on_body {
+            // Register our custom waker while waiting on response headers, then release headers.
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            release_headers.notify_one();
+        } else {
+            // Wait deterministically until h2 receives the response headers, then advance `fut`
+            // into `RecvStream::poll_data` with our custom waker and release the body chunk.
+            let (probe_waker, _, probe_notify) = inspect_waker(|| {});
+            assert!(
+                fut.as_mut()
+                    .poll(&mut Context::from_waker(&probe_waker))
+                    .is_pending()
+            );
+            release_headers.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), probe_notify.notified())
+                .await
+                .expect("headers must arrive on client h2 stream");
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            release_body.notify_one();
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("h2 custom waker calling S2::close() must fire without deadlocking");
+        assert!(woken.load(Ordering::SeqCst));
+
+        let err = tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("check_tail must settle promptly after S2::close()")
+            .unwrap_err();
+        assert!(
+            matches!(err, ReadError::Aborted(_)),
+            "close_on_body={close_on_body}: expected Aborted, got {err:?}"
+        );
+    }
+}
