@@ -4,7 +4,7 @@ use std::{
     io::{Read as _, Write as _},
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, OnceLock, RwLock as StdRwLock, Weak,
+        Arc, Mutex, RwLock as StdRwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -434,6 +434,7 @@ fn is_dead_connection_h2_error(err: &h2::Error) -> bool {
     err.is_io()
         || err.is_go_away()
         || (!err.is_reset() && err.reason().is_some())
+        // `h2 0.4.21` does not expose a dedicated predicate for `UserError::OverflowedStreamId`.
         || err.to_string().contains("stream ID overflowed")
 }
 
@@ -2022,7 +2023,7 @@ pub(crate) struct Pool<C> {
     connector: C,
     shutdown: CancellationToken,
     reaper_notify: Arc<Notify>,
-    reaper: OnceLock<AbortOnDropHandle<()>>,
+    reaper: Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
 impl<C> Drop for Pool<C> {
@@ -2055,41 +2056,43 @@ where
             connector,
             shutdown,
             reaper_notify: Arc::new(Notify::new()),
-            reaper: OnceLock::new(),
+            reaper: Mutex::new(None),
         }
     }
 
     fn ensure_reaper_started(&self) {
-        self.reaper.get_or_init(|| {
-            let hosts = self.hosts.clone();
-            let shutdown = self.shutdown.clone();
-            let notify = self.reaper_notify.clone();
-            AbortOnDropHandle::new(tokio::spawn(async move {
-                let mut shutdown_fut = pin!(shutdown.cancelled());
-                loop {
-                    let next_deadline = reap_idle_connections(&hosts, Instant::now(), IDLE_TIMEOUT);
-                    match next_deadline {
-                        Some(deadline) => {
-                            // `IDLE_TIMEOUT` is uniform across all connections, so no newly-idle
-                            // connection can expire earlier than `deadline`; sleep until then
-                            // rather than waking on every request completion.
-                            tokio::select! {
-                                biased;
-                                _ = &mut shutdown_fut => break,
-                                _ = tokio::time::sleep_until(deadline) => {}
-                            }
+        let mut guard = self.reaper.lock().unwrap();
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let hosts = self.hosts.clone();
+        let shutdown = self.shutdown.clone();
+        let notify = self.reaper_notify.clone();
+        *guard = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut shutdown_fut = pin!(shutdown.cancelled());
+            loop {
+                let next_deadline = reap_idle_connections(&hosts, Instant::now(), IDLE_TIMEOUT);
+                match next_deadline {
+                    Some(deadline) => {
+                        // `IDLE_TIMEOUT` is uniform across all connections, so no newly-idle
+                        // connection can expire earlier than `deadline`; sleep until then
+                        // rather than waking on every request completion.
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_fut => break,
+                            _ = tokio::time::sleep_until(deadline) => {}
                         }
-                        None => {
-                            tokio::select! {
-                                biased;
-                                _ = &mut shutdown_fut => break,
-                                _ = notify.notified() => {}
-                            }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_fut => break,
+                            _ = notify.notified() => {}
                         }
                     }
                 }
-            }))
-        });
+            }
+        })));
     }
 
     fn get_or_create_host_pool(
@@ -2177,6 +2180,9 @@ where
                     reused,
                 },
             ) = self.checkout_for_origin(&uri)?;
+            if !reused {
+                self.ensure_reaper_started();
+            }
             let mut sender = match wait_for_dial(&mut rx, &self.shutdown).await {
                 Ok(sender) => sender,
                 Err(err) => {
@@ -2221,18 +2227,16 @@ where
                 continue 'checkout;
             }
             let deadline = request_timeout.and_then(|d| Instant::now().checked_add(d));
-            let send_res = sender
-                .send_request(http_request, end_of_stream)
-                .map(|pair| (pair, deadline));
-
             let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
             let retire_handle = RetireHandle::new(weak, id);
-            let ((resp_fut, send_stream), deadline) = send_res.map_err(|err| {
-                if is_dead_connection_h2_error(&err) {
-                    retire_handle.retire();
-                }
-                HttpError::Transport(err)
-            })?;
+            let (resp_fut, send_stream) = sender
+                .send_request(http_request, end_of_stream)
+                .map_err(|err| {
+                    if is_dead_connection_h2_error(&err) {
+                        retire_handle.retire();
+                    }
+                    HttpError::Transport(err)
+                })?;
             return Ok(SentStream {
                 resp_fut,
                 send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
@@ -2250,7 +2254,6 @@ where
         if self.shutdown.is_cancelled() {
             return Err(HttpError::Closed);
         }
-        self.ensure_reaper_started();
         let shutdown = self.shutdown.clone();
         tokio::select! {
             biased;
@@ -2561,7 +2564,10 @@ where
 mod tests {
     use std::{
         pin::Pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
         task::{Context, Poll},
     };
 
@@ -2907,6 +2913,48 @@ mod tests {
         connector.wait_active_connections(0).await;
         assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 0);
         assert!(!pool.hosts.read().unwrap().map.contains_key(TEST_ORIGIN));
+    }
+
+    // spec: r1 C13c
+    #[test]
+    fn reaper_restarts_on_new_runtime_after_first_runtime_shuts_down() {
+        let connector = DuplexH2Connector::new();
+        let pool = test_pool_with(connector.clone(), Http2Config::new());
+
+        let rt_a = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt_a.block_on(async {
+            let req = RequestBuilder::get("http://localhost:8080/a".parse().unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+        });
+        drop(rt_a);
+
+        let rt_b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt_b.block_on(async {
+            let req = RequestBuilder::get("http://localhost:8080/b".parse().unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
+
+            tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+            connector.wait_active_connections(0).await;
+            assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 0);
+        });
     }
 
     // spec: r1 T7a, T7b

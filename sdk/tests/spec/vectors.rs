@@ -387,16 +387,6 @@ async fn assert_batching_cfg(
     prod_cfg: ProducerConfig,
     expect_valid: bool,
 ) {
-    assert_eq!(
-        batcher_cfg.validate().is_ok(),
-        expect_valid,
-        "{label}: BatcherConfig::validate"
-    );
-    assert_eq!(
-        prod_cfg.validate().is_ok(),
-        expect_valid,
-        "{label}: ProducerConfig::validate"
-    );
     let batcher = Batcher::new(
         futures_util::stream::empty::<AppendRecord>(),
         batcher_cfg.clone(),
@@ -622,23 +612,18 @@ async fn spec_vectors_numbers() {
                 "client.max_attempts" => match raw.parse::<u32>() {
                     Ok(v) => {
                         let retry = RetryConfig::new().with_max_attempts(v);
-                        assert_eq!(retry.validate().is_ok(), expect_valid, "{label}");
                         let cfg = S2Config::new("token")
                             .with_endpoints(http_endpoints.clone())
                             .with_retry(retry);
-                        assert_eq!(cfg.validate().is_ok(), expect_valid, "{label}");
                         assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                     }
                     Err(_) => skip_unrepresentable(),
                 },
                 "session.max_unacked_bytes" => match raw.parse::<usize>() {
                     Ok(v) => {
-                        let sess_cfg = AppendSessionConfig::new().with_max_unacked_bytes(v);
-                        let prod_cfg = ProducerConfig::new().with_max_unacked_bytes(v);
-                        assert_eq!(sess_cfg.validate().is_ok(), expect_valid, "{label}");
-                        assert_eq!(prod_cfg.validate().is_ok(), expect_valid, "{label}");
-                        let sess = stream.append_session(sess_cfg);
-                        let prod = stream.producer(prod_cfg);
+                        let sess = stream
+                            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(v));
+                        let prod = stream.producer(ProducerConfig::new().with_max_unacked_bytes(v));
                         assert_eq!(sess.is_ok(), expect_valid, "{label}");
                         assert_eq!(prod.is_ok(), expect_valid, "{label}");
                         if !expect_valid {
@@ -747,21 +732,18 @@ async fn spec_vectors_numbers() {
                                 let cfg = S2Config::new("token")
                                     .with_endpoints(http_endpoints.clone())
                                     .with_connection_timeout(dur);
-                                assert_eq!(cfg.validate().is_ok(), expect_valid, "{label}");
                                 assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                             }
                             "client.request_timeout" => {
                                 let cfg = S2Config::new("token")
                                     .with_endpoints(http_endpoints.clone())
                                     .with_request_timeout(dur);
-                                assert_eq!(cfg.validate().is_ok(), expect_valid, "{label}");
                                 assert_eq!(S2::new(cfg).is_ok(), expect_valid, "{label}");
                             }
                             "client.min_base_delay" => {
                                 let retry = RetryConfig::new()
                                     .with_min_base_delay(dur)
                                     .with_max_base_delay(dur.max(Duration::from_secs(1)));
-                                assert_eq!(retry.validate().is_ok(), expect_valid, "{label}");
                                 let cfg = S2Config::new("token")
                                     .with_endpoints(http_endpoints.clone())
                                     .with_retry(retry);
@@ -771,7 +753,6 @@ async fn spec_vectors_numbers() {
                                 let retry = RetryConfig::new()
                                     .with_min_base_delay(dur.min(Duration::from_millis(100)))
                                     .with_max_base_delay(dur);
-                                assert_eq!(retry.validate().is_ok(), expect_valid, "{label}");
                                 let cfg = S2Config::new("token")
                                     .with_endpoints(http_endpoints.clone())
                                     .with_retry(retry);
@@ -800,22 +781,30 @@ async fn spec_vectors_numbers() {
 
     eprintln!("numbers.json: skipped {skipped_unrepresentable} unrepresentable Rust cases");
     assert!(skipped_unrepresentable > 0);
-    // Additional C2 config validate() checks (empty token, Http2Config, min_base_delay >
-    // max_base_delay).
-    assert!(S2Config::new("token").validate().is_ok());
-    assert!(S2Config::new("").validate().is_err());
-    assert!(s2_sdk::types::Http2Config::new().validate().is_ok());
+    // Additional C2 config validation checks through S2::new (empty token, Http2Config,
+    // min_base_delay > max_base_delay).
+    assert!(S2::new(S2Config::new("token").with_endpoints(http_endpoints.clone())).is_ok());
+    assert!(S2::new(S2Config::new("").with_endpoints(http_endpoints.clone())).is_err());
     assert!(
-        s2_sdk::types::Http2Config::new()
-            .with_max_concurrent_requests(0)
-            .validate()
-            .is_err()
+        S2::new(
+            S2Config::new("token")
+                .with_endpoints(http_endpoints.clone())
+                .with_http2(s2_sdk::types::Http2Config::new()),
+        )
+        .is_ok()
+    );
+    assert!(
+        S2::new(
+            S2Config::new("token")
+                .with_endpoints(http_endpoints.clone())
+                .with_http2(s2_sdk::types::Http2Config::new().with_max_concurrent_requests(0)),
+        )
+        .is_err()
     );
 
     let bad_retry = RetryConfig::new()
         .with_min_base_delay(Duration::from_secs(2))
         .with_max_base_delay(Duration::from_secs(1));
-    assert!(bad_retry.validate().is_err());
     let _err: ValidationError = S2::new(
         S2Config::new("token")
             .with_endpoints(http_endpoints.clone())
@@ -826,7 +815,6 @@ async fn spec_vectors_numbers() {
     let equal_retry = RetryConfig::new()
         .with_min_base_delay(Duration::ZERO)
         .with_max_base_delay(Duration::ZERO);
-    assert!(equal_retry.validate().is_ok());
     assert!(
         S2::new(
             S2Config::new("token")

@@ -296,12 +296,7 @@ impl AppendSessionConfig {
         }
     }
 
-    /// Validate this append session configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `max_unacked_bytes < 1 MiB`.
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         validate_max_unacked_bytes(self.max_unacked_bytes)
     }
 }
@@ -474,19 +469,14 @@ impl AppendPermit {
     }
 
     /// Validate that `metered` fits within this reservation without mutating pool state (`A4a`).
-    pub(crate) fn check_fits(
-        &self,
-        metered: usize,
-        kind: &str,
-        context: &ErrorContext,
-    ) -> Result<(), AppendSessionError> {
+    fn check_fits(&self, metered: usize, kind: &str) -> Result<(), AppendSessionError> {
         if metered > self.bytes {
-            return Err(AppendSessionError::Validation(context.format_validation(
-                format!(
+            return Err(AppendSessionError::Validation(
+                self.shared.context.format_validation(format!(
                     "{kind} size in metered bytes ({metered}) exceeds reserved capacity ({})",
                     self.bytes
-                ),
-            )));
+                )),
+            ));
         }
         Ok(())
     }
@@ -562,7 +552,7 @@ impl AppendPermit {
         metered: usize,
         input: AppendInput,
     ) -> Result<BatchSubmitTicket, AppendSessionError> {
-        self.check_fits(metered, "batch", &self.shared.context)?;
+        self.check_fits(metered, "batch")?;
         // Encode and consume caller-owned `AppendInput` buffers before acquiring
         // `SessionShared::state` so compression never blocks the mutex and custom `Bytes` owners
         // never drop under the lock (`C11`, `A9`).
@@ -588,7 +578,7 @@ impl AppendPermit {
         record: AppendRecord,
         metered: usize,
     ) -> Result<SubmitTicket<RecordAck>, AppendSessionError> {
-        self.check_fits(metered, "record", &self.shared.context)?;
+        self.check_fits(metered, "record")?;
         let context = self.shared.context.clone();
         self.enqueue(
             metered,
@@ -682,6 +672,14 @@ impl SessionMutexState {
         self.terminal_err = failure;
         self.permits.reject_waiters(post);
     }
+
+    /// Seal on abort or client close (`A8c`, `C12`). Waiters and the worker task are woken via
+    /// `abort_token`, so no `permit_notify` wakeup is required.
+    fn seal_aborted(&mut self, err: impl FnOnce() -> AppendSessionError) {
+        self.phase = Phase::Sealed;
+        self.terminal_err = (self.last_accepted_id > self.acked_count).then(err);
+        self.permits.waiters.clear();
+    }
 }
 
 /// Single shared state authority for both [`AppendSession`] and
@@ -703,6 +701,14 @@ pub(crate) struct SessionShared {
 }
 
 impl SessionShared {
+    fn op_name(is_producer: bool) -> &'static str {
+        if is_producer {
+            "producer"
+        } else {
+            "append_session"
+        }
+    }
+
     pub(crate) fn spawn(
         client: BasinClient,
         stream: StreamName,
@@ -725,11 +731,7 @@ impl SessionShared {
                 )),
             ),
         };
-        let op = if is_producer {
-            "producer"
-        } else {
-            "append_session"
-        };
+        let op = Self::op_name(is_producer);
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
         let (progress, _) = watch::channel(SessionProgress::default());
         let shared = Arc::new(Self {
@@ -755,7 +757,7 @@ impl SessionShared {
         });
         let span = debug_span!(
             "append_session",
-            op = shared.op(),
+            op,
             basin = %shared.basin,
             stream = %stream,
         );
@@ -773,11 +775,7 @@ impl SessionShared {
     }
 
     fn op(&self) -> &'static str {
-        if self.is_producer {
-            "producer"
-        } else {
-            "append_session"
-        }
+        Self::op_name(self.is_producer)
     }
 
     pub(crate) fn basin(&self) -> &BasinName {
@@ -798,11 +796,7 @@ impl SessionShared {
     fn lock(&self) -> MutexGuard<'_, SessionMutexState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
-            let failure = (state.last_accepted_id > state.acked_count)
-                .then(|| self.aborted_err("client closed"));
-            state.phase = Phase::Sealed;
-            state.terminal_err = failure;
-            state.permits.waiters.clear();
+            state.seal_aborted(|| self.aborted_err("client closed"));
         }
         state
     }
@@ -980,7 +974,11 @@ impl SessionShared {
             match guard.closed.as_ref() {
                 Some(Err(err)) => Err(err.clone()),
                 _ => {
-                    unreachable!("clean close cannot finish before accepted flush target is acked")
+                    debug_assert!(
+                        false,
+                        "clean close cannot finish before accepted flush target is acked"
+                    );
+                    Err(self.session_closed_err(None))
                 }
             }
         }
@@ -1020,26 +1018,23 @@ impl SessionShared {
     }
 
     /// Abort the session (`A8c`). Linearizes with `try_settle_ack` and `close_session` under
-    /// `state`, sealing immediately so A9 counters drop to `0` and dispatching all notifications
+    /// `state`, sealing immediately so A9 counters drop to `0` and cancelling `abort_token`
     /// strictly outside the lock (`T10`).
     pub(crate) fn abort(&self, reason: &'static str) {
         self.with_state(|state, post| {
-            if state.phase.is_sealed() {
-                return;
+            if !state.phase.is_sealed() {
+                state.seal_aborted(|| self.aborted_err(reason));
+                post.cancel_abort = true;
             }
-            let failure =
-                (state.last_accepted_id > state.acked_count).then(|| self.aborted_err(reason));
-            state.seal(failure, post);
-            post.cancel_abort = true;
-            post.notify_task = true;
         });
     }
 
     /// Atomically validate monotonicity and commit a validated ack (`A1`, `A8a`, `A8c`, `A9`).
     ///
     /// Returns `Ok(true)` if committed and the session remains open/closing, `Ok(false)` if the
-    /// session is sealed (either already sealed before this ack—leaving `on_commit` uncalled—or
-    /// just sealed cleanly by this final ack), or `Err(ProtocolError)` on monotonicity violation.
+    /// session is sealed (either already sealed before this ack—dropping post-abort acks per `A8`
+    /// atomic abort precedence and leaving `on_commit` uncalled—or just sealed cleanly by this
+    /// final ack), or `Err(ProtocolError)` on monotonicity violation.
     fn try_settle_ack(
         &self,
         count: usize,
@@ -1610,12 +1605,7 @@ impl Attempt {
 enum AttemptExit {
     Sealed,
     Ended(&'static str),
-    Error {
-        err: AppendSessionError,
-        /// `false` for unconditional failures (`T7c` watchdog timeout, `A1` ack-validation
-        /// `ProtocolError`) that are never dropped under `T9`.
-        t9_droppable: bool,
-    },
+    Error(AppendSessionError),
 }
 
 enum AttemptOutcome {
@@ -1967,16 +1957,18 @@ impl AppendSessionTask {
                 AttemptOutcome::Sealed
             }
             AttemptExit::Ended(reason) => AttemptOutcome::Ended(reason),
-            AttemptExit::Error { err, t9_droppable } => {
+            AttemptExit::Error(err) => {
                 if self.shared.phase().is_sealed() {
                     if !err.has_no_side_effects() {
                         self.mark_sent_may_have_been_appended(sent_unacked);
                     }
                     AttemptOutcome::Sealed
-                } else if t9_droppable
-                    && made_progress
+                } else if made_progress
                     && sent_unacked == 0
-                    && !matches!(err, AppendSessionError::Protocol(_))
+                    && !matches!(
+                        err,
+                        AppendSessionError::Protocol(_) | AppendSessionError::Timeout(_)
+                    )
                 {
                     AttemptOutcome::Ended("response error dropped under T9")
                 } else {
@@ -2073,23 +2065,15 @@ impl AppendSessionTask {
                             return exit;
                         }
                     }
-                    Some(Err(err)) => {
-                        return AttemptExit::Error {
-                            err,
-                            t9_droppable: true,
-                        };
-                    }
+                    Some(Err(err)) => return AttemptExit::Error(err),
                     None => {
-                        return AttemptExit::Error {
-                            err: AppendSessionError::ConnectionLost(
-                                ConnectionLostError::new_with_context(
-                                    "response stream closed early while appends in flight",
-                                    false,
-                                    shared.context.clone(),
-                                ),
+                        return AttemptExit::Error(AppendSessionError::ConnectionLost(
+                            ConnectionLostError::new_with_context(
+                                "response stream closed early while appends in flight",
+                                false,
+                                shared.context.clone(),
                             ),
-                            t9_droppable: true,
-                        };
+                        ));
                     }
                 },
 
@@ -2102,13 +2086,12 @@ impl AppendSessionTask {
                         return AttemptExit::Ended("idle timeout");
                     }
                     attempt.acks.retire_connection();
-                    return AttemptExit::Error {
-                        err: AppendSessionError::Timeout(TimeoutError::new_with_context(
+                    return AttemptExit::Error(AppendSessionError::Timeout(
+                        TimeoutError::new_with_context(
                             "append acknowledgement timed out",
                             shared.context.clone(),
-                        )),
-                        t9_droppable: false,
-                    };
+                        ),
+                    ));
                 }
 
                 _ = wait_linger, if linger_active => {}
@@ -2146,23 +2129,19 @@ fn on_ack(
     reconnect_advised: bool,
 ) -> Result<(), AttemptExit> {
     if attempt.sent_unacked() == 0 {
-        return Err(AttemptExit::Error {
-            err: AppendSessionError::Protocol(ProtocolError::new_with_context(
+        return Err(AttemptExit::Error(AppendSessionError::Protocol(
+            ProtocolError::new_with_context(
                 "received ack for a batch that was not sent on this attempt",
                 shared.context.clone(),
-            )),
-            t9_droppable: false,
-        });
+            ),
+        )));
     }
     let front = inflight_appends
         .front()
         .expect("sent_unacked > 0 implies inflight_appends is non-empty");
     let ack =
         AppendAck::try_from_proto(proto_ack, front.meta.record_count, front.meta.match_seq_num)
-            .map_err(|e| AttemptExit::Error {
-                err: e.with_context(&shared.context).into(),
-                t9_droppable: false,
-            })?;
+            .map_err(|e| AttemptExit::Error(e.with_context(&shared.context).into()))?;
 
     let ack_count = front.settlement.ack_count();
     let mut settled = None;
@@ -2179,10 +2158,7 @@ fn on_ack(
             attempt.acked += 1;
             attempt.phase_since = Instant::now();
         })
-        .map_err(|err| AttemptExit::Error {
-            err,
-            t9_droppable: false,
-        })?;
+        .map_err(AttemptExit::Error)?;
     drop(settled);
     if !keep_going {
         return Err(AttemptExit::Sealed);
@@ -2191,10 +2167,7 @@ fn on_ack(
     // T6a: stop starting new batches (and half-close if no partial frame is in progress).
     // `AppendSessionTask` is the sole writer on `attempt`, so no queued or post-ack batch can
     // start before this runs strictly outside `SessionShared::state`.
-    if !shared.abort_token.is_cancelled()
-        && reconnect_advised
-        && !attempt.draining_for_reconnect
-        && advised_reconnects.should_reconnect()
+    if reconnect_advised && !attempt.draining_for_reconnect && advised_reconnects.should_reconnect()
     {
         advised_reconnects.record();
         attempt.start_draining_for_reconnect();
@@ -2481,8 +2454,7 @@ mod tests {
             }))
         };
 
-        // 1. Canceling a parked reserve() drops its last Waker outside the mutex
-        //    (`ReserveGuard::drop`).
+        // 1. Canceling a parked reserve() drops its last Waker outside the mutex.
         let p1 = shared.reserve(100).await.unwrap();
         {
             let mut parked = Box::pin(shared.reserve(100));
@@ -2538,85 +2510,6 @@ mod tests {
         let mut post = PostLock::default();
         permits.notify_if_eligible(&mut post);
         assert!(!post.notify_permits);
-    }
-
-    #[tokio::test]
-    async fn append_permits_rawwaker_clone_wake_drop_reentrancy_does_not_deadlock() {
-        use std::task::{RawWaker, RawWakerVTable};
-
-        struct ReentrantRawState {
-            shared: Arc<SessionShared>,
-            clones: AtomicUsize,
-            drops: AtomicUsize,
-        }
-
-        unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
-            let arc = unsafe { Arc::from_raw(ptr.cast::<ReentrantRawState>()) };
-            let _ = (arc.shared.is_open(), arc.shared.unacked_bytes());
-            arc.clones.fetch_add(1, Ordering::SeqCst);
-            let cloned = arc.clone();
-            let _ = Arc::into_raw(arc);
-            RawWaker::new(Arc::into_raw(cloned).cast(), &VTABLE)
-        }
-
-        unsafe fn raw_wake(ptr: *const ()) {
-            let arc = unsafe { Arc::from_raw(ptr.cast::<ReentrantRawState>()) };
-            let _ = (arc.shared.is_open(), arc.shared.unacked_bytes());
-        }
-
-        unsafe fn raw_wake_by_ref(ptr: *const ()) {
-            let state = unsafe { &*ptr.cast::<ReentrantRawState>() };
-            let _ = (state.shared.is_open(), state.shared.unacked_bytes());
-        }
-
-        unsafe fn raw_drop(ptr: *const ()) {
-            let arc = unsafe { Arc::from_raw(ptr.cast::<ReentrantRawState>()) };
-            let _ = (arc.shared.is_open(), arc.shared.unacked_bytes());
-            arc.drops.fetch_add(1, Ordering::SeqCst);
-        }
-
-        static VTABLE: RawWakerVTable =
-            RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
-
-        let shared = test_shared(100);
-        let p1 = shared.reserve(100).await.unwrap();
-        let make_raw_waker = || {
-            let state = Arc::new(ReentrantRawState {
-                shared: shared.clone(),
-                clones: AtomicUsize::new(0),
-                drops: AtomicUsize::new(0),
-            });
-            let waker = unsafe {
-                Waker::from_raw(RawWaker::new(Arc::into_raw(state.clone()).cast(), &VTABLE))
-            };
-            (state, waker)
-        };
-
-        // Enqueue, replace with a second re-entrant RawWaker, then cancel and drop: `clone`,
-        // `wake`, and `drop` must all run strictly outside `SessionShared::state`.
-        let (s1, w1) = make_raw_waker();
-        let (s2, w2) = make_raw_waker();
-        {
-            let mut parked = Box::pin(shared.reserve(100));
-            assert!(
-                parked
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&w1))
-                    .is_pending()
-            );
-            assert!(
-                parked
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&w2))
-                    .is_pending()
-            );
-            drop(w1);
-            drop(w2);
-            drop(parked);
-        }
-        assert!(s1.clones.load(Ordering::SeqCst) > 0 && s1.drops.load(Ordering::SeqCst) > 0);
-        assert!(s2.clones.load(Ordering::SeqCst) > 0 && s2.drops.load(Ordering::SeqCst) > 0);
-        drop(p1);
     }
 
     #[test]

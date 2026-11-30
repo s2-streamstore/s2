@@ -196,11 +196,7 @@ impl ProducerConfig {
         }
     }
 
-    /// Validate this configuration eagerly.
-    ///
-    /// [`S2Stream::producer`](crate::S2Stream::producer) validates the configuration automatically;
-    /// this method lets callers check settings up front.
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         validate_max_unacked_bytes(self.max_unacked_bytes)?;
         self.batching.validate()
     }

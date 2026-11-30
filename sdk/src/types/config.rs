@@ -801,13 +801,7 @@ impl RetryConfig {
         }
     }
 
-    /// Validate this retry configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `max_attempts == 0` or
-    /// `min_base_delay > max_base_delay`.
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         if self.max_attempts == 0 {
             return Err("max_attempts must be at least 1".into());
         }
@@ -913,14 +907,7 @@ impl Http2Config {
         }
     }
 
-    /// Validate this HTTP/2 transport configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if any configured limit or receive window is out of range, or
-    /// if `connection_receive_window` is smaller than
-    /// `max_concurrent_requests * stream_receive_window`.
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         if let Some(max_concurrent_requests) = self.max_concurrent_requests
             && !(1..=Self::MAX_CONCURRENT_REQUESTS).contains(&max_concurrent_requests)
         {
@@ -1107,24 +1094,6 @@ impl S2Config {
     #[must_use]
     pub fn rustls_crypto_provider(&self) -> Option<&Arc<CryptoProvider>> {
         self.rustls_crypto_provider.as_ref()
-    }
-
-    /// Validate all configuration settings without constructing a client or initializing TLS.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the access token, timeouts, retry settings, HTTP/2 settings,
-    /// default headers, or user agent are invalid.
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        let _ = self.validate_and_parse_user_agent()?;
-        match &self.access_token {
-            AccessToken::Static(access_token) => {
-                crate::api::authorization_header(access_token.expose_secret())?;
-            }
-            #[cfg(feature = "_hidden")]
-            AccessToken::Provider(_) => {}
-        }
-        Ok(())
     }
 
     pub(crate) fn validate_and_parse_user_agent(&self) -> Result<HeaderValue, ValidationError> {

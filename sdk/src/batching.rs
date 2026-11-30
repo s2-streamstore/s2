@@ -200,13 +200,7 @@ impl BatcherConfig {
         }
     }
 
-    /// Validate this batcher configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `max_batch_records`, `max_batch_bytes`, or `fencing_token`
-    /// is out of range.
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         validate_max_batch_records(self.max_batch_records)?;
         validate_max_batch_bytes(self.max_batch_bytes)?;
         if let Some(ref token) = self.fencing_token {
