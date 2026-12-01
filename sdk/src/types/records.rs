@@ -460,9 +460,9 @@ impl AppendInput {
     /// Create a new [`AppendInput`] from an iterator of records (such as an array, [`Vec`], or
     /// iterator of [`AppendRecord`] or [`CommandRecord`]).
     ///
-    /// Consumes the entire iterator eagerly into memory; for large or unbounded record streams,
-    /// use [`Batcher`](crate::batching::Batcher), [`batch_iter`](crate::batching::batch_iter), or
-    /// [`Producer`](crate::producer::Producer) instead.
+    /// Consumes the entire iterator eagerly into memory; for large finite iterators use
+    /// [`batch_iter`](crate::batching::batch_iter), and for unbounded record streams use
+    /// [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer).
     ///
     /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
     /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and
