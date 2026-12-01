@@ -25,7 +25,10 @@ use s2_api::v1::{
 use s2_sdk::{
     S2,
     append_session::AppendSessionConfig,
-    batching::{Batcher, BatcherConfig, TryBatchError, TryBatcher, batch_iter, try_batch_iter},
+    batching::{
+        BatchAccumulator, BatchIter, BatchPush, Batcher, BatcherConfig, TryBatchError,
+        TryBatchIter, TryBatcher, batch_iter, try_batch_iter,
+    },
     error::{AppendError, ReadError, RequestError, S2Error, ValidationError},
     producer::ProducerConfig,
     read_session::{ReadBatchSession, ReadSession},
@@ -390,11 +393,20 @@ async fn assert_batching_cfg(
         futures_util::stream::empty::<Result<AppendRecord, ()>>(),
         batcher_cfg.clone(),
     );
+    let batch_iter_lazy = BatchIter::new(std::iter::empty::<AppendRecord>(), batcher_cfg.clone());
+    let try_batch_iter_lazy = TryBatchIter::new(
+        std::iter::empty::<Result<AppendRecord, ()>>(),
+        batcher_cfg.clone(),
+    );
+    let acc_res = BatchAccumulator::from_config(batcher_cfg.clone());
     let iter_res = batch_iter(std::iter::empty::<AppendRecord>(), batcher_cfg.clone());
     let try_iter_res = try_batch_iter(std::iter::empty::<Result<AppendRecord, ()>>(), batcher_cfg);
     let prod = stream.producer(prod_cfg);
     assert_eq!(batcher.is_ok(), expect_valid, "{label}");
     assert_eq!(try_batcher.is_ok(), expect_valid, "{label}");
+    assert_eq!(batch_iter_lazy.is_ok(), expect_valid, "{label}");
+    assert_eq!(try_batch_iter_lazy.is_ok(), expect_valid, "{label}");
+    assert_eq!(acc_res.is_ok(), expect_valid, "{label}");
     assert_eq!(iter_res.is_ok(), expect_valid, "{label}");
     assert_eq!(try_iter_res.is_ok(), expect_valid, "{label}");
     assert_eq!(prod.is_ok(), expect_valid, "{label}");
@@ -860,6 +872,17 @@ async fn spec_vectors_records() {
                     other => panic!("{label}: unexpected expect {other:?}"),
                 };
                 let record = AppendRecord::new(vec![0u8; body_len]);
+                assert_eq!(
+                    record.validate().is_ok(),
+                    expect_valid,
+                    "{label}: AppendRecord::validate()"
+                );
+                let mut acc = BatchAccumulator::new();
+                assert_eq!(
+                    matches!(acc.try_push(record.clone()), Ok(BatchPush::Added)),
+                    expect_valid,
+                    "{label}: BatchAccumulator::try_push()"
+                );
                 assert_append_input_validation(
                     &server,
                     &stream,
@@ -936,6 +959,11 @@ async fn spec_vectors_records() {
             if let Some(seq) = match_seq {
                 input = input.with_match_seq_num(seq);
             }
+            assert_eq!(
+                input.validate().is_ok(),
+                expect_valid,
+                "{label}: AppendInput::validate()"
+            );
             assert_append_input_validation(&server, &stream, &label, input, expect_valid).await;
         } else if let Some(ft) = case.get("fencing_token").and_then(|v| v.as_str()) {
             let res = ft.parse::<FencingToken>();
@@ -3482,8 +3510,35 @@ async fn spec_vectors_batcher() {
             assert_eq!(end, expect.end, "{label} (TryBatcher): end");
         }
 
-        // 2. Run try_batch_iter on ALL cases.
+        // 2. Run lazy TryBatchIter and eager try_batch_iter on ALL cases.
         {
+            let mut iter = TryBatchIter::new(try_items(), cfg.clone()).unwrap();
+            let mut actual = Vec::new();
+            let mut end = "clean".to_owned();
+            for item in &mut iter {
+                match item {
+                    Ok(batch) => actual.push(batch),
+                    Err(TryBatchError::Validation(err)) => {
+                        assert!(
+                            err.to_string().starts_with("try_batch_iter: "),
+                            "{label} (TryBatchIter): validation error missing E7 context: {err}"
+                        );
+                        end = "ValidationError".to_owned();
+                        break;
+                    }
+                    Err(TryBatchError::Input(e)) => {
+                        end = e;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                iter.next().is_none(),
+                "{label} (TryBatchIter): iterator must terminate after end"
+            );
+            assert_batches("TryBatchIter", &actual);
+            assert_eq!(end, expect.end, "{label} (TryBatchIter): end");
+
             let res = try_batch_iter(try_items(), cfg.clone());
             match expect.end.as_str() {
                 "clean" => {
@@ -3510,8 +3565,8 @@ async fn spec_vectors_batcher() {
             }
         }
 
-        // 3. Run infallible Batcher + batch_iter on all clean-input cases (including > 1 MiB
-        //    records).
+        // 3. Run infallible Batcher, lazy BatchIter, and eager batch_iter on all clean-input cases
+        //    (including > 1 MiB records).
         if upstream_error.is_none() {
             let mut batcher = Batcher::new(
                 futures_util::stream::iter(built_records.clone()),
@@ -3539,6 +3594,29 @@ async fn spec_vectors_batcher() {
             );
             assert_batches("Batcher", &actual);
             assert_eq!(end, expect.end, "{label} (Batcher): end");
+
+            let mut lazy_iter = BatchIter::new(built_records.clone(), cfg.clone()).unwrap();
+            let mut actual = Vec::new();
+            let mut end = "clean".to_owned();
+            for item in &mut lazy_iter {
+                match item {
+                    Ok(batch) => actual.push(batch),
+                    Err(err) => {
+                        assert!(
+                            err.to_string().starts_with("batch_iter: "),
+                            "{label} (BatchIter): validation error missing E7 context: {err}"
+                        );
+                        end = "ValidationError".to_owned();
+                        break;
+                    }
+                }
+            }
+            assert!(
+                lazy_iter.next().is_none(),
+                "{label} (BatchIter): iterator must terminate after end"
+            );
+            assert_batches("BatchIter", &actual);
+            assert_eq!(end, expect.end, "{label} (BatchIter): end");
 
             let iter_res = batch_iter(built_records, cfg);
             match expect.end.as_str() {

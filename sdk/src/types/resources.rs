@@ -910,6 +910,26 @@ impl ListBasinsInput {
         self.start_after = start_after;
     }
 
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// [`S2::list_basins`](crate::S2::list_basins) calls this automatically. Calling `validate()`
+    /// directly lets callers reject invalid filters eagerly (for example, at configuration parse
+    /// time).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid basin name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.prefix.is_empty() {
+            let _ = self.prefix.parse::<BasinNamePrefix>()?;
+        }
+        if !self.start_after.is_empty() {
+            let _ = self.start_after.parse::<BasinNameStartAfter>()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_into_api(self) -> Result<api::basin::ListBasinsRequest, ValidationError> {
         let prefix = (!self.prefix.is_empty())
             .then(|| BasinNamePrefix::try_from(self.prefix))
@@ -987,6 +1007,25 @@ impl ListAllBasinsInput {
             include_deleted,
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// [`S2::list_all_basins`](crate::S2::list_all_basins) validates these lazily on the first
+    /// page fetch. Calling `validate()` directly lets callers reject invalid filters eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid basin name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.prefix.is_empty() {
+            let _ = self.prefix.parse::<BasinNamePrefix>()?;
+        }
+        if !self.start_after.is_empty() {
+            let _ = self.start_after.parse::<BasinNameStartAfter>()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn into_parts(self) -> (ListBasinsInput, bool) {
@@ -1607,6 +1646,26 @@ impl ListStreamsInput {
         self.start_after = start_after;
     }
 
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// [`S2Basin::list_streams`](crate::S2Basin::list_streams) calls this automatically. Calling
+    /// `validate()` directly lets callers reject invalid filters eagerly (for example, at
+    /// configuration parse time).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid stream name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.prefix.is_empty() {
+            let _ = self.prefix.parse::<StreamNamePrefix>()?;
+        }
+        if !self.start_after.is_empty() {
+            let _ = self.start_after.parse::<StreamNameStartAfter>()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_into_api(self) -> Result<api::stream::ListStreamsRequest, ValidationError> {
         let prefix = (!self.prefix.is_empty())
             .then(|| StreamNamePrefix::try_from(self.prefix))
@@ -1684,6 +1743,26 @@ impl ListAllStreamsInput {
             include_deleted,
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// [`S2Basin::list_all_streams`](crate::S2Basin::list_all_streams) validates these lazily on
+    /// the first page fetch. Calling `validate()` directly lets callers reject invalid filters
+    /// eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid stream name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.prefix.is_empty() {
+            let _ = self.prefix.parse::<StreamNamePrefix>()?;
+        }
+        if !self.start_after.is_empty() {
+            let _ = self.start_after.parse::<StreamNameStartAfter>()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn into_parts(self) -> (ListStreamsInput, bool) {

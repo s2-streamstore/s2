@@ -32,8 +32,8 @@ use crate::{
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     types::{
-        AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, FencingToken, ONE_MIB,
-        StreamConfig, StreamName,
+        AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, BatchLimits,
+        FencingToken, ONE_MIB, StreamConfig, StreamName,
     },
 };
 
@@ -1506,13 +1506,16 @@ impl ProducerBatcher {
         fencing_token: Option<FencingToken>,
         linger: Duration,
     ) -> Self {
+        let mut acc = BatchAccumulator::with_limits(BatchLimits {
+            count: max_batch_records,
+            bytes: max_batch_bytes,
+        })
+        .expect("ProducerConfig already validated batch limits");
+        if let Some(token) = fencing_token {
+            acc = acc.with_fencing_token(token);
+        }
         Self {
-            acc: BatchAccumulator::with_capacity(
-                max_batch_records,
-                max_batch_bytes,
-                fencing_token,
-                0,
-            ),
+            acc,
             permit: None,
             ack_txs: Vec::new(),
             linger: Linger::new(linger),
@@ -1530,11 +1533,12 @@ impl ProducerBatcher {
         compression: s2s::CompressionAlgorithm,
     ) {
         let record_bytes = sub.permit.reserved_bytes();
-        if !self.acc.is_empty() && self.acc.would_overflow(record_bytes) {
+        if !self.acc.is_empty() && !self.acc.can_fit_bytes(record_bytes) {
             self.cut(inflight, compression);
         }
         let was_empty = self.acc.is_empty();
-        self.acc.push(sub.record, record_bytes, sub.match_seq_num);
+        self.acc
+            .push_validated(sub.record, record_bytes, sub.match_seq_num);
         match &mut self.permit {
             Some(existing) => existing.merge(sub.permit),
             None => self.permit = Some(sub.permit),
@@ -1553,10 +1557,9 @@ impl ProducerBatcher {
         compression: s2s::CompressionAlgorithm,
     ) {
         self.linger.disarm();
-        if self.acc.is_empty() {
+        let Some(input) = self.acc.take() else {
             return;
-        }
-        let input = self.acc.take();
+        };
         let ack_txs = std::mem::take(&mut self.ack_txs);
         let permit = self
             .permit

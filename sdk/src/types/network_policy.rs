@@ -76,6 +76,25 @@ impl ListNetworkPoliciesInput {
         self.start_after = start_after;
     }
 
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// [`S2::list_network_policies`](crate::S2::list_network_policies) calls this automatically.
+    /// Calling `validate()` directly lets callers reject invalid filters eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid network policy
+    /// slug prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.prefix.is_empty() {
+            let _ = self.prefix.parse::<NetworkPolicySlugPrefix>()?;
+        }
+        if !self.start_after.is_empty() {
+            let _ = self.start_after.parse::<NetworkPolicySlugStartAfter>()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_into_api(
         self,
     ) -> Result<api::network_policy::ListNetworkPoliciesRequest, ValidationError> {
@@ -140,6 +159,26 @@ impl ListAllNetworkPoliciesInput {
             start_after: start_after.into(),
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// [`S2::list_all_network_policies`](crate::S2::list_all_network_policies) validates these
+    /// lazily on the first page fetch. Calling `validate()` directly lets callers reject invalid
+    /// filters eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid network policy
+    /// slug prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.prefix.is_empty() {
+            let _ = self.prefix.parse::<NetworkPolicySlugPrefix>()?;
+        }
+        if !self.start_after.is_empty() {
+            let _ = self.start_after.parse::<NetworkPolicySlugStartAfter>()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn into_list_input(self) -> ListNetworkPoliciesInput {
