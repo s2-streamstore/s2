@@ -57,15 +57,17 @@ HTTP/2 connection pool:
 * Single-page listings (`list_*`) return a [`Page`](types::Page) with a `next_start_after()`
   cursor helper; full listings (`list_all_*`) return a lazy [`Listing`](types::Listing)
   (`Unpin` + `Stream` with an inherent `.next().await` method).
+* Configure optional per-stream [`EncryptionKey`](types::EncryptionKey) or create-on-first-use
+  [`StreamConfig`](types::StreamConfig) once on [`S2Stream`] via [`S2Stream::with_encryption_key`]
+  and [`S2Stream::with_stream_config`]; they apply to both appends and reads opened from that
+  handle.
 * Basin and stream metrics are available directly via [`S2Basin::get_metrics`] and
   [`S2Stream::get_metrics`] (in addition to [`S2::get_account_metrics`], [`S2::get_basin_metrics`],
   and [`S2::get_stream_metrics`]).
 
 ## Appending Records
 
-Choose the append surface that matches your workload (configure optional create-on-first-use
-[`StreamConfig`](types::StreamConfig) or [`EncryptionKey`](types::EncryptionKey) once on
-[`S2Stream`] via [`S2Stream::with_stream_config`] and [`S2Stream::with_encryption_key`]):
+Choose the append surface that matches your workload:
 
 * **Unary**: [`S2Stream::append`] sends a single [`AppendInput`](types::AppendInput) batch.
 * **High-throughput producer**: [`S2Stream::producer`] returns a [`Producer`](producer::Producer)
@@ -123,9 +125,12 @@ All of these convert into [`S2Error`]; [`S2Error`] and the three operation error
 [`has_no_side_effects`](S2Error::has_no_side_effects),
 [`server_error`](S2Error::server_error), [`error_code`](S2Error::error_code), and
 [`has_error_code`](S2Error::has_error_code). [`S2Error`] and
-[`AppendError`](error::AppendError) also expose [`session_failure`](S2Error::session_failure) and
-[`root_cause`](S2Error::root_cause) to unwrap nested [`IndefiniteAppend`](S2Error::IndefiniteAppend)
-and [`SessionClosed`](S2Error::SessionClosed) wrappers.
+[`AppendError`](error::AppendError) also expose
+[`final_attempt_error`](S2Error::final_attempt_error) and
+[`session_failure`](S2Error::session_failure) (one level) alongside
+[`root_cause`](S2Error::root_cause) (recursive) to unwrap nested
+[`IndefiniteAppend`](S2Error::IndefiniteAppend) and [`SessionClosed`](S2Error::SessionClosed)
+wrappers.
 
 ## Reconfiguration
 

@@ -961,7 +961,23 @@ async fn spec_vectors_records() {
         } else if let Some(ft) = case.get("fencing_token").and_then(|v| v.as_str()) {
             let res = ft.parse::<FencingToken>();
             match case["expect"].as_str().unwrap() {
-                "valid" => assert!(res.is_ok(), "{label}"),
+                "valid" => {
+                    let token = res.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let cfg = BatcherConfig::new().with_fencing_token(token.clone());
+                    let mut acc = BatchAccumulator::from_config(cfg.clone())
+                        .unwrap_or_else(|e| panic!("{label} (BatchAccumulator): {e}"));
+                    assert!(matches!(
+                        acc.try_push(AppendRecord::new("a")),
+                        Ok(BatchPush::Pushed)
+                    ));
+                    assert_eq!(acc.take().unwrap().fencing_token(), Some(&token));
+                    let batch = BatchIter::new([AppendRecord::new("a")], cfg)
+                        .unwrap_or_else(|e| panic!("{label} (BatchIter): {e}"))
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(batch.fencing_token(), Some(&token));
+                }
                 "ValidationError" => assert!(res.is_err(), "{label}"),
                 other => panic!("{label}: unexpected expect {other:?}"),
             }
@@ -3570,49 +3586,38 @@ async fn spec_vectors_batcher() {
             let mut acc = BatchAccumulator::from_config(cfg).unwrap();
             let mut actual = Vec::new();
             let mut end = "clean".to_owned();
-            for rec in built_records {
-                let pending = match acc.try_push(rec) {
-                    Ok(BatchPush::Pushed) => {
+            let mut push_one = |rec: AppendRecord,
+                                allow_full: bool|
+             -> Result<Option<AppendRecord>, ValidationError> {
+                match acc.try_push(rec)? {
+                    BatchPush::Pushed => {
                         if acc.is_full() {
                             actual.push(acc.take().expect("full accumulator must yield a batch"));
                         }
-                        None
+                        Ok(None)
                     }
-                    Ok(BatchPush::Full(rec)) => {
-                        actual.push(acc.take().expect("Full implies non-empty accumulator"));
-                        Some(rec)
-                    }
-                    Err(err) => {
+                    BatchPush::Full(rec) => {
                         assert!(
-                            err.to_string().starts_with("batch_accumulator: "),
-                            "{label} (BatchAccumulator): validation error missing E7 context: {err}"
+                            allow_full,
+                            "{label} (BatchAccumulator): validated record must fit in empty accumulator"
                         );
-                        end = "ValidationError".to_owned();
-                        break;
+                        actual.push(acc.take().expect("Full implies non-empty accumulator"));
+                        Ok(Some(rec))
                     }
-                };
-                if let Some(rec) = pending {
-                    match acc.try_push(rec) {
-                        Ok(BatchPush::Pushed) => {
-                            if acc.is_full() {
-                                actual
-                                    .push(acc.take().expect("full accumulator must yield a batch"));
-                            }
-                        }
-                        Ok(BatchPush::Full(_)) => {
-                            panic!(
-                                "{label} (BatchAccumulator): validated record must fit in empty accumulator"
-                            );
-                        }
-                        Err(err) => {
-                            assert!(
-                                err.to_string().starts_with("batch_accumulator: "),
-                                "{label} (BatchAccumulator): validation error missing E7 context: {err}"
-                            );
-                            end = "ValidationError".to_owned();
-                            break;
-                        }
-                    }
+                }
+            };
+            for rec in built_records {
+                let res = push_one(rec, true).and_then(|pending| match pending {
+                    Some(rec) => push_one(rec, false).map(|_| ()),
+                    None => Ok(()),
+                });
+                if let Err(err) = res {
+                    assert!(
+                        err.to_string().starts_with("batch_accumulator: "),
+                        "{label} (BatchAccumulator): validation error missing E7 context: {err}"
+                    );
+                    end = "ValidationError".to_owned();
+                    break;
                 }
             }
             if end == "clean"

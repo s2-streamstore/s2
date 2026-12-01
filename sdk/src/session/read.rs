@@ -834,7 +834,7 @@ impl Stream for UntilCaughtUp<'_, ReadBatchSession> {
 /// sequence-number order. Dropping the session closes it immediately.
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull records until the session reaches the
-/// stream tail while keeping the session open for subsequent live tailing.
+/// stream tail so you can continue live tailing if the session is still open.
 ///
 /// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
 /// cancel safe and have identical behavior.
@@ -1010,7 +1010,7 @@ impl FusedStream for ReadSession {
 /// immediately.
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull batches until the session reaches the
-/// stream tail while keeping the session open for subsequent live tailing.
+/// stream tail so you can continue live tailing if the session is still open.
 ///
 /// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
 /// cancel safe and have identical behavior.
@@ -1402,7 +1402,13 @@ mod tests {
             .with_endpoints(S2Endpoints::single("http://127.0.0.1:1").unwrap())
             .with_retry(retry);
         let base = BaseClient::init(&config).unwrap();
-        BasinClient::init("test-basin".parse().unwrap(), &config.endpoints, base)
+        let account_base_url = config.endpoints.account_endpoint().parse().unwrap();
+        BasinClient::init(
+            "test-basin".parse().unwrap(),
+            &config.endpoints,
+            account_base_url,
+            base,
+        )
     }
 
     fn attach_test_stream(

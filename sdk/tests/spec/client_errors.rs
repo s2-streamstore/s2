@@ -3343,13 +3343,13 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
     let _stream2 = stream.with_retry(retry2).unwrap();
     let key = EncryptionKey::from_bytes(&[7u8; 32]).unwrap();
     let enc_stream = stream.with_encryption_key(key);
-    assert!(format!("{enc_stream:?}").contains("encrypted: true"));
+    assert!(format!("{enc_stream:?}").contains("has_encryption_key: true"));
     assert!(format!("{enc_stream:?}").contains("has_stream_config: false"));
-    assert!(format!("{stream:?}").contains("encrypted: false"));
+    assert!(format!("{stream:?}").contains("has_encryption_key: false"));
     let cfg_stream = enc_stream
         .with_stream_config(s2_sdk::types::StreamConfig::new())
         .unwrap();
-    assert!(format!("{cfg_stream:?}").contains("encrypted: true"));
+    assert!(format!("{cfg_stream:?}").contains("has_encryption_key: true"));
     assert!(format!("{cfg_stream:?}").contains("has_stream_config: true"));
     assert!(format!("{enc_stream:?}").contains("has_stream_config: false"));
 
@@ -3490,12 +3490,15 @@ async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
     use s2_sdk::types::{RetentionPolicy, StreamConfig};
     use tokio_util::codec::Decoder as _;
 
-    let recorded = Arc::new(Mutex::new(Vec::<(
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-    )>::new()));
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        stream_config: Option<String>,
+        encryption_key: Option<String>,
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
 
     let server = MockH2Server::start({
         let recorded = recorded.clone();
@@ -3504,13 +3507,15 @@ async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
             async move {
                 let method = req.method().as_str().to_owned();
                 let path = req.uri().path().to_owned();
-                let cfg_hdr = header_str(&req, "s2-stream-config").map(str::to_owned);
-                let enc_hdr = header_str(&req, "s2-encryption-key").map(str::to_owned);
+                let stream_config = header_str(&req, "s2-stream-config").map(str::to_owned);
+                let encryption_key = header_str(&req, "s2-encryption-key").map(str::to_owned);
                 let is_s2s = header_str(&req, "content-type") == Some("s2s/proto");
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push((method.clone(), path.clone(), cfg_hdr, enc_hdr));
+                recorded.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    stream_config,
+                    encryption_key,
+                });
 
                 if path.ends_with("/records/tail") {
                     let _ = drain_body(&mut req.into_body()).await;
@@ -3656,34 +3661,40 @@ async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
     let expected_v2 = r#"{"storage_class":null,"retention_policy":{"infinite":{}},"timestamping":null,"delete_on_empty":null}"#;
     for (i, entry) in entries[..6].iter().enumerate() {
         assert_eq!(
-            entry.2.as_deref(),
+            entry.stream_config.as_deref(),
             Some(expected_v1),
             "data-plane call {i} ({} {}) must carry compact s2-stream-config",
-            entry.0,
-            entry.1
+            entry.method,
+            entry.path
         );
         assert!(
-            entry.3.is_some(),
+            entry.encryption_key.is_some(),
             "data-plane call {i} must preserve s2-encryption-key"
         );
     }
 
     // check_tail
-    assert!(entries[6].1.ends_with("/records/tail"));
-    assert_eq!(entries[6].2, None, "check_tail must omit s2-stream-config");
-    assert_eq!(entries[6].3, None, "check_tail must omit s2-encryption-key");
+    assert!(entries[6].path.ends_with("/records/tail"));
+    assert_eq!(
+        entries[6].stream_config, None,
+        "check_tail must omit s2-stream-config"
+    );
+    assert_eq!(
+        entries[6].encryption_key, None,
+        "check_tail must omit s2-encryption-key"
+    );
 
     // sibling handle
     assert_eq!(
-        entries[7].2, None,
+        entries[7].stream_config, None,
         "sibling stream handle must omit s2-stream-config"
     );
     assert_eq!(
-        entries[7].3, None,
+        entries[7].encryption_key, None,
         "sibling stream handle must omit s2-encryption-key"
     );
 
     // second with_stream_config overrides earlier value
-    assert_eq!(entries[8].2.as_deref(), Some(expected_v2));
-    assert!(entries[8].3.is_some());
+    assert_eq!(entries[8].stream_config.as_deref(), Some(expected_v2));
+    assert!(entries[8].encryption_key.is_some());
 }

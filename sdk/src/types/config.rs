@@ -490,10 +490,10 @@ impl S2Endpoints {
         }
     }
 
-    /// Return the resolved origin for account requests (e.g. `https://a.s2.dev`).
+    /// Return the configured account endpoint (e.g. `https://a.s2.dev`).
     ///
-    /// Symmetric with [`basin_endpoint`](Self::basin_endpoint). Since account endpoints carry no
-    /// template placeholder, this is also the resolved origin used for account requests.
+    /// Symmetric with [`basin_endpoint`](Self::basin_endpoint). Account endpoints have no
+    /// `{basin}` placeholder, so this is also the origin used for account requests.
     #[must_use]
     pub fn account_endpoint(&self) -> String {
         format!("{}://{}", self.scheme, self.account_authority)
@@ -1347,13 +1347,28 @@ impl S2Config {
         if self.request_timeout.is_zero() {
             return Err("request_timeout must be greater than zero".into());
         }
-        if self
-            .default_headers
-            .contains_key(http::header::CONTENT_ENCODING)
-        {
-            return Err(ValidationError::new(
-                "Content-Encoding cannot be set in default headers; use S2Config::with_compression instead",
-            ));
+        for (name, label, replacement) in [
+            (
+                http::header::CONTENT_ENCODING,
+                "Content-Encoding",
+                "S2Config::with_compression",
+            ),
+            (
+                s2_common::encryption::S2_ENCRYPTION_KEY_HEADER.clone(),
+                "s2-encryption-key",
+                "S2Stream::with_encryption_key",
+            ),
+            (
+                s2_api::v1::config::STREAM_CONFIG_HEADER.clone(),
+                "s2-stream-config",
+                "S2Stream::with_stream_config",
+            ),
+        ] {
+            if self.default_headers.contains_key(&name) {
+                return Err(ValidationError::new(format!(
+                    "{label} cannot be set in default headers; use {replacement} instead"
+                )));
+            }
         }
         for name in [
             http::header::CONTENT_TYPE,
@@ -1365,22 +1380,6 @@ impl S2Config {
                     "{name} cannot be set in default headers; the SDK controls request format and body framing"
                 )));
             }
-        }
-        if self
-            .default_headers
-            .contains_key(&s2_common::encryption::S2_ENCRYPTION_KEY_HEADER)
-        {
-            return Err(ValidationError::new(
-                "s2-encryption-key cannot be set in default headers; use S2Stream::with_encryption_key instead",
-            ));
-        }
-        if self
-            .default_headers
-            .contains_key(&s2_api::v1::config::STREAM_CONFIG_HEADER)
-        {
-            return Err(ValidationError::new(
-                "s2-stream-config cannot be set in default headers; use S2Stream::with_stream_config instead",
-            ));
         }
         let user_agent = match &self.user_agent {
             Cow::Borrowed(s) => HeaderValue::from_static(s),

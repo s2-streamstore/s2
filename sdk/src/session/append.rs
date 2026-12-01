@@ -686,12 +686,20 @@ pub(crate) struct SessionShared {
     basin: BasinName,
     stream: StreamName,
     compression: s2s::CompressionAlgorithm,
-    is_producer: bool,
     context: ErrorContext,
+    is_producer: bool,
     state: StdMutex<SessionMutexState>,
     task_notify: Notify,
     abort_token: CancellationToken,
     progress: watch::Sender<SessionProgress>,
+}
+
+fn session_op_name(is_producer: bool) -> &'static str {
+    if is_producer {
+        "producer"
+    } else {
+        "append_session"
+    }
 }
 
 impl SessionShared {
@@ -717,19 +725,15 @@ impl SessionShared {
                 )),
             ),
         };
-        let op = if is_producer {
-            "producer"
-        } else {
-            "append_session"
-        };
+        let op = session_op_name(is_producer);
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
         let (progress, _) = watch::channel(SessionProgress::default());
         let shared = Arc::new(Self {
             basin,
             stream,
             compression,
-            is_producer,
             context,
+            is_producer,
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
@@ -764,15 +768,7 @@ impl SessionShared {
     }
 
     fn op(&self) -> &'static str {
-        if self.is_producer {
-            "producer"
-        } else {
-            "append_session"
-        }
-    }
-
-    fn is_producer(&self) -> bool {
-        self.is_producer
+        session_op_name(self.is_producer)
     }
 
     pub(crate) fn basin(&self) -> &BasinName {
@@ -1088,7 +1084,7 @@ impl SessionShared {
             if state.acked_count >= target_id {
                 return None;
             }
-            if self.is_producer()
+            if self.is_producer
                 && !state.phase.is_sealed()
                 && !matches!(state.commands.back(), Some(SessionCommand::FlushCut))
             {
@@ -2436,8 +2432,8 @@ mod tests {
             basin,
             stream,
             compression: s2s::CompressionAlgorithm::None,
-            is_producer: false,
             context: ErrorContext::default(),
+            is_producer: false,
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
                 terminal_err: None,
@@ -3330,7 +3326,13 @@ mod tests {
             S2Endpoints::new("http://127.0.0.1:80", "http://127.0.0.1:80").unwrap(),
         );
         let base = BaseClient::init(&config).unwrap();
-        let client = BasinClient::init("test-basin".parse().unwrap(), &config.endpoints, base);
+        let account_base_url = config.endpoints.account_endpoint().parse().unwrap();
+        let client = BasinClient::init(
+            "test-basin".parse().unwrap(),
+            &config.endpoints,
+            account_base_url,
+            base,
+        );
         let mut task = super::AppendSessionTask {
             client,
             headers: super::StreamHeaders {

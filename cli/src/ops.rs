@@ -766,6 +766,28 @@ pub struct AppendOptions {
     pub stream_config: Option<sdk::types::StreamConfig>,
 }
 
+fn open_producer(
+    s2: &S2,
+    uri: S2BasinAndStreamUri,
+    encryption_key: Option<&EncryptionKey>,
+    options: AppendOptions,
+) -> Result<sdk::producer::Producer, sdk::error::AppendError> {
+    let mut stream = stream_with_encryption(s2, uri, encryption_key);
+    if let Some(config) = options.stream_config {
+        stream = stream.with_stream_config(config)?;
+    }
+
+    let mut producer_config = ProducerConfig::new().with_linger(options.linger);
+    if let Some(ft) = options.fencing_token {
+        producer_config = producer_config.with_fencing_token(ft);
+    }
+    if let Some(seq) = options.match_seq_num {
+        producer_config = producer_config.with_match_seq_num(seq);
+    }
+
+    stream.producer(producer_config)
+}
+
 pub fn append<'a, S, E>(
     s2: &'a S2,
     records: S,
@@ -777,22 +799,7 @@ where
     S: Stream<Item = Result<AppendRecord, E>> + Send + Unpin + 'a,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let producer: Result<_, sdk::error::AppendError> = (|| {
-        let mut stream = stream_with_encryption(s2, uri, encryption_key);
-        if let Some(config) = options.stream_config {
-            stream = stream.with_stream_config(config)?;
-        }
-
-        let mut producer_config = ProducerConfig::new().with_linger(options.linger);
-        if let Some(ft) = options.fencing_token {
-            producer_config = producer_config.with_fencing_token(ft);
-        }
-        if let Some(seq) = options.match_seq_num {
-            producer_config = producer_config.with_match_seq_num(seq);
-        }
-
-        stream.producer(producer_config)
-    })();
+    let producer = open_producer(s2, uri, encryption_key, options);
 
     async_stream::stream! {
         let producer = match producer {

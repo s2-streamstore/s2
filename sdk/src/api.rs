@@ -785,15 +785,16 @@ impl std::fmt::Debug for BasinClient {
 }
 
 impl BasinClient {
-    pub(crate) fn init(name: BasinName, endpoints: &S2Endpoints, base: BaseClient) -> Self {
+    pub(crate) fn init(
+        name: BasinName,
+        endpoints: &S2Endpoints,
+        account_base_url: Uri,
+        base: BaseClient,
+    ) -> Self {
         let base_url = endpoints
             .basin_origin(&name)
             .parse()
             .expect("valid basin URI");
-        let account_base_url = endpoints
-            .account_endpoint()
-            .parse()
-            .expect("valid account URI");
         let basin_header = endpoints
             .uses_basin_header()
             .then(|| HeaderValue::from_str(&name).expect("valid basin header value"));
@@ -1347,7 +1348,13 @@ mod tests {
             .await
             .unwrap();
 
-        let basin = BasinClient::init("test-basin".parse().unwrap(), &config.endpoints, base);
+        let account_base_url = config.endpoints.account_endpoint().parse().unwrap();
+        let basin = BasinClient::init(
+            "test-basin".parse().unwrap(),
+            &config.endpoints,
+            account_base_url,
+            base,
+        );
         let _: s2_api::v1::stream::ListStreamsResponse = basin
             .unary(
                 basin.get("v1/streams").build(),

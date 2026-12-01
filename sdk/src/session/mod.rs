@@ -2,7 +2,7 @@
 //!
 //! - [`AppendSession`] — pipelined batch appending with backpressure ([`BatchPermit`],
 //!   [`BatchTicket`]).
-//! - [`ReadSession`] and [`ReadBatchSession`] — on-demand continuous reads with [`UntilCaughtUp`]
+//! - [`ReadSession`] and [`ReadBatchSession`] — pull-driven continuous reads with [`UntilCaughtUp`]
 //!   catch-up views.
 
 mod append;

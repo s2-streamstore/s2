@@ -237,7 +237,12 @@ impl S2 {
     #[must_use]
     pub fn basin(&self, name: BasinName) -> S2Basin {
         S2Basin {
-            client: BasinClient::init(name, &self.endpoints, self.base.clone()),
+            client: BasinClient::init(
+                name,
+                &self.endpoints,
+                self.base_url.clone(),
+                self.base.clone(),
+            ),
         }
     }
 
@@ -748,7 +753,7 @@ impl S2Basin {
     ///
     /// Equivalent to [`S2::get_basin_metrics`] using this handle's basin name and retry settings.
     pub async fn get_metrics(&self, set: BasinMetricSet) -> Result<Vec<Metric>, RequestError> {
-        let scope = OpScope::basin("get_basin_metrics", self.client.name.as_ref(), true);
+        let scope = self.client.basin_scope("get_basin_metrics", true);
         let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         fetch_metrics(
             self.client.base(),
@@ -937,7 +942,7 @@ impl fmt::Debug for S2Stream {
         f.debug_struct("S2Stream")
             .field("basin", &self.client.name)
             .field("name", &self.name)
-            .field("encrypted", &self.headers.encryption.is_some())
+            .field("has_encryption_key", &self.headers.encryption.is_some())
             .field("has_stream_config", &self.headers.stream_config.is_some())
             .finish_non_exhaustive()
     }
@@ -982,13 +987,9 @@ impl S2Stream {
     /// [`RetentionPolicy`](crate::types::RetentionPolicy) variant (`F2`).
     pub fn with_stream_config(&self, stream_config: StreamConfig) -> Result<Self, ValidationError> {
         let encoded = encode_stream_config(stream_config).map_err(|e| {
-            ErrorContext::stream(
-                "S2Stream::with_stream_config",
-                self.client.name.as_ref(),
-                self.name.as_ref(),
-                false,
-            )
-            .format_validation(e)
+            self.client
+                .stream_scope("S2Stream::with_stream_config", &self.name, false)
+                .validation(e)
         })?;
         let mut stream = self.clone();
         stream.headers.stream_config = Some(encoded);
@@ -1032,12 +1033,9 @@ impl S2Stream {
     /// Equivalent to [`S2::get_stream_metrics`] using this handle's basin/stream names and retry
     /// settings.
     pub async fn get_metrics(&self, set: StreamMetricSet) -> Result<Vec<Metric>, RequestError> {
-        let scope = OpScope::stream(
-            "get_stream_metrics",
-            self.client.name.as_ref(),
-            self.name.as_ref(),
-            true,
-        );
+        let scope = self
+            .client
+            .stream_scope("get_stream_metrics", &self.name, true);
         let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         fetch_metrics(
             self.client.base(),
