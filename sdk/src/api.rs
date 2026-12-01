@@ -646,7 +646,7 @@ impl<'a> UnaryCall<'a> {
             {
                 let delay = apply_retry_after(backoff, retry_after);
                 debug!(
-                    err = %err,
+                    err = %err.log_redacted(),
                     attempt = attempts,
                     ?delay,
                     ?retry_after,
@@ -672,7 +672,7 @@ impl<'a> UnaryCall<'a> {
                 }
             } else {
                 debug!(
-                    err = %err,
+                    err = %err.log_redacted(),
                     attempt = attempts,
                     is_retryable,
                     retries_exhausted = retry_backoff.is_exhausted(),
@@ -687,6 +687,29 @@ impl<'a> UnaryCall<'a> {
         self,
     ) -> Result<T, crate::error::RequestError> {
         self.send_json_as().await
+    }
+
+    /// Like [`send_json`](Self::send_json), but omits Serde's decoded-value snippet from
+    /// [`ProtocolError`] so responses carrying secrets (such as `issue_access_token`) never echo
+    /// secret payloads into SDK-generated error messages (`L3`).
+    pub(crate) async fn send_json_redacted<T: DeserializeOwned>(
+        self,
+    ) -> Result<T, crate::error::RequestError> {
+        let scope = self.scope;
+        let (response, attempts) = self.send_raw::<crate::error::RequestError>().await?;
+        response.json::<T>().map_err(|e| match e {
+            client::HttpError::ResponseDecode(err) => ProtocolError::new_with_context(
+                format!(
+                    "response decode: invalid JSON payload ({:?} at line {} column {})",
+                    err.classify(),
+                    err.line(),
+                    err.column()
+                ),
+                scope.context(attempts),
+            )
+            .into(),
+            other => crate::error::RequestError::from_http(other, scope.context(attempts)),
+        })
     }
 
     pub(crate) async fn send_json_with_attempts<T: DeserializeOwned>(

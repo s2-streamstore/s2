@@ -225,13 +225,33 @@ fn parse_endpoint_authority(authority: &str, kind: &str) -> Result<Authority, Va
     if parsed.host().is_empty() {
         return Err(format!("invalid {kind} endpoint authority: empty host").into());
     }
-    // Userinfo (`@`) is already rejected above, so any suffix beyond `host()` is a `:port`.
-    // `Authority::port_u16()` returns `None` for out-of-range ports (e.g. `:99999`), so require a
-    // parsed non-zero `u16` whenever a port suffix is present (`C3`).
-    if parsed.as_str().len() != parsed.host().len() && !parsed.port_u16().is_some_and(|p| p != 0) {
-        return Err(
-            format!("invalid {kind} endpoint authority: port must be between 1 and 65535").into(),
-        );
+    // Userinfo (`@`) is already rejected above, so the authority must be either `host` alone or
+    // `host:port` with a decimal port in `1..=65535`. Checking the exact suffix after `host()`
+    // also rejects malformed IPv6 authorities like `[::1]extra:443` that `http::uri::Authority`
+    // accepts (`C3`).
+    match parsed.as_str().strip_prefix(parsed.host()) {
+        Some("") => {}
+        Some(rest) => match rest.strip_prefix(':') {
+            Some(port_str)
+                if !port_str.is_empty()
+                    && port_str.bytes().all(|b| b.is_ascii_digit())
+                    && port_str.parse::<u16>().is_ok_and(|p| p != 0) => {}
+            Some(_) => {
+                return Err(format!(
+                    "invalid {kind} endpoint authority: port must be between 1 and 65535"
+                )
+                .into());
+            }
+            None => {
+                return Err(format!(
+                    "invalid {kind} endpoint authority `{authority}`: unexpected characters after host"
+                )
+                .into());
+            }
+        },
+        None => {
+            return Err(format!("invalid {kind} endpoint authority `{authority}`").into());
+        }
     }
     validate_endpoint_host(parsed.host(), kind)?;
     Ok(parsed)

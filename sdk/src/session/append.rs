@@ -3,7 +3,10 @@ use std::{
     fmt,
     future::Future,
     pin::{Pin, pin},
-    sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{Ordering as AtomicOrdering, fence},
+    },
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -64,101 +67,224 @@ pub(crate) fn validate_reserve_bytes(
 }
 
 // ---------------------------------------------------------------------------
-// Single-allocation lock-free ticket (`A6`, `A7`, `A9`)
+// Single-allocation lock-free tickets (`A6`, `A7`, `A9`)
 // ---------------------------------------------------------------------------
 
-struct TicketSlot<T> {
-    outcome: OnceLock<Result<T, AppendError>>,
+type SharedBatchOutcome = Arc<OnceLock<Result<AppendAck, Arc<AppendError>>>>;
+
+pub(crate) trait TicketSlotState {
+    type Ack;
+
+    fn read_outcome(&self) -> Option<Result<Self::Ack, AppendError>>;
+    fn waker(&self) -> &AtomicWaker;
+}
+
+pub(crate) struct BatchTicketSlot {
+    outcome: OnceLock<Result<AppendAck, Arc<AppendError>>>,
     waker: AtomicWaker,
+}
+
+impl TicketSlotState for BatchTicketSlot {
+    type Ack = AppendAck;
+
+    fn read_outcome(&self) -> Option<Result<AppendAck, AppendError>> {
+        self.outcome.get().map(|res| match res {
+            Ok(ack) => Ok(ack.clone()),
+            Err(err) => Err((**err).clone()),
+        })
+    }
+
+    fn waker(&self) -> &AtomicWaker {
+        &self.waker
+    }
 }
 
 /// Two-phase ticket sender separating lock-free outcome publication from `Waker::wake` so caller
 /// wakers never execute or drop while [`SessionShared`]'s state mutex is held.
-struct TicketSender<T> {
-    slot: Arc<TicketSlot<T>>,
+struct BatchTicketSender {
+    slot: Arc<BatchTicketSlot>,
 }
 
-impl<T> TicketSender<T> {
+impl BatchTicketSender {
     /// Publish the outcome into the lock-free slot and return any registered waiter's [`Waker`].
     ///
-    /// Takes `&self` so callers holding [`SessionShared::state`] can keep `TicketSender` alive
-    /// until after unlocking, ensuring `Arc<TicketSlot<T>>` (and any concurrently registered
-    /// `AtomicWaker`) never drops inside the mutex.
-    fn publish(&self, res: Result<T, AppendError>) -> Option<Waker> {
+    /// Takes `&self` so callers holding [`SessionShared::state`] can keep `BatchTicketSender`
+    /// alive until after unlocking, ensuring `Arc<BatchTicketSlot>` (and any concurrently
+    /// registered `AtomicWaker`) never drops inside the mutex.
+    fn publish(&self, res: Result<AppendAck, Arc<AppendError>>) -> Option<Waker> {
         let set = self.slot.outcome.set(res);
-        debug_assert!(set.is_ok(), "TicketSender published once");
+        debug_assert!(set.is_ok(), "BatchTicketSender published once");
+        fence(AtomicOrdering::SeqCst);
         self.slot.waker.take()
     }
 
     /// Publish and immediately wake waiters (must only be called outside mutexes).
-    fn send(self, res: Result<T, AppendError>) {
+    fn send(self, res: Result<AppendAck, Arc<AppendError>>) {
         if let Some(waker) = self.publish(res) {
             waker.wake();
         }
     }
 }
 
-impl<T> Drop for TicketSender<T> {
+impl Drop for BatchTicketSender {
     fn drop(&mut self) {
         if self.slot.outcome.get().is_some() {
             return;
         }
         debug_assert!(
             std::thread::panicking(),
-            "TicketSender dropped without publishing outcome"
+            "BatchTicketSender dropped without publishing outcome"
         );
         // Only reachable during a panic unwind; publish a fallback error so awaiting tickets
         // never hang indefinitely.
         let _ = self
             .slot
             .outcome
-            .set(Err(AppendError::Aborted(AbortedError::new(
+            .set(Err(Arc::new(AppendError::Aborted(AbortedError::new(
                 "session task terminated",
-            ))));
+            )))));
+        fence(AtomicOrdering::SeqCst);
         self.slot.waker.wake();
     }
 }
 
-fn ticket_channel<T>() -> (TicketSender<T>, Arc<TicketSlot<T>>) {
-    let slot = Arc::new(TicketSlot {
+fn batch_ticket_channel() -> (BatchTicketSender, Arc<BatchTicketSlot>) {
+    let slot = Arc::new(BatchTicketSlot {
         outcome: OnceLock::new(),
         waker: AtomicWaker::new(),
     });
-    (TicketSender { slot: slot.clone() }, slot)
+    (BatchTicketSender { slot: slot.clone() }, slot)
 }
 
-pub(crate) struct SubmitTicket<T> {
-    slot: Arc<TicketSlot<T>>,
+enum RecordOutcomeTarget {
+    /// Record joined a `Producer` batch at `offset`; all sibling records read from the same
+    /// `SharedBatchOutcome` so a single atomic store settles every sibling simultaneously (`A6`).
+    Batched {
+        offset: u64,
+        batch: SharedBatchOutcome,
+    },
+    /// Record failed before joining a batch (session closed while queued, or worker panic).
+    Direct(Arc<AppendError>),
+}
+
+pub(crate) struct RecordTicketSlot {
+    target: OnceLock<RecordOutcomeTarget>,
+    waker: AtomicWaker,
+}
+
+impl TicketSlotState for RecordTicketSlot {
+    type Ack = RecordAck;
+
+    fn read_outcome(&self) -> Option<Result<RecordAck, AppendError>> {
+        match self.target.get()? {
+            RecordOutcomeTarget::Batched { offset, batch } => match batch.get()? {
+                Ok(ack) => Some(Ok(RecordAck::new(ack.start.seq_num + *offset, ack.clone()))),
+                Err(err) => Some(Err((**err).clone())),
+            },
+            RecordOutcomeTarget::Direct(err) => Some(Err((**err).clone())),
+        }
+    }
+
+    fn waker(&self) -> &AtomicWaker {
+        &self.waker
+    }
+}
+
+struct RecordTicketSender {
+    slot: Option<Arc<RecordTicketSlot>>,
+}
+
+impl RecordTicketSender {
+    /// Bind this record ticket to a shared batch outcome before the batch settles (`A6`).
+    fn bind_batch(mut self, offset: u64, batch: SharedBatchOutcome) -> Arc<RecordTicketSlot> {
+        let slot = self.slot.take().expect("RecordTicketSender consumed once");
+        let set = slot
+            .target
+            .set(RecordOutcomeTarget::Batched { offset, batch });
+        debug_assert!(set.is_ok(), "RecordTicketSender bound once");
+        slot
+    }
+
+    /// Settle a record that never joined a batch with a shared terminal error.
+    fn send_err(mut self, err: Arc<AppendError>) {
+        let slot = self.slot.take().expect("RecordTicketSender consumed once");
+        let set = slot.target.set(RecordOutcomeTarget::Direct(err));
+        debug_assert!(set.is_ok(), "RecordTicketSender settled once");
+        fence(AtomicOrdering::SeqCst);
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for RecordTicketSender {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        if slot.target.get().is_some() {
+            return;
+        }
+        debug_assert!(
+            std::thread::panicking(),
+            "RecordTicketSender dropped without settling"
+        );
+        let _ = slot
+            .target
+            .set(RecordOutcomeTarget::Direct(Arc::new(AppendError::Aborted(
+                AbortedError::new("session task terminated"),
+            ))));
+        fence(AtomicOrdering::SeqCst);
+        slot.waker.wake();
+    }
+}
+
+fn record_ticket_channel() -> (RecordTicketSender, Arc<RecordTicketSlot>) {
+    let slot = Arc::new(RecordTicketSlot {
+        target: OnceLock::new(),
+        waker: AtomicWaker::new(),
+    });
+    (
+        RecordTicketSender {
+            slot: Some(slot.clone()),
+        },
+        slot,
+    )
+}
+
+pub(crate) struct SubmitTicket<S> {
+    slot: Arc<S>,
     done: bool,
 }
 
-impl<T: Clone> SubmitTicket<T> {
-    fn new(slot: Arc<TicketSlot<T>>) -> Self {
+impl<S: TicketSlotState> SubmitTicket<S> {
+    fn new(slot: Arc<S>) -> Self {
         Self { slot, done: false }
     }
 }
 
-impl<T: Clone + Unpin> Future for SubmitTicket<T> {
-    type Output = Result<T, AppendError>;
+impl<S: TicketSlotState> Future for SubmitTicket<S> {
+    type Output = Result<S::Ack, AppendError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if let Some(res) = this.slot.outcome.get() {
+        if let Some(res) = this.slot.read_outcome() {
             this.done = true;
-            return Poll::Ready(res.clone());
+            return Poll::Ready(res);
         }
-        this.slot.waker.register(cx.waker());
-        match this.slot.outcome.get() {
+        this.slot.waker().register(cx.waker());
+        fence(AtomicOrdering::SeqCst);
+        match this.slot.read_outcome() {
             Some(res) => {
                 this.done = true;
-                Poll::Ready(res.clone())
+                Poll::Ready(res)
             }
             None => Poll::Pending,
         }
     }
 }
 
-impl<T: Clone + Unpin> FusedFuture for SubmitTicket<T> {
+impl<S: TicketSlotState> FusedFuture for SubmitTicket<S> {
     fn is_terminated(&self) -> bool {
         self.done
     }
@@ -167,10 +293,10 @@ impl<T: Clone + Unpin> FusedFuture for SubmitTicket<T> {
 macro_rules! define_submit_ticket {
     (
         $(#[$meta:meta])*
-        pub struct $name:ident($ack:ty);
+        pub struct $name:ident($slot:ty => $ack:ty);
     ) => {
         $(#[$meta])*
-        pub struct $name(pub(crate) $crate::session::SubmitTicket<$ack>);
+        pub struct $name(pub(crate) $crate::session::SubmitTicket<$slot>);
 
         impl std::fmt::Debug for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -203,7 +329,7 @@ define_submit_ticket! {
     ///
     /// Once resolved, re-polling returns the same outcome without panicking. For non-blocking
     /// readiness checks, use `futures::FutureExt::now_or_never` on `&mut ticket`.
-    pub struct BatchSubmitTicket(AppendAck);
+    pub struct BatchSubmitTicket(crate::session::BatchTicketSlot => AppendAck);
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +637,7 @@ impl AppendPermit {
         mut self,
         record: AppendRecord,
         metered: usize,
-    ) -> Result<SubmitTicket<RecordAck>, AppendError> {
+    ) -> Result<SubmitTicket<RecordTicketSlot>, AppendError> {
         self.check_fits(metered, "record")?;
         // Keep `record` outside the lock closure so error-path drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
@@ -550,14 +676,14 @@ impl Drop for AppendPermit {
 
 struct BatchSubmit {
     input: AppendInput,
-    ack_tx: TicketSender<AppendAck>,
+    ack_tx: BatchTicketSender,
     permit: AppendPermit,
 }
 
 struct ProducerSubmit {
     record: AppendRecord,
     match_seq_num: Option<u64>,
-    ack_tx: TicketSender<RecordAck>,
+    ack_tx: RecordTicketSender,
     permit: AppendPermit,
 }
 
@@ -818,8 +944,8 @@ impl SessionShared {
         post: &mut PostLock,
         input: &mut Option<AppendInput>,
         permit: AppendPermit,
-    ) -> Arc<TicketSlot<AppendAck>> {
-        let (ack_tx, slot) = ticket_channel();
+    ) -> Arc<BatchTicketSlot> {
+        let (ack_tx, slot) = batch_ticket_channel();
         let input = input.take().expect("batch input moved once");
         state.commands.push_back(SessionCommand::Batch(BatchSubmit {
             input,
@@ -853,8 +979,8 @@ impl SessionShared {
         record: &mut Option<AppendRecord>,
         match_seq_num: Option<u64>,
         permit: AppendPermit,
-    ) -> Arc<TicketSlot<RecordAck>> {
-        let (ack_tx, slot) = ticket_channel();
+    ) -> Arc<RecordTicketSlot> {
+        let (ack_tx, slot) = record_ticket_channel();
         let record = record.take().expect("record moved once");
         state
             .commands
@@ -1000,7 +1126,7 @@ impl SessionShared {
         self: &Arc<Self>,
         record: AppendRecord,
         bytes: usize,
-    ) -> Result<SubmitTicket<RecordAck>, AppendError> {
+    ) -> Result<SubmitTicket<RecordTicketSlot>, AppendError> {
         // Keep `record` outside lock closures so error/cancel drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
         let mut record = Some(record);
@@ -1420,46 +1546,102 @@ fn encode_append_batch(
     (frame, meta)
 }
 
+/// Shared batch-level settlement for a `Producer` batch (`A6`).
+///
+/// Every sibling record in the batch reads its outcome from `outcome`, so one `OnceLock::set`
+/// transitions all sibling tickets from `Pending` to `Ready` atomically across threads without
+/// duplicating the error payload.
+struct ProducerBatchSettlement {
+    outcome: SharedBatchOutcome,
+    slots: Vec<Arc<RecordTicketSlot>>,
+}
+
+impl ProducerBatchSettlement {
+    fn new() -> Self {
+        Self {
+            outcome: Arc::new(OnceLock::new()),
+            slots: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn push(&mut self, ack_tx: RecordTicketSender) {
+        let offset = self.slots.len() as u64;
+        let slot = ack_tx.bind_batch(offset, self.outcome.clone());
+        self.slots.push(slot);
+    }
+
+    fn publish_ok_locked(&self, ack: AppendAck, post: &mut PostLock) {
+        let set = self.outcome.set(Ok(ack));
+        debug_assert!(set.is_ok(), "ProducerBatchSettlement published once");
+        fence(AtomicOrdering::SeqCst);
+        post.wakers
+            .extend(self.slots.iter().filter_map(|slot| slot.waker.take()));
+    }
+
+    fn settle_err(self, err: Arc<AppendError>) {
+        let set = self.outcome.set(Err(err));
+        debug_assert!(set.is_ok(), "ProducerBatchSettlement published once");
+        fence(AtomicOrdering::SeqCst);
+        let wakers: Vec<_> = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.waker.take())
+            .collect();
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for ProducerBatchSettlement {
+    fn drop(&mut self) {
+        if self.outcome.get().is_some() {
+            return;
+        }
+        debug_assert!(
+            std::thread::panicking(),
+            "ProducerBatchSettlement dropped without publishing outcome"
+        );
+        let _ = self
+            .outcome
+            .set(Err(Arc::new(AppendError::Aborted(AbortedError::new(
+                "session task terminated",
+            )))));
+        fence(AtomicOrdering::SeqCst);
+        for slot in &self.slots {
+            slot.waker.wake();
+        }
+    }
+}
+
 enum BatchSettlement {
-    Session(TicketSender<AppendAck>),
-    Producer(Vec<TicketSender<RecordAck>>),
+    Session(BatchTicketSender),
+    Producer(ProducerBatchSettlement),
 }
 
 impl BatchSettlement {
     fn ack_count(&self) -> usize {
         match self {
             Self::Session(_) => 1,
-            Self::Producer(ack_txs) => ack_txs.len(),
+            Self::Producer(settlement) => settlement.len(),
         }
     }
 
     fn publish_ok_locked(&self, ack: AppendAck, post: &mut PostLock) {
         match self {
             Self::Session(ack_tx) => post.wakers.extend(ack_tx.publish(Ok(ack))),
-            Self::Producer(ack_txs) => {
-                post.wakers
-                    .extend(ack_txs.iter().enumerate().filter_map(|(offset, ack_tx)| {
-                        let seq_num = ack.start.seq_num + offset as u64;
-                        ack_tx.publish(Ok(RecordAck::new(seq_num, ack.clone())))
-                    }));
-            }
+            Self::Producer(settlement) => settlement.publish_ok_locked(ack, post),
         }
     }
 
-    fn settle_err(self, err: AppendError) {
+    fn settle_err(self, err: Arc<AppendError>) {
         match self {
             Self::Session(ack_tx) => ack_tx.send(Err(err)),
-            Self::Producer(ack_txs) => {
-                // Publish every sibling's outcome before waking any waiter so reentrant wakers
-                // observe an atomic batch outcome across sibling tickets (`A6`).
-                let wakers: Vec<_> = ack_txs
-                    .into_iter()
-                    .filter_map(|ack_tx| ack_tx.publish(Err(err.clone())))
-                    .collect();
-                for waker in wakers {
-                    waker.wake();
-                }
-            }
+            Self::Producer(settlement) => settlement.settle_err(err),
         }
     }
 }
@@ -1495,7 +1677,7 @@ impl InflightAppend {
 struct ProducerBatcher {
     acc: BatchAccumulator,
     permit: Option<AppendPermit>,
-    ack_txs: Vec<TicketSender<RecordAck>>,
+    settlement: Option<ProducerBatchSettlement>,
     linger: Linger,
 }
 
@@ -1514,7 +1696,7 @@ impl ProducerBatcher {
                 0,
             ),
             permit: None,
-            ack_txs: Vec::new(),
+            settlement: None,
             linger: Linger::new(linger),
         }
     }
@@ -1539,7 +1721,9 @@ impl ProducerBatcher {
             Some(existing) => existing.merge(sub.permit),
             None => self.permit = Some(sub.permit),
         }
-        self.ack_txs.push(sub.ack_tx);
+        self.settlement
+            .get_or_insert_with(ProducerBatchSettlement::new)
+            .push(sub.ack_tx);
         if self.acc.is_full() {
             self.cut(inflight, compression);
         } else if was_empty {
@@ -1557,7 +1741,10 @@ impl ProducerBatcher {
             return;
         }
         let input = self.acc.take();
-        let ack_txs = std::mem::take(&mut self.ack_txs);
+        let settlement = self
+            .settlement
+            .take()
+            .expect("non-empty ProducerBatcher must hold settlement");
         let permit = self
             .permit
             .take()
@@ -1567,14 +1754,16 @@ impl ProducerBatcher {
             frame,
             meta,
             permit,
-            BatchSettlement::Producer(ack_txs),
+            BatchSettlement::Producer(settlement),
         ));
     }
 
-    fn drain_acks(&mut self) -> Vec<TicketSender<RecordAck>> {
+    fn settle_err(&mut self, err: Arc<AppendError>) {
         self.acc.clear();
         self.permit = None;
-        std::mem::take(&mut self.ack_txs)
+        if let Some(settlement) = self.settlement.take() {
+            settlement.settle_err(err);
+        }
     }
 }
 
@@ -1893,7 +2082,7 @@ impl AppendSessionTask {
                     {
                         let delay = apply_retry_after(backoff, retry_after);
                         debug!(
-                            err = %err,
+                            err = %err.log_redacted(),
                             attempt = attempts,
                             ?delay,
                             ?retry_after,
@@ -1907,7 +2096,7 @@ impl AppendSessionTask {
                         }
                     } else {
                         debug!(
-                            err = %err,
+                            err = %err.log_redacted(),
                             attempt = attempts,
                             is_retryable = err.is_retryable(),
                             retries_exhausted = retry_backoff.is_exhausted(),
@@ -1977,17 +2166,20 @@ impl AppendSessionTask {
             "closing append session"
         );
 
-        let closed_err = self.shared.session_closed_err(session_failure.clone());
+        let closed_err = Arc::new(self.shared.session_closed_err(session_failure.clone()));
 
         if let Some(final_err) = final_err {
             let is_definite = final_err.has_no_side_effects();
+            let final_err = Arc::new(final_err);
+            let indefinite_err = (any_mhba && is_definite)
+                .then(|| Arc::new((*final_err).clone().wrap_if_may_have_been_appended(true)));
             // A6a 4-row table (Acked already settled earlier):
             // - May have been appended -> Indefinite(E) if E is definite; else E
             // - Oldest pending batch in AppendSession, when E is definite -> E
             // - Any other -> SessionClosedError (never wrapped in IndefiniteAppendError, E5)
             for (i, append) in self.inflight_appends.drain(..).enumerate() {
                 let outcome = if append.may_have_been_appended {
-                    final_err.clone().wrap_if_may_have_been_appended(true)
+                    indefinite_err.as_ref().unwrap_or(&final_err).clone()
                 } else if i == 0 && is_definite {
                     final_err.clone()
                 } else {
@@ -2000,15 +2192,13 @@ impl AppendSessionTask {
         }
 
         if let Some(ref mut batcher) = self.batcher {
-            for ack_tx in batcher.drain_acks() {
-                ack_tx.send(Err(closed_err.clone()));
-            }
+            batcher.settle_err(closed_err.clone());
         }
 
         for cmd in self.unsettled_commands.drain(..).chain(queued) {
             match cmd {
                 SessionCommand::Batch(sub) => sub.ack_tx.send(Err(closed_err.clone())),
-                SessionCommand::Record(sub) => sub.ack_tx.send(Err(closed_err.clone())),
+                SessionCommand::Record(sub) => sub.ack_tx.send_err(closed_err.clone()),
                 SessionCommand::FlushCut => {}
             }
         }
@@ -2684,16 +2874,22 @@ mod tests {
     fn producer_batch_error_settlement_publishes_all_siblings_before_waking() {
         use std::sync::Mutex;
 
-        use super::{BatchSettlement, SubmitTicket, ticket_channel};
+        use super::{
+            BatchSettlement, ProducerBatchSettlement, RecordTicketSlot, SubmitTicket,
+            record_ticket_channel,
+        };
 
-        let (tx0, slot0) = ticket_channel();
-        let (tx1, slot1) = ticket_channel();
+        let (tx0, slot0) = record_ticket_channel();
+        let (tx1, slot1) = record_ticket_channel();
+        let mut settlement = ProducerBatchSettlement::new();
+        settlement.push(tx0);
+        settlement.push(tx1);
         let mut t0 = SubmitTicket::new(slot0);
         let t1 = Arc::new(Mutex::new(SubmitTicket::new(slot1)));
         let sibling_ready = Arc::new(AtomicBool::new(false));
 
         struct CheckSiblingWake {
-            sibling: Arc<Mutex<SubmitTicket<crate::producer::RecordAck>>>,
+            sibling: Arc<Mutex<SubmitTicket<RecordTicketSlot>>>,
             sibling_ready: Arc<AtomicBool>,
         }
         impl Wake for CheckSiblingWake {
@@ -2725,8 +2921,11 @@ mod tests {
                 .is_pending()
         );
 
-        let err = server_error(StatusCode::PRECONDITION_FAILED, "seq_num_mismatch");
-        BatchSettlement::Producer(vec![tx0, tx1]).settle_err(err);
+        let err = Arc::new(server_error(
+            StatusCode::PRECONDITION_FAILED,
+            "seq_num_mismatch",
+        ));
+        BatchSettlement::Producer(settlement).settle_err(err);
 
         assert!(
             sibling_ready.load(Ordering::SeqCst),
@@ -2811,15 +3010,14 @@ mod tests {
     fn settle_drained(drained: Vec<super::SessionCommand>) {
         use super::SessionCommand;
         use crate::error::AbortedError;
+        let err = Arc::new(AppendError::Aborted(AbortedError::new("test drain")));
         for cmd in drained {
             match cmd {
                 SessionCommand::Record(r) => {
-                    r.ack_tx
-                        .send(Err(AppendError::Aborted(AbortedError::new("test drain"))));
+                    r.ack_tx.send_err(err.clone());
                 }
                 SessionCommand::Batch(b) => {
-                    b.ack_tx
-                        .send(Err(AppendError::Aborted(AbortedError::new("test drain"))));
+                    b.ack_tx.send(Err(err.clone()));
                 }
                 SessionCommand::FlushCut => {}
             }
@@ -3258,5 +3456,101 @@ mod tests {
             Some(Err(AppendError::SessionClosed(_)))
         ));
         assert_eq!(shared.unacked_bytes(), 0);
+    }
+
+    // spec: r1 A6
+    #[test]
+    fn producer_sibling_tickets_share_outcome_and_terminal_error_without_duplication() {
+        use super::{
+            BatchSettlement, ProducerBatchSettlement, RecordOutcomeTarget, SubmitTicket,
+            record_ticket_channel,
+        };
+
+        // 1. Batched siblings share one `SharedBatchOutcome` allocation so `settle_err` and
+        //    `publish_ok_locked` transition all siblings atomically with O(1) error storage.
+        let mut settlement = ProducerBatchSettlement::new();
+        let mut slots = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let (tx, slot) = record_ticket_channel();
+            settlement.push(tx);
+            slots.push(slot);
+        }
+
+        let big_err = Arc::new(AppendError::Server(crate::error::ServerError::new(
+            StatusCode::BAD_GATEWAY,
+            "x".repeat(32 * 1024),
+        )));
+        BatchSettlement::Producer(settlement).settle_err(big_err.clone());
+
+        // Only `big_err` + the ONE shared `ProducerBatchSettlement::outcome` hold the error Arc
+        // (not 1,000 copies).
+        assert_eq!(Arc::strong_count(&big_err), 2);
+        let first_batch_ptr = match slots[0].target.get().unwrap() {
+            RecordOutcomeTarget::Batched { batch, .. } => Arc::as_ptr(batch),
+            RecordOutcomeTarget::Direct(_) => panic!("expected Batched target"),
+        };
+        for slot in &slots {
+            match slot.target.get().unwrap() {
+                RecordOutcomeTarget::Batched { batch, .. } => {
+                    assert_eq!(Arc::as_ptr(batch), first_batch_ptr);
+                }
+                RecordOutcomeTarget::Direct(_) => panic!("expected Batched target"),
+            }
+            let ticket = SubmitTicket::new(slot.clone());
+            assert!(matches!(
+                ticket.now_or_never(),
+                Some(Err(AppendError::Server(e))) if e.message.len() == 32 * 1024
+            ));
+        }
+
+        // 2. Direct queued tickets also share one `Arc<AppendError>` without cloning the message.
+        let queued_err = Arc::new(AppendError::SessionClosed(
+            crate::error::SessionClosedError::new(Some((*big_err).clone())),
+        ));
+        let mut queued_slots = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            let (tx, slot) = record_ticket_channel();
+            tx.send_err(queued_err.clone());
+            queued_slots.push(slot);
+        }
+        assert_eq!(Arc::strong_count(&queued_err), 4097);
+        drop(queued_slots);
+        assert_eq!(Arc::strong_count(&queued_err), 1);
+
+        // 3. Cross-thread sibling polling never observes one sibling Ready while another is Pending
+        //    for the same batch (`A6`).
+        for round in 0..200 {
+            let (tx0, slot0) = record_ticket_channel();
+            let (tx1, slot1) = record_ticket_channel();
+            let mut settlement = ProducerBatchSettlement::new();
+            settlement.push(tx0);
+            settlement.push(tx1);
+            let mut t0 = SubmitTicket::new(slot0);
+            let mut t1 = SubmitTicket::new(slot1);
+            let err = big_err.clone();
+            let setter = std::thread::spawn(move || {
+                BatchSettlement::Producer(settlement).settle_err(err);
+            });
+            loop {
+                let r0 = (&mut t0).now_or_never();
+                let r1 = (&mut t1).now_or_never();
+                if r0.is_some() {
+                    assert!(
+                        r1.is_some(),
+                        "A6 violation in round {round}: sibling 0 Ready while sibling 1 Pending"
+                    );
+                    break;
+                }
+                if r1.is_some() {
+                    assert!(
+                        (&mut t0).now_or_never().is_some(),
+                        "A6 violation in round {round}: sibling 1 Ready while sibling 0 Pending"
+                    );
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            setter.join().unwrap();
+        }
     }
 }

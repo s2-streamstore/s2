@@ -1,6 +1,12 @@
+use std::{fmt, marker::PhantomData};
+
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{DeserializeOwned, Error as _, value::StrDeserializer},
+    de::{
+        DeserializeOwned, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer, MapAccess,
+        Visitor,
+        value::{MapAccessDeserializer, StrDeserializer},
+    },
 };
 
 /// A value of an enum that can gain variants after this crate version was released.
@@ -43,23 +49,85 @@ impl<T: Serialize> Serialize for MaybeKnown<T> {
     }
 }
 
+struct PrependKeyMapAccess<A> {
+    key: Option<String>,
+    map: A,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for PrependKeyMapAccess<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        match self.key.take() {
+            Some(key) => seed.deserialize(key.into_deserializer()).map(Some),
+            None => self.map.next_key_seed(seed),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
 impl<'de, T: DeserializeOwned> Deserialize<'de> for MaybeKnown<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        // An enum is represented as either its variant's name, or a single-entry map keyed by it.
-        let variant = match &value {
-            serde_json::Value::String(name) => Some(name),
-            serde_json::Value::Object(map) if map.len() == 1 => map.keys().next(),
-            _ => None,
-        };
-        if let Some(name) = variant
-            && deserialize_variant::<T>(name).is_err_and(|err| err.unknown_variant)
-        {
-            return Ok(Self::Unknown(name.clone()));
+        struct MaybeKnownVisitor<T>(PhantomData<fn() -> T>);
+
+        impl<'de, T: DeserializeOwned> Visitor<'de> for MaybeKnownVisitor<T> {
+            type Value = MaybeKnown<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an enum variant name or single-entry externally tagged object")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                match deserialize_variant::<T>(name) {
+                    Ok(value) => Ok(MaybeKnown::Known(value)),
+                    Err(err) if err.unknown_variant => Ok(MaybeKnown::Unknown(name.to_owned())),
+                    Err(err) => Err(E::custom(err)),
+                }
+            }
+
+            fn visit_string<E: serde::de::Error>(self, name: String) -> Result<Self::Value, E> {
+                match deserialize_variant::<T>(&name) {
+                    Ok(value) => Ok(MaybeKnown::Known(value)),
+                    Err(err) if err.unknown_variant => Ok(MaybeKnown::Unknown(name)),
+                    Err(err) => Err(E::custom(err)),
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let Some(name) = map.next_key::<String>()? else {
+                    return Err(A::Error::invalid_length(
+                        0,
+                        &"a single-entry externally tagged enum object",
+                    ));
+                };
+                if deserialize_variant::<T>(&name).is_err_and(|err| err.unknown_variant) {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    if map.next_key::<IgnoredAny>()?.is_some() {
+                        return Err(A::Error::invalid_length(
+                            2,
+                            &"a single-entry externally tagged enum object",
+                        ));
+                    }
+                    return Ok(MaybeKnown::Unknown(name));
+                }
+                let de = MapAccessDeserializer::new(PrependKeyMapAccess {
+                    key: Some(name),
+                    map,
+                });
+                T::deserialize(de).map(MaybeKnown::Known)
+            }
         }
-        T::deserialize(value)
-            .map(Self::Known)
-            .map_err(D::Error::custom)
+
+        deserializer.deserialize_any(MaybeKnownVisitor(PhantomData))
     }
 }
 
@@ -125,5 +193,56 @@ mod tests {
         // A recognized variant with a malformed payload is still an error, not an unknown.
         let config = json!({"retention_policy": {"age": "a week"}});
         assert!(serde_json::from_value::<StreamConfig>(config).is_err());
+
+        // Known variant with valid payload deserializes without `serde_json::Value` buffering.
+        let valid: StreamConfig =
+            serde_json::from_str(r#"{"retention_policy":{"age":60}}"#).unwrap();
+        assert_eq!(
+            valid.retention_policy,
+            Some(super::MaybeKnown::Known(
+                crate::v1::config::RetentionPolicy::Age(60)
+            ))
+        );
+
+        // Multi-key object or empty object is rejected even when the first key is unknown.
+        assert!(
+            serde_json::from_str::<StreamConfig>(r#"{"retention_policy":{"future":1,"extra":2}}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<StreamConfig>(r#"{"retention_policy":{}}"#).is_err());
+
+        // Deeply nested unknown tagged-union payloads beyond serde_json's 128-level recursion
+        // limit are skipped iteratively without failing the enclosing response (`F1`/`F2`).
+        let deep_array = format!(
+            r#"{{"values":[{{"future_metric":{}{}}}]}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let metrics: crate::v1::metrics::MetricSetResponse =
+            serde_json::from_str(&deep_array).unwrap();
+        assert!(
+            matches!(
+                metrics.values.as_slice(),
+                [super::MaybeKnown::Unknown(tag)] if tag == "future_metric"
+            ),
+            "{:?}",
+            metrics.values
+        );
+
+        let deep_obj = format!(
+            r#"{{"values":[{{"future_obj":{}1{}}}]}}"#,
+            r#"{"a":"#.repeat(200),
+            "}".repeat(200)
+        );
+        let metrics: crate::v1::metrics::MetricSetResponse =
+            serde_json::from_str(&deep_obj).unwrap();
+        assert!(
+            matches!(
+                metrics.values.as_slice(),
+                [super::MaybeKnown::Unknown(tag)] if tag == "future_obj"
+            ),
+            "{:?}",
+            metrics.values
+        );
     }
 }

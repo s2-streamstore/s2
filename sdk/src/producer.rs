@@ -20,7 +20,7 @@ define_submit_ticket! {
     ///
     /// Once resolved, re-polling returns the same outcome without panicking. For non-blocking
     /// readiness checks, use `futures::FutureExt::now_or_never` on `&mut ticket`.
-    pub struct RecordSubmitTicket(RecordAck);
+    pub struct RecordSubmitTicket(crate::session::RecordTicketSlot => RecordAck);
 }
 
 /// Acknowledgement for an appended record.

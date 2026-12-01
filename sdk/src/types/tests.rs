@@ -1173,3 +1173,29 @@ fn command_record_fence_preserves_zero_copy_tight_strings_and_drops_spare_capaci
     let empty_rec = AppendRecord::from(CommandRecord::fence(empty_tok));
     assert!(empty_rec.body().is_empty());
 }
+
+// spec: r1 C3
+#[test]
+fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
+    for bad in [
+        "https://[::1]extra:443",
+        "http://[::1]extra:8080",
+        "https://[::1]extra",
+        "https://[::1]:+443",
+        "https://[::1]:0",
+        "https://[::1]:99999",
+    ] {
+        assert!(
+            S2Endpoints::for_endpoint(bad).is_err(),
+            "C3: malformed IPv6 endpoint `{bad}` must fail validation"
+        );
+    }
+    assert!(S2Endpoints::new("https://a.example.com", "https://{basin}.[::1]extra:443").is_err());
+
+    for good in ["https://[::1]:443", "https://[::1]", "[::1]:8080"] {
+        assert!(
+            S2Endpoints::for_endpoint(good).is_ok(),
+            "C3: valid IPv6 endpoint `{good}` must pass validation"
+        );
+    }
+}
