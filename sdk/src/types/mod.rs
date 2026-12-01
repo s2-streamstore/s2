@@ -171,6 +171,23 @@ pub(crate) fn validate_metrics_timestamp(
     u32::try_from(ts.as_second()).map_err(|_| err())
 }
 
+pub(crate) fn validate_list_filters<P, S>(
+    prefix: &str,
+    start_after: &str,
+) -> Result<(), ValidationError>
+where
+    P: std::str::FromStr<Err = ValidationError>,
+    S: std::str::FromStr<Err = ValidationError>,
+{
+    if !prefix.is_empty() {
+        let _ = prefix.parse::<P>()?;
+    }
+    if !start_after.is_empty() {
+        let _ = start_after.parse::<S>()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn request_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }

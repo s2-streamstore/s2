@@ -80,21 +80,19 @@ impl ListAccessTokensInput {
 
     /// Validate `prefix` and `start_after` for this list request.
     ///
-    /// [`S2::list_access_tokens`](crate::S2::list_access_tokens) calls this automatically.
-    /// Calling `validate()` directly lets callers reject invalid filters eagerly.
+    /// Enforces the same filter checks as
+    /// [`S2::list_access_tokens`](crate::S2::list_access_tokens). Calling `validate()` directly
+    /// lets callers reject invalid filters eagerly.
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID
     /// prefix or cursor.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if !self.prefix.is_empty() {
-            let _ = self.prefix.parse::<AccessTokenIdPrefix>()?;
-        }
-        if !self.start_after.is_empty() {
-            let _ = self.start_after.parse::<AccessTokenIdStartAfter>()?;
-        }
-        Ok(())
+        super::validate_list_filters::<AccessTokenIdPrefix, AccessTokenIdStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn try_into_api(
@@ -165,7 +163,8 @@ impl ListAllAccessTokensInput {
 
     /// Validate `prefix` and `start_after` for this list request.
     ///
-    /// [`S2::list_all_access_tokens`](crate::S2::list_all_access_tokens) validates these lazily
+    /// Enforces the same filter checks as
+    /// [`S2::list_all_access_tokens`](crate::S2::list_all_access_tokens), which validates lazily
     /// on the first page fetch. Calling `validate()` directly lets callers reject invalid filters
     /// eagerly.
     ///
@@ -174,13 +173,10 @@ impl ListAllAccessTokensInput {
     /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID
     /// prefix or cursor.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if !self.prefix.is_empty() {
-            let _ = self.prefix.parse::<AccessTokenIdPrefix>()?;
-        }
-        if !self.start_after.is_empty() {
-            let _ = self.start_after.parse::<AccessTokenIdStartAfter>()?;
-        }
-        Ok(())
+        super::validate_list_filters::<AccessTokenIdPrefix, AccessTokenIdStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn into_list_input(self) -> ListAccessTokensInput {

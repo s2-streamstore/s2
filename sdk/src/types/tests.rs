@@ -951,20 +951,32 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     assert!(err.to_string().contains("test-basin"), "{err}");
     assert!(err.to_string().contains("test-stream"), "{err}");
 
-    // BatchAccumulator::from_config rejects oversized server token eagerly, and a pre-validated
-    // batch stamped with an oversized server token is still rejected by AppendInput::validate().
+    // BatchAccumulator::from_config and with_fencing_token both reject oversized server tokens
+    // eagerly, and a pre-validated batch stamped with one via AppendInput::with_fencing_token is
+    // still rejected by AppendInput::validate().
     assert!(
         crate::batching::BatchAccumulator::from_config(
             crate::batching::BatcherConfig::new().with_fencing_token(oversized.clone()),
         )
         .is_err()
     );
-    let mut acc = crate::batching::BatchAccumulator::new().with_fencing_token(oversized.clone());
+    assert!(
+        crate::batching::BatchAccumulator::new()
+            .with_fencing_token(oversized.clone())
+            .is_err()
+    );
+    let mut acc = crate::batching::BatchAccumulator::new();
     assert_eq!(
         acc.try_push(AppendRecord::new("ok")).unwrap(),
         crate::batching::BatchPush::Added
     );
-    assert!(acc.finish().unwrap().validate().is_err());
+    assert!(
+        acc.finish()
+            .unwrap()
+            .with_fencing_token(oversized.clone())
+            .validate()
+            .is_err()
+    );
 
     // CommandRecord::fence carrying an oversized server token is rejected on write validation.
     let fence_cmd = AppendRecord::from(CommandRecord::fence(oversized));

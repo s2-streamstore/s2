@@ -1506,16 +1506,14 @@ impl ProducerBatcher {
         fencing_token: Option<FencingToken>,
         linger: Duration,
     ) -> Self {
-        let mut acc = BatchAccumulator::with_limits(BatchLimits {
-            count: max_batch_records,
-            bytes: max_batch_bytes,
-        })
-        .expect("ProducerConfig already validated batch limits");
-        if let Some(token) = fencing_token {
-            acc = acc.with_fencing_token(token);
-        }
         Self {
-            acc,
+            acc: BatchAccumulator::new_validated_limits(
+                BatchLimits {
+                    count: max_batch_records,
+                    bytes: max_batch_bytes,
+                },
+                fencing_token,
+            ),
             permit: None,
             ack_txs: Vec::new(),
             linger: Linger::new(linger),

@@ -446,7 +446,8 @@ pub struct AppendInput {
     match_seq_num: Option<u64>,
     fencing_token: Option<FencingToken>,
     /// True when `records` and `metered_bytes` were produced by a validated batching source
-    /// (`BatchAccumulator`, `BatchIter`, `TryBatchIter`, `Batcher`, `TryBatcher`).
+    /// (`BatchAccumulator`, `BatchIter`, `TryBatchIter`, `Batcher`, `TryBatcher`, or
+    /// `ProducerBatcher`).
     records_validated: bool,
 }
 
