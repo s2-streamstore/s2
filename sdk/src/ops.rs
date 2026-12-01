@@ -153,7 +153,7 @@ impl S2 {
 
     fn from_parts(endpoints: S2Endpoints, base: BaseClient) -> Self {
         let base_url = endpoints
-            .account_origin()
+            .account_endpoint()
             .parse()
             .expect("valid account URI");
         Self {

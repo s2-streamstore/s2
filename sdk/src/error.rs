@@ -120,10 +120,6 @@ impl ErrorContext {
         )
     }
 
-    pub(crate) fn operation(&self) -> Option<&'static str> {
-        self.0.as_ref().and_then(|inner| inner.operation)
-    }
-
     fn is_read_only(&self) -> bool {
         self.0.as_ref().is_some_and(|inner| inner.read_only)
     }

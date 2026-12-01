@@ -13,10 +13,9 @@ use crate::{
     types::{AppendAck, AppendRecord, FencingToken, StreamName},
 };
 
-/// A [`Future`] that resolves to a [`RecordAck`] once the record is appended.
+/// A [`Future`] that resolves to a [`RecordAck`] once the submitted record is appended.
 ///
-/// Once resolved, re-polling returns the same outcome without panicking. For non-blocking
-/// readiness checks, use `futures::FutureExt::now_or_never` on `&mut ticket`.
+/// Alias for [`SubmitTicket<RecordAck>`].
 pub type RecordTicket = SubmitTicket<RecordAck>;
 
 /// Acknowledgement for an appended record.

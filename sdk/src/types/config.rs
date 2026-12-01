@@ -490,18 +490,12 @@ impl S2Endpoints {
         }
     }
 
-    /// Return the configured account endpoint (e.g. `https://a.s2.dev`).
+    /// Return the resolved origin for account requests (e.g. `https://a.s2.dev`).
     ///
     /// Symmetric with [`basin_endpoint`](Self::basin_endpoint). Since account endpoints carry no
-    /// template placeholder, this returns the same value as [`account_origin`](Self::account_origin).
+    /// template placeholder, this is also the resolved origin used for account requests.
     #[must_use]
     pub fn account_endpoint(&self) -> String {
-        self.account_origin()
-    }
-
-    /// Return the resolved origin for account requests (e.g. `https://a.s2.dev`).
-    #[must_use]
-    pub fn account_origin(&self) -> String {
         format!("{}://{}", self.scheme, self.account_authority)
     }
 
@@ -1372,6 +1366,22 @@ impl S2Config {
                 )));
             }
         }
+        if self
+            .default_headers
+            .contains_key(&s2_common::encryption::S2_ENCRYPTION_KEY_HEADER)
+        {
+            return Err(ValidationError::new(
+                "s2-encryption-key cannot be set in default headers; use S2Stream::with_encryption_key instead",
+            ));
+        }
+        if self
+            .default_headers
+            .contains_key(&s2_api::v1::config::STREAM_CONFIG_HEADER)
+        {
+            return Err(ValidationError::new(
+                "s2-stream-config cannot be set in default headers; use S2Stream::with_stream_config instead",
+            ));
+        }
         let user_agent = match &self.user_agent {
             Cow::Borrowed(s) => HeaderValue::from_static(s),
             Cow::Owned(s) => HeaderValue::from_str(s)
@@ -1414,10 +1424,13 @@ impl S2Config {
     /// same values are reused across requests.
     ///
     /// `default_headers` must not contain `Content-Type`, `Content-Encoding`,
-    /// `Content-Length`, or `Transfer-Encoding`; forbidden headers fail with
-    /// [`ValidationError`] in [`S2::new`](crate::S2::new). The SDK controls
-    /// request format and body framing. Use [`Self::with_compression`] to
-    /// configure request body encoding.
+    /// `Content-Length`, `Transfer-Encoding`, `s2-encryption-key`, or
+    /// `s2-stream-config`; forbidden headers fail with [`ValidationError`] in
+    /// [`S2::new`](crate::S2::new). The SDK controls request format, body
+    /// framing, and per-stream data-plane headers. Use [`Self::with_compression`],
+    /// [`S2Stream::with_encryption_key`](crate::S2Stream::with_encryption_key),
+    /// and [`S2Stream::with_stream_config`](crate::S2Stream::with_stream_config)
+    /// instead.
     #[cfg(feature = "_hidden")]
     #[doc(hidden)]
     pub fn with_default_headers(self, default_headers: HeaderMap) -> Self {

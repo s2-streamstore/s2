@@ -13,10 +13,22 @@ use tokio::time::{Instant, Sleep};
 /// checking `Handle::current().id()` prevents resetting a timer bound to a dropped runtime's wheel.
 #[derive(Default)]
 pub(crate) struct ReusableSleep {
-    pub(crate) sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
+    sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
 }
 
 impl ReusableSleep {
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        self.sleep.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sleep_addr(&self) -> Option<usize> {
+        self.sleep
+            .as_ref()
+            .map(|(_, s)| s.as_ref().get_ref() as *const Sleep as usize)
+    }
+
     pub(crate) fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
         if Instant::now() >= deadline {
             return Poll::Ready(());

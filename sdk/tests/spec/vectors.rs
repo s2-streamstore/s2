@@ -230,7 +230,7 @@ fn assert_endpoint_expect(
             s2_basin_header,
         } => {
             let ep = result.unwrap_or_else(|e| panic!("{label}: unexpected error {e}"));
-            assert_eq!(ep.account_origin(), *account_origin, "{label}");
+            assert_eq!(ep.account_endpoint(), *account_origin, "{label}");
             assert_eq!(ep.basin_origin(basin), *basin_origin, "{label}");
             assert_eq!(ep.uses_basin_header(), *s2_basin_header, "{label}");
         }

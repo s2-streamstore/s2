@@ -51,7 +51,9 @@ pub(crate) fn validate_record_size(
 
 pub(crate) fn validate_max_unacked_bytes(max_unacked_bytes: usize) -> Result<(), ValidationError> {
     if max_unacked_bytes < ONE_MIB {
-        return Err(format!("max_unacked_bytes must be at least {ONE_MIB}").into());
+        return Err(ValidationError::new(format!(
+            "max_unacked_bytes ({max_unacked_bytes}) must be at least {ONE_MIB}"
+        )));
     }
     Ok(())
 }

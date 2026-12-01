@@ -168,7 +168,7 @@ fn endpoint_validation_edge_cases() {
         ipv6_default.basin_authority,
         BasinAuthority::ParentZone(_)
     ));
-    assert_eq!(ipv6_default.account_origin(), "https://[2001:db8::1]");
+    assert_eq!(ipv6_default.account_endpoint(), "https://[2001:db8::1]");
     assert_eq!(ipv6_default.basin_endpoint(), "https://{basin}.b.s2.dev");
     assert!(S2Endpoints::new("http://s2_lite:8080", "http://s2_lite:8080").is_ok());
     assert!(
@@ -222,6 +222,32 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
         )])))
         .unwrap_err();
         assert!(err.message.contains(name.as_str()) && err.message.contains("framing"));
+    }
+
+    for (name, hint) in [
+        (
+            s2_common::encryption::S2_ENCRYPTION_KEY_HEADER.clone(),
+            "with_encryption_key",
+        ),
+        (
+            s2_api::v1::config::STREAM_CONFIG_HEADER.clone(),
+            "with_stream_config",
+        ),
+    ] {
+        let cfg = base().with_default_headers(HeaderMap::from_iter([(
+            name.clone(),
+            HeaderValue::from_static("val"),
+        )]));
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.message.contains(name.as_str()) && err.message.contains(hint),
+            "{err}"
+        );
+        let err = crate::S2::new(cfg).unwrap_err();
+        assert!(
+            err.message.contains(name.as_str()) && err.message.contains(hint),
+            "{err}"
+        );
     }
 
     // Replacing invalid default headers with valid ones before S2::new succeeds.
@@ -1393,7 +1419,7 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
     // Arbitrarily zero-padded decimal ports are canonicalized rather than overflowing `http::Uri`.
     let zero_padded = format!("https://example.com:{}443", "0".repeat(70_000));
     let ep = S2Endpoints::single(&zero_padded).unwrap();
-    assert_eq!(ep.account_origin(), "https://example.com:443");
+    assert_eq!(ep.account_endpoint(), "https://example.com:443");
     assert!(crate::S2::new(S2Config::new("tok").with_endpoints(ep)).is_ok());
 
     // A 253-byte `{basin}.` parent zone leaves no room for any valid 8-byte basin name.

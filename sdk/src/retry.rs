@@ -84,7 +84,7 @@ impl RetrySleep {
 
     #[cfg(test)]
     pub(crate) fn is_timer_armed(&self) -> bool {
-        self.sleep.sleep.is_some()
+        self.sleep.is_armed()
     }
 }
 

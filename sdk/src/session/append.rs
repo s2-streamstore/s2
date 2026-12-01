@@ -247,7 +247,9 @@ pub struct SubmitTicket<T> {
 
 impl<T> fmt::Debug for SubmitTicket<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SubmitTicket").finish_non_exhaustive()
+        f.debug_struct("SubmitTicket")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
     }
 }
 
@@ -287,6 +289,8 @@ impl<T> FusedFuture for SubmitTicket<T> {
 }
 
 /// A [`Future`] that resolves to an [`AppendAck`] once the submitted batch is appended.
+///
+/// Alias for [`SubmitTicket<AppendAck>`].
 pub type BatchTicket = SubmitTicket<AppendAck>;
 
 // ---------------------------------------------------------------------------
@@ -682,6 +686,7 @@ pub(crate) struct SessionShared {
     basin: BasinName,
     stream: StreamName,
     compression: s2s::CompressionAlgorithm,
+    is_producer: bool,
     context: ErrorContext,
     state: StdMutex<SessionMutexState>,
     task_notify: Notify,
@@ -698,10 +703,10 @@ impl SessionShared {
     ) -> Arc<Self> {
         let basin = client.name.clone();
         let compression = client.base().compression().into_api();
-        let (op, bytes_permits, match_seq_num, batcher) = match kind {
-            SessionKind::Append(cfg) => ("append_session", cfg.max_unacked_bytes, None, None),
+        let (is_producer, bytes_permits, match_seq_num, batcher) = match kind {
+            SessionKind::Append(cfg) => (false, cfg.max_unacked_bytes, None, None),
             SessionKind::Producer(cfg) => (
-                "producer",
+                true,
                 cfg.max_unacked_bytes(),
                 cfg.match_seq_num(),
                 Some(ProducerBatcher::new(
@@ -712,12 +717,18 @@ impl SessionShared {
                 )),
             ),
         };
+        let op = if is_producer {
+            "producer"
+        } else {
+            "append_session"
+        };
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
         let (progress, _) = watch::channel(SessionProgress::default());
         let shared = Arc::new(Self {
             basin,
             stream,
             compression,
+            is_producer,
             context,
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,
@@ -753,11 +764,15 @@ impl SessionShared {
     }
 
     fn op(&self) -> &'static str {
-        self.context.operation().unwrap_or("append_session")
+        if self.is_producer {
+            "producer"
+        } else {
+            "append_session"
+        }
     }
 
     fn is_producer(&self) -> bool {
-        self.op() == "producer"
+        self.is_producer
     }
 
     pub(crate) fn basin(&self) -> &BasinName {
@@ -1293,7 +1308,7 @@ impl AppendSession {
     /// This method is cancel safe. Dropping the future before completion accepts nothing and
     /// releases any partially acquired reservation.
     pub async fn reserve(&self, bytes: usize) -> Result<BatchPermit, AppendError> {
-        validate_reserve_bytes(bytes, ONE_MIB, &self.shared.context)?;
+        validate_reserve_bytes(bytes, BatchLimits::MAX.bytes, &self.shared.context)?;
         let append_permit = self.shared.reserve(bytes).await?;
         Ok(BatchPermit { append_permit })
     }
@@ -2421,6 +2436,7 @@ mod tests {
             basin,
             stream,
             compression: s2s::CompressionAlgorithm::None,
+            is_producer: false,
             context: ErrorContext::default(),
             state: StdMutex::new(SessionMutexState {
                 phase: Phase::Open,

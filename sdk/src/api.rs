@@ -791,7 +791,7 @@ impl BasinClient {
             .parse()
             .expect("valid basin URI");
         let account_base_url = endpoints
-            .account_origin()
+            .account_endpoint()
             .parse()
             .expect("valid account URI");
         let basin_header = endpoints

@@ -72,12 +72,16 @@ pub struct BatchLimits {
 
 impl BatchLimits {
     /// Maximum record batch limits (`1000` records, `1 MiB` metered bytes).
+    ///
+    /// `MAX.bytes` (`1 MiB`) is also the maximum metered size of a single record (`D3`).
     pub const MAX: Self = Self {
         records: s2_common::caps::RECORD_BATCH_MAX.count,
         bytes: s2_common::caps::RECORD_BATCH_MAX.bytes,
     };
 
     /// Minimum valid record batch limits (`1` record, `8` metered bytes).
+    ///
+    /// `MIN.bytes` (`8`) is also the minimum metered size of a single record (`D3`).
     pub const MIN: Self = Self {
         records: 1,
         bytes: 8,

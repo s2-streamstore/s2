@@ -276,13 +276,17 @@ impl ReadSessionCore {
         }
     }
 
-    fn active_mut(&mut self) -> &mut ActiveTransport {
+    fn active_parts_mut(&mut self) -> (&CancellationToken, &mut ActiveTransport) {
         match &mut self.lifecycle {
-            StreamLifecycle::Active(active) => active.transport.get_mut(),
+            StreamLifecycle::Active(active) => (&active.shutdown, active.transport.get_mut()),
             StreamLifecycle::PendingEof | StreamLifecycle::Terminated => {
                 unreachable!("active read session transport accessed after end")
             }
         }
+    }
+
+    fn active_mut(&mut self) -> &mut ActiveTransport {
+        self.active_parts_mut().1
     }
 
     fn is_open(&self) -> bool {
@@ -373,17 +377,8 @@ impl ReadSessionCore {
     /// Register `cx` with the client shutdown token before returning `Poll::Pending`, or abort
     /// immediately if `S2::close()` already fired.
     fn pending_or_abort(&mut self, cx: &mut Context<'_>) -> Poll<BatchPoll> {
-        let cancelled = match &mut self.lifecycle {
-            StreamLifecycle::Active(active) => active
-                .transport
-                .get_mut()
-                .shutdown_wait
-                .poll(&active.shutdown, cx),
-            StreamLifecycle::PendingEof | StreamLifecycle::Terminated => {
-                unreachable!("active read session transport accessed after end")
-            }
-        };
-        if cancelled {
+        let (shutdown, transport) = self.active_parts_mut();
+        if transport.shutdown_wait.poll(shutdown, cx) {
             return Poll::Ready(BatchPoll::Closed(self.abort_now()));
         }
         Poll::Pending
@@ -716,10 +711,12 @@ impl BufferedBatch {
 /// [`ReadBatchSession::until_caught_up`].
 ///
 /// Pulls records (or batches) from the borrowed session identically to normal iteration, and ends
-/// cleanly once [`is_caught_up`](ReadSession::is_caught_up) is `true` while leaving the session
-/// open. Checking `is_caught_up` takes precedence over pulling: if the session is already caught
-/// up, this stream ends cleanly immediately with zero items and no network I/O (even if an
-/// unobserved close, abort, or error is pending for the next normal pull).
+/// cleanly once [`is_caught_up`](ReadSession::is_caught_up) is `true` while preserving the
+/// session's open/closed state (leaving an open session open for subsequent live tailing, or
+/// keeping it closed if a stop condition was exhausted or the session was already closed).
+/// Checking `is_caught_up` takes precedence over pulling: if the session is already caught up,
+/// this stream ends cleanly immediately with zero items and no network I/O (even if an unobserved
+/// close, abort, or error is pending for the next normal pull).
 ///
 /// Dropping `UntilCaughtUp` early never closes or cancels the underlying session; subsequent
 /// normal iteration continues from [`next_seq_num`](ReadSession::next_seq_num) without losing
@@ -888,7 +885,7 @@ impl ReadSession {
     }
 
     /// Return a pull-driven stream view that yields records until [`is_caught_up`](Self::is_caught_up)
-    /// becomes `true`, then ends cleanly while leaving the session open.
+    /// becomes `true`, then ends cleanly while preserving the session's open/closed state.
     ///
     /// If [`is_caught_up`](Self::is_caught_up) is already `true`, the returned stream ends cleanly
     /// immediately with zero items and no network I/O (not a live tail probe; use
@@ -1062,7 +1059,7 @@ impl ReadBatchSession {
     }
 
     /// Return a pull-driven stream view that yields batches until [`is_caught_up`](Self::is_caught_up)
-    /// becomes `true`, then ends cleanly while leaving the session open.
+    /// becomes `true`, then ends cleanly while preserving the session's open/closed state.
     ///
     /// If [`is_caught_up`](Self::is_caught_up) is already `true`, the returned stream ends cleanly
     /// immediately with zero items and no network I/O (not a live tail probe; use
@@ -1611,7 +1608,7 @@ mod tests {
                 let active = session.core.active_mut();
                 assert!(matches!(
                     &active.phase,
-                    DriverPhase::Active(attempt) if attempt.heartbeat_sleep.sleep.is_some()
+                    DriverPhase::Active(attempt) if attempt.heartbeat_sleep.is_armed()
                 ));
                 assert!(active.shutdown_wait.is_armed());
             }
@@ -2080,11 +2077,7 @@ mod tests {
             let DriverPhase::Active(attempt) = &session.core.active_mut().phase else {
                 return None;
             };
-            attempt
-                .heartbeat_sleep
-                .sleep
-                .as_ref()
-                .map(|(_, s)| s.as_ref().get_ref() as *const tokio::time::Sleep as usize)
+            attempt.heartbeat_sleep.sleep_addr()
         };
 
         let (mut session, tx, _chunks) = test_session_with_retry(
