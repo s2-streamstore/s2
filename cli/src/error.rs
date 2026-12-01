@@ -249,9 +249,15 @@ impl std::fmt::Display for TokenSource {
 }
 
 fn is_auth_error(err: &SdkError) -> bool {
-    err.root_cause()
-        .known_code()
-        .is_some_and(ErrorCode::is_auth_error)
+    matches!(
+        err.root_cause().error_code(),
+        Some(
+            ErrorCode::Authn
+                | ErrorCode::PermissionDenied
+                | ErrorCode::AccessTokenNotFound
+                | ErrorCode::NetworkPolicyDenied
+        )
+    )
 }
 
 fn is_network_policy_denied(err: &SdkError) -> bool {

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use assert_matches::assert_matches;
 use common::{S2Stream, SharedS2Basin, s2, s2_config, unique_basin_name, unique_stream_name};
-use s2_sdk::{append_session::AppendSessionConfig, error::*, producer::ProducerConfig, types::*};
+use s2_sdk::{error::*, producer::ProducerConfig, session::AppendSessionConfig, types::*};
 use test_context::test_context;
 
 fn now_millis() -> u64 {
@@ -655,7 +655,7 @@ async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
         ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0),
     ] {
         assert_matches!(
-            stream.read_session(bad_input.clone()),
+            stream.read_session(bad_input),
             Err(ReadError::Validation(_))
         );
         assert_matches!(
@@ -831,7 +831,7 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     let basin_name = unique_basin_name();
     let default_stream_config = StreamConfig::new()
         .with_storage_class("standard")
-        .with_retention_policy(RetentionPolicy::Age(7200))
+        .with_retention_policy(RetentionPolicy::AgeSecs(7200))
         .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(600));
     s2.create_basin(
         CreateBasinInput::new(basin_name.clone()).with_config(
@@ -853,7 +853,7 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     assert_eq!(inherited.storage_class(), Some("standard"));
     assert_eq!(
         inherited.retention_policy(),
-        Some(&RetentionPolicy::Age(7200))
+        Some(&RetentionPolicy::AgeSecs(7200))
     );
     assert_eq!(
         inherited.delete_on_empty().map(|d| d.min_age_secs()),
@@ -861,51 +861,65 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     );
 
     let override_config = StreamConfig::new()
-        .with_retention_policy(RetentionPolicy::Age(3600))
+        .with_retention_policy(RetentionPolicy::AgeSecs(3600))
         .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(300));
 
-    // 2. Unary append_with_stream_config applies override when auto-creating a stream.
+    // 2. Unary append on a stream configured via with_stream_config applies override when
+    //    auto-creating.
     let unary_stream = unique_stream_name();
     basin
         .stream(unary_stream.clone())
-        .append_with_stream_config(AppendRecord::new("hello"), override_config.clone())
+        .with_stream_config(override_config.clone())?
+        .append(AppendRecord::new("hello"))
         .await?;
     let config = basin.get_stream_config(unary_stream).await?;
     assert_eq!(config.storage_class(), Some("standard"));
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
     assert_eq!(
         config.delete_on_empty().map(|d| d.min_age_secs()),
         Some(300)
     );
 
-    // 3. Producer with_stream_config applies override when auto-creating a stream.
+    // 3. Producer opened on a with_stream_config stream applies override when auto-creating.
     let session_stream = unique_stream_name();
     let producer = basin
         .stream(session_stream.clone())
-        .producer(ProducerConfig::new().with_stream_config(override_config.clone()))?;
+        .with_stream_config(override_config.clone())?
+        .producer(ProducerConfig::new())?;
     producer.submit(AppendRecord::new("hello")).await?.await?;
     producer.close().await?;
     let config = basin.get_stream_config(session_stream).await?;
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
     assert_eq!(
         config.delete_on_empty().map(|d| d.min_age_secs()),
         Some(300)
     );
 
-    // 4. append_with_stream_config on an existing stream leaves its config unchanged.
+    // 4. with_stream_config on an existing stream leaves its config unchanged.
     basin
         .stream(existing_stream.clone())
-        .append_with_stream_config(AppendRecord::new("hello"), override_config.clone())
+        .with_stream_config(override_config.clone())?
+        .append(AppendRecord::new("hello"))
         .await?;
     let after = basin.get_stream_config(existing_stream).await?;
     assert_eq!(after, inherited);
-    assert_ne!(after.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_ne!(
+        after.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
 
-    // 5. read_session with_stream_config applies override when auto-creating a stream.
+    // 5. read_session opened on a with_stream_config stream applies override when auto-creating.
     let read_stream = unique_stream_name();
     let mut session = basin
         .stream(read_stream.clone())
-        .read_session(ReadInput::new(ReadStart::TAIL).with_stream_config(override_config))?;
+        .with_stream_config(override_config)?
+        .read_session(ReadStart::TAIL)?;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut catching_up = session.until_caught_up();
         while let Some(item) = catching_up.next().await {
@@ -916,7 +930,10 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     .await
     .expect("read session should connect and create stream")?;
     let config = basin.get_stream_config(read_stream).await?;
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
 
     s2.delete_basin(basin_name).await?;
     Ok(())

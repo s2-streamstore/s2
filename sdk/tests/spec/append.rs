@@ -13,9 +13,9 @@ use bytes::BytesMut;
 use futures_core::FusedFuture as _;
 use futures_util::FutureExt as _;
 use s2_sdk::{
-    append_session::AppendSessionConfig,
     error::AppendError,
     producer::ProducerConfig,
+    session::AppendSessionConfig,
     types::{AppendInput, AppendRecord, AppendRetryPolicy, Header, Http2Config, RetryConfig},
 };
 
@@ -64,7 +64,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         );
         assert_eq!(sess.unacked_bytes(), 0);
 
-        // A2e overflow via BatchSubmitPermit::submit() rejects with ValidationError, releases the
+        // A2e overflow via BatchPermit::submit() rejects with ValidationError, releases the
         // reservation immediately to wake a blocked FIFO waiter, and leaves the session open.
         let ovf_permit = sess.reserve(700 * 1024).await.unwrap();
         let mut ovf_waiter = Box::pin(sess.reserve(700 * 1024));
@@ -84,7 +84,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
 
         // Empty batch, invalid 37-byte fence record (52 metered bytes, fitting within the 128-byte
         // permit to isolate record validation from reservation-size checks), and > 1 MiB record
-        // via BatchSubmitPermit::submit() reject with ValidationError (E7), release the
+        // via BatchPermit::submit() reject with ValidationError (E7), release the
         // reservation, and leave the session open.
         for (bad_input, expected_detail) in [
             (
@@ -178,7 +178,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         assert_eq!(err_kind(&err), "Validation");
         assert_eq!(prod.unacked_bytes(), 0);
 
-        // Record validation on RecordSubmitPermit::submit():
+        // Record validation on RecordPermit::submit():
         // - 37-byte fence record (52 metered bytes <= 64 reserved) isolates A2c record validation
         //   from reservation-size checks;
         // - > 1 MiB record reports A2a record size validation before reservation-size checks.
@@ -2009,7 +2009,7 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
     //    never deadlock (displaced wakers are dropped strictly outside `SessionShared::state`).
     {
         struct DropCheckWake {
-            sess: Arc<s2_sdk::append_session::AppendSession>,
+            sess: Arc<s2_sdk::session::AppendSession>,
             dropped: Arc<std::sync::atomic::AtomicBool>,
         }
         impl std::task::Wake for DropCheckWake {

@@ -6,7 +6,7 @@ use s2_sdk::{
     self as sdk, S2, S2Stream,
     error::{ErrorCode, StatusCode},
     producer::{ProducerConfig, RecordAck},
-    read_session::ReadBatchSession,
+    session::ReadBatchSession,
     types::{
         AccessTokenId, AccessTokenInfo, AccessTokenScope, AccountMetricSet, AppendAck, AppendInput,
         AppendRecord, AwsPrivateNetPolicy, BasinInfo, BasinMetricSet, BasinName,
@@ -403,7 +403,7 @@ pub async fn get_default_location(s2: &S2) -> Result<LocationInfo, CliError> {
 fn is_discovery_unavailable(error: &s2_sdk::error::RequestError) -> bool {
     error.server_error().is_some_and(|error| {
         matches!(
-            error.known_code(),
+            error.error_code(),
             Some(ErrorCode::NotImplemented | ErrorCode::PermissionDenied)
         ) || error.status == StatusCode::NOT_FOUND
     })
@@ -721,7 +721,7 @@ pub fn read(
     args: &ReadArgs,
     encryption_key: Option<&EncryptionKey>,
 ) -> Result<ReadBatchSession, CliError> {
-    let stream = stream_with_encryption(s2, args.uri.clone(), encryption_key);
+    let mut stream = stream_with_encryption(s2, args.uri.clone(), encryption_key);
 
     let from = match (args.seq_num, args.timestamp, args.tail_offset, args.ago) {
         (Some(seq), None, None, None) => ReadStart::SeqNum(seq),
@@ -747,7 +747,9 @@ pub fn read(
         input = input.with_until(until);
     }
     if !args.stream_config.is_empty() {
-        input = input.with_stream_config(args.stream_config.clone().into());
+        stream = stream
+            .with_stream_config(args.stream_config.clone().into())
+            .map_err(|e| CliError::op(OpKind::Read, e))?;
     }
 
     stream
@@ -764,6 +766,28 @@ pub struct AppendOptions {
     pub stream_config: Option<sdk::types::StreamConfig>,
 }
 
+fn open_producer(
+    s2: &S2,
+    uri: S2BasinAndStreamUri,
+    encryption_key: Option<&EncryptionKey>,
+    options: AppendOptions,
+) -> Result<sdk::producer::Producer, sdk::error::AppendError> {
+    let mut stream = stream_with_encryption(s2, uri, encryption_key);
+    if let Some(config) = options.stream_config {
+        stream = stream.with_stream_config(config)?;
+    }
+
+    let mut producer_config = ProducerConfig::new().with_linger(options.linger);
+    if let Some(ft) = options.fencing_token {
+        producer_config = producer_config.with_fencing_token(ft);
+    }
+    if let Some(seq) = options.match_seq_num {
+        producer_config = producer_config.with_match_seq_num(seq);
+    }
+
+    stream.producer(producer_config)
+}
+
 pub fn append<'a, S, E>(
     s2: &'a S2,
     records: S,
@@ -775,20 +799,7 @@ where
     S: Stream<Item = Result<AppendRecord, E>> + Send + Unpin + 'a,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let stream = stream_with_encryption(s2, uri, encryption_key);
-
-    let mut producer_config = ProducerConfig::new().with_linger(options.linger);
-    if let Some(config) = options.stream_config {
-        producer_config = producer_config.with_stream_config(config);
-    }
-    if let Some(ft) = options.fencing_token {
-        producer_config = producer_config.with_fencing_token(ft);
-    }
-    if let Some(seq) = options.match_seq_num {
-        producer_config = producer_config.with_match_seq_num(seq);
-    }
-
-    let producer = stream.producer(producer_config);
+    let producer = open_producer(s2, uri, encryption_key, options);
 
     async_stream::stream! {
         let producer = match producer {

@@ -20,48 +20,24 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     api::{BasinClient, SessionOpenError, Streaming},
-    batching::{BatchAccumulator, Linger, MatchSeqState},
+    batching::{BatchAccumulator, MatchSeqState},
     cancel::CancellationToken,
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
         AbortedError, AppendError, ConnectionLostError, ErrorContext, ProtocolError,
         SessionClosedError, TimeoutError, TransportError, ValidationError,
     },
+    limits::{ONE_MIB, validate_max_unacked_bytes, validate_reserve_bytes},
     producer::{ProducerConfig, RecordAck},
     reconnect::AdvisedReconnects,
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
+    timer::Linger,
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, BatchLimits,
-        FencingToken, ONE_MIB, StreamConfig, StreamName,
+        FencingToken, StreamName,
     },
 };
-
-pub(crate) fn validate_max_unacked_bytes(max_unacked_bytes: usize) -> Result<(), ValidationError> {
-    if max_unacked_bytes < ONE_MIB {
-        return Err(format!("max_unacked_bytes must be at least {ONE_MIB}").into());
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_reserve_bytes(
-    bytes: usize,
-    max_bytes: usize,
-    context: &ErrorContext,
-) -> Result<(), AppendError> {
-    if bytes < BatchLimits::MIN.bytes {
-        return Err(AppendError::Validation(context.format_validation(format!(
-            "reserved bytes ({bytes}) must be at least {}",
-            BatchLimits::MIN.bytes
-        ))));
-    }
-    if bytes > max_bytes {
-        return Err(AppendError::Validation(context.format_validation(format!(
-            "reserved bytes ({bytes}) exceeds maximum ({max_bytes})"
-        ))));
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // Single-allocation lock-free tickets (`A6`, `A7`, `A9`)
@@ -256,19 +232,38 @@ fn record_ticket_channel() -> (RecordTicketSender, Arc<RecordTicketSlot>) {
     (RecordTicketSender { slot: slot.clone() }, slot)
 }
 
-pub(crate) struct SubmitTicket<S> {
-    slot: Arc<S>,
+/// A [`Future`] that resolves to an acknowledgement once a submitted batch or record is appended.
+///
+/// Once resolved, re-polling returns the same outcome without panicking. For non-blocking
+/// readiness checks, use `futures::FutureExt::now_or_never` on `&mut ticket`.
+///
+/// See [`BatchTicket`] (returned by [`AppendSession::submit`]) and
+/// [`RecordTicket`](crate::producer::RecordTicket) (returned by
+/// [`Producer::submit`](crate::producer::Producer::submit)).
+pub struct SubmitTicket<T> {
+    slot: Arc<dyn TicketSlotState<Ack = T> + Send + Sync>,
     done: bool,
 }
 
-impl<S: TicketSlotState> SubmitTicket<S> {
-    fn new(slot: Arc<S>) -> Self {
+impl<T> fmt::Debug for SubmitTicket<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitTicket")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> SubmitTicket<T> {
+    pub(crate) fn new<S>(slot: Arc<S>) -> Self
+    where
+        S: TicketSlotState<Ack = T> + Send + Sync + 'static,
+    {
         Self { slot, done: false }
     }
 }
 
-impl<S: TicketSlotState> Future for SubmitTicket<S> {
-    type Output = Result<S::Ack, AppendError>;
+impl<T> Future for SubmitTicket<T> {
+    type Output = Result<T, AppendError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -287,53 +282,16 @@ impl<S: TicketSlotState> Future for SubmitTicket<S> {
     }
 }
 
-impl<S: TicketSlotState> FusedFuture for SubmitTicket<S> {
+impl<T> FusedFuture for SubmitTicket<T> {
     fn is_terminated(&self) -> bool {
         self.done
     }
 }
 
-macro_rules! define_submit_ticket {
-    (
-        $(#[$meta:meta])*
-        pub struct $name:ident($slot:ty => $ack:ty);
-    ) => {
-        $(#[$meta])*
-        pub struct $name(pub(crate) $crate::session::SubmitTicket<$slot>);
-
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct(stringify!($name)).finish_non_exhaustive()
-            }
-        }
-
-        impl std::future::Future for $name {
-            type Output = Result<$ack, $crate::error::AppendError>;
-
-            fn poll(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                std::pin::Pin::new(&mut self.0).poll(cx)
-            }
-        }
-
-        impl futures_core::FusedFuture for $name {
-            fn is_terminated(&self) -> bool {
-                self.0.is_terminated()
-            }
-        }
-    };
-}
-pub(crate) use define_submit_ticket;
-
-define_submit_ticket! {
-    /// A [`Future`] that resolves to an acknowledgement once the batch of records is appended.
-    ///
-    /// Once resolved, re-polling returns the same outcome without panicking. For non-blocking
-    /// readiness checks, use `futures::FutureExt::now_or_never` on `&mut ticket`.
-    pub struct BatchSubmitTicket(crate::session::BatchTicketSlot => AppendAck);
-}
+/// A [`Future`] that resolves to an [`AppendAck`] once the submitted batch is appended.
+///
+/// Alias for [`SubmitTicket<AppendAck>`].
+pub type BatchTicket = SubmitTicket<AppendAck>;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -344,14 +302,12 @@ define_submit_ticket! {
 #[must_use]
 pub struct AppendSessionConfig {
     max_unacked_bytes: usize,
-    stream_config: Option<StreamConfig>,
 }
 
 impl Default for AppendSessionConfig {
     fn default() -> Self {
         Self {
             max_unacked_bytes: 5 * ONE_MIB,
-            stream_config: None,
         }
     }
 }
@@ -368,16 +324,6 @@ impl AppendSessionConfig {
         self.max_unacked_bytes
     }
 
-    /// Return the stream configuration to apply if the stream is created on append, if set.
-    #[must_use]
-    pub fn stream_config(&self) -> Option<&StreamConfig> {
-        self.stream_config.as_ref()
-    }
-
-    pub(crate) fn take_stream_config(&mut self) -> Option<StreamConfig> {
-        self.stream_config.take()
-    }
-
     /// Set the limit on total metered bytes of unacknowledged [`AppendInput`]s held in memory.
     ///
     /// Must be at least `1 MiB`; smaller values fail with [`ValidationError`] in
@@ -385,23 +331,7 @@ impl AppendSessionConfig {
     ///
     /// Defaults to `5 MiB`.
     pub fn with_max_unacked_bytes(self, max_unacked_bytes: usize) -> Self {
-        Self {
-            max_unacked_bytes,
-            ..self
-        }
-    }
-
-    /// Set the stream configuration to apply if the stream is created on append.
-    ///
-    /// Unset fields inherit the basin's default stream configuration. Ignored if the stream
-    /// already exists.
-    ///
-    /// Defaults to `None`.
-    pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
-        Self {
-            stream_config: Some(stream_config),
-            ..self
-        }
+        Self { max_unacked_bytes }
     }
 
     /// Validate this append session configuration.
@@ -412,14 +342,9 @@ impl AppendSessionConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `max_unacked_bytes` is below 1 MiB or `stream_config`
-    /// contains an unrecognized [`RetentionPolicy`](crate::types::RetentionPolicy) variant.
+    /// Returns [`ValidationError`] if `max_unacked_bytes` is below `1 MiB`.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_max_unacked_bytes(self.max_unacked_bytes)?;
-        if let Some(stream_config) = &self.stream_config {
-            stream_config.validate()?;
-        }
-        Ok(())
+        validate_max_unacked_bytes(self.max_unacked_bytes)
     }
 }
 
@@ -615,7 +540,7 @@ impl AppendPermit {
         mut self,
         metered: usize,
         input: AppendInput,
-    ) -> Result<BatchSubmitTicket, AppendError> {
+    ) -> Result<BatchTicket, AppendError> {
         self.check_fits(metered, "batch")?;
         // Keep `input` outside the lock closure so error-path drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
@@ -631,14 +556,14 @@ impl AppendPermit {
             debug_assert_eq!(self.bytes, metered);
             Ok(shared.push_batch_locked(state, post, &mut input, self))
         });
-        Ok(BatchSubmitTicket(SubmitTicket::new(res?)))
+        Ok(SubmitTicket::new(res?))
     }
 
     pub(crate) fn accept_record(
         mut self,
         record: AppendRecord,
         metered: usize,
-    ) -> Result<SubmitTicket<RecordTicketSlot>, AppendError> {
+    ) -> Result<SubmitTicket<RecordAck>, AppendError> {
         self.check_fits(metered, "record")?;
         // Keep `record` outside the lock closure so error-path drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
@@ -769,15 +694,15 @@ pub(crate) struct SessionShared {
     progress: watch::Sender<SessionProgress>,
 }
 
-impl SessionShared {
-    fn op_name(is_producer: bool) -> &'static str {
-        if is_producer {
-            "producer"
-        } else {
-            "append_session"
-        }
+fn session_op_name(is_producer: bool) -> &'static str {
+    if is_producer {
+        "producer"
+    } else {
+        "append_session"
     }
+}
 
+impl SessionShared {
     pub(crate) fn spawn(
         client: BasinClient,
         stream: StreamName,
@@ -800,7 +725,7 @@ impl SessionShared {
                 )),
             ),
         };
-        let op = Self::op_name(is_producer);
+        let op = session_op_name(is_producer);
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
         let (progress, _) = watch::channel(SessionProgress::default());
         let shared = Arc::new(Self {
@@ -843,7 +768,7 @@ impl SessionShared {
     }
 
     fn op(&self) -> &'static str {
-        Self::op_name(self.is_producer)
+        session_op_name(self.is_producer)
     }
 
     pub(crate) fn basin(&self) -> &BasinName {
@@ -1107,7 +1032,7 @@ impl SessionShared {
         self: &Arc<Self>,
         input: AppendInput,
         bytes: usize,
-    ) -> Result<BatchSubmitTicket, AppendError> {
+    ) -> Result<BatchTicket, AppendError> {
         // Keep `input` outside lock closures so error/cancel drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
         let mut input = Some(input);
@@ -1117,7 +1042,7 @@ impl SessionShared {
                 Ok(self.push_batch_locked(state, post, &mut input, permit))
             })
             .await?;
-        Ok(BatchSubmitTicket(SubmitTicket::new(slot)))
+        Ok(SubmitTicket::new(slot))
     }
 
     /// Submit a validated producer record, fusing FIFO capacity grant + `match_seq` claim +
@@ -1127,7 +1052,7 @@ impl SessionShared {
         self: &Arc<Self>,
         record: AppendRecord,
         bytes: usize,
-    ) -> Result<SubmitTicket<RecordTicketSlot>, AppendError> {
+    ) -> Result<SubmitTicket<RecordAck>, AppendError> {
         // Keep `record` outside lock closures so error/cancel drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
         let mut record = Some(record);
@@ -1300,7 +1225,7 @@ impl SessionShared {
 }
 
 // ---------------------------------------------------------------------------
-// Public `AppendSession` & `BatchSubmitPermit`
+// Public `AppendSession` & `BatchPermit`
 // ---------------------------------------------------------------------------
 
 /// A session for high-throughput appending with backpressure control. It can be created from
@@ -1348,7 +1273,7 @@ impl AppendSession {
     /// Waits for capacity when unacknowledged limits are reached (backpressure), then enqueues
     /// the batch for sending. For explicit reservation control (for example inside
     /// [`tokio::select!`]), use [`reserve`](Self::reserve) followed by
-    /// [`BatchSubmitPermit::submit`].
+    /// [`BatchPermit::submit`].
     ///
     /// **Note**: After all submits, call [`close`](Self::close) to ensure all batches are
     /// appended. Dropping the session without closing aborts it.
@@ -1357,10 +1282,7 @@ impl AppendSession {
     ///
     /// This method is cancel safe while waiting for capacity. Dropping the future before it
     /// resolves accepts nothing and releases any partially acquired reservation.
-    pub async fn submit(
-        &self,
-        input: impl Into<AppendInput>,
-    ) -> Result<BatchSubmitTicket, AppendError> {
+    pub async fn submit(&self, input: impl Into<AppendInput>) -> Result<BatchTicket, AppendError> {
         let input = input.into();
         input
             .validate()
@@ -1381,10 +1303,10 @@ impl AppendSession {
     ///
     /// This method is cancel safe. Dropping the future before completion accepts nothing and
     /// releases any partially acquired reservation.
-    pub async fn reserve(&self, bytes: usize) -> Result<BatchSubmitPermit, AppendError> {
-        validate_reserve_bytes(bytes, ONE_MIB, &self.shared.context)?;
+    pub async fn reserve(&self, bytes: usize) -> Result<BatchPermit, AppendError> {
+        validate_reserve_bytes(bytes, BatchLimits::MAX.bytes, &self.shared.context)?;
         let append_permit = self.shared.reserve(bytes).await?;
-        Ok(BatchSubmitPermit { append_permit })
+        Ok(BatchPermit { append_permit })
     }
 
     /// Return whether the session is open and accepting new batches.
@@ -1398,7 +1320,7 @@ impl AppendSession {
 
     /// Return the number of metered bytes currently reserved or awaiting acknowledgement.
     ///
-    /// Includes bytes held by outstanding [`BatchSubmitPermit`]s while the session is unclosed as
+    /// Includes bytes held by outstanding [`BatchPermit`]s while the session is unclosed as
     /// well as submitted batches that have not yet settled. Immediately drops to `0` when the
     /// session closes.
     #[must_use]
@@ -1481,19 +1403,19 @@ impl Drop for AppendSession {
 
 /// A permit to submit a batch after reserving capacity.
 #[must_use = "a permit reserves session capacity; call `.submit(...)` to send the batch"]
-pub struct BatchSubmitPermit {
+pub struct BatchPermit {
     append_permit: AppendPermit,
 }
 
-impl fmt::Debug for BatchSubmitPermit {
+impl fmt::Debug for BatchPermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BatchSubmitPermit")
+        f.debug_struct("BatchPermit")
             .field("reserved_bytes", &self.reserved_bytes())
             .finish_non_exhaustive()
     }
 }
 
-impl BatchSubmitPermit {
+impl BatchPermit {
     /// Return the number of metered bytes reserved by this permit.
     #[must_use]
     pub fn reserved_bytes(&self) -> usize {
@@ -1510,7 +1432,7 @@ impl BatchSubmitPermit {
     /// `match_seq_num` overflow, or invalid fencing token / fence command) or if its metered size
     /// exceeds the reserved bytes. Fails with [`SessionClosedError`] if the session closed or
     /// began closing after the permit was reserved.
-    pub fn submit(self, input: impl Into<AppendInput>) -> Result<BatchSubmitTicket, AppendError> {
+    pub fn submit(self, input: impl Into<AppendInput>) -> Result<BatchTicket, AppendError> {
         let input = input.into();
         input
             .validate()
@@ -2869,9 +2791,9 @@ mod tests {
         use std::sync::Mutex;
 
         use super::{
-            BatchSettlement, ProducerBatchSettlement, RecordTicketSlot, SubmitTicket,
-            record_ticket_channel,
+            BatchSettlement, ProducerBatchSettlement, SubmitTicket, record_ticket_channel,
         };
+        use crate::producer::RecordTicket;
 
         let (tx0, slot0) = record_ticket_channel();
         let (tx1, slot1) = record_ticket_channel();
@@ -2883,7 +2805,7 @@ mod tests {
         let sibling_ready = Arc::new(AtomicBool::new(false));
 
         struct CheckSiblingWake {
-            sibling: Arc<Mutex<SubmitTicket<RecordTicketSlot>>>,
+            sibling: Arc<Mutex<RecordTicket>>,
             sibling_ready: Arc<AtomicBool>,
         }
         impl Wake for CheckSiblingWake {
@@ -3066,8 +2988,7 @@ mod tests {
             .submit_record(overflow_rec, overflow_bytes)
             .now_or_never()
             .expect("overflow resolves immediately")
-            .err()
-            .expect("match_seq overflow must fail");
+            .expect_err("match_seq overflow must fail");
         assert!(matches!(err, AppendError::Validation(_)));
         assert!(
             dropped_overflow.load(Ordering::SeqCst),
@@ -3098,8 +3019,7 @@ mod tests {
             .submit_record(closed_rec, closed_bytes)
             .now_or_never()
             .expect("closed submit resolves immediately")
-            .err()
-            .expect("closed submit must fail");
+            .expect_err("closed submit must fail");
         assert!(matches!(err, AppendError::SessionClosed(_)));
         assert!(
             dropped_closed.load(Ordering::SeqCst),
@@ -3201,7 +3121,7 @@ mod tests {
         assert!(fut_next.as_mut().now_or_never().is_none());
 
         drop(blocker);
-        let err = fut_ov.await.err().expect("contended overflow must fail");
+        let err = fut_ov.await.expect_err("contended overflow must fail");
         assert!(matches!(err, AppendError::Validation(_)));
         assert!(
             dropped_ov.load(Ordering::SeqCst),
@@ -3266,8 +3186,7 @@ mod tests {
             }
             let err = fut_q
                 .await
-                .err()
-                .expect("queued submit must fail on close/abort");
+                .expect_err("queued submit must fail on close/abort");
             assert!(matches!(err, AppendError::SessionClosed(_)));
             assert!(
                 dropped_q.load(Ordering::SeqCst),
@@ -3407,7 +3326,13 @@ mod tests {
             S2Endpoints::new("http://127.0.0.1:80", "http://127.0.0.1:80").unwrap(),
         );
         let base = BaseClient::init(&config).unwrap();
-        let client = BasinClient::init("test-basin".parse().unwrap(), &config.endpoints, base);
+        let account_base_url = config.endpoints.account_endpoint().parse().unwrap();
+        let client = BasinClient::init(
+            "test-basin".parse().unwrap(),
+            &config.endpoints,
+            account_base_url,
+            base,
+        );
         let mut task = super::AppendSessionTask {
             client,
             headers: super::StreamHeaders {

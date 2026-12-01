@@ -771,6 +771,7 @@ pub(crate) struct BasinClient {
     pub(crate) name: BasinName,
     base: BaseClient,
     base_url: Uri,
+    account_base_url: Uri,
     basin_header: Option<HeaderValue>,
 }
 
@@ -784,7 +785,12 @@ impl std::fmt::Debug for BasinClient {
 }
 
 impl BasinClient {
-    pub(crate) fn init(name: BasinName, endpoints: &S2Endpoints, base: BaseClient) -> Self {
+    pub(crate) fn init(
+        name: BasinName,
+        endpoints: &S2Endpoints,
+        account_base_url: Uri,
+        base: BaseClient,
+    ) -> Self {
         let base_url = endpoints
             .basin_origin(&name)
             .parse()
@@ -796,6 +802,7 @@ impl BasinClient {
             name,
             base,
             base_url,
+            account_base_url,
             basin_header,
         }
     }
@@ -806,6 +813,11 @@ impl BasinClient {
 
     pub(crate) fn base_url(&self) -> &Uri {
         &self.base_url
+    }
+
+    pub(crate) fn account_get(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+        self.base
+            .get(client::uri_with_path(&self.account_base_url, path))
     }
 
     pub(crate) fn with_retry(
@@ -1316,7 +1328,7 @@ mod tests {
             ),
         ]);
         let config = S2Config::new("actual-token")
-            .with_endpoints(crate::types::S2Endpoints::for_endpoint("http://example.test").unwrap())
+            .with_endpoints(crate::types::S2Endpoints::single("http://example.test").unwrap())
             .with_compression(Compression::Gzip)
             .with_default_headers(headers);
         let executor = Arc::new(HeaderCapture::default());
@@ -1336,7 +1348,13 @@ mod tests {
             .await
             .unwrap();
 
-        let basin = BasinClient::init("test-basin".parse().unwrap(), &config.endpoints, base);
+        let account_base_url = config.endpoints.account_endpoint().parse().unwrap();
+        let basin = BasinClient::init(
+            "test-basin".parse().unwrap(),
+            &config.endpoints,
+            account_base_url,
+            base,
+        );
         let _: s2_api::v1::stream::ListStreamsResponse = basin
             .unary(
                 basin.get("v1/streams").build(),
@@ -1658,7 +1676,7 @@ mod tests {
     async fn dns_errors_are_classified_as_connect() {
         let config = S2Config::new("test-token".to_owned())
             .with_endpoints(
-                crate::types::S2Endpoints::for_endpoint("https://no-such-basin.invalid").unwrap(),
+                crate::types::S2Endpoints::single("https://no-such-basin.invalid").unwrap(),
             )
             // Skip native root CA loading so the test works in sandboxed
             // CI environments without keychain access.
@@ -1772,9 +1790,8 @@ mod tests {
             }
         }
 
-        let config = S2Config::new("token").with_endpoints(
-            crate::types::S2Endpoints::for_endpoint("http://example.test").unwrap(),
-        );
+        let config = S2Config::new("token")
+            .with_endpoints(crate::types::S2Endpoints::single("http://example.test").unwrap());
         let account_uri: Uri = "http://example.test/v1/basins".parse().unwrap();
 
         // 1. retry-after-ms above 60 s (120 s) and overflowing u64 both saturate at exactly 60 s

@@ -6,22 +6,17 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use crate::{
     api::BasinClient,
-    batching::{BatcherConfig, validate_record_size},
+    batching::BatcherConfig,
     error::{AppendError, ValidationError},
-    session::{
-        AppendPermit, SessionKind, SessionShared, StreamHeaders, define_submit_ticket,
-        validate_max_unacked_bytes, validate_reserve_bytes,
-    },
-    types::{AppendAck, AppendRecord, FencingToken, ONE_MIB, StreamConfig, StreamName},
+    limits::{ONE_MIB, validate_max_unacked_bytes, validate_record_size, validate_reserve_bytes},
+    session::{AppendPermit, SessionKind, SessionShared, StreamHeaders, SubmitTicket},
+    types::{AppendAck, AppendRecord, FencingToken, StreamName},
 };
 
-define_submit_ticket! {
-    /// A [`Future`] that resolves to a [`RecordAck`] once the record is appended.
-    ///
-    /// Once resolved, re-polling returns the same outcome without panicking. For non-blocking
-    /// readiness checks, use `futures::FutureExt::now_or_never` on `&mut ticket`.
-    pub struct RecordSubmitTicket(crate::session::RecordTicketSlot => RecordAck);
-}
+/// A [`Future`] that resolves to a [`RecordAck`] once the submitted record is appended.
+///
+/// Alias for [`SubmitTicket<RecordAck>`].
+pub type RecordTicket = SubmitTicket<RecordAck>;
 
 /// Acknowledgement for an appended record.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -49,7 +44,6 @@ impl RecordAck {
 pub struct ProducerConfig {
     max_unacked_bytes: usize,
     batching: BatcherConfig,
-    stream_config: Option<StreamConfig>,
 }
 
 impl Default for ProducerConfig {
@@ -57,7 +51,6 @@ impl Default for ProducerConfig {
         Self {
             max_unacked_bytes: 5 * ONE_MIB,
             batching: BatcherConfig::default(),
-            stream_config: None,
         }
     }
 }
@@ -104,16 +97,6 @@ impl ProducerConfig {
         self.batching.match_seq_num()
     }
 
-    /// Return the stream configuration to apply if the stream is created on append, if set.
-    #[must_use]
-    pub fn stream_config(&self) -> Option<&StreamConfig> {
-        self.stream_config.as_ref()
-    }
-
-    pub(crate) fn take_stream_config(&mut self) -> Option<StreamConfig> {
-        self.stream_config.take()
-    }
-
     /// Set the limit on total metered bytes of unacknowledged [`AppendRecord`]s held in memory.
     ///
     /// Must be at least `max(1 MiB, 2 × max_batch_bytes)`; smaller values fail with
@@ -152,7 +135,7 @@ impl ProducerConfig {
 
     /// Set the maximum metered bytes per batch.
     ///
-    /// Must be within `8..=1_048_576`; out-of-range values fail with [`ValidationError`] in
+    /// Must be within `8..=1 MiB`; out-of-range values fail with [`ValidationError`] in
     /// [`S2Stream::producer`](crate::S2Stream::producer).
     ///
     /// Defaults to `1 MiB`.
@@ -184,19 +167,6 @@ impl ProducerConfig {
         }
     }
 
-    /// Set the stream configuration to apply if the stream is created on append.
-    ///
-    /// Unset fields inherit the basin's default stream configuration. Ignored if the stream
-    /// already exists.
-    ///
-    /// Defaults to `None`.
-    pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
-        Self {
-            stream_config: Some(stream_config),
-            ..self
-        }
-    }
-
     /// Validate this producer configuration.
     ///
     /// [`S2Stream::producer`](crate::S2Stream::producer) calls this automatically. Calling
@@ -205,10 +175,9 @@ impl ProducerConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `max_unacked_bytes` is below 1 MiB or below
-    /// `2 × max_batch_bytes`, if `max_batch_records`, `max_batch_bytes`, or `fencing_token` is
-    /// invalid, or if `stream_config` contains an unrecognized
-    /// [`RetentionPolicy`](crate::types::RetentionPolicy) variant.
+    /// Returns [`ValidationError`] if `max_unacked_bytes` is below `1 MiB` or below
+    /// `2 × max_batch_bytes`, or if `max_batch_records`, `max_batch_bytes`, or `fencing_token` is
+    /// invalid.
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_max_unacked_bytes(self.max_unacked_bytes)?;
         self.batching.validate()?;
@@ -219,9 +188,6 @@ impl ProducerConfig {
                 self.max_unacked_bytes
             )
             .into());
-        }
-        if let Some(stream_config) = &self.stream_config {
-            stream_config.validate()?;
         }
         Ok(())
     }
@@ -276,7 +242,7 @@ impl Producer {
     /// Validates the record and its size against `max_batch_bytes` before waiting for capacity;
     /// `match_seq_num` bounds are checked at acceptance after verifying the producer is still open.
     /// Waits when the unacknowledged bytes limit is reached, providing backpressure. For explicit
-    /// control, use [`reserve`](Self::reserve) followed by [`RecordSubmitPermit::submit`].
+    /// control, use [`reserve`](Self::reserve) followed by [`RecordPermit::submit`].
     ///
     /// Use [`flush`](Self::flush) to establish a non-terminal durability boundary, and call
     /// [`close`](Self::close) when finished to flush remaining records and release resources.
@@ -288,16 +254,14 @@ impl Producer {
     pub async fn submit(
         &self,
         record: impl Into<AppendRecord>,
-    ) -> Result<RecordSubmitTicket, AppendError> {
+    ) -> Result<RecordTicket, AppendError> {
         let record = record.into();
         let bytes = record
             .validate_for_write()
             .map_err(|e| self.shared.context().format_validation(e))?;
         validate_record_size(bytes, self.max_batch_bytes)
             .map_err(|e| self.shared.context().format_validation(e))?;
-        Ok(RecordSubmitTicket(
-            self.shared.submit_record(record, bytes).await?,
-        ))
+        self.shared.submit_record(record, bytes).await
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.
@@ -310,15 +274,15 @@ impl Producer {
     /// [`SessionClosedError`](crate::error::SessionClosedError).
     ///
     /// Reserving capacity does not order a record relative to [`flush`](Self::flush); the record
-    /// is ordered when [`RecordSubmitPermit::submit`] is called.
+    /// is ordered when [`RecordPermit::submit`] is called.
     ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. Dropping the future before completion accepts nothing.
-    pub async fn reserve(&self, bytes: usize) -> Result<RecordSubmitPermit, AppendError> {
+    pub async fn reserve(&self, bytes: usize) -> Result<RecordPermit, AppendError> {
         validate_reserve_bytes(bytes, self.max_batch_bytes, self.shared.context())?;
         let append_permit = self.shared.reserve(bytes).await?;
-        Ok(RecordSubmitPermit { append_permit })
+        Ok(RecordPermit { append_permit })
     }
 
     /// Return whether the producer is open and accepting new records.
@@ -332,7 +296,7 @@ impl Producer {
 
     /// Return the number of metered bytes currently reserved or awaiting acknowledgement.
     ///
-    /// Includes bytes held by outstanding [`RecordSubmitPermit`]s while the producer is unclosed
+    /// Includes bytes held by outstanding [`RecordPermit`]s while the producer is unclosed
     /// as well as accepted records buffered in the current partial batch or in flight on the
     /// underlying session. Immediately drops to `0` when the producer closes.
     #[must_use]
@@ -416,19 +380,19 @@ impl Drop for Producer {
 
 /// A permit to submit a record after reserving capacity.
 #[must_use = "a permit reserves producer capacity; call `.submit(...)` to enqueue the record"]
-pub struct RecordSubmitPermit {
+pub struct RecordPermit {
     append_permit: AppendPermit,
 }
 
-impl fmt::Debug for RecordSubmitPermit {
+impl fmt::Debug for RecordPermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecordSubmitPermit")
+        f.debug_struct("RecordPermit")
             .field("reserved_bytes", &self.reserved_bytes())
             .finish_non_exhaustive()
     }
 }
 
-impl RecordSubmitPermit {
+impl RecordPermit {
     /// Return the number of metered bytes reserved by this permit.
     #[must_use]
     pub fn reserved_bytes(&self) -> usize {
@@ -447,16 +411,11 @@ impl RecordSubmitPermit {
     /// `match_seq_num` would overflow `u64`. Fails with
     /// [`SessionClosedError`](crate::error::SessionClosedError) if the producer closed or began
     /// closing after the permit was reserved.
-    pub fn submit(
-        self,
-        record: impl Into<AppendRecord>,
-    ) -> Result<RecordSubmitTicket, AppendError> {
+    pub fn submit(self, record: impl Into<AppendRecord>) -> Result<RecordTicket, AppendError> {
         let record = record.into();
         let metered = record
             .validate_for_write()
             .map_err(|e| self.append_permit.shared().context().format_validation(e))?;
-        Ok(RecordSubmitTicket(
-            self.append_permit.accept_record(record, metered)?,
-        ))
+        self.append_permit.accept_record(record, metered)
     }
 }

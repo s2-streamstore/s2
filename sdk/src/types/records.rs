@@ -5,7 +5,7 @@ use rand::RngExt;
 use s2_api::v1 as api;
 use s2_common::record::MAX_FENCING_TOKEN_LENGTH;
 
-use super::{BatchLimits, ReadRetryPolicy, StreamConfig};
+use super::{BatchLimits, ReadRetryPolicy};
 use crate::error::{ProtocolError, ValidationError};
 
 /// Token for fencing appends to a stream.
@@ -233,7 +233,7 @@ impl AppendRecord {
     ///
     /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
     /// Use this size when reserving capacity on an
-    /// [`AppendSession`](crate::append_session::AppendSession) or
+    /// [`AppendSession`](crate::session::AppendSession) or
     /// [`Producer`](crate::producer::Producer).
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
@@ -250,7 +250,7 @@ impl AppendRecord {
 
     /// Set the timestamp for this record.
     ///
-    /// Precise semantics depend on [`StreamConfig::timestamping`].
+    /// Precise semantics depend on [`StreamConfig::timestamping`](super::StreamConfig::timestamping).
     pub fn with_timestamp(self, timestamp: u64) -> Self {
         Self {
             timestamp: Some(timestamp),
@@ -261,7 +261,7 @@ impl AppendRecord {
     /// Validate this record against the protocol record limits (`A2`).
     ///
     /// [`S2Stream::append`](crate::S2Stream::append),
-    /// [`AppendSession::submit`](crate::append_session::AppendSession::submit),
+    /// [`AppendSession::submit`](crate::session::AppendSession::submit),
     /// [`Producer::submit`](crate::producer::Producer::submit), and the standalone batchers in
     /// [`batching`](crate::batching) call this automatically. Calling `validate()` directly lets
     /// callers reject oversized records or invalid fence commands before doing pre-write work.
@@ -430,9 +430,8 @@ impl From<CommandRecord> for AppendRecord {
     }
 }
 
-/// Input for [`append`](crate::S2Stream::append),
-/// [`append_with_stream_config`](crate::S2Stream::append_with_stream_config), and
-/// [`AppendSession::submit`](crate::append_session::AppendSession::submit).
+/// Input for [`append`](crate::S2Stream::append) and
+/// [`AppendSession::submit`](crate::session::AppendSession::submit).
 ///
 /// A valid batch contains between `1` and `1000` records with a total metered size not exceeding
 /// `1 MiB` (`A2`). Validation is performed when the input is passed to an append operation (or
@@ -482,7 +481,7 @@ impl AppendInput {
     ///
     /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
     /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and
-    /// [`AppendSession::submit`](crate::append_session::AppendSession::submit).
+    /// [`AppendSession::submit`](crate::session::AppendSession::submit).
     pub fn new<I, R>(records: I) -> Self
     where
         I: IntoIterator<Item = R>,
@@ -526,9 +525,8 @@ impl AppendInput {
 
     /// Validate this append input against protocol batch and record limits (`A2`).
     ///
-    /// [`S2Stream::append`](crate::S2Stream::append),
-    /// [`S2Stream::append_with_stream_config`](crate::S2Stream::append_with_stream_config), and
-    /// [`AppendSession::submit`](crate::append_session::AppendSession::submit) call this
+    /// [`S2Stream::append`](crate::S2Stream::append) and
+    /// [`AppendSession::submit`](crate::session::AppendSession::submit) call this
     /// automatically. Calling `validate()` directly lets callers reject invalid batches before
     /// doing pre-write work.
     ///
@@ -813,7 +811,7 @@ impl ReadStart {
 
 /// Input for [`read`](crate::S2Stream::read), [`read_session`](crate::S2Stream::read_session),
 /// and [`read_batch_session`](crate::S2Stream::read_batch_session) operations.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ReadInput {
     start: ReadStart,
@@ -822,7 +820,6 @@ pub struct ReadInput {
     bytes: Option<u64>,
     until: Option<u64>,
     wait_secs: Option<u32>,
-    stream_config: Option<StreamConfig>,
     retry_policy: ReadRetryPolicy,
 }
 
@@ -845,7 +842,6 @@ impl ReadInput {
             bytes: None,
             until: None,
             wait_secs: None,
-            stream_config: None,
             retry_policy: ReadRetryPolicy::default(),
         }
     }
@@ -884,12 +880,6 @@ impl ReadInput {
     #[must_use]
     pub fn wait_secs(&self) -> Option<u32> {
         self.wait_secs
-    }
-
-    /// Return the stream configuration to apply if the stream is created on read, if set.
-    #[must_use]
-    pub fn stream_config(&self) -> Option<&StreamConfig> {
-        self.stream_config.as_ref()
     }
 
     /// Return the configured retry policy (`T5b`).
@@ -973,17 +963,6 @@ impl ReadInput {
         }
     }
 
-    /// Set the stream configuration to apply if the stream is created on read.
-    ///
-    /// Unset fields inherit the basin's default stream configuration. Ignored if the stream
-    /// already exists.
-    pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
-        Self {
-            stream_config: Some(stream_config),
-            ..self
-        }
-    }
-
     /// Set the retry policy for retryable failures (`T5b`).
     ///
     /// Applies to unary [`S2Stream::read`](crate::S2Stream::read),
@@ -1001,10 +980,6 @@ impl ReadInput {
         }
     }
 
-    pub(crate) fn take_stream_config(&mut self) -> Option<StreamConfig> {
-        self.stream_config.take()
-    }
-
     pub(crate) fn validate_for_session(&self) -> Result<(), ValidationError> {
         if self.count == Some(0) {
             return Err(ValidationError::new(
@@ -1019,13 +994,7 @@ impl ReadInput {
         Ok(())
     }
 
-    pub(crate) fn into_api_parts(
-        self,
-    ) -> (
-        api::stream::ReadStart,
-        api::stream::ReadEnd,
-        Option<StreamConfig>,
-    ) {
+    pub(crate) fn into_api_parts(self) -> (api::stream::ReadStart, api::stream::ReadEnd) {
         let (seq_num, timestamp, tail_offset) = match self.start {
             ReadStart::SeqNum(n) => (Some(n), None, None),
             ReadStart::Timestamp(t) => (None, Some(t), None),
@@ -1044,7 +1013,7 @@ impl ReadInput {
             until: self.until,
             wait: self.wait_secs,
         };
-        (start, end, self.stream_config)
+        (start, end)
     }
 }
 

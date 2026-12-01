@@ -1,12 +1,16 @@
-pub mod append;
-pub mod read;
+//! Streaming append and read sessions with automatic reconnect and backpressure control.
+//!
+//! - [`AppendSession`] — pipelined batch appending with backpressure ([`BatchPermit`],
+//!   [`BatchTicket`]).
+//! - [`ReadSession`] and [`ReadBatchSession`] — pull-driven continuous reads with [`UntilCaughtUp`]
+//!   catch-up views.
 
-pub(crate) use append::{
-    AppendPermit, AppendSession, AppendSessionConfig, BatchTicketSlot, RecordTicketSlot,
-    SessionKind, SessionShared, SubmitTicket, define_submit_ticket, validate_max_unacked_bytes,
-    validate_reserve_bytes,
-};
-pub(crate) use read::{ReadBatchSession, ReadSession};
+mod append;
+mod read;
+
+pub(crate) use append::{AppendPermit, SessionKind, SessionShared};
+pub use append::{AppendSession, AppendSessionConfig, BatchPermit, BatchTicket, SubmitTicket};
+pub use read::{ReadBatchSession, ReadSession, UntilCaughtUp};
 
 /// Pre-encoded per-stream options sent as request headers on unary stream calls and every
 /// (re)connect of a session.

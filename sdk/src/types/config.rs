@@ -374,7 +374,7 @@ pub struct S2Endpoints {
 
 impl Default for S2Endpoints {
     fn default() -> Self {
-        Self::for_cloud()
+        Self::cloud()
     }
 }
 
@@ -383,7 +383,7 @@ impl fmt::Display for S2Endpoints {
         write!(
             f,
             "account={}, basin={}",
-            self.account_origin(),
+            self.account_endpoint(),
             self.basin_endpoint()
         )
     }
@@ -417,12 +417,13 @@ impl S2Endpoints {
 
     /// Create endpoints for a single account and basin endpoint.
     ///
-    /// This is useful for S2-compatible services that expose both APIs at one endpoint.
+    /// This is useful for S2-compatible services (such as `s2-lite`) that expose both APIs at one
+    /// endpoint.
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `endpoint` is not a valid endpoint.
-    pub fn for_endpoint(endpoint: impl AsRef<str>) -> Result<Self, ValidationError> {
+    pub fn single(endpoint: impl AsRef<str>) -> Result<Self, ValidationError> {
         let (scheme, authority) = parse_account_endpoint(endpoint.as_ref())?;
         Ok(Self {
             scheme,
@@ -434,7 +435,7 @@ impl S2Endpoints {
     /// Create a new [`S2Endpoints`] from environment variables.
     ///
     /// Reads `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`. Empty values are treated as unset.
-    /// If neither variable is set, returns the default S2 Cloud endpoints ([`Self::for_cloud`]).
+    /// If neither variable is set, returns the default S2 Cloud endpoints ([`Self::cloud`]).
     ///
     /// # Errors
     ///
@@ -471,7 +472,7 @@ impl S2Endpoints {
         let basin = read_opt("S2_BASIN_ENDPOINT", &mut var)?;
 
         match (account, basin) {
-            (None, None) => Ok(Self::for_cloud()),
+            (None, None) => Ok(Self::cloud()),
             (Some(_), None) => Err("S2_ACCOUNT_ENDPOINT is set without S2_BASIN_ENDPOINT".into()),
             (None, Some(_)) => Err("S2_BASIN_ENDPOINT is set without S2_ACCOUNT_ENDPOINT".into()),
             (Some(account), Some(basin)) => Self::new(account, basin),
@@ -479,7 +480,7 @@ impl S2Endpoints {
     }
 
     /// Return the default S2 Cloud endpoints.
-    pub fn for_cloud() -> Self {
+    pub fn cloud() -> Self {
         Self {
             scheme: Scheme::HTTPS,
             account_authority: "a.s2.dev".try_into().expect("valid authority"),
@@ -489,9 +490,12 @@ impl S2Endpoints {
         }
     }
 
-    /// Return the resolved origin for account requests (e.g. `https://a.s2.dev`).
+    /// Return the configured account endpoint (e.g. `https://a.s2.dev`).
+    ///
+    /// Symmetric with [`basin_endpoint`](Self::basin_endpoint). Account endpoints have no
+    /// `{basin}` placeholder, so this is also the origin used for account requests.
     #[must_use]
-    pub fn account_origin(&self) -> String {
+    pub fn account_endpoint(&self) -> String {
         format!("{}://{}", self.scheme, self.account_authority)
     }
 
@@ -499,8 +503,7 @@ impl S2Endpoints {
     /// `http://localhost:8080`).
     ///
     /// Unlike [`basin_origin`](Self::basin_origin), this preserves any `{basin}` template
-    /// placeholder. For the account endpoint, [`account_origin`](Self::account_origin) already
-    /// returns the configured value because account endpoints have no template placeholder.
+    /// placeholder.
     #[must_use]
     pub fn basin_endpoint(&self) -> String {
         match &self.basin_authority {
@@ -585,7 +588,6 @@ impl fmt::Display for Compression {
 }
 
 /// Retry policy for [`append`](crate::S2Stream::append),
-/// [`append_with_stream_config`](crate::S2Stream::append_with_stream_config),
 /// [`append_session`](crate::S2Stream::append_session), and
 /// [`producer`](crate::S2Stream::producer) operations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -655,8 +657,8 @@ pub enum ReadRetryPolicy {
     /// Retries are silent to the caller and logged only at `debug` level. If your application
     /// needs per-outage error callbacks or disconnected/unhealthy status reporting on a continuous
     /// session, prefer [`Budgeted`](Self::Budgeted) inside an outer reconnect loop that resumes
-    /// from [`ReadSession::next_seq_num`](crate::read_session::ReadSession::next_seq_num) (or
-    /// [`ReadBatchSession::next_seq_num`](crate::read_session::ReadBatchSession::next_seq_num)).
+    /// from [`ReadSession::next_seq_num`](crate::session::ReadSession::next_seq_num) (or
+    /// [`ReadBatchSession::next_seq_num`](crate::session::ReadBatchSession::next_seq_num)).
     Unbounded,
 }
 
@@ -795,7 +797,6 @@ impl RetryConfig {
     }
 
     /// Set the retry policy for [`append`](crate::S2Stream::append),
-    /// [`append_with_stream_config`](crate::S2Stream::append_with_stream_config),
     /// [`append_session`](crate::S2Stream::append_session), and
     /// [`producer`](crate::S2Stream::producer) operations.
     ///
@@ -1225,7 +1226,7 @@ impl S2Config {
     pub fn new(access_token: impl Into<String>) -> Self {
         Self {
             access_token: AccessToken::Static(access_token.into().into()),
-            endpoints: S2Endpoints::for_cloud(),
+            endpoints: S2Endpoints::cloud(),
             http2: Http2Config::new(),
             connection_timeout: Duration::from_secs(3),
             request_timeout: Duration::from_secs(5),
@@ -1346,13 +1347,28 @@ impl S2Config {
         if self.request_timeout.is_zero() {
             return Err("request_timeout must be greater than zero".into());
         }
-        if self
-            .default_headers
-            .contains_key(http::header::CONTENT_ENCODING)
-        {
-            return Err(ValidationError::new(
-                "Content-Encoding cannot be set in default headers; use S2Config::with_compression instead",
-            ));
+        for (name, label, replacement) in [
+            (
+                http::header::CONTENT_ENCODING,
+                "Content-Encoding",
+                "S2Config::with_compression",
+            ),
+            (
+                s2_common::encryption::S2_ENCRYPTION_KEY_HEADER.clone(),
+                "s2-encryption-key",
+                "S2Stream::with_encryption_key",
+            ),
+            (
+                s2_api::v1::config::STREAM_CONFIG_HEADER.clone(),
+                "s2-stream-config",
+                "S2Stream::with_stream_config",
+            ),
+        ] {
+            if self.default_headers.contains_key(&name) {
+                return Err(ValidationError::new(format!(
+                    "{label} cannot be set in default headers; use {replacement} instead"
+                )));
+            }
         }
         for name in [
             http::header::CONTENT_TYPE,
@@ -1407,10 +1423,13 @@ impl S2Config {
     /// same values are reused across requests.
     ///
     /// `default_headers` must not contain `Content-Type`, `Content-Encoding`,
-    /// `Content-Length`, or `Transfer-Encoding`; forbidden headers fail with
-    /// [`ValidationError`] in [`S2::new`](crate::S2::new). The SDK controls
-    /// request format and body framing. Use [`Self::with_compression`] to
-    /// configure request body encoding.
+    /// `Content-Length`, `Transfer-Encoding`, `s2-encryption-key`, or
+    /// `s2-stream-config`; forbidden headers fail with [`ValidationError`] in
+    /// [`S2::new`](crate::S2::new). The SDK controls request format, body
+    /// framing, and per-stream data-plane headers. Use [`Self::with_compression`],
+    /// [`S2Stream::with_encryption_key`](crate::S2Stream::with_encryption_key),
+    /// and [`S2Stream::with_stream_config`](crate::S2Stream::with_stream_config)
+    /// instead.
     #[cfg(feature = "_hidden")]
     #[doc(hidden)]
     pub fn with_default_headers(self, default_headers: HeaderMap) -> Self {

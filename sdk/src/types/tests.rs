@@ -168,7 +168,7 @@ fn endpoint_validation_edge_cases() {
         ipv6_default.basin_authority,
         BasinAuthority::ParentZone(_)
     ));
-    assert_eq!(ipv6_default.account_origin(), "https://[2001:db8::1]");
+    assert_eq!(ipv6_default.account_endpoint(), "https://[2001:db8::1]");
     assert_eq!(ipv6_default.basin_endpoint(), "https://{basin}.b.s2.dev");
     assert!(S2Endpoints::new("http://s2_lite:8080", "http://s2_lite:8080").is_ok());
     assert!(
@@ -179,26 +179,25 @@ fn endpoint_validation_edge_cases() {
         .is_ok()
     );
 
-    // S2Endpoints::for_endpoint convenience constructor.
-    let ep = S2Endpoints::for_endpoint("localhost:8080").unwrap();
+    // S2Endpoints::single convenience constructor.
+    let ep = S2Endpoints::single("localhost:8080").unwrap();
     let authority: Authority = "localhost:8080".parse().unwrap();
     assert_eq!(ep.scheme, Scheme::HTTPS);
     assert_eq!(ep.account_authority, authority);
     assert_eq!(ep.basin_authority, BasinAuthority::Direct(authority));
+    assert_eq!(ep.account_endpoint(), "https://localhost:8080");
     assert_eq!(ep.basin_endpoint(), "https://localhost:8080");
     assert_eq!(
-        S2Endpoints::for_endpoint("http://localhost:8080")
-            .unwrap()
-            .scheme,
+        S2Endpoints::single("http://localhost:8080").unwrap().scheme,
         Scheme::HTTP
     );
-    assert!(S2Endpoints::for_endpoint("not a valid endpoint").is_err());
+    assert!(S2Endpoints::single("not a valid endpoint").is_err());
 }
 
 #[cfg(feature = "_hidden")]
 #[test]
 fn default_headers_and_user_agent_validate_at_client_construction() {
-    let http_endpoints = S2Endpoints::for_endpoint("http://localhost:8080").unwrap();
+    let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
     let base = || S2Config::new("token").with_endpoints(http_endpoints.clone());
 
     let err = crate::S2::new(
@@ -223,6 +222,32 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
         )])))
         .unwrap_err();
         assert!(err.message.contains(name.as_str()) && err.message.contains("framing"));
+    }
+
+    for (name, hint) in [
+        (
+            s2_common::encryption::S2_ENCRYPTION_KEY_HEADER.clone(),
+            "with_encryption_key",
+        ),
+        (
+            s2_api::v1::config::STREAM_CONFIG_HEADER.clone(),
+            "with_stream_config",
+        ),
+    ] {
+        let cfg = base().with_default_headers(HeaderMap::from_iter([(
+            name.clone(),
+            HeaderValue::from_static("val"),
+        )]));
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.message.contains(name.as_str()) && err.message.contains(hint),
+            "{err}"
+        );
+        let err = crate::S2::new(cfg).unwrap_err();
+        assert!(
+            err.message.contains(name.as_str()) && err.message.contains(hint),
+            "{err}"
+        );
     }
 
     // Replacing invalid default headers with valid ones before S2::new succeeds.
@@ -258,7 +283,7 @@ fn read_input_to_api_sets_only_selected_position_field() {
         for clamp in [false, true] {
             let input = ReadInput::new(start).with_clamp(clamp);
             assert_eq!(input.start(), start);
-            let (api, _, _) = input.into_api_parts();
+            let (api, _) = input.into_api_parts();
             assert_eq!((api.seq_num, api.timestamp, api.tail_offset), expected);
             assert_eq!(api.clamp, clamp.then_some(true));
         }
@@ -348,7 +373,7 @@ fn append_ack_from_proto_requires_all_positions() {
 
 #[test]
 fn http2_config_bounds() {
-    let http_endpoints = S2Endpoints::for_endpoint("http://localhost:8080").unwrap();
+    let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
     let new_client = |http2| {
         crate::S2::new(
             S2Config::new("token")
@@ -462,7 +487,7 @@ fn http2_config_bounds() {
 // spec: r1 C2
 #[test]
 fn s2_config_validates_timeouts_and_retry_at_client_construction() {
-    let http_endpoints = S2Endpoints::for_endpoint("http://localhost:8080").unwrap();
+    let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
     let base = || S2Config::new("token").with_endpoints(http_endpoints.clone());
 
     assert!(crate::S2::new(base().with_connection_timeout(Duration::ZERO)).is_err());
@@ -585,13 +610,13 @@ fn error_helpers_debug_and_conversions() {
 
     let server =
         ServerError::new(StatusCode::NOT_FOUND, "missing").with_code(ErrorCode::StreamNotFound);
-    assert_eq!(server.known_code(), Some(ErrorCode::StreamNotFound));
+    assert_eq!(server.error_code(), Some(ErrorCode::StreamNotFound));
     assert!(server.has_error_code(ErrorCode::StreamNotFound));
     assert!(!server.has_error_code(ErrorCode::BasinNotFound));
     let req_err = RequestError::Server(server);
     assert!(req_err.has_error_code(ErrorCode::StreamNotFound));
     let s2_err: S2Error = req_err.into();
-    assert_eq!(s2_err.known_code(), Some(ErrorCode::StreamNotFound));
+    assert_eq!(s2_err.error_code(), Some(ErrorCode::StreamNotFound));
     assert!(s2_err.has_error_code(ErrorCode::StreamNotFound));
 
     // Clean Debug does not dump internal ErrorContext internals.
@@ -941,7 +966,7 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
 
     let s2 = crate::S2::new(
         S2Config::new("token")
-            .with_endpoints(S2Endpoints::for_endpoint("http://localhost:8080").unwrap()),
+            .with_endpoints(S2Endpoints::single("http://localhost:8080").unwrap()),
     )
     .unwrap();
     let stream = s2
@@ -1302,10 +1327,14 @@ fn identifier_debug_is_quoted() {
 }
 
 #[test]
-fn list_stream_is_send_sync_unpin() {
+fn listing_and_tickets_are_send_sync_unpin_and_read_input_is_copy() {
     fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
-    assert_send_sync_unpin::<ListStream<BasinInfo>>();
-    assert_send_sync_unpin::<ListStream<StreamInfo>>();
+    fn assert_copy<T: Copy>() {}
+    assert_send_sync_unpin::<Listing<BasinInfo>>();
+    assert_send_sync_unpin::<Listing<StreamInfo>>();
+    assert_send_sync_unpin::<crate::session::BatchTicket>();
+    assert_send_sync_unpin::<crate::producer::RecordTicket>();
+    assert_copy::<ReadInput>();
 }
 
 #[test]
@@ -1374,7 +1403,7 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
         "https://[::1]:99999",
     ] {
         assert!(
-            S2Endpoints::for_endpoint(bad).is_err(),
+            S2Endpoints::single(bad).is_err(),
             "C3: malformed IPv6 endpoint `{bad}` must fail validation"
         );
     }
@@ -1382,15 +1411,15 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
 
     for good in ["https://[::1]:443", "https://[::1]", "[::1]:8080"] {
         assert!(
-            S2Endpoints::for_endpoint(good).is_ok(),
+            S2Endpoints::single(good).is_ok(),
             "C3: valid IPv6 endpoint `{good}` must pass validation"
         );
     }
 
     // Arbitrarily zero-padded decimal ports are canonicalized rather than overflowing `http::Uri`.
     let zero_padded = format!("https://example.com:{}443", "0".repeat(70_000));
-    let ep = S2Endpoints::for_endpoint(&zero_padded).unwrap();
-    assert_eq!(ep.account_origin(), "https://example.com:443");
+    let ep = S2Endpoints::single(&zero_padded).unwrap();
+    assert_eq!(ep.account_endpoint(), "https://example.com:443");
     assert!(crate::S2::new(S2Config::new("tok").with_endpoints(ep)).is_ok());
 
     // A 253-byte `{basin}.` parent zone leaves no room for any valid 8-byte basin name.

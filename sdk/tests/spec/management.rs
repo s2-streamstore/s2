@@ -935,3 +935,149 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     assert!(iter.next().await.is_none());
     assert_eq!(retry_then_stuck.request_count(), 3);
 }
+
+// spec: r1 C4, C12, E7, F2
+#[tokio::test]
+async fn basin_and_stream_get_metrics_route_to_account_origin_and_honor_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use s2_sdk::{
+        S2,
+        types::{
+            BasinMetricSet, EncryptionKey, RetentionPolicy, S2Config, S2Endpoints, StreamConfig,
+            StreamMetricSet, Timestamp,
+        },
+    };
+
+    let account_reqs = Arc::new(Mutex::new(Vec::<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>::new()));
+    let account_attempt = Arc::new(AtomicUsize::new(0));
+    let account_server = MockH2Server::start({
+        let account_reqs = account_reqs.clone();
+        let account_attempt = account_attempt.clone();
+        move |_conn_id, req, respond| {
+            let account_reqs = account_reqs.clone();
+            let account_attempt = account_attempt.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                let basin_hdr = header_str(&req, "s2-basin").map(str::to_owned);
+                let enc_hdr = header_str(&req, "s2-encryption-key").map(str::to_owned);
+                let cfg_hdr = header_str(&req, "s2-stream-config").map(str::to_owned);
+                account_reqs
+                    .lock()
+                    .unwrap()
+                    .push((path, basin_hdr, enc_hdr, cfg_hdr));
+                let _ = drain_body(&mut req.into_body()).await;
+                let n = account_attempt.fetch_add(1, Ordering::SeqCst);
+                // Fail requests 0 and 2 with retryable 503 to verify handle `with_retry`.
+                if n == 0 || n == 2 {
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#);
+                } else {
+                    send_json(respond, 200, r#"{"values":[]}"#);
+                }
+            }
+        }
+    })
+    .await;
+
+    let basin_server = MockH2Server::from_responses([]).await;
+    let endpoints =
+        S2Endpoints::new(account_server.endpoint_url(), basin_server.endpoint_url()).unwrap();
+    let s2 = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(endpoints)
+            .with_retry(no_retry_config()),
+    )
+    .unwrap();
+    let (basin_name, stream_name) = test_basin_and_stream();
+
+    let start = Timestamp::from_second(1_700_000_000).unwrap();
+    let end = Timestamp::from_second(1_700_003_600).unwrap();
+    let basin_set = BasinMetricSet::AppendOps(start..end, None);
+    let stream_set = StreamMetricSet::Storage(start..end);
+
+    // 1. With handle-level `with_retry`, transient 503 is retried on both basin and stream handles.
+    let retry_basin = s2
+        .basin(basin_name.clone())
+        .with_retry(fast_retry_config(2))
+        .unwrap();
+    assert!(
+        retry_basin
+            .get_metrics(basin_set.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let retry_stream = retry_basin
+        .stream(stream_name.clone())
+        .with_encryption_key(EncryptionKey::from_bytes(&[3u8; 32]).unwrap())
+        .with_stream_config(
+            StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(3600)),
+        )
+        .unwrap();
+    assert!(
+        retry_stream
+            .get_metrics(stream_set.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        basin_server.request_count(),
+        0,
+        "metrics must hit the account origin, never the basin origin"
+    );
+    let seen = account_reqs.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "expected 2 attempts each: {seen:?}");
+    assert_eq!(seen[0].0, "/v1/metrics/test-basin");
+    assert_eq!(seen[1].0, "/v1/metrics/test-basin");
+    assert_eq!(seen[2].0, "/v1/metrics/test-basin/test-stream");
+    assert_eq!(seen[3].0, "/v1/metrics/test-basin/test-stream");
+    for (idx, (path, basin_hdr, enc_hdr, cfg_hdr)) in seen.iter().enumerate() {
+        assert_eq!(basin_hdr, &None, "req {idx} ({path}) must omit s2-basin");
+        assert_eq!(
+            enc_hdr, &None,
+            "req {idx} ({path}) must omit s2-encryption-key"
+        );
+        assert_eq!(
+            cfg_hdr, &None,
+            "req {idx} ({path}) must omit s2-stream-config"
+        );
+    }
+
+    // 2. C12: validation precedes ClientClosedError, and closed client fails with E7 context.
+    s2.close();
+    let bad_ts = Timestamp::from_second(-1).unwrap();
+    let invalid_basin = retry_basin
+        .get_metrics(BasinMetricSet::Storage(bad_ts..end))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid_basin, RequestError::Validation(ref e) if e.message.contains("get_basin_metrics")),
+        "{invalid_basin:?}"
+    );
+    let invalid_stream = retry_stream
+        .get_metrics(StreamMetricSet::Storage(bad_ts..end))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid_stream, RequestError::Validation(ref e) if e.message.contains("get_stream_metrics")),
+        "{invalid_stream:?}"
+    );
+    let closed_basin = retry_basin.get_metrics(basin_set).await.unwrap_err();
+    assert!(
+        matches!(closed_basin, RequestError::ClientClosed(ref e) if e.to_string().contains("get_basin_metrics")),
+        "{closed_basin:?}"
+    );
+    let closed_stream = retry_stream.get_metrics(stream_set).await.unwrap_err();
+    assert!(
+        matches!(closed_stream, RequestError::ClientClosed(ref e) if e.to_string().contains("get_stream_metrics")),
+        "{closed_stream:?}"
+    );
+}

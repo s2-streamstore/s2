@@ -28,9 +28,9 @@ use s2_api::v1::stream::{
 };
 use s2_sdk::{
     S2, S2Stream,
-    append_session::{AppendSession, AppendSessionConfig, BatchSubmitPermit, BatchSubmitTicket},
     error::AppendError,
-    producer::{Producer, ProducerConfig, RecordSubmitPermit, RecordSubmitTicket},
+    producer::{Producer, ProducerConfig, RecordPermit, RecordTicket},
+    session::{AppendSession, AppendSessionConfig, BatchPermit, BatchTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, BasinName, RetryConfig, S2Config, S2Endpoints,
         StreamName,
@@ -226,7 +226,7 @@ impl MockH2Server {
     }
 
     pub fn client_with(&self, configure: impl FnOnce(S2Config) -> S2Config) -> S2 {
-        let endpoints = S2Endpoints::for_endpoint(self.endpoint_url()).expect("valid endpoints");
+        let endpoints = S2Endpoints::single(self.endpoint_url()).expect("valid endpoints");
         let config = configure(S2Config::new("test-token").with_endpoints(endpoints));
         S2::new(config).expect("valid S2 client")
     }
@@ -290,7 +290,7 @@ impl StallingTlsServer {
     }
 
     pub fn client_with(&self, configure: impl FnOnce(S2Config) -> S2Config) -> S2 {
-        let endpoints = S2Endpoints::for_endpoint(self.endpoint_url()).expect("valid endpoints");
+        let endpoints = S2Endpoints::single(self.endpoint_url()).expect("valid endpoints");
         let config = configure(
             S2Config::new("test-token")
                 .with_endpoints(endpoints)
@@ -1009,14 +1009,14 @@ pub enum AppendHandle {
 
 #[derive(Debug)]
 pub enum AppendTicket {
-    Batch(BatchSubmitTicket),
-    Record(RecordSubmitTicket),
+    Batch(BatchTicket),
+    Record(RecordTicket),
 }
 
 #[derive(Debug)]
 pub enum AppendPermitHandle {
-    Batch(BatchSubmitPermit),
-    Record(RecordSubmitPermit),
+    Batch(BatchPermit),
+    Record(RecordPermit),
 }
 
 impl AppendHandle {

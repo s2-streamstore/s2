@@ -22,7 +22,7 @@ struct ParsedEndpoints {
 fn parse_endpoints(account: &str, basin: &str) -> Option<ParsedEndpoints> {
     let endpoints = S2Endpoints::new(account, basin).ok()?;
 
-    let account_str = endpoints.account_origin();
+    let account_str = endpoints.account_endpoint();
     let basin_str = endpoints.basin_endpoint();
     let (basin_has_placeholder, basin_raw) = match basin_str.split_once("://{basin}.") {
         Some((scheme, rest)) => (true, format!("{scheme}://{rest}")),

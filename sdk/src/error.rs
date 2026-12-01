@@ -382,7 +382,7 @@ impl ServerError {
     /// The raw [`code`](Self::code) remains available so callers can preserve and report codes
     /// introduced by newer servers or returned with unexpected statuses.
     #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
+    pub fn error_code(&self) -> Option<ErrorCode> {
         self.code
             .as_deref()
             .and_then(|c| c.parse::<ErrorCode>().ok())
@@ -393,13 +393,13 @@ impl ServerError {
     /// HTTP status).
     #[must_use]
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
+        self.error_code() == Some(code)
     }
 
     /// Whether retrying the request may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        if let Some(known) = self.known_code() {
+        if let Some(known) = self.error_code() {
             return known.is_retryable();
         }
         matches!(
@@ -419,7 +419,7 @@ impl ServerError {
         self.context.is_read_only()
             || self.status == StatusCode::PRECONDITION_FAILED
             || self
-                .known_code()
+                .error_code()
                 .is_some_and(ErrorCode::has_no_side_effects)
     }
 
@@ -1326,7 +1326,8 @@ impl S2Error {
     ///
     /// Wrapper errors ([`IndefiniteAppend`](Self::IndefiniteAppend) and
     /// [`SessionClosed`](Self::SessionClosed)) return `None`; inspect
-    /// [`final_attempt_error`](Self::final_attempt_error), [`failure`](Self::failure), or
+    /// [`final_attempt_error`](Self::final_attempt_error),
+    /// [`session_failure`](Self::session_failure), or
     /// [`root_cause`](Self::root_cause) instead.
     #[must_use]
     pub fn server_error(&self) -> Option<&ServerError> {
@@ -1342,14 +1343,14 @@ impl S2Error {
     /// Return the recognized server [`ErrorCode`] if this is a direct server error with a known
     /// code paired with its defined HTTP status.
     #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
-        self.server_error().and_then(ServerError::known_code)
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.server_error().and_then(ServerError::error_code)
     }
 
     /// Whether this is a direct server error matching `code` (paired with its defined HTTP status).
     #[must_use]
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
+        self.error_code() == Some(code)
     }
 
     /// Return the final attempt's error if this is [`IndefiniteAppend`](Self::IndefiniteAppend).
@@ -1363,7 +1364,7 @@ impl S2Error {
 
     /// Return the session failure if this is [`SessionClosed`](Self::SessionClosed).
     #[must_use]
-    pub fn failure(&self) -> Option<&Self> {
+    pub fn session_failure(&self) -> Option<&Self> {
         match self {
             Self::SessionClosed(e) => e.failure(),
             _ => None,
@@ -1373,8 +1374,8 @@ impl S2Error {
     /// Recursively unwrap [`IndefiniteAppend`](Self::IndefiniteAppend) and
     /// [`SessionClosed`](Self::SessionClosed) wrappers to return the underlying root error.
     ///
-    /// Stops at a clean [`SessionClosed`](Self::SessionClosed) (`failure() == None`) or any
-    /// non-wrapper error.
+    /// Stops at a clean [`SessionClosed`](Self::SessionClosed) (`session_failure() == None`) or
+    /// any non-wrapper error.
     ///
     /// Check [`has_no_side_effects`](Self::has_no_side_effects) and
     /// [`is_retryable`](Self::is_retryable) on the **outer** error rather than the returned root
@@ -1479,14 +1480,14 @@ impl RequestError {
     /// Return the recognized server [`ErrorCode`] if this is a server error with a known code
     /// paired with its defined HTTP status.
     #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
-        self.server_error().and_then(ServerError::known_code)
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.server_error().and_then(ServerError::error_code)
     }
 
     /// Whether this is a server error matching `code` (paired with its defined HTTP status).
     #[must_use]
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
+        self.error_code() == Some(code)
     }
 }
 
@@ -1496,8 +1497,8 @@ impl_error_upcast!(RequestError => S2Error {
 });
 
 /// Errors returned by unary reads, tail checks, and continuous read sessions
-/// ([`ReadSession`](crate::read_session::ReadSession),
-/// [`ReadBatchSession`](crate::read_session::ReadBatchSession)).
+/// ([`ReadSession`](crate::session::ReadSession),
+/// [`ReadBatchSession`](crate::session::ReadBatchSession)).
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
@@ -1581,14 +1582,14 @@ impl ReadError {
     /// Return the recognized server [`ErrorCode`] if this is a server error with a known code
     /// paired with its defined HTTP status.
     #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
-        self.server_error().and_then(ServerError::known_code)
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.server_error().and_then(ServerError::error_code)
     }
 
     /// Whether this is a server error matching `code` (paired with its defined HTTP status).
     #[must_use]
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
+        self.error_code() == Some(code)
     }
 
     pub(crate) fn with_context(self, context: &ErrorContext) -> Self {
@@ -1615,7 +1616,7 @@ impl_error_upcast!(ReadError => S2Error {
     mapped: [],
 });
 
-/// Errors returned by append operations, [`AppendSession`](crate::append_session::AppendSession),
+/// Errors returned by append operations, [`AppendSession`](crate::session::AppendSession),
 /// and [`Producer`](crate::producer::Producer).
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -1715,7 +1716,8 @@ impl AppendError {
     ///
     /// Wrapper errors ([`IndefiniteAppend`](Self::IndefiniteAppend) and
     /// [`SessionClosed`](Self::SessionClosed)) return `None`; inspect
-    /// [`final_attempt_error`](Self::final_attempt_error), [`failure`](Self::failure), or
+    /// [`final_attempt_error`](Self::final_attempt_error),
+    /// [`session_failure`](Self::session_failure), or
     /// [`root_cause`](Self::root_cause) instead.
     #[must_use]
     pub fn server_error(&self) -> Option<&ServerError> {
@@ -1730,14 +1732,14 @@ impl AppendError {
     /// Return the recognized server [`ErrorCode`] if this is a direct server error with a known
     /// code paired with its defined HTTP status.
     #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
-        self.server_error().and_then(ServerError::known_code)
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.server_error().and_then(ServerError::error_code)
     }
 
     /// Whether this is a direct server error matching `code` (paired with its defined HTTP status).
     #[must_use]
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
+        self.error_code() == Some(code)
     }
 
     /// Return the final attempt's error if this is [`IndefiniteAppend`](Self::IndefiniteAppend).
@@ -1751,7 +1753,7 @@ impl AppendError {
 
     /// Return the session failure if this is [`SessionClosed`](Self::SessionClosed).
     #[must_use]
-    pub fn failure(&self) -> Option<&Self> {
+    pub fn session_failure(&self) -> Option<&Self> {
         match self {
             Self::SessionClosed(e) => e.failure(),
             _ => None,
@@ -1761,8 +1763,8 @@ impl AppendError {
     /// Recursively unwrap [`IndefiniteAppend`](Self::IndefiniteAppend) and
     /// [`SessionClosed`](Self::SessionClosed) wrappers to return the underlying root error.
     ///
-    /// Stops at a clean [`SessionClosed`](Self::SessionClosed) (`failure() == None`) or any
-    /// non-wrapper error.
+    /// Stops at a clean [`SessionClosed`](Self::SessionClosed) (`session_failure() == None`) or
+    /// any non-wrapper error.
     ///
     /// Check [`has_no_side_effects`](Self::has_no_side_effects) and
     /// [`is_retryable`](Self::is_retryable) on the **outer** error rather than the returned root
@@ -1908,7 +1910,7 @@ pub(crate) struct RedactedLogError<'a, E: ?Sized>(&'a E);
 impl<E: TransportError> fmt::Display for RedactedLogError<'_, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(server) = self.0.server_error() {
-            match server.known_code() {
+            match server.error_code() {
                 Some(code) => write!(f, "HTTP {} ({code})", server.status.as_u16()),
                 None => write!(f, "HTTP {}", server.status.as_u16()),
             }
@@ -2160,7 +2162,7 @@ mod tests {
         assert!(s2_err.server_error().is_none());
         assert!(matches!(
             s2_err.final_attempt_error(),
-            Some(S2Error::Server(e)) if e.known_code() == Some(ErrorCode::RateLimited)
+            Some(S2Error::Server(e)) if e.error_code() == Some(ErrorCode::RateLimited)
         ));
         assert!(
             s2_err
@@ -2175,7 +2177,7 @@ mod tests {
             AppendError::SessionClosed(SessionClosedError::new_with_context(None, ctx));
         assert!(closed_clean.has_no_side_effects());
         assert!(!closed_clean.is_retryable());
-        assert!(closed_clean.failure().is_none());
+        assert!(closed_clean.session_failure().is_none());
         assert!(closed_clean.source().is_none());
         assert!(closed_clean.to_string().contains("my-basin"));
         assert!(matches!(
@@ -2378,7 +2380,7 @@ mod tests {
         };
         assert_eq!(server.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(server.code, None);
-        assert_eq!(server.known_code(), None);
+        assert_eq!(server.error_code(), None);
         assert_eq!(server.message, r#"["server_draining","maintenance"]"#);
         assert!(server.is_retryable());
         assert!(!server.has_no_side_effects());
@@ -2507,7 +2509,7 @@ mod tests {
         };
         assert_eq!(server.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(server.code, None);
-        assert_eq!(server.known_code(), None);
+        assert_eq!(server.error_code(), None);
         assert_eq!(server.message, "503");
         assert!(!server.has_no_side_effects());
 

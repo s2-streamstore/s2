@@ -22,10 +22,9 @@ use s2_api::v1::{
 };
 use s2_sdk::{
     S2, S2Basin, S2Stream,
-    append_session::{AppendSession, AppendSessionConfig},
     error::{AppendError, ReadError, RequestError, S2Error},
     producer::{Producer, ProducerConfig},
-    read_session::{ReadBatchSession, ReadSession, UntilCaughtUp},
+    session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, UntilCaughtUp},
     types::{
         AccessTokenScope, AppendRecord, AppendRetryPolicy, Compression, CreateBasinInput,
         CreateStreamInput, EncryptionKey, Header, Http2Config, IssueAccessTokenInput,
@@ -752,10 +751,19 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
     ));
     assert!(matches!(
         stream
-            .append_with_stream_config(invalid_fence_record, s2_sdk::types::StreamConfig::new())
+            .with_stream_config(s2_sdk::types::StreamConfig::new())
+            .unwrap()
+            .append(invalid_fence_record)
             .await,
         Err(AppendError::Validation(_))
     ));
+    assert!(
+        stream
+            .with_stream_config(s2_sdk::types::StreamConfig::new().with_retention_policy(
+                s2_sdk::types::RetentionPolicy::Unknown("future_retention".to_owned()),
+            ),)
+            .is_err()
+    );
     let overflow_match_seq = sample_append_input().with_match_seq_num(u64::MAX);
     assert!(matches!(
         stream.append(overflow_match_seq).await,
@@ -1486,7 +1494,7 @@ impl RawH2KeepalivePeer {
     fn client(&self) -> S2 {
         S2::new(
             S2Config::new("test-token")
-                .with_endpoints(S2Endpoints::for_endpoint(format!("http://{}", self.addr)).unwrap())
+                .with_endpoints(S2Endpoints::single(format!("http://{}", self.addr)).unwrap())
                 .with_request_timeout(Duration::from_secs(120))
                 .with_retry(no_retry_config()),
         )
@@ -1915,7 +1923,7 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
     })
     .await;
 
-    let endpoints = S2Endpoints::for_endpoint(server.endpoint_url()).unwrap();
+    let endpoints = S2Endpoints::single(server.endpoint_url()).unwrap();
     let config = S2Config::new(CLIENT_TOKEN)
         .with_endpoints(endpoints)
         .with_retry(fast_retry_config(2));
@@ -2071,7 +2079,7 @@ async fn spec_e2_t2c_json_array_503_body_is_indefinite_and_not_retried_under_no_
 
     let s2 = S2::new(
         S2Config::new("token")
-            .with_endpoints(S2Endpoints::for_endpoint(server.endpoint_url()).unwrap())
+            .with_endpoints(S2Endpoints::single(server.endpoint_url()).unwrap())
             .with_retry(
                 fast_retry_config(3).with_append_retry_policy(AppendRetryPolicy::NoSideEffects),
             ),
@@ -2376,9 +2384,20 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
     );
     let failed_closed_err = AppendError::from(failed_closed);
     assert!(!failed_closed_err.is_retryable() && failed_closed_err.has_no_side_effects());
+    assert!(
+        !failed_closed_err
+            .session_failure()
+            .unwrap()
+            .has_no_side_effects()
+    );
     let s2_failed_closed: S2Error = failed_closed_err.into();
     assert!(!s2_failed_closed.is_retryable() && s2_failed_closed.has_no_side_effects());
-    assert!(!s2_failed_closed.failure().unwrap().has_no_side_effects());
+    assert!(
+        !s2_failed_closed
+            .session_failure()
+            .unwrap()
+            .has_no_side_effects()
+    );
 }
 
 #[tokio::test]
@@ -2731,7 +2750,7 @@ async fn spec_c12_close_closes_live_and_handshaking_sockets() {
         });
 
         let mut cfg = S2Config::new("test-token")
-            .with_endpoints(S2Endpoints::for_endpoint(format!("{scheme}://{addr}")).unwrap())
+            .with_endpoints(S2Endpoints::single(format!("{scheme}://{addr}")).unwrap())
             .with_connection_timeout(Duration::from_secs(30))
             .with_retry(no_retry_config());
         if scheme == "https" {
@@ -3324,8 +3343,15 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
     let _stream2 = stream.with_retry(retry2).unwrap();
     let key = EncryptionKey::from_bytes(&[7u8; 32]).unwrap();
     let enc_stream = stream.with_encryption_key(key);
-    assert!(format!("{enc_stream:?}").contains("encrypted: true"));
-    assert!(format!("{stream:?}").contains("encrypted: false"));
+    assert!(format!("{enc_stream:?}").contains("has_encryption_key: true"));
+    assert!(format!("{enc_stream:?}").contains("has_stream_config: false"));
+    assert!(format!("{stream:?}").contains("has_encryption_key: false"));
+    let cfg_stream = enc_stream
+        .with_stream_config(s2_sdk::types::StreamConfig::new())
+        .unwrap();
+    assert!(format!("{cfg_stream:?}").contains("has_encryption_key: true"));
+    assert!(format!("{cfg_stream:?}").contains("has_stream_config: true"));
+    assert!(format!("{enc_stream:?}").contains("has_stream_config: false"));
 
     // 3. Unified ReadInput builders & ReadRetryPolicy conversions.
     let read_input = ReadInput::new(ReadStart::SeqNum(0))
@@ -3344,7 +3370,7 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
 #[test]
 fn public_config_validate_checks_bounds_and_cross_field_constraints() {
     use s2_sdk::{
-        append_session::AppendSessionConfig, batching::BatcherConfig, producer::ProducerConfig,
+        batching::BatcherConfig, producer::ProducerConfig, session::AppendSessionConfig,
         types::Http2Config,
     };
 
@@ -3452,4 +3478,223 @@ fn public_config_validate_checks_bounds_and_cross_field_constraints() {
             .validate()
             .is_err()
     );
+}
+
+// spec: r1 C4, F2
+#[tokio::test]
+async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
+    use s2_api::v1::stream::{
+        proto::{AppendAck as ProtoAppendAck, ReadBatch as ProtoReadBatch},
+        s2s::FrameDecoder,
+    };
+    use s2_sdk::types::{RetentionPolicy, StreamConfig};
+    use tokio_util::codec::Decoder as _;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        stream_config: Option<String>,
+        encryption_key: Option<String>,
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+
+    let server = MockH2Server::start({
+        let recorded = recorded.clone();
+        move |_conn_id, req, respond| {
+            let recorded = recorded.clone();
+            async move {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let stream_config = header_str(&req, "s2-stream-config").map(str::to_owned);
+                let encryption_key = header_str(&req, "s2-encryption-key").map(str::to_owned);
+                let is_s2s = header_str(&req, "content-type") == Some("s2s/proto");
+                recorded.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    stream_config,
+                    encryption_key,
+                });
+
+                if path.ends_with("/records/tail") {
+                    let _ = drain_body(&mut req.into_body()).await;
+                    send_json(respond, 200, r#"{"tail":{"seq_num":0,"timestamp":10}}"#);
+                    return;
+                }
+
+                if method == "POST" && is_s2s {
+                    let mut body = req.into_body();
+                    let Some(mut s2s) = S2sResponder::open(respond) else {
+                        return;
+                    };
+                    let mut buf = BytesMut::new();
+                    let mut dec = FrameDecoder;
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        buf.extend_from_slice(&chunk);
+                        while let Ok(Some(SessionMessage::Regular(_))) = dec.decode(&mut buf) {
+                            let ack = ProtoAppendAck {
+                                start: Some(ProtoStreamPosition {
+                                    seq_num: 0,
+                                    timestamp: 10,
+                                }),
+                                end: Some(ProtoStreamPosition {
+                                    seq_num: 1,
+                                    timestamp: 10,
+                                }),
+                                tail: Some(ProtoStreamPosition {
+                                    seq_num: 1,
+                                    timestamp: 10,
+                                }),
+                            };
+                            s2s.send_regular(&ack.encode_to_vec(), false, false);
+                        }
+                    }
+                    s2s.send_eof();
+                    return;
+                }
+
+                if method == "POST" {
+                    let _ = drain_body(&mut req.into_body()).await;
+                    let ack = ProtoAppendAck {
+                        start: Some(ProtoStreamPosition {
+                            seq_num: 0,
+                            timestamp: 10,
+                        }),
+                        end: Some(ProtoStreamPosition {
+                            seq_num: 1,
+                            timestamp: 10,
+                        }),
+                        tail: Some(ProtoStreamPosition {
+                            seq_num: 1,
+                            timestamp: 10,
+                        }),
+                    };
+                    send_proto(respond, ack.encode_to_vec());
+                    return;
+                }
+
+                if is_s2s {
+                    let _ = drain_body(&mut req.into_body()).await;
+                    if let Some(mut s2s) = S2sResponder::open(respond) {
+                        s2s.send_regular(&proto_read_batch(0, 10), false, false);
+                        s2s.send_eof();
+                    }
+                    return;
+                }
+
+                let _ = drain_body(&mut req.into_body()).await;
+                let batch = ProtoReadBatch {
+                    records: vec![],
+                    tail: Some(ProtoStreamPosition {
+                        seq_num: 0,
+                        timestamp: 10,
+                    }),
+                };
+                send_proto(respond, batch.encode_to_vec());
+            }
+        }
+    })
+    .await;
+
+    let base_stream = server.stream(no_retry_config());
+    let key = EncryptionKey::from_bytes(&[9u8; 32]).unwrap();
+    let cfg_v1 = StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(3600));
+    let cfg_v2 = StreamConfig::new().with_retention_policy(RetentionPolicy::Infinite);
+    let configured = base_stream
+        .with_encryption_key(key)
+        .with_stream_config(cfg_v1)
+        .unwrap()
+        .with_retry(fast_retry_config(2))
+        .unwrap();
+
+    // 1. All 6 data-plane operations send compact JSON `s2-stream-config` alongside
+    //    `s2-encryption-key`.
+    configured.append(sample_append_input()).await.unwrap();
+    configured.read(ReadStart::SeqNum(0)).await.unwrap();
+
+    let sess = configured
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    sess.submit(sample_append_input())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    sess.close().await.unwrap();
+
+    let prod = configured
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+    prod.submit(AppendRecord::new("hi"))
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    prod.close().await.unwrap();
+
+    let mut rs = configured.read_session(ReadStart::SeqNum(0)).unwrap();
+    assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
+    drop(rs);
+
+    let mut rbs = configured.read_batch_session(ReadStart::SeqNum(0)).unwrap();
+    assert_eq!(rbs.next().await.unwrap().unwrap().records.len(), 1);
+    drop(rbs);
+
+    // 2. `check_tail` omits both `s2-stream-config` and `s2-encryption-key`.
+    configured.check_tail().await.unwrap();
+
+    // 3. Sibling handle omits both headers; calling `with_stream_config` again replaces config.
+    base_stream.append(sample_append_input()).await.unwrap();
+    configured
+        .with_stream_config(cfg_v2)
+        .unwrap()
+        .append(sample_append_input())
+        .await
+        .unwrap();
+
+    let entries = recorded.lock().unwrap().clone();
+    assert_eq!(entries.len(), 9, "expected 9 requests: {entries:?}");
+
+    let expected_v1 = r#"{"storage_class":null,"retention_policy":{"age":3600},"timestamping":null,"delete_on_empty":null}"#;
+    let expected_v2 = r#"{"storage_class":null,"retention_policy":{"infinite":{}},"timestamping":null,"delete_on_empty":null}"#;
+    for (i, entry) in entries[..6].iter().enumerate() {
+        assert_eq!(
+            entry.stream_config.as_deref(),
+            Some(expected_v1),
+            "data-plane call {i} ({} {}) must carry compact s2-stream-config",
+            entry.method,
+            entry.path
+        );
+        assert!(
+            entry.encryption_key.is_some(),
+            "data-plane call {i} must preserve s2-encryption-key"
+        );
+    }
+
+    // check_tail
+    assert!(entries[6].path.ends_with("/records/tail"));
+    assert_eq!(
+        entries[6].stream_config, None,
+        "check_tail must omit s2-stream-config"
+    );
+    assert_eq!(
+        entries[6].encryption_key, None,
+        "check_tail must omit s2-encryption-key"
+    );
+
+    // sibling handle
+    assert_eq!(
+        entries[7].stream_config, None,
+        "sibling stream handle must omit s2-stream-config"
+    );
+    assert_eq!(
+        entries[7].encryption_key, None,
+        "sibling stream handle must omit s2-encryption-key"
+    );
+
+    // second with_stream_config overrides earlier value
+    assert_eq!(entries[8].stream_config.as_deref(), Some(expected_v2));
+    assert!(entries[8].encryption_key.is_some());
 }
