@@ -22,8 +22,8 @@ pub use rustls::crypto::CryptoProvider;
 pub use rustls::pki_types::CertificateDer;
 /// Access token ID.
 ///
-/// **Note:** It must be unique to the account and between 1 and 96 bytes in length, and must
-/// not contain NUL bytes.
+/// **Note:** It must be unique to the account, between 1 and 96 bytes in length, must not be
+/// `"."` or `".."`, and must not contain NUL bytes.
 pub use s2_common::access::AccessTokenId;
 /// Basin name.
 ///
@@ -53,8 +53,8 @@ pub use s2_common::network_policy::NetworkPolicySlug;
 pub use s2_common::network_policy::VpcEndpointId;
 /// Stream name.
 ///
-/// **Note:** It must be unique to the basin and between 1 and 253 bytes in length, and must
-/// not contain NUL bytes.
+/// **Note:** It must be unique to the basin, between 1 and 253 bytes in length, must not be
+/// `"."` or `".."`, and must not contain NUL bytes.
 pub use s2_common::stream::StreamName;
 
 pub(crate) use self::config::AccessToken;

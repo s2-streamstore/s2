@@ -380,6 +380,10 @@ impl<S> Batcher<S> {
     /// # Cancel safety
     ///
     /// This method is cancel safe and can be used inside [`tokio::select!`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside the context of a Tokio runtime when `linger` is non-zero.
     pub async fn next<R>(&mut self) -> Option<Result<AppendInput, ValidationError>>
     where
         S: Stream<Item = R> + Unpin,
@@ -389,6 +393,8 @@ impl<S> Batcher<S> {
     }
 }
 
+/// Polling [`Stream`] directly requires an active Tokio runtime when `linger` is non-zero and
+/// behaves identically to [`Batcher::next`].
 impl<S, R> Stream for Batcher<S>
 where
     S: Stream<Item = R>,
@@ -464,6 +470,10 @@ impl<S> TryBatcher<S> {
     /// # Cancel safety
     ///
     /// This method is cancel safe and can be used inside [`tokio::select!`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside the context of a Tokio runtime when `linger` is non-zero.
     pub async fn next<R, E>(&mut self) -> Option<Result<AppendInput, TryBatchError<E>>>
     where
         S: Stream<Item = Result<R, E>> + Unpin,
@@ -473,6 +483,8 @@ impl<S> TryBatcher<S> {
     }
 }
 
+/// Polling [`Stream`] directly requires an active Tokio runtime when `linger` is non-zero and
+/// behaves identically to [`TryBatcher::next`].
 impl<S, R, E> Stream for TryBatcher<S>
 where
     S: Stream<Item = Result<R, E>>,

@@ -15,7 +15,10 @@ use s2_common::{
 };
 
 use super::impl_open_string_enum_traits;
-use crate::error::{RequestError, ValidationError};
+use crate::{
+    SyncCell,
+    error::{RequestError, ValidationError},
+};
 
 /// A page of values.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
@@ -72,13 +75,15 @@ impl Page<StreamInfo> {
     }
 }
 
+type BoxedListStream<T> = Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>>>;
+
 /// Paginated stream of values returned by `list_all_*` operations.
 ///
 /// Implements [`futures_core::Stream`] and provides an inherent [`next`](Self::next) method for
 /// iterating without importing `StreamExt`.
 #[must_use = "streams do nothing unless polled"]
 pub struct ListStream<T> {
-    inner: Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>>>,
+    inner: SyncCell<BoxedListStream<T>>,
     terminated: bool,
 }
 
@@ -87,7 +92,7 @@ impl<T> ListStream<T> {
         stream: impl Stream<Item = Result<T, RequestError>> + Send + 'static,
     ) -> Self {
         Self {
-            inner: Box::pin(stream),
+            inner: SyncCell::new(Box::pin(stream)),
             terminated: false,
         }
     }
@@ -117,7 +122,7 @@ impl<T> Stream for ListStream<T> {
         if self.terminated {
             return Poll::Ready(None);
         }
-        let poll = self.inner.as_mut().poll_next(cx);
+        let poll = self.inner.get_mut().as_mut().poll_next(cx);
         if matches!(poll, Poll::Ready(None)) {
             self.terminated = true;
         }

@@ -236,6 +236,22 @@ pub mod read_session {
     pub use crate::session::read::{ReadBatchSession, ReadSession, UntilCaughtUp};
 }
 
+/// Zero-lock `Sync` wrapper around a `Send` value accessed exclusively via `&mut self`.
+///
+/// Uses [`std::sync::Mutex::get_mut`] solely to opt into `Sync` (`Mutex<T>: Sync` for `T: Send`)
+/// without ever locking at runtime or adding an external crate dependency.
+pub(crate) struct SyncCell<T>(std::sync::Mutex<T>);
+
+impl<T> SyncCell<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().expect("SyncCell mutex is never locked")
+    }
+}
+
 /// Conformance test hook for `api/specs/sdk/vectors/retry_after.json` (`T3`).
 #[doc(hidden)]
 #[cfg(feature = "_hidden")]

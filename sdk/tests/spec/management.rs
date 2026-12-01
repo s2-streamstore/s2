@@ -484,6 +484,7 @@ async fn spec_c12_m7_list_all_after_client_close() {
         .expect("must yield ClientClosedError")
         .unwrap_err();
     assert!(matches!(err, RequestError::ClientClosed(_)), "{err:?}");
+    assert!(err.to_string().contains("list_all_basins"), "{err}");
     assert!(err.has_no_side_effects());
     assert!(!err.is_retryable());
     assert!(
@@ -497,6 +498,7 @@ async fn spec_c12_m7_list_all_after_client_close() {
         .expect("must yield ClientClosedError")
         .unwrap_err();
     assert!(matches!(err, RequestError::ClientClosed(_)), "{err:?}");
+    assert!(err.to_string().contains("list_all_streams"), "{err}");
     assert!(streams_before.next().await.is_none());
 
     let mut basins_after = s2.list_all_basins(ListAllBasinsInput::new());
@@ -932,4 +934,22 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     assert!(!err.is_retryable());
     assert!(iter.next().await.is_none());
     assert_eq!(retry_then_stuck.request_count(), 3);
+}
+
+#[test]
+fn header_and_stream_position_allow_exhaustive_construction_and_destructuring() {
+    use s2_sdk::types::{Bytes, Header, StreamPosition};
+
+    let Header { name, value } = Header {
+        name: Bytes::from_static(b"k"),
+        value: Bytes::from_static(b"v"),
+    };
+    assert_eq!(name, Bytes::from_static(b"k"));
+    assert_eq!(value, Bytes::from_static(b"v"));
+
+    let StreamPosition { seq_num, timestamp } = StreamPosition {
+        seq_num: 1,
+        timestamp: 2,
+    };
+    assert_eq!((seq_num, timestamp), (1, 2));
 }

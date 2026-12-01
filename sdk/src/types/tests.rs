@@ -1090,3 +1090,53 @@ fn validation_error_shape_and_certificate_der_reexport() {
     let mut store = RootCertStore::empty();
     let _ = store.add(cert);
 }
+
+#[test]
+fn identifier_debug_is_quoted_and_surface_polish_helpers() {
+    use http::StatusCode;
+
+    use crate::error::{ErrorCode, ServerError};
+
+    // Quoted Debug protects arbitrary UTF-8 names from corrupting struct Debug output.
+    let tricky_stream: StreamName = "foo, bar\n\"baz\"".parse().unwrap();
+    assert_eq!(format!("{tricky_stream:?}"), "\"foo, bar\\n\\\"baz\\\"\"");
+    let basin: BasinName = "my-basin-01".parse().unwrap();
+    assert_eq!(format!("{basin:?}"), "\"my-basin-01\"");
+    let tok: AccessTokenId = "tok, 1".parse().unwrap();
+    assert_eq!(format!("{tok:?}"), "\"tok, 1\"");
+    let loc: LocationName = "aws:us-east-1".parse().unwrap();
+    assert_eq!(format!("{loc:?}"), "\"aws:us-east-1\"");
+    let slug: NetworkPolicySlug = "corp_net".parse().unwrap();
+    assert_eq!(format!("{slug:?}"), "\"corp_net\"");
+    let pref: NetworkPolicyRef = "corp_net.a1b2c3d4".parse().unwrap();
+    assert_eq!(format!("{pref:?}"), "\"corp_net.a1b2c3d4\"");
+    assert_eq!(format!("{:?}", pref.nonce()), "\"a1b2c3d4\"");
+    let cidr: Cidr = "203.0.113.0/24".parse().unwrap();
+    assert_eq!(format!("{cidr:?}"), "\"203.0.113.0/24\"");
+    let vpce: VpcEndpointId = "vpce-0a1b2c3d".parse().unwrap();
+    assert_eq!(format!("{vpce:?}"), "\"vpce-0a1b2c3d\"");
+
+    // ListStream<T> is Send + Sync + Unpin like ReadSession / ReadBatchSession.
+    fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+    assert_send_sync_unpin::<ListStream<BasinInfo>>();
+    assert_send_sync_unpin::<ListStream<StreamInfo>>();
+
+    // ResourceSet::exact matches ResourceSet::Exact.
+    assert_eq!(
+        ResourceSet::exact(basin.clone()),
+        ResourceSet::Exact(basin.clone())
+    );
+
+    // ServerError::with_no_side_effects toggles read-only classification for fixtures while
+    // preserving definite 412 / known-code guarantees.
+    let err_500 = ServerError::new(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+    assert!(!err_500.has_no_side_effects());
+    let err_500_ro = err_500.with_no_side_effects(true);
+    assert!(err_500_ro.has_no_side_effects());
+    assert!(!err_500_ro.with_no_side_effects(false).has_no_side_effects());
+
+    let err_404_definite = ServerError::new(StatusCode::NOT_FOUND, "missing")
+        .with_code(ErrorCode::StreamNotFound)
+        .with_no_side_effects(false);
+    assert!(err_404_definite.has_no_side_effects());
+}

@@ -37,8 +37,8 @@ fn init_error(err: ValidationError, op: &'static str) -> ValidationError {
     ValidationError::new(format!("{op}: {}", err.message))
 }
 
-fn encode_stream_config(config: &StreamConfig) -> Result<HeaderValue, ValidationError> {
-    Ok(config.clone().try_into_api()?.to_header_value())
+fn encode_stream_config(config: StreamConfig) -> Result<HeaderValue, ValidationError> {
+    Ok(config.try_into_api()?.to_header_value())
 }
 
 fn paginate_list<Item, Cursor, Fetch, Fut, Keep>(
@@ -239,7 +239,7 @@ impl S2 {
         &self,
         input: ListBasinsInput,
     ) -> Result<Page<BasinInfo>, RequestError> {
-        self.list_basins_with_attempts(input)
+        self.list_basins_with_attempts(input, "list_basins")
             .await
             .map(|(page, _)| page)
     }
@@ -247,8 +247,9 @@ impl S2 {
     async fn list_basins_with_attempts(
         &self,
         input: ListBasinsInput,
+        op: &'static str,
     ) -> Result<(Page<BasinInfo>, u32), RequestError> {
-        let scope = OpScope::account("list_basins", true);
+        let scope = OpScope::account(op, true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let (response, attempts): (api::basin::ListBasinsResponse, u32) = self
             .base
@@ -273,7 +274,7 @@ impl S2 {
             OpScope::account("list_all_basins", true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_basins_with_attempts(req).await }
+                async move { s2.list_basins_with_attempts(req, "list_all_basins").await }
             },
             ListBasinsInput::start_after,
             ListBasinsInput::set_start_after,
@@ -390,7 +391,7 @@ impl S2 {
         &self,
         input: ListAccessTokensInput,
     ) -> Result<Page<AccessTokenInfo>, RequestError> {
-        self.list_access_tokens_with_attempts(input)
+        self.list_access_tokens_with_attempts(input, "list_access_tokens")
             .await
             .map(|(page, _)| page)
     }
@@ -398,8 +399,9 @@ impl S2 {
     async fn list_access_tokens_with_attempts(
         &self,
         input: ListAccessTokensInput,
+        op: &'static str,
     ) -> Result<(Page<AccessTokenInfo>, u32), RequestError> {
-        let scope = OpScope::account("list_access_tokens", true);
+        let scope = OpScope::account(op, true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let (response, attempts): (api::access::ListAccessTokensResponse, u32) = self
             .base
@@ -428,7 +430,10 @@ impl S2 {
             OpScope::account("list_all_access_tokens", true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_access_tokens_with_attempts(req).await }
+                async move {
+                    s2.list_access_tokens_with_attempts(req, "list_all_access_tokens")
+                        .await
+                }
             },
             ListAccessTokensInput::start_after,
             ListAccessTokensInput::set_start_after,
@@ -477,7 +482,7 @@ impl S2 {
         &self,
         input: ListNetworkPoliciesInput,
     ) -> Result<Page<NetworkPolicyInfo>, RequestError> {
-        self.list_network_policies_with_attempts(input)
+        self.list_network_policies_with_attempts(input, "list_network_policies")
             .await
             .map(|(page, _)| page)
     }
@@ -485,8 +490,9 @@ impl S2 {
     async fn list_network_policies_with_attempts(
         &self,
         input: ListNetworkPoliciesInput,
+        op: &'static str,
     ) -> Result<(Page<NetworkPolicyInfo>, u32), RequestError> {
-        let scope = OpScope::account("list_network_policies", true);
+        let scope = OpScope::account(op, true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let (response, attempts): (api::network_policy::ListNetworkPoliciesResponse, u32) = self
             .base
@@ -515,7 +521,10 @@ impl S2 {
             OpScope::account("list_all_network_policies", true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_network_policies_with_attempts(req).await }
+                async move {
+                    s2.list_network_policies_with_attempts(req, "list_all_network_policies")
+                        .await
+                }
             },
             ListNetworkPoliciesInput::start_after,
             ListNetworkPoliciesInput::set_start_after,
@@ -738,7 +747,7 @@ impl S2Basin {
         &self,
         input: ListStreamsInput,
     ) -> Result<Page<StreamInfo>, RequestError> {
-        self.list_streams_with_attempts(input)
+        self.list_streams_with_attempts(input, "list_streams")
             .await
             .map(|(page, _)| page)
     }
@@ -746,8 +755,9 @@ impl S2Basin {
     async fn list_streams_with_attempts(
         &self,
         input: ListStreamsInput,
+        op: &'static str,
     ) -> Result<(Page<StreamInfo>, u32), RequestError> {
-        let scope = self.client.basin_scope("list_streams", true);
+        let scope = self.client.basin_scope(op, true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let (response, attempts): (api::stream::ListStreamsResponse, u32) = self
             .client
@@ -772,7 +782,11 @@ impl S2Basin {
             self.client.basin_scope("list_all_streams", true).context(1),
             move |req| {
                 let basin = basin.clone();
-                async move { basin.list_streams_with_attempts(req).await }
+                async move {
+                    basin
+                        .list_streams_with_attempts(req, "list_all_streams")
+                        .await
+                }
             },
             ListStreamsInput::start_after,
             ListStreamsInput::set_start_after,
@@ -959,7 +973,7 @@ impl S2Stream {
 
     fn headers(
         &self,
-        stream_config: Option<&StreamConfig>,
+        stream_config: Option<StreamConfig>,
     ) -> Result<StreamHeaders, ValidationError> {
         Ok(StreamHeaders {
             encryption: self.encryption.clone(),
@@ -1017,13 +1031,13 @@ impl S2Stream {
         input: impl Into<AppendInput>,
         stream_config: StreamConfig,
     ) -> Result<AppendAck, AppendError> {
-        self.append_inner(input.into(), Some(&stream_config)).await
+        self.append_inner(input.into(), Some(stream_config)).await
     }
 
     async fn append_inner(
         &self,
         input: AppendInput,
-        stream_config: Option<&StreamConfig>,
+        stream_config: Option<StreamConfig>,
     ) -> Result<AppendAck, AppendError> {
         use prost::Message as _;
 
@@ -1072,7 +1086,7 @@ impl S2Stream {
         let (start, end, stream_config) = input.into_api_parts();
         let scope = self.client.stream_scope("read", &self.name, true);
         let headers = self
-            .headers(stream_config.as_ref())
+            .headers(stream_config)
             .map_err(|e| scope.validation(e))?;
         let mut builder = self
             .client
@@ -1114,14 +1128,14 @@ impl S2Stream {
     /// Panics if called outside the context of a Tokio runtime.
     pub fn append_session(
         &self,
-        config: AppendSessionConfig,
+        mut config: AppendSessionConfig,
     ) -> Result<AppendSession, AppendError> {
         let scope = self
             .client
             .stream_scope("append_session", &self.name, false);
         config.validate().map_err(|e| scope.validation(e))?;
         let headers = self
-            .headers(config.stream_config())
+            .headers(config.take_stream_config())
             .map_err(|e| scope.validation(e))?;
         self.ensure_open("append_session")?;
         Ok(AppendSession::new(
@@ -1142,11 +1156,11 @@ impl S2Stream {
     /// # Panics
     ///
     /// Panics if called outside the context of a Tokio runtime.
-    pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendError> {
+    pub fn producer(&self, mut config: ProducerConfig) -> Result<Producer, AppendError> {
         let scope = self.client.stream_scope("producer", &self.name, false);
         config.validate().map_err(|e| scope.validation(e))?;
         let headers = self
-            .headers(config.stream_config())
+            .headers(config.take_stream_config())
             .map_err(|e| scope.validation(e))?;
         self.ensure_open("producer")?;
         Ok(Producer::new(
@@ -1171,10 +1185,10 @@ impl S2Stream {
     /// `input.bytes() == Some(0)`, or `input.stream_config()` is invalid, or
     /// [`ReadError::ClientClosed`] if [`S2::close`] has already been called.
     pub fn read_session(&self, input: impl Into<ReadInput>) -> Result<ReadSession, ReadError> {
-        let input = input.into();
+        let mut input = input.into();
         let scope = self.client.stream_scope("read_session", &self.name, true);
         let headers = self
-            .headers(input.stream_config())
+            .headers(input.take_stream_config())
             .map_err(|e| scope.validation(e))?;
         ReadSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
@@ -1195,12 +1209,12 @@ impl S2Stream {
         &self,
         input: impl Into<ReadInput>,
     ) -> Result<ReadBatchSession, ReadError> {
-        let input = input.into();
+        let mut input = input.into();
         let scope = self
             .client
             .stream_scope("read_batch_session", &self.name, true);
         let headers = self
-            .headers(input.stream_config())
+            .headers(input.take_stream_config())
             .map_err(|e| scope.validation(e))?;
         ReadBatchSession::open(self.client.clone(), self.name.clone(), headers, input)
     }

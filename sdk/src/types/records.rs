@@ -105,7 +105,6 @@ impl Deref for FencingToken {
 
 /// A position in a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub struct StreamPosition {
     /// Sequence number assigned by the service.
     pub seq_num: u64,
@@ -146,7 +145,6 @@ impl fmt::Display for StreamPosition {
 
 /// A name-value pair.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 #[must_use]
 pub struct Header {
     /// Name.
@@ -380,10 +378,9 @@ impl From<Command> for CommandRecord {
 impl From<CommandRecord> for AppendRecord {
     fn from(value: CommandRecord) -> Self {
         let (header_value, body) = match value.command {
-            Command::Fence { fencing_token } => (
-                CommandRecord::FENCE,
-                Bytes::copy_from_slice(fencing_token.as_bytes()),
-            ),
+            Command::Fence { fencing_token } => {
+                (CommandRecord::FENCE, Bytes::from(fencing_token.0))
+            }
             Command::Trim { trim_point } => (
                 CommandRecord::TRIM,
                 Bytes::copy_from_slice(&trim_point.to_be_bytes()),
@@ -897,8 +894,8 @@ impl ReadInput {
 
     /// Set the number of seconds to wait for new records before stopping.
     ///
-    /// Will be clamped to `60` seconds for [`read`](crate::S2Stream::read), which replays
-    /// `wait_secs` unchanged on each retry with a per-attempt timeout of
+    /// Will be clamped to `60` seconds by the server for [`read`](crate::S2Stream::read), which
+    /// replays `wait_secs` unchanged on each retry with a per-attempt timeout of
     /// `request_timeout + wait_secs`.
     ///
     /// Defaults to:
@@ -942,6 +939,10 @@ impl ReadInput {
             retry_policy,
             ..self
         }
+    }
+
+    pub(crate) fn take_stream_config(&mut self) -> Option<StreamConfig> {
+        self.stream_config.take()
     }
 
     pub(crate) fn validate_for_session(&self) -> Result<(), ValidationError> {

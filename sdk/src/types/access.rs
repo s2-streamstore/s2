@@ -259,6 +259,12 @@ impl<T> ResourceSet<T> {
         Self::Prefix(String::new())
     }
 
+    /// Match exactly this resource.
+    #[must_use]
+    pub fn exact(exact: T) -> Self {
+        Self::Exact(exact)
+    }
+
     /// Match all resources with the given prefix.
     #[must_use]
     pub fn prefix(prefix: impl Into<String>) -> Self {

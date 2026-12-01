@@ -2,7 +2,6 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Mutex as StdMutex,
     task::{Context, Poll},
     time::Duration,
 };
@@ -14,6 +13,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
+    SyncCell,
     api::{BasinClient, SessionOpenError, Streaming},
     batching::ReusableSleep,
     cancel::{CancellationToken, ShutdownWait},
@@ -30,22 +30,6 @@ use crate::{
 /// The server heartbeats a tailing read session at a randomized gap of at most
 /// 15 seconds (<https://s2.dev/docs/api/protocol#data-flow>), plus some buffer (`T7d`).
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Zero-lock `Sync` wrapper around a `Send` value accessed exclusively via `&mut self`.
-///
-/// Uses [`StdMutex::get_mut`] solely to opt into `Sync` (`Mutex<T>: Sync` for `T: Send`) without
-/// ever locking at runtime or adding an external crate dependency.
-struct SyncCell<T>(StdMutex<T>);
-
-impl<T> SyncCell<T> {
-    fn new(value: T) -> Self {
-        Self(StdMutex::new(value))
-    }
-
-    fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().expect("SyncCell mutex is never locked")
-    }
-}
 
 #[derive(Debug)]
 enum TerminalClose {
