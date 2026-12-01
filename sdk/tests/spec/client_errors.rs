@@ -1876,26 +1876,42 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
     let enc_key_b64 = base64ct::Base64::encode_string(RAW_ENC_KEY);
 
     let (basin_name, stream_name) = test_basin_and_stream();
-    let server = MockH2Server::start(|_conn_id, req, respond| async move {
-        let method = req.method().clone();
-        let path = req.uri().path().to_owned();
-        if header_str(&req, "content-type") != Some("s2s/proto") {
-            let _ = drain_body(&mut req.into_body()).await;
-        }
-        if method == http::Method::POST && path == "/v1/access-tokens" {
+    let issue_calls = Arc::new(AtomicUsize::new(0));
+    let issue_calls_srv = issue_calls.clone();
+    let server = MockH2Server::start(move |_conn_id, req, respond| {
+        let issue_calls = issue_calls_srv.clone();
+        async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            if header_str(&req, "content-type") != Some("s2s/proto") {
+                let _ = drain_body(&mut req.into_body()).await;
+            }
+            if method == http::Method::POST && path == "/v1/access-tokens" {
+                let call = issue_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    send_json(
+                        respond,
+                        200,
+                        format!(r#"{{"access_token":"{ISSUED_TOKEN}"}}"#),
+                    );
+                } else {
+                    // Malformed 200 carrying the issued token as a bare JSON string: Serde must
+                    // not echo the token into the SDK-generated `ProtocolError` (`L3`).
+                    send_json(respond, 200, format!(r#""{ISSUED_TOKEN}""#));
+                }
+                return;
+            }
+            // Echo secrets in a proxy-style 503 body so retries + terminal failures verify SDK
+            // debug logs redact untrusted server/proxy bodies (`L3`).
             send_json(
                 respond,
-                200,
-                format!(r#"{{"access_token":"{ISSUED_TOKEN}"}}"#),
+                503,
+                format!(
+                    r#"{{"code":"unavailable","message":"proxy echoed Authorization: Bearer {CLIENT_TOKEN} enc={enc_key_b64} body={SECRET_BODY}"}}"#,
+                    enc_key_b64 = base64ct::Base64::encode_string(RAW_ENC_KEY),
+                ),
             );
-            return;
         }
-        // Fail everything else with 503 so retries + terminal errors exercise SDK debug logging.
-        send_json(
-            respond,
-            503,
-            r#"{"code":"unavailable","message":"transient"}"#,
-        );
     })
     .await;
 
@@ -1932,7 +1948,8 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
         );
     }
 
-    // M5 + L3: issue_access_token returns secret without logging it.
+    // M5 + L3: issue_access_token returns secret without logging it, and a malformed JSON
+    // response carrying a bare token string does not leak that token into ProtocolError.
     let issued = s2
         .issue_access_token(IssueAccessTokenInput::new(
             "l3-tok".parse().unwrap(),
@@ -1942,7 +1959,25 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
         .unwrap();
     assert_eq!(issued, ISSUED_TOKEN);
 
-    // Unary append failure + E4 predicates + L3 error message check.
+    let bad_issue_err = s2
+        .issue_access_token(IssueAccessTokenInput::new(
+            "l3-tok-bad".parse().unwrap(),
+            AccessTokenScope::from_ops([Operation::ListBasins]),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_issue_err, RequestError::Protocol(_)),
+        "expected ProtocolError, got {bad_issue_err:?}"
+    );
+    for text in [format!("{bad_issue_err}"), format!("{bad_issue_err:?}")] {
+        assert!(
+            !text.contains(ISSUED_TOKEN),
+            "L3: issued token leaked in ProtocolError: {text}"
+        );
+    }
+
+    // Unary append failure + E4 predicates (verbatim E2 body returned to caller, never logged).
     let secret_record = AppendRecord::new(SECRET_BODY);
     let append_err = stream.append(secret_record.clone()).await.unwrap_err();
     assert!(append_err.is_retryable());
@@ -1964,30 +1999,6 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
     let read_err = read_sess.next().await.unwrap().unwrap_err();
     assert!(read_err.is_retryable());
     assert!(read_err.has_no_side_effects());
-
-    // L3: check error messages contain no secrets.
-    let error_texts = [
-        format!("{append_err}"),
-        format!("{append_err:?}"),
-        format!("{close_err}"),
-        format!("{close_err:?}"),
-        format!("{read_err}"),
-        format!("{read_err:?}"),
-    ];
-    for text in &error_texts {
-        for secret in [
-            CLIENT_TOKEN,
-            RAW_ENC_KEY_STR,
-            &enc_key_b64,
-            ISSUED_TOKEN,
-            SECRET_BODY,
-        ] {
-            assert!(
-                !text.contains(secret),
-                "L3: secret `{secret}` leaked in error: {text}"
-            );
-        }
-    }
 
     // L1 + L2 + L3: All s2_sdk tracing events are DEBUG or TRACE (never INFO/WARN/ERROR),
     // and no event contains any secret!
@@ -2026,6 +2037,66 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
             );
         }
     }
+    // Also verify non-proxy SDK error messages (e.g. ValidationError) never leak secrets (`L3`).
+    for text in [format!("{bad_issue_err}"), format!("{bad_issue_err:?}")] {
+        for secret in [
+            CLIENT_TOKEN,
+            RAW_ENC_KEY_STR,
+            &enc_key_b64,
+            ISSUED_TOKEN,
+            SECRET_BODY,
+        ] {
+            assert!(
+                !text.contains(secret),
+                "L3: secret `{secret}` leaked in SDK error: {text}"
+            );
+        }
+    }
+}
+
+// spec: r1 E2, T2c
+#[tokio::test]
+async fn spec_e2_t2c_json_array_503_body_is_indefinite_and_not_retried_under_no_side_effects() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = attempts.clone();
+    let server = MockH2Server::start(move |_conn_id, req, respond| {
+        let attempts = attempts_srv.clone();
+        async move {
+            let _ = drain_body(&mut req.into_body()).await;
+            attempts.fetch_add(1, Ordering::SeqCst);
+            send_json(respond, 503, r#"["server_draining","maintenance"]"#);
+        }
+    })
+    .await;
+
+    let s2 = S2::new(
+        S2Config::new("token")
+            .with_endpoints(S2Endpoints::for_endpoint(server.endpoint_url()).unwrap())
+            .with_retry(
+                fast_retry_config(3).with_append_retry_policy(AppendRetryPolicy::NoSideEffects),
+            ),
+    )
+    .unwrap();
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let stream = s2.basin(basin_name).stream(stream_name);
+
+    let err = stream
+        .append(AppendRecord::new("payload"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "E2/T2c: JSON array 503 body must NOT be classified as definite server_draining or replayed under NoSideEffects"
+    );
+    let AppendError::Server(server_err) = err else {
+        panic!("expected plain ServerError, got {err:?}");
+    };
+    assert_eq!(server_err.status, http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(server_err.code, None);
+    assert_eq!(server_err.message, r#"["server_draining","maintenance"]"#);
+    assert!(server_err.is_retryable());
+    assert!(!server_err.has_no_side_effects());
 }
 
 // spec: r1 T3

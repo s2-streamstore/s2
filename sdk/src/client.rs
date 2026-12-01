@@ -69,6 +69,24 @@ pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> Str
     out
 }
 
+/// Format an `h2::Error` without exposing peer-supplied `GOAWAY` debug data (`L3`).
+pub(crate) fn format_h2_error(err: &h2::Error) -> String {
+    if err.is_go_away() {
+        let dir = if err.is_remote() {
+            "received"
+        } else if err.is_library() {
+            "detected"
+        } else {
+            "sent"
+        };
+        return match err.reason() {
+            Some(reason) => format!("HTTP/2 connection error {dir}: {reason}"),
+            None => format!("HTTP/2 connection error {dir}"),
+        };
+    }
+    format_error_chain(err)
+}
+
 /// Connector bound for establishing raw HTTP/2 transports (TCP, TLS, or simulated streams).
 pub(crate) trait Connect:
     Service<Uri, Response = Self::Io, Error = Self::Err, Future = Self::Fut>
@@ -779,7 +797,7 @@ async fn collect_and_decompress_error_body(
         Err(CollectBodyError::Transport(err)) => {
             tracing::debug!(
                 status = status.as_u16(),
-                err = %format_error_chain(&err),
+                err = %format_h2_error(&err),
                 "failed reading non-2xx error body; preserving HTTP status"
             );
             if is_dead_connection_h2_error(&err) {
@@ -1308,9 +1326,12 @@ fn decompress_single(encoding: &str, bytes: Bytes, max_bytes: usize) -> Result<B
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             read_bounded(decoder, initial_capacity, max_bytes)
         }
-        other => Err(HttpError::ResponseCompression(format!(
-            "unsupported content-encoding: {other}"
-        ))),
+        other => {
+            let _ = other;
+            Err(HttpError::ResponseCompression(
+                "unsupported content-encoding".to_owned(),
+            ))
+        }
     }
 }
 
@@ -1844,7 +1865,7 @@ async fn drive_connection<T>(
                     tracing::debug!(
                         origin = %origin,
                         connection = id.0,
-                        err = %format_error_chain(&err),
+                        err = %format_h2_error(&err),
                         "HTTP/2 connection closed"
                     );
                 }
@@ -1865,7 +1886,7 @@ async fn drive_connection<T>(
                         tracing::debug!(
                             origin = %origin,
                             connection = id.0,
-                            err = %format_error_chain(&err),
+                            err = %format_h2_error(&err),
                             "HTTP/2 keep-alive PING failed"
                         );
                         break;
@@ -1904,7 +1925,7 @@ async fn drive_connection<T>(
                         tracing::debug!(
                             origin = %origin,
                             connection = id.0,
-                            err = %format_error_chain(&err),
+                            err = %format_h2_error(&err),
                             "failed to send HTTP/2 keep-alive PING"
                         );
                         break;
@@ -1993,7 +2014,7 @@ async fn dial_http2<C: Connect>(
                 shared,
             })
             .await
-            .map_err(|e| DialError::Connect(format_error_chain(&e)))
+            .map_err(|e| DialError::Connect(format_h2_error(&e)))
     };
 
     tokio::select! {
@@ -2186,7 +2207,7 @@ where
                     tracing::debug!(
                         origin = %pool.origin,
                         connection = id.0,
-                        err = %format_error_chain(&err),
+                        err = %format_h2_error(&err),
                         "evicted stale pooled HTTP/2 connection; redialing"
                     );
                     continue 'checkout;

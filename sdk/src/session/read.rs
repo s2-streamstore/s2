@@ -1246,7 +1246,7 @@ fn retry_delay(
     let is_retryable = err.is_retryable_or_auth_refresh(refreshes_tokens);
     if !is_retryable {
         debug!(
-            err = %err,
+            err = %err.log_redacted(),
             attempt,
             is_retryable = false,
             retries_exhausted = backoffs.is_exhausted(),
@@ -1259,7 +1259,7 @@ fn retry_delay(
         let delay = apply_retry_after(backoff, retry_after);
         let retries_remaining = backoffs.remaining();
         debug!(
-            err = %err,
+            err = %err.log_redacted(),
             attempt,
             ?delay,
             ?retry_after,
@@ -1269,7 +1269,7 @@ fn retry_delay(
         Some(delay)
     } else {
         debug!(
-            err = %err,
+            err = %err.log_redacted(),
             attempt,
             is_retryable,
             retries_exhausted = backoffs.is_exhausted(),

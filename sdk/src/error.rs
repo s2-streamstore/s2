@@ -14,13 +14,14 @@
 //! [`has_no_side_effects`](S2Error::has_no_side_effects) (whether the failed attempt certainly had
 //! no side effects).
 
-use std::{fmt, sync::Arc};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 pub use http::StatusCode;
 pub use s2_api::v1::error::ErrorCode;
-use s2_api::v1::stream::{TailResponse, s2s::TerminalMessage};
+use s2_api::v1::stream::{self as api_stream, s2s::TerminalMessage};
 /// Input or configuration validation error.
 pub use s2_common::ValidationError;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 
 use crate::{
     client,
@@ -228,6 +229,36 @@ impl ErrorContext {
     }
 }
 
+/// Deserialization adapter requiring a JSON object (`visit_map`), rejecting positional JSON
+/// arrays that derived Serde struct deserializers accept by default (`E2`).
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object_only(deserializer).map(Self)
+    }
+}
+
+fn deserialize_object_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct MapOnlyVisitor<T>(PhantomData<fn() -> T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOnlyVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(MapOnlyVisitor(PhantomData))
+}
+
 #[derive(serde::Deserialize)]
 struct ServerErrorBody {
     code: String,
@@ -238,6 +269,12 @@ struct ServerErrorBody {
 struct AppendConditionFailedBody {
     seq_num_mismatch: Option<u64>,
     fencing_token_mismatch: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TailResponseBody {
+    #[serde(deserialize_with = "deserialize_object_only")]
+    tail: api_stream::StreamPosition,
 }
 
 /// An error returned by an S2 server (or any non-2xx HTTP response).
@@ -299,7 +336,15 @@ impl ServerError {
     }
 
     pub(crate) fn from_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
-        if let Ok(parsed) = serde_json::from_slice::<ServerErrorBody>(body) {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return Self {
+                status,
+                code: None,
+                message: status.as_str().to_owned(),
+                context,
+            };
+        };
+        if let Ok(ObjectOnly(parsed)) = serde_json::from_str::<ObjectOnly<ServerErrorBody>>(text) {
             return Self {
                 status,
                 code: Some(parsed.code),
@@ -307,9 +352,10 @@ impl ServerError {
                 context,
             };
         }
-        let message = match std::str::from_utf8(body) {
-            Ok(text) if !text.is_empty() => text.to_owned(),
-            _ => status.as_str().to_owned(),
+        let message = if text.is_empty() {
+            status.as_str().to_owned()
+        } else {
+            text.to_owned()
         };
         Self {
             status,
@@ -1814,6 +1860,11 @@ pub(crate) trait TransportError:
 
     fn server_error(&self) -> Option<&ServerError>;
 
+    /// Format this error for SDK debug logs without leaking untrusted server/proxy bodies (`L3`).
+    fn log_redacted(&self) -> RedactedLogError<'_, Self> {
+        RedactedLogError(self)
+    }
+
     fn connection_lost_mut(&mut self) -> Option<&mut ConnectionLostError> {
         None
     }
@@ -1849,12 +1900,31 @@ pub(crate) trait TransportError:
     }
 }
 
+/// Display adapter for SDK `tracing::debug!` events that redacts server/proxy response bodies and
+/// unrecognized error codes so echoed headers or record bodies never appear in logs (`L3`).
+pub(crate) struct RedactedLogError<'a, E: ?Sized>(&'a E);
+
+impl<E: TransportError> fmt::Display for RedactedLogError<'_, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(server) = self.0.server_error() {
+            match server.known_code() {
+                Some(code) => write!(f, "HTTP {} ({code})", server.status.as_u16()),
+                None => write!(f, "HTTP {}", server.status.as_u16()),
+            }
+        } else {
+            fmt::Display::fmt(self.0, f)
+        }
+    }
+}
+
 fn parse_append_response<E>(status: StatusCode, body: &[u8], context: ErrorContext) -> E
 where
     E: From<ServerError> + From<SeqNumMismatchError> + From<FencingTokenMismatchError>,
 {
     if status == StatusCode::PRECONDITION_FAILED
-        && let Ok(parsed) = serde_json::from_slice::<AppendConditionFailedBody>(body)
+        && let Ok(text) = std::str::from_utf8(body)
+        && let Ok(ObjectOnly(parsed)) =
+            serde_json::from_str::<ObjectOnly<AppendConditionFailedBody>>(text)
     {
         match (parsed.seq_num_mismatch, parsed.fencing_token_mismatch) {
             (Some(assignable_seq_num), None) => {
@@ -1881,10 +1951,12 @@ where
 {
     let context = context.into_read_only();
     if status == StatusCode::RANGE_NOT_SATISFIABLE
-        && let Ok(tail) = serde_json::from_slice::<TailResponse>(body)
+        && let Ok(text) = std::str::from_utf8(body)
+        && let Ok(ObjectOnly(parsed)) = serde_json::from_str::<ObjectOnly<TailResponseBody>>(text)
     {
         let server = ServerError::from_response(status, body, context);
-        return ReadUnwrittenError::from_server(StreamPosition::from_api(tail.tail), server).into();
+        return ReadUnwrittenError::from_server(StreamPosition::from_api(parsed.tail), server)
+            .into();
     }
     ServerError::from_response(status, body, context).into()
 }
@@ -1988,16 +2060,14 @@ pub(crate) fn classify_http_error<E: TransportError>(
             AbortedError::new_with_context("client closed", context).into()
         }
         client::HttpError::Transport(h2_err) => {
-            let detail = client::format_error_chain(&h2_err);
+            let detail = client::format_h2_error(&h2_err);
             let refused = h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM);
             ConnectionLostError::new_with_context(detail, refused, context).into()
         }
-        client::HttpError::Unsent(h2_err) => ConnectionLostError::new_with_context(
-            client::format_error_chain(&h2_err),
-            true,
-            context,
-        )
-        .into(),
+        client::HttpError::Unsent(h2_err) => {
+            ConnectionLostError::new_with_context(client::format_h2_error(&h2_err), true, context)
+                .into()
+        }
         client::HttpError::RequestBuild(message) => {
             ProtocolError::new_with_context(format!("request build: {message}"), context).into()
         }
@@ -2014,9 +2084,16 @@ pub(crate) fn classify_http_error<E: TransportError>(
             context,
         )
         .into(),
-        client::HttpError::ResponseDecode(error) => {
-            ProtocolError::new_with_context(format!("response decode: {error}"), context).into()
-        }
+        client::HttpError::ResponseDecode(error) => ProtocolError::new_with_context(
+            format!(
+                "response decode: invalid JSON payload ({:?} at line {} column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            ),
+            context,
+        )
+        .into(),
     }
 }
 
@@ -2279,5 +2356,261 @@ mod tests {
         assert!(matches!(sent, AppendError::ConnectionLost(_)));
         assert!(sent.is_retryable());
         assert!(!sent.has_no_side_effects());
+    }
+
+    // spec: r1 E2, E4, E4a, T2c
+    #[test]
+    fn json_array_error_bodies_fall_back_to_plain_server_errors() {
+        let append_ctx = ErrorContext::stream("append", "b", "s", false);
+        let read_ctx = ErrorContext::stream("read", "b", "s", true);
+
+        // 503 with positional JSON array must NOT be parsed as definite `server_draining` (would
+        // cause unsafe replay under `AppendRetryPolicy::NoSideEffects`).
+        let array_503 = br#"["server_draining","maintenance"]"#;
+        let err = AppendError::from_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            array_503,
+            append_ctx.clone(),
+        );
+        let AppendError::Server(server) = err else {
+            panic!("expected plain ServerError, got {err:?}");
+        };
+        assert_eq!(server.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(server.code, None);
+        assert_eq!(server.known_code(), None);
+        assert_eq!(server.message, r#"["server_draining","maintenance"]"#);
+        assert!(server.is_retryable());
+        assert!(!server.has_no_side_effects());
+
+        // Same via s2s terminal frame.
+        let term_err = AppendError::from_terminal_message(
+            TerminalMessage {
+                status: 503,
+                body: array_503.to_vec().into(),
+            },
+            append_ctx.clone(),
+        );
+        assert!(matches!(
+            term_err,
+            AppendError::Server(ref s) if s.code.is_none() && !s.has_no_side_effects()
+        ));
+
+        // 412 positional arrays fall back to plain 412 ServerError (still definite per E4e).
+        for body in [
+            br#"["seq_num_mismatch",42]"#.as_slice(),
+            br#"[42,null]"#.as_slice(),
+            br#"[null,"tok"]"#.as_slice(),
+        ] {
+            let err = AppendError::from_http_response(
+                StatusCode::PRECONDITION_FAILED,
+                body,
+                append_ctx.clone(),
+            );
+            let AppendError::Server(server) = err else {
+                panic!("expected plain 412 ServerError for {body:?}, got {err:?}");
+            };
+            assert_eq!(server.status, StatusCode::PRECONDITION_FAILED);
+            assert_eq!(server.code, None);
+            assert!(server.has_no_side_effects());
+            assert!(!server.is_retryable());
+        }
+
+        // 416 top-level array AND nested `tail` array fall back to plain 416 ServerError.
+        for body in [
+            br#"[{"seq_num":42,"timestamp":1767996832000}]"#.as_slice(),
+            br#"{"tail":[42,1767996832000]}"#.as_slice(),
+        ] {
+            let err = ReadError::from_http_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                body,
+                read_ctx.clone(),
+            );
+            let ReadError::Server(server) = err else {
+                panic!("expected plain 416 ServerError for {body:?}, got {err:?}");
+            };
+            assert_eq!(server.status, StatusCode::RANGE_NOT_SATISFIABLE);
+            assert_eq!(server.code, None);
+        }
+
+        // Valid JSON objects with extra unknown fields still parse cleanly (`F1`, `E2`).
+        let ok_503 = br#"{"code":"server_draining","message":"bye","extra":{"nested":[1,2]}}"#;
+        let err = AppendError::from_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ok_503,
+            append_ctx.clone(),
+        );
+        assert!(err.has_error_code(ErrorCode::ServerDraining));
+        assert!(err.has_no_side_effects());
+
+        let ok_412 = br#"{"seq_num_mismatch":7,"extra":true}"#;
+        assert!(matches!(
+            AppendError::from_http_response(StatusCode::PRECONDITION_FAILED, ok_412, append_ctx),
+            AppendError::SeqNumMismatch(e) if e.assignable_seq_num == 7
+        ));
+
+        let ok_416 = br#"{"tail":{"seq_num":9,"timestamp":123,"extra":1},"extra":2}"#;
+        assert!(matches!(
+            ReadError::from_http_response(StatusCode::RANGE_NOT_SATISFIABLE, ok_416, read_ctx),
+            ReadError::ReadUnwritten(e) if e.tail == StreamPosition { seq_num: 9, timestamp: 123 }
+        ));
+    }
+
+    // spec: r1 L3
+    #[test]
+    fn redacted_log_error_omits_server_messages_unknown_codes_and_fencing_tokens() {
+        let leaked_proxy = AppendError::Server(
+            ServerError::new(
+                StatusCode::BAD_GATEWAY,
+                "echoed Authorization: Bearer SECRET_TOKEN_123 body=SECRET_REC",
+            )
+            .with_code("UNTRUSTED_CODE_SECRET"),
+        );
+        let logged = leaked_proxy.log_redacted().to_string();
+        assert_eq!(logged, "HTTP 502");
+        assert!(!logged.contains("SECRET_TOKEN_123"));
+        assert!(!logged.contains("SECRET_REC"));
+        assert!(!logged.contains("UNTRUSTED_CODE_SECRET"));
+
+        let known_code = RequestError::Server(
+            ServerError::new(StatusCode::SERVICE_UNAVAILABLE, "proxy body SECRET_BODY")
+                .with_code("server_draining"),
+        );
+        let logged = known_code.log_redacted().to_string();
+        assert_eq!(logged, "HTTP 503 (server_draining)");
+        assert!(!logged.contains("SECRET_BODY"));
+
+        let fencing_mismatch = AppendError::FencingTokenMismatch(FencingTokenMismatchError::new(
+            "SECRET_FENCE_TOKEN".parse().unwrap(),
+        ));
+        let logged = fencing_mismatch.log_redacted().to_string();
+        assert_eq!(logged, "HTTP 412");
+        assert!(!logged.contains("SECRET_FENCE_TOKEN"));
+    }
+
+    // spec: r1 E2, E4, T2c
+    #[test]
+    fn invalid_utf8_in_ignored_fields_falls_back_to_plain_server_error() {
+        let append_ctx = ErrorContext::stream("append", "b", "s", false);
+        let read_ctx = ErrorContext::stream("read", "b", "s", true);
+
+        // 503 with valid `server_draining` code plus invalid UTF-8 inside an unknown field must
+        // fall back to a plain, indefinite 503 so `NoSideEffects` does not replay it.
+        let bad_503 = b"{\"code\":\"server_draining\",\"message\":\"ok\",\"x\":\"\xff\"}";
+        let err = AppendError::from_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            bad_503,
+            append_ctx.clone(),
+        );
+        let AppendError::Server(server) = err else {
+            panic!("expected plain 503 ServerError, got {err:?}");
+        };
+        assert_eq!(server.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(server.code, None);
+        assert_eq!(server.known_code(), None);
+        assert_eq!(server.message, "503");
+        assert!(!server.has_no_side_effects());
+
+        let term_err = AppendError::from_terminal_message(
+            TerminalMessage {
+                status: 503,
+                body: bad_503.to_vec().into(),
+            },
+            append_ctx.clone(),
+        );
+        assert!(matches!(
+            term_err,
+            AppendError::Server(ref s)
+                if s.code.is_none()
+                    && s.message == "503"
+                    && !s.has_no_side_effects()
+        ));
+
+        // Same for typed 412 and 416 responses carrying invalid UTF-8 in extra fields.
+        let bad_412 = b"{\"seq_num_mismatch\":7,\"x\":\"\xff\"}";
+        assert!(matches!(
+            AppendError::from_http_response(StatusCode::PRECONDITION_FAILED, bad_412, append_ctx),
+            AppendError::Server(ref s)
+                if s.status == StatusCode::PRECONDITION_FAILED && s.code.is_none()
+        ));
+
+        let bad_416 = b"{\"tail\":{\"seq_num\":9,\"timestamp\":123},\"x\":\"\xff\"}";
+        assert!(matches!(
+            ReadError::from_http_response(StatusCode::RANGE_NOT_SATISFIABLE, bad_416, read_ctx),
+            ReadError::Server(ref s)
+                if s.status == StatusCode::RANGE_NOT_SATISFIABLE && s.code.is_none()
+        ));
+    }
+
+    // spec: r1 E3, L3
+    #[tokio::test]
+    async fn response_decode_and_h2_goaway_errors_omit_peer_payloads() {
+        use tokio::io::AsyncWriteExt;
+
+        // ResponseDecode sanitizes peer JSON snippets across all endpoints (`L3`).
+        let decode_err =
+            serde_json::from_str::<serde_json::Value>(r#"{"access_token":"SECRET_TOKEN_ABC""#)
+                .unwrap_err();
+        let classified = classify_http_error::<RequestError>(
+            client::HttpError::ResponseDecode(decode_err),
+            ErrorContext::default(),
+        );
+        let msg = classified.to_string();
+        assert!(matches!(classified, RequestError::Protocol(_)));
+        assert!(!msg.contains("SECRET_TOKEN_ABC"));
+
+        // Raw HTTP/2 GOAWAY with peer `debug_data` must omit `debug_data` from `format_h2_error`
+        // and classified `ConnectionLostError` (`L3`).
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let debug_secret = b"SECRET_GOAWAY_TOKEN_XYZ";
+        let server_task = tokio::spawn(async move {
+            // Empty server SETTINGS frame (9 bytes).
+            server_io
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            // GOAWAY frame: length = 8 + debug_secret.len(), type = 0x07, flags = 0, stream = 0,
+            // last_stream_id = 0, error_code = INTERNAL_ERROR (2), followed by debug_secret.
+            let payload_len = 8 + debug_secret.len();
+            let mut frame = Vec::with_capacity(9 + payload_len);
+            frame.extend_from_slice(&[
+                ((payload_len >> 16) & 0xff) as u8,
+                ((payload_len >> 8) & 0xff) as u8,
+                (payload_len & 0xff) as u8,
+                0x07,
+                0x00,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            frame.extend_from_slice(&0u32.to_be_bytes());
+            frame.extend_from_slice(&2u32.to_be_bytes());
+            frame.extend_from_slice(debug_secret);
+            server_io.write_all(&frame).await.unwrap();
+            server_io.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        });
+
+        let (_sender, conn) = h2::client::handshake(client_io).await.unwrap();
+        let h2_err = tokio::time::timeout(std::time::Duration::from_secs(2), conn)
+            .await
+            .expect("h2 goaway test timed out")
+            .unwrap_err();
+        assert!(
+            h2_err.to_string().contains("SECRET_GOAWAY_TOKEN_XYZ"),
+            "expected raw h2::Error to include GOAWAY debug_data, got {h2_err}"
+        );
+        let formatted = client::format_h2_error(&h2_err);
+        assert!(
+            !formatted.contains("SECRET_GOAWAY_TOKEN_XYZ"),
+            "format_h2_error leaked GOAWAY debug_data: {formatted}"
+        );
+        let classified = classify_http_error::<RequestError>(
+            client::HttpError::Transport(h2_err),
+            ErrorContext::default(),
+        );
+        assert!(matches!(classified, RequestError::ConnectionLost(_)));
+        assert!(!classified.to_string().contains("SECRET_GOAWAY_TOKEN_XYZ"));
+        server_task.abort();
     }
 }

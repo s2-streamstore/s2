@@ -646,7 +646,7 @@ impl<'a> UnaryCall<'a> {
             {
                 let delay = apply_retry_after(backoff, retry_after);
                 debug!(
-                    err = %err,
+                    err = %err.log_redacted(),
                     attempt = attempts,
                     ?delay,
                     ?retry_after,
@@ -672,7 +672,7 @@ impl<'a> UnaryCall<'a> {
                 }
             } else {
                 debug!(
-                    err = %err,
+                    err = %err.log_redacted(),
                     attempt = attempts,
                     is_retryable,
                     retries_exhausted = retry_backoff.is_exhausted(),
@@ -1182,7 +1182,7 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
     let parsed = parse_retry_after_ms_values(values);
     if parsed.is_none() {
         debug!(
-            ?values,
+            count = values.len(),
             "ignoring malformed or repeated {RETRY_AFTER_MS_HEADER} header"
         );
     }
