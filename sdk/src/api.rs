@@ -35,7 +35,7 @@ use crate::{
         AbortedError, AppendError, ClientClosedError, ConnectionLostError, ErrorCode, ErrorContext,
         OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
-    retry::{MAX_RETRY_AFTER, RetryBackoff, RetrySleep, apply_retry_after},
+    retry::{RetryBackoff, RetrySleep, apply_retry_after, parse_retry_after_ms_value},
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -1153,7 +1153,12 @@ fn reserve_for_incomplete_s2s_frame(buffer: &mut BytesMut, peak_capacity: &mut u
 }
 
 fn parse_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(&RETRY_AFTER_MS_HEADER)?;
+    let mut values = headers.get_all(&RETRY_AFTER_MS_HEADER).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        debug!("ignoring repeated {RETRY_AFTER_MS_HEADER} headers");
+        return None;
+    }
     let raw = match value.to_str() {
         Ok(s) => s,
         Err(err) => {
@@ -1161,22 +1166,14 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
             return None;
         }
     };
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    let parsed = parse_retry_after_ms_value(raw);
+    if parsed.is_none() {
         debug!(
             value = raw,
             "ignoring malformed {RETRY_AFTER_MS_HEADER} header"
         );
-        return None;
     }
-    let delay = match raw.parse::<u64>() {
-        Ok(ms) => Duration::from_millis(ms).min(MAX_RETRY_AFTER),
-        Err(_) => {
-            // `raw` is verified non-empty ASCII digits, so parse failure is positive overflow;
-            // `T3` saturates oversized non-negative integers at `MAX_RETRY_AFTER` (60 s).
-            MAX_RETRY_AFTER
-        }
-    };
-    Some(delay)
+    parsed
 }
 
 fn ensure_output_from_parts<T>(
@@ -1676,27 +1673,38 @@ mod tests {
 
     // spec: r1 T3, L2
     #[test]
-    fn parse_retry_after_ms_accepts_only_unsigned_ascii_digits() {
+    fn parse_retry_after_ms_enforces_t3_grammar_and_single_header() {
         let headers = HeaderMap::new();
         assert_eq!(parse_retry_after_ms(&headers), None);
 
+        let huge_4301 = format!("1{}", "0".repeat(4300));
         for (raw, expected) in [
             ("0", Some(Duration::ZERO)),
             ("1500", Some(Duration::from_millis(1500))),
+            (
+                "00000000000000000000000500",
+                Some(Duration::from_millis(500)),
+            ),
+            (" \t250\t ", Some(Duration::from_millis(250))),
+            ("100 ", Some(Duration::from_millis(100))),
+            (" 100", Some(Duration::from_millis(100))),
             ("60000", Some(Duration::from_secs(60))),
             ("60001", Some(Duration::from_secs(60))),
             ("18446744073709551615", Some(Duration::from_secs(60))),
             ("18446744073709551616", Some(Duration::from_secs(60))),
-            (
-                "99999999999999999999999999999999999",
-                Some(Duration::from_secs(60)),
-            ),
+            (huge_4301.as_str(), Some(Duration::from_secs(60))),
             ("", None),
+            (" \t ", None),
             ("+100", None),
             ("-1", None),
-            ("100 ", None),
-            (" 100", None),
+            ("1_000", None),
             ("1.5", None),
+            ("1e3", None),
+            ("0x10", None),
+            ("100ms", None),
+            ("60001x", None),
+            ("100, 200", None),
+            ("1 00", None),
             ("abc", None),
         ] {
             let mut headers = HeaderMap::new();
@@ -1704,12 +1712,36 @@ mod tests {
             assert_eq!(parse_retry_after_ms(&headers), expected, "raw={raw:?}");
         }
 
-        let mut non_utf8 = HeaderMap::new();
-        non_utf8.insert(
-            &RETRY_AFTER_MS_HEADER,
-            HeaderValue::from_bytes(b"\xff").unwrap(),
-        );
-        assert_eq!(parse_retry_after_ms(&non_utf8), None);
+        // Non-ASCII whitespace (NBSP) and invalid UTF-8 bytes are ignored.
+        for raw_bytes in [b"\xc2\xa0250".as_slice(), b"\xff".as_slice()] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                &RETRY_AFTER_MS_HEADER,
+                HeaderValue::from_bytes(raw_bytes).unwrap(),
+            );
+            assert_eq!(parse_retry_after_ms(&headers), None);
+        }
+
+        // Repeated retry-after-ms headers are always ignored, even if identical or paired with an
+        // empty/non-UTF-8 header.
+        for pair in [
+            (b"100".as_slice(), b"200".as_slice()),
+            (b"100".as_slice(), b"100".as_slice()),
+            (b"".as_slice(), b"100".as_slice()),
+            (b"\xff".as_slice(), b"100".as_slice()),
+            (b"100".as_slice(), b"\xff".as_slice()),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(
+                &RETRY_AFTER_MS_HEADER,
+                HeaderValue::from_bytes(pair.0).unwrap(),
+            );
+            headers.append(
+                &RETRY_AFTER_MS_HEADER,
+                HeaderValue::from_bytes(pair.1).unwrap(),
+            );
+            assert_eq!(parse_retry_after_ms(&headers), None, "pair={pair:?}");
+        }
     }
 
     // spec: r1 T3
@@ -1717,7 +1749,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn retry_after_ms_caps_at_60s_without_capping_backoff() {
         struct RetryAfterExecutor {
-            headers: Vec<&'static str>,
+            headers: Vec<Vec<&'static [u8]>>,
             attempt_times: Mutex<Vec<tokio::time::Instant>>,
         }
 
@@ -1732,12 +1764,18 @@ mod tests {
                     times.push(tokio::time::Instant::now());
                     times.len() - 1
                 };
-                if let Some(&header_val) = self.headers.get(idx) {
-                    Ok(UnaryResponse::new_for_test(
+                if let Some(header_vals) = self.headers.get(idx) {
+                    let mut resp = UnaryResponse::new_for_test(
                         StatusCode::TOO_MANY_REQUESTS,
                         br#"{"code":"rate_limited","message":"slow down"}"#.to_vec(),
-                    )
-                    .with_header(RETRY_AFTER_MS_HEADER, HeaderValue::from_static(header_val)))
+                    );
+                    for &val in header_vals {
+                        resp = resp.with_header(
+                            RETRY_AFTER_MS_HEADER,
+                            HeaderValue::from_bytes(val).unwrap(),
+                        );
+                    }
+                    Ok(resp)
                 } else {
                     Ok(UnaryResponse::new_for_test(
                         StatusCode::OK,
@@ -1762,7 +1800,7 @@ mod tests {
         // 1. retry-after-ms above 60 s (120 s) and overflowing u64 both saturate at exactly 60 s
         //    (uncapped by max_base_delay = 10 ms).
         let cap_exec = Arc::new(RetryAfterExecutor {
-            headers: vec!["120000", "999999999999999999999999999999"],
+            headers: vec![vec![b"120000"], vec![b"999999999999999999999999999999"]],
             attempt_times: Mutex::new(Vec::new()),
         });
         let cap_retry = RetryConfig::new()
@@ -1793,7 +1831,7 @@ mod tests {
 
         // 2. Capping retry-after-ms at 60 s must not cap configured backoff above 60 s.
         let large_backoff_exec = Arc::new(RetryAfterExecutor {
-            headers: vec!["300000"],
+            headers: vec![vec![b"300000"]],
             attempt_times: Mutex::new(Vec::new()),
         });
         let large_retry = RetryConfig::new()
@@ -1803,7 +1841,7 @@ mod tests {
         let base = base_with_executor(&config, large_backoff_exec.clone(), large_retry);
         let _: s2_api::v1::basin::ListBasinsResponse = base
             .unary(
-                base.get(account_uri).build(),
+                base.get(account_uri.clone()).build(),
                 OpScope::account("list_basins", true),
             )
             .send_json()
@@ -1816,6 +1854,46 @@ mod tests {
             gap >= Duration::from_secs(120) && gap <= Duration::from_secs(240),
             "T3: 60 s retry-after-ms cap must not shrink configured 120 s backoff, got {gap:?}"
         );
+
+        // 3. Surrounding ASCII spaces/tabs are trimmed; repeated retry-after-ms headers are ignored
+        //    (0 ms delay when min_base_delay = max_base_delay = 0).
+        let trim_and_dup_exec = Arc::new(RetryAfterExecutor {
+            headers: vec![
+                vec![b" \t250\t "],
+                vec![b"100", b"200"],
+                vec![b"100", b"100"],
+                vec![b"", b"100"],
+                vec![b"\xff", b"100"],
+            ],
+            attempt_times: Mutex::new(Vec::new()),
+        });
+        let zero_retry = RetryConfig::new()
+            .with_max_attempts(6)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO);
+        let base = base_with_executor(&config, trim_and_dup_exec.clone(), zero_retry);
+        let _: s2_api::v1::basin::ListBasinsResponse = base
+            .unary(
+                base.get(account_uri).build(),
+                OpScope::account("list_basins", true),
+            )
+            .send_json()
+            .await
+            .unwrap();
+        let times = trim_and_dup_exec.attempt_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 6);
+        assert_eq!(
+            times[1].duration_since(times[0]),
+            Duration::from_millis(250),
+            "T3: surrounding spaces/tabs must be trimmed"
+        );
+        for i in 2..6 {
+            assert_eq!(
+                times[i].duration_since(times[i - 1]),
+                Duration::ZERO,
+                "T3: repeated retry-after-ms headers must be ignored (step {i})"
+            );
+        }
     }
 
     // spec: r1 C1, L3
