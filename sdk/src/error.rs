@@ -14,14 +14,14 @@
 //! [`has_no_side_effects`](S2Error::has_no_side_effects) (whether the failed attempt certainly had
 //! no side effects).
 
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 pub use http::StatusCode;
 pub use s2_api::v1::error::ErrorCode;
-use s2_api::v1::stream::s2s::TerminalMessage;
+use s2_api::v1::stream::{self as api_stream, s2s::TerminalMessage};
 /// Input or configuration validation error.
 pub use s2_common::ValidationError;
-use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 
 use crate::{
     client,
@@ -229,202 +229,52 @@ impl ErrorContext {
     }
 }
 
-/// Structured `{"code": ..., "message": ...}` error object (`E2`).
-///
-/// Uses a map-only [`Visitor`] so positional JSON arrays like `["server_draining", "maintenance"]`
-/// are rejected rather than misinterpreted as a structured server error code.
+/// Deserialization adapter requiring a JSON object (`visit_map`), rejecting positional JSON
+/// arrays that derived Serde struct deserializers accept by default (`E2`).
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object_only(deserializer).map(Self)
+    }
+}
+
+fn deserialize_object_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct MapOnlyVisitor<T>(PhantomData<fn() -> T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOnlyVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(MapOnlyVisitor(PhantomData))
+}
+
+#[derive(serde::Deserialize)]
 struct ServerErrorBody {
     code: String,
     message: String,
 }
 
-impl<'de> Deserialize<'de> for ServerErrorBody {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BodyVisitor;
-
-        impl<'de> Visitor<'de> for BodyVisitor {
-            type Value = ServerErrorBody;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON error object with `code` and `message` strings")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut code = None;
-                let mut message = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "code" => {
-                            if code.is_some() {
-                                return Err(de::Error::duplicate_field("code"));
-                            }
-                            code = Some(map.next_value::<String>()?);
-                        }
-                        "message" => {
-                            if message.is_some() {
-                                return Err(de::Error::duplicate_field("message"));
-                            }
-                            message = Some(map.next_value::<String>()?);
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(ServerErrorBody {
-                    code: code.ok_or_else(|| de::Error::missing_field("code"))?,
-                    message: message.ok_or_else(|| de::Error::missing_field("message"))?,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(BodyVisitor)
-    }
-}
-
-/// Typed HTTP `412` append condition object (`E2a`).
-///
-/// Uses a map-only [`Visitor`] so positional JSON arrays like `[42, null]` or
-/// `["seq_num_mismatch", 42]` fall back to a plain `412` [`ServerError`].
+#[derive(serde::Deserialize)]
 struct AppendConditionFailedBody {
     seq_num_mismatch: Option<u64>,
     fencing_token_mismatch: Option<String>,
 }
 
-impl<'de> Deserialize<'de> for AppendConditionFailedBody {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BodyVisitor;
-
-        impl<'de> Visitor<'de> for BodyVisitor {
-            type Value = AppendConditionFailedBody;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON append condition failure object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut seq_num_mismatch = None;
-                let mut fencing_token_mismatch = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "seq_num_mismatch" => {
-                            if seq_num_mismatch.is_some() {
-                                return Err(de::Error::duplicate_field("seq_num_mismatch"));
-                            }
-                            seq_num_mismatch = Some(map.next_value::<Option<u64>>()?);
-                        }
-                        "fencing_token_mismatch" => {
-                            if fencing_token_mismatch.is_some() {
-                                return Err(de::Error::duplicate_field("fencing_token_mismatch"));
-                            }
-                            fencing_token_mismatch = Some(map.next_value::<Option<String>>()?);
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(AppendConditionFailedBody {
-                    seq_num_mismatch: seq_num_mismatch.flatten(),
-                    fencing_token_mismatch: fencing_token_mismatch.flatten(),
-                })
-            }
-        }
-
-        deserializer.deserialize_map(BodyVisitor)
-    }
-}
-
-/// Typed HTTP `416` tail object (`E2b`) enforcing JSON object shapes for both the outer response
-/// and the nested `tail` position.
+#[derive(serde::Deserialize)]
 struct TailResponseBody {
-    tail: StreamPosition,
-}
-
-impl<'de> Deserialize<'de> for TailResponseBody {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StreamPositionBody(StreamPosition);
-
-        impl<'de> Deserialize<'de> for StreamPositionBody {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct PosVisitor;
-
-                impl<'de> Visitor<'de> for PosVisitor {
-                    type Value = StreamPositionBody;
-
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON stream position object")
-                    }
-
-                    fn visit_map<A: MapAccess<'de>>(
-                        self,
-                        mut map: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        let mut seq_num = None;
-                        let mut timestamp = None;
-                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                            match key.as_ref() {
-                                "seq_num" => {
-                                    if seq_num.is_some() {
-                                        return Err(de::Error::duplicate_field("seq_num"));
-                                    }
-                                    seq_num = Some(map.next_value::<u64>()?);
-                                }
-                                "timestamp" => {
-                                    if timestamp.is_some() {
-                                        return Err(de::Error::duplicate_field("timestamp"));
-                                    }
-                                    timestamp = Some(map.next_value::<u64>()?);
-                                }
-                                _ => {
-                                    let _ = map.next_value::<IgnoredAny>()?;
-                                }
-                            }
-                        }
-                        Ok(StreamPositionBody(StreamPosition {
-                            seq_num: seq_num.ok_or_else(|| de::Error::missing_field("seq_num"))?,
-                            timestamp: timestamp
-                                .ok_or_else(|| de::Error::missing_field("timestamp"))?,
-                        }))
-                    }
-                }
-
-                deserializer.deserialize_map(PosVisitor)
-            }
-        }
-
-        struct BodyVisitor;
-
-        impl<'de> Visitor<'de> for BodyVisitor {
-            type Value = TailResponseBody;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON tail response object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut tail = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "tail" => {
-                            if tail.is_some() {
-                                return Err(de::Error::duplicate_field("tail"));
-                            }
-                            tail = Some(map.next_value::<StreamPositionBody>()?.0);
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(TailResponseBody {
-                    tail: tail.ok_or_else(|| de::Error::missing_field("tail"))?,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(BodyVisitor)
-    }
+    #[serde(deserialize_with = "deserialize_object_only")]
+    tail: api_stream::StreamPosition,
 }
 
 /// An error returned by an S2 server (or any non-2xx HTTP response).
@@ -486,7 +336,15 @@ impl ServerError {
     }
 
     pub(crate) fn from_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
-        if let Ok(parsed) = serde_json::from_slice::<ServerErrorBody>(body) {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return Self {
+                status,
+                code: None,
+                message: status.as_str().to_owned(),
+                context,
+            };
+        };
+        if let Ok(ObjectOnly(parsed)) = serde_json::from_str::<ObjectOnly<ServerErrorBody>>(text) {
             return Self {
                 status,
                 code: Some(parsed.code),
@@ -494,9 +352,10 @@ impl ServerError {
                 context,
             };
         }
-        let message = match std::str::from_utf8(body) {
-            Ok(text) if !text.is_empty() => text.to_owned(),
-            _ => status.as_str().to_owned(),
+        let message = if text.is_empty() {
+            status.as_str().to_owned()
+        } else {
+            text.to_owned()
         };
         Self {
             status,
@@ -2001,10 +1860,6 @@ pub(crate) trait TransportError:
 
     fn server_error(&self) -> Option<&ServerError>;
 
-    fn log_server_error(&self) -> Option<&ServerError> {
-        self.server_error()
-    }
-
     /// Format this error for SDK debug logs without leaking untrusted server/proxy bodies (`L3`).
     fn log_redacted(&self) -> RedactedLogError<'_, Self> {
         RedactedLogError(self)
@@ -2051,7 +1906,7 @@ pub(crate) struct RedactedLogError<'a, E: ?Sized>(&'a E);
 
 impl<E: TransportError> fmt::Display for RedactedLogError<'_, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(server) = self.0.log_server_error() {
+        if let Some(server) = self.0.server_error() {
             match server.known_code() {
                 Some(code) => write!(f, "HTTP {} ({code})", server.status.as_u16()),
                 None => write!(f, "HTTP {}", server.status.as_u16()),
@@ -2067,7 +1922,9 @@ where
     E: From<ServerError> + From<SeqNumMismatchError> + From<FencingTokenMismatchError>,
 {
     if status == StatusCode::PRECONDITION_FAILED
-        && let Ok(parsed) = serde_json::from_slice::<AppendConditionFailedBody>(body)
+        && let Ok(text) = std::str::from_utf8(body)
+        && let Ok(ObjectOnly(parsed)) =
+            serde_json::from_str::<ObjectOnly<AppendConditionFailedBody>>(text)
     {
         match (parsed.seq_num_mismatch, parsed.fencing_token_mismatch) {
             (Some(assignable_seq_num), None) => {
@@ -2094,10 +1951,12 @@ where
 {
     let context = context.into_read_only();
     if status == StatusCode::RANGE_NOT_SATISFIABLE
-        && let Ok(parsed) = serde_json::from_slice::<TailResponseBody>(body)
+        && let Ok(text) = std::str::from_utf8(body)
+        && let Ok(ObjectOnly(parsed)) = serde_json::from_str::<ObjectOnly<TailResponseBody>>(text)
     {
         let server = ServerError::from_response(status, body, context);
-        return ReadUnwrittenError::from_server(parsed.tail, server).into();
+        return ReadUnwrittenError::from_server(StreamPosition::from_api(parsed.tail), server)
+            .into();
     }
     ServerError::from_response(status, body, context).into()
 }
@@ -2138,21 +1997,12 @@ macro_rules! impl_transport_error {
             }
 
             $(
-                impl_transport_error!(@root_server $prior);
-            )?
-
-            $(
                 impl_transport_error!(@unsent $unsent);
             )?
 
             $(
                 impl_transport_error!(@prior $prior);
             )?
-        }
-    };
-    (@root_server true) => {
-        fn log_server_error(&self) -> Option<&ServerError> {
-            self.root_cause().server_error()
         }
     };
     (@read_only true) => {
@@ -2210,16 +2060,14 @@ pub(crate) fn classify_http_error<E: TransportError>(
             AbortedError::new_with_context("client closed", context).into()
         }
         client::HttpError::Transport(h2_err) => {
-            let detail = client::format_error_chain(&h2_err);
+            let detail = client::format_h2_error(&h2_err);
             let refused = h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM);
             ConnectionLostError::new_with_context(detail, refused, context).into()
         }
-        client::HttpError::Unsent(h2_err) => ConnectionLostError::new_with_context(
-            client::format_error_chain(&h2_err),
-            true,
-            context,
-        )
-        .into(),
+        client::HttpError::Unsent(h2_err) => {
+            ConnectionLostError::new_with_context(client::format_h2_error(&h2_err), true, context)
+                .into()
+        }
         client::HttpError::RequestBuild(message) => {
             ProtocolError::new_with_context(format!("request build: {message}"), context).into()
         }
@@ -2236,9 +2084,16 @@ pub(crate) fn classify_http_error<E: TransportError>(
             context,
         )
         .into(),
-        client::HttpError::ResponseDecode(error) => {
-            ProtocolError::new_with_context(format!("response decode: {error}"), context).into()
-        }
+        client::HttpError::ResponseDecode(error) => ProtocolError::new_with_context(
+            format!(
+                "response decode: invalid JSON payload ({:?} at line {} column {})",
+                error.classify(),
+                error.line(),
+                error.column()
+            ),
+            context,
+        )
+        .into(),
     }
 }
 
@@ -2624,13 +2479,138 @@ mod tests {
         assert_eq!(logged, "HTTP 503 (server_draining)");
         assert!(!logged.contains("SECRET_BODY"));
 
-        let wrapped = AppendError::IndefiniteAppend(IndefiniteAppendError::new(
-            AppendError::FencingTokenMismatch(FencingTokenMismatchError::new(
-                "SECRET_FENCE_TOKEN".parse().unwrap(),
-            )),
+        let fencing_mismatch = AppendError::FencingTokenMismatch(FencingTokenMismatchError::new(
+            "SECRET_FENCE_TOKEN".parse().unwrap(),
         ));
-        let logged = wrapped.log_redacted().to_string();
+        let logged = fencing_mismatch.log_redacted().to_string();
         assert_eq!(logged, "HTTP 412");
         assert!(!logged.contains("SECRET_FENCE_TOKEN"));
+    }
+
+    // spec: r1 E2, E4, T2c
+    #[test]
+    fn invalid_utf8_in_ignored_fields_falls_back_to_plain_server_error() {
+        let append_ctx = ErrorContext::stream("append", "b", "s", false);
+        let read_ctx = ErrorContext::stream("read", "b", "s", true);
+
+        // 503 with valid `server_draining` code plus invalid UTF-8 inside an unknown field must
+        // fall back to a plain, indefinite 503 so `NoSideEffects` does not replay it.
+        let bad_503 = b"{\"code\":\"server_draining\",\"message\":\"ok\",\"x\":\"\xff\"}";
+        let err = AppendError::from_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            bad_503,
+            append_ctx.clone(),
+        );
+        let AppendError::Server(server) = err else {
+            panic!("expected plain 503 ServerError, got {err:?}");
+        };
+        assert_eq!(server.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(server.code, None);
+        assert_eq!(server.known_code(), None);
+        assert_eq!(server.message, "503");
+        assert!(!server.has_no_side_effects());
+
+        let term_err = AppendError::from_terminal_message(
+            TerminalMessage {
+                status: 503,
+                body: bad_503.to_vec().into(),
+            },
+            append_ctx.clone(),
+        );
+        assert!(matches!(
+            term_err,
+            AppendError::Server(ref s)
+                if s.code.is_none()
+                    && s.message == "503"
+                    && !s.has_no_side_effects()
+        ));
+
+        // Same for typed 412 and 416 responses carrying invalid UTF-8 in extra fields.
+        let bad_412 = b"{\"seq_num_mismatch\":7,\"x\":\"\xff\"}";
+        assert!(matches!(
+            AppendError::from_http_response(StatusCode::PRECONDITION_FAILED, bad_412, append_ctx),
+            AppendError::Server(ref s)
+                if s.status == StatusCode::PRECONDITION_FAILED && s.code.is_none()
+        ));
+
+        let bad_416 = b"{\"tail\":{\"seq_num\":9,\"timestamp\":123},\"x\":\"\xff\"}";
+        assert!(matches!(
+            ReadError::from_http_response(StatusCode::RANGE_NOT_SATISFIABLE, bad_416, read_ctx),
+            ReadError::Server(ref s)
+                if s.status == StatusCode::RANGE_NOT_SATISFIABLE && s.code.is_none()
+        ));
+    }
+
+    // spec: r1 E3, L3
+    #[tokio::test]
+    async fn response_decode_and_h2_goaway_errors_omit_peer_payloads() {
+        use tokio::io::AsyncWriteExt;
+
+        // ResponseDecode sanitizes peer JSON snippets across all endpoints (`L3`).
+        let decode_err =
+            serde_json::from_str::<serde_json::Value>(r#"{"access_token":"SECRET_TOKEN_ABC""#)
+                .unwrap_err();
+        let classified = classify_http_error::<RequestError>(
+            client::HttpError::ResponseDecode(decode_err),
+            ErrorContext::default(),
+        );
+        let msg = classified.to_string();
+        assert!(matches!(classified, RequestError::Protocol(_)));
+        assert!(!msg.contains("SECRET_TOKEN_ABC"));
+
+        // Raw HTTP/2 GOAWAY with peer `debug_data` must omit `debug_data` from `format_h2_error`
+        // and classified `ConnectionLostError` (`L3`).
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let debug_secret = b"SECRET_GOAWAY_TOKEN_XYZ";
+        let server_task = tokio::spawn(async move {
+            // Empty server SETTINGS frame (9 bytes).
+            server_io
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            // GOAWAY frame: length = 8 + debug_secret.len(), type = 0x07, flags = 0, stream = 0,
+            // last_stream_id = 0, error_code = INTERNAL_ERROR (2), followed by debug_secret.
+            let payload_len = 8 + debug_secret.len();
+            let mut frame = Vec::with_capacity(9 + payload_len);
+            frame.extend_from_slice(&[
+                ((payload_len >> 16) & 0xff) as u8,
+                ((payload_len >> 8) & 0xff) as u8,
+                (payload_len & 0xff) as u8,
+                0x07,
+                0x00,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            frame.extend_from_slice(&0u32.to_be_bytes());
+            frame.extend_from_slice(&2u32.to_be_bytes());
+            frame.extend_from_slice(debug_secret);
+            server_io.write_all(&frame).await.unwrap();
+            server_io.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        });
+
+        let (_sender, conn) = h2::client::handshake(client_io).await.unwrap();
+        let h2_err = tokio::time::timeout(std::time::Duration::from_secs(2), conn)
+            .await
+            .expect("h2 goaway test timed out")
+            .unwrap_err();
+        assert!(
+            h2_err.to_string().contains("SECRET_GOAWAY_TOKEN_XYZ"),
+            "expected raw h2::Error to include GOAWAY debug_data, got {h2_err}"
+        );
+        let formatted = client::format_h2_error(&h2_err);
+        assert!(
+            !formatted.contains("SECRET_GOAWAY_TOKEN_XYZ"),
+            "format_h2_error leaked GOAWAY debug_data: {formatted}"
+        );
+        let classified = classify_http_error::<RequestError>(
+            client::HttpError::Transport(h2_err),
+            ErrorContext::default(),
+        );
+        assert!(matches!(classified, RequestError::ConnectionLost(_)));
+        assert!(!classified.to_string().contains("SECRET_GOAWAY_TOKEN_XYZ"));
+        server_task.abort();
     }
 }

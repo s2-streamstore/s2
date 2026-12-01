@@ -689,29 +689,6 @@ impl<'a> UnaryCall<'a> {
         self.send_json_as().await
     }
 
-    /// Like [`send_json`](Self::send_json), but omits Serde's decoded-value snippet from
-    /// [`ProtocolError`] so responses carrying secrets (such as `issue_access_token`) never echo
-    /// secret payloads into SDK-generated error messages (`L3`).
-    pub(crate) async fn send_json_redacted<T: DeserializeOwned>(
-        self,
-    ) -> Result<T, crate::error::RequestError> {
-        let scope = self.scope;
-        let (response, attempts) = self.send_raw::<crate::error::RequestError>().await?;
-        response.json::<T>().map_err(|e| match e {
-            client::HttpError::ResponseDecode(err) => ProtocolError::new_with_context(
-                format!(
-                    "response decode: invalid JSON payload ({:?} at line {} column {})",
-                    err.classify(),
-                    err.line(),
-                    err.column()
-                ),
-                scope.context(attempts),
-            )
-            .into(),
-            other => crate::error::RequestError::from_http(other, scope.context(attempts)),
-        })
-    }
-
     pub(crate) async fn send_json_with_attempts<T: DeserializeOwned>(
         self,
     ) -> Result<(T, u32), crate::error::RequestError> {
@@ -1205,7 +1182,7 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
     let parsed = parse_retry_after_ms_values(values);
     if parsed.is_none() {
         debug!(
-            ?values,
+            count = values.len(),
             "ignoring malformed or repeated {RETRY_AFTER_MS_HEADER} header"
         );
     }

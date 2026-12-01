@@ -455,7 +455,7 @@ impl S2 {
             .base
             .unary(self.post("/v1/access-tokens").json(&req).build(), scope)
             .definite_retries_only()
-            .send_json_redacted()
+            .send_json()
             .await?;
         Ok(response.access_token)
     }

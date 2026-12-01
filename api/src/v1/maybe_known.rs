@@ -49,12 +49,12 @@ impl<T: Serialize> Serialize for MaybeKnown<T> {
     }
 }
 
-struct PrependKeyMapAccess<A> {
+struct PrependKeyMapAccess<'a, A> {
     key: Option<String>,
-    map: A,
+    map: &'a mut A,
 }
 
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for PrependKeyMapAccess<A> {
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for PrependKeyMapAccess<'_, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -75,6 +75,16 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for PrependKeyMapAccess<A> {
     }
 }
 
+fn deserialize_str_variant<T: DeserializeOwned, E: serde::de::Error>(
+    name: impl AsRef<str> + Into<String>,
+) -> Result<MaybeKnown<T>, E> {
+    match deserialize_variant::<T>(name.as_ref()) {
+        Ok(value) => Ok(MaybeKnown::Known(value)),
+        Err(err) if err.unknown_variant => Ok(MaybeKnown::Unknown(name.into())),
+        Err(err) => Err(E::custom(err)),
+    }
+}
+
 impl<'de, T: DeserializeOwned> Deserialize<'de> for MaybeKnown<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct MaybeKnownVisitor<T>(PhantomData<fn() -> T>);
@@ -87,19 +97,11 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for MaybeKnown<T> {
             }
 
             fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
-                match deserialize_variant::<T>(name) {
-                    Ok(value) => Ok(MaybeKnown::Known(value)),
-                    Err(err) if err.unknown_variant => Ok(MaybeKnown::Unknown(name.to_owned())),
-                    Err(err) => Err(E::custom(err)),
-                }
+                deserialize_str_variant(name)
             }
 
             fn visit_string<E: serde::de::Error>(self, name: String) -> Result<Self::Value, E> {
-                match deserialize_variant::<T>(&name) {
-                    Ok(value) => Ok(MaybeKnown::Known(value)),
-                    Err(err) if err.unknown_variant => Ok(MaybeKnown::Unknown(name)),
-                    Err(err) => Err(E::custom(err)),
-                }
+                deserialize_str_variant(name)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -119,11 +121,17 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for MaybeKnown<T> {
                     }
                     return Ok(MaybeKnown::Unknown(name));
                 }
-                let de = MapAccessDeserializer::new(PrependKeyMapAccess {
+                let value = T::deserialize(MapAccessDeserializer::new(PrependKeyMapAccess {
                     key: Some(name),
-                    map,
-                });
-                T::deserialize(de).map(MaybeKnown::Known)
+                    map: &mut map,
+                }))?;
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(A::Error::invalid_length(
+                        2,
+                        &"a single-entry externally tagged enum object",
+                    ));
+                }
+                Ok(MaybeKnown::Known(value))
             }
         }
 
@@ -204,10 +212,23 @@ mod tests {
             ))
         );
 
-        // Multi-key object or empty object is rejected even when the first key is unknown.
+        // Multi-key object or empty object is rejected for both unknown and known tags,
+        // including when deserialized directly through `MapAccessDeserializer`.
         assert!(
             serde_json::from_str::<StreamConfig>(r#"{"retention_policy":{"future":1,"extra":2}}"#)
                 .is_err()
+        );
+        assert!(
+            serde_json::from_str::<StreamConfig>(r#"{"retention_policy":{"age":60,"extra":2}}"#)
+                .is_err()
+        );
+        let direct_map: serde::de::value::MapDeserializer<_, serde::de::value::Error> =
+            serde::de::value::MapDeserializer::new([("age", 60u64), ("extra", 2u64)].into_iter());
+        assert!(
+            <super::MaybeKnown<crate::v1::config::RetentionPolicy> as serde::Deserialize>::deserialize(
+                direct_map,
+            )
+            .is_err()
         );
         assert!(serde_json::from_str::<StreamConfig>(r#"{"retention_policy":{}}"#).is_err());
 

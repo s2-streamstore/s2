@@ -1198,4 +1198,27 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
             "C3: valid IPv6 endpoint `{good}` must pass validation"
         );
     }
+
+    // Arbitrarily zero-padded decimal ports are canonicalized rather than overflowing `http::Uri`.
+    let zero_padded = format!("https://example.com:{}443", "0".repeat(70_000));
+    let ep = S2Endpoints::for_endpoint(&zero_padded).unwrap();
+    assert_eq!(ep.account_origin(), "https://example.com:443");
+    assert!(crate::S2::new(S2Config::new("tok").with_endpoints(ep)).is_ok());
+
+    // A 253-byte `{basin}.` parent zone leaves no room for any valid 8-byte basin name.
+    let long_zone = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    assert_eq!(long_zone.len(), 253);
+    assert!(
+        S2Endpoints::new(
+            "https://a.example.com",
+            format!("https://{{basin}}.{long_zone}")
+        )
+        .is_err()
+    );
 }
