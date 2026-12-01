@@ -1700,6 +1700,112 @@ mod tests {
         assert_eq!(parse_retry_after_ms(&non_utf8), None);
     }
 
+    // spec: r1 T3
+    #[cfg(feature = "_hidden")]
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_ms_caps_at_60s_without_capping_backoff() {
+        struct RetryAfterExecutor {
+            headers: Vec<&'static str>,
+            attempt_times: Mutex<Vec<tokio::time::Instant>>,
+        }
+
+        #[async_trait]
+        impl client::RequestExecutor for RetryAfterExecutor {
+            async fn execute_unary(
+                &self,
+                _request: client::Request,
+            ) -> Result<UnaryResponse, client::HttpError> {
+                let idx = {
+                    let mut times = self.attempt_times.lock().unwrap();
+                    times.push(tokio::time::Instant::now());
+                    times.len() - 1
+                };
+                if let Some(&header_val) = self.headers.get(idx) {
+                    Ok(UnaryResponse::new_for_test(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        br#"{"code":"rate_limited","message":"slow down"}"#.to_vec(),
+                    )
+                    .with_header(RETRY_AFTER_MS_HEADER, HeaderValue::from_static(header_val)))
+                } else {
+                    Ok(UnaryResponse::new_for_test(
+                        StatusCode::OK,
+                        br#"{"basins":[],"has_more":false}"#.to_vec(),
+                    ))
+                }
+            }
+
+            async fn init_streaming(
+                &self,
+                _request: client::Request,
+            ) -> Result<StreamingResponse, client::HttpError> {
+                unreachable!("unary test")
+            }
+        }
+
+        let config = S2Config::new("token").with_endpoints(
+            crate::types::S2Endpoints::for_endpoint("http://example.test").unwrap(),
+        );
+        let account_uri: Uri = "http://example.test/v1/basins".parse().unwrap();
+
+        // 1. retry-after-ms above 60 s (120 s) and overflowing u64 both saturate at exactly 60 s
+        //    (uncapped by max_base_delay = 10 ms).
+        let cap_exec = Arc::new(RetryAfterExecutor {
+            headers: vec!["120000", "999999999999999999999999999999"],
+            attempt_times: Mutex::new(Vec::new()),
+        });
+        let cap_retry = RetryConfig::new()
+            .with_max_attempts(3)
+            .with_min_base_delay(Duration::from_millis(5))
+            .with_max_base_delay(Duration::from_millis(10));
+        let base = base_with_executor(&config, cap_exec.clone(), cap_retry);
+        let _: s2_api::v1::basin::ListBasinsResponse = base
+            .unary(
+                base.get(account_uri.clone()).build(),
+                OpScope::account("list_basins", true),
+            )
+            .send_json()
+            .await
+            .unwrap();
+        let times = cap_exec.attempt_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 3);
+        assert_eq!(
+            times[1].duration_since(times[0]),
+            Duration::from_secs(60),
+            "T3: 120000 ms retry-after-ms must saturate at 60 s"
+        );
+        assert_eq!(
+            times[2].duration_since(times[1]),
+            Duration::from_secs(60),
+            "T3: overflowing retry-after-ms must saturate at 60 s"
+        );
+
+        // 2. Capping retry-after-ms at 60 s must not cap configured backoff above 60 s.
+        let large_backoff_exec = Arc::new(RetryAfterExecutor {
+            headers: vec!["300000"],
+            attempt_times: Mutex::new(Vec::new()),
+        });
+        let large_retry = RetryConfig::new()
+            .with_max_attempts(2)
+            .with_min_base_delay(Duration::from_secs(120))
+            .with_max_base_delay(Duration::from_secs(120));
+        let base = base_with_executor(&config, large_backoff_exec.clone(), large_retry);
+        let _: s2_api::v1::basin::ListBasinsResponse = base
+            .unary(
+                base.get(account_uri).build(),
+                OpScope::account("list_basins", true),
+            )
+            .send_json()
+            .await
+            .unwrap();
+        let times = large_backoff_exec.attempt_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 2);
+        let gap = times[1].duration_since(times[0]);
+        assert!(
+            gap >= Duration::from_secs(120) && gap <= Duration::from_secs(240),
+            "T3: 60 s retry-after-ms cap must not shrink configured 120 s backoff, got {gap:?}"
+        );
+    }
+
     // spec: r1 C1, L3
     #[test]
     fn authorization_header_rejects_empty_and_invalid_and_marks_sensitive() {

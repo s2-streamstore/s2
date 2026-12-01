@@ -350,6 +350,12 @@ impl UnaryResponse {
         }
     }
 
+    #[cfg(all(test, feature = "_hidden"))]
+    pub(crate) fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.insert(name, value);
+        self
+    }
+
     pub(crate) fn status(&self) -> StatusCode {
         self.status
     }

@@ -16,7 +16,7 @@ use s2_sdk::{
     append_session::AppendSessionConfig,
     error::{AppendError, AppendSessionError},
     producer::ProducerConfig,
-    types::{AppendInput, AppendRecord, AppendRetryPolicy, Http2Config, RetryConfig},
+    types::{AppendInput, AppendRecord, AppendRetryPolicy, Header, Http2Config, RetryConfig},
 };
 
 use crate::support::*;
@@ -82,11 +82,25 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         assert!(sess.is_open());
         assert_eq!(sess.unacked_bytes(), 0);
 
-        // Empty batch and > 1 MiB record via BatchSubmitPermit::submit() reject with
-        // ValidationError (E7), release the reservation, and leave the session open.
-        for bad_input in [
-            AppendInput::new(std::iter::empty::<AppendRecord>()),
-            AppendInput::from(AppendRecord::new(vec![b'x'; ONE_MIB])),
+        // Empty batch, invalid 37-byte fence record (52 metered bytes, fitting within the 128-byte
+        // permit to isolate record validation from reservation-size checks), and > 1 MiB record
+        // via BatchSubmitPermit::submit() reject with ValidationError (E7), release the
+        // reservation, and leave the session open.
+        for (bad_input, expected_detail) in [
+            (
+                AppendInput::new(std::iter::empty::<AppendRecord>()),
+                "batch is empty",
+            ),
+            (
+                AppendInput::from(
+                    AppendRecord::new(vec![b'x'; 37]).with_headers([Header::new("", "fence")]),
+                ),
+                "fencing token exceeds 36 bytes",
+            ),
+            (
+                AppendInput::from(AppendRecord::new(vec![b'x'; ONE_MIB])),
+                "record size in metered bytes",
+            ),
         ] {
             let permit = sess.reserve(128).await.unwrap();
             let err = permit.submit(bad_input).unwrap_err();
@@ -96,8 +110,9 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             assert!(
                 msg.contains("append_session")
                     && msg.contains("test-basin")
-                    && msg.contains("test-stream"),
-                "E7 context missing: {msg}"
+                    && msg.contains("test-stream")
+                    && msg.contains(expected_detail),
+                "unexpected ValidationError: {msg}"
             );
             assert!(sess.is_open());
             assert_eq!(sess.unacked_bytes(), 0);
@@ -163,19 +178,35 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         assert_eq!(err_kind(&err), "Validation");
         assert_eq!(prod.unacked_bytes(), 0);
 
-        let r_permit_oversized = prod.reserve(16).await.unwrap();
-        let err = r_permit_oversized
-            .submit(AppendRecord::new(vec![b'b'; ONE_MIB]))
-            .unwrap_err();
-        assert_eq!(err_kind(&err), "Validation");
-        assert!(err.has_no_side_effects());
-        let msg = err.to_string();
-        assert!(
-            msg.contains("producer") && msg.contains("test-basin") && msg.contains("test-stream"),
-            "E7 context missing: {msg}"
-        );
-        assert!(prod.is_open());
-        assert_eq!(prod.unacked_bytes(), 0);
+        // Record validation on RecordSubmitPermit::submit():
+        // - 37-byte fence record (52 metered bytes <= 64 reserved) isolates A2c record validation
+        //   from reservation-size checks;
+        // - > 1 MiB record reports A2a record size validation before reservation-size checks.
+        for (bad_record, expected_detail) in [
+            (
+                AppendRecord::new(vec![b'x'; 37]).with_headers([Header::new("", "fence")]),
+                "fencing token exceeds 36 bytes",
+            ),
+            (
+                AppendRecord::new(vec![b'b'; ONE_MIB]),
+                "record size in metered bytes",
+            ),
+        ] {
+            let permit = prod.reserve(64).await.unwrap();
+            let err = permit.submit(bad_record).unwrap_err();
+            assert_eq!(err_kind(&err), "Validation");
+            assert!(err.has_no_side_effects());
+            let msg = err.to_string();
+            assert!(
+                msg.contains("producer")
+                    && msg.contains("test-basin")
+                    && msg.contains("test-stream")
+                    && msg.contains(expected_detail),
+                "unexpected ValidationError: {msg}"
+            );
+            assert!(prod.is_open());
+            assert_eq!(prod.unacked_bytes(), 0);
+        }
 
         // Reservation shrink on Producer::permit.submit().
         let prod_shrink = stream

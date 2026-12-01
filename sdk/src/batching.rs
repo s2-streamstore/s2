@@ -243,7 +243,11 @@ pub fn batch_iter(
     records: impl IntoIterator<Item = impl Into<AppendRecord>>,
     config: BatcherConfig,
 ) -> Result<Vec<AppendInput>, ValidationError> {
-    match try_batch_iter(records.into_iter().map(Ok::<_, Infallible>), config) {
+    match try_batch_iter_with_op(
+        "batch_iter",
+        records.into_iter().map(Ok::<_, Infallible>),
+        config,
+    ) {
         Ok(inputs) => Ok(inputs),
         Err(TryBatchError::Validation(err)) => Err(err),
         Err(TryBatchError::Input(never)) => match never {},
@@ -267,7 +271,24 @@ pub fn try_batch_iter<R, E>(
 where
     R: Into<AppendRecord>,
 {
-    config.validate()?;
+    try_batch_iter_with_op("try_batch_iter", records, config)
+}
+
+fn batch_validation_error(op: &'static str, err: ValidationError) -> ValidationError {
+    ValidationError(format!("{op}: {err}"))
+}
+
+fn try_batch_iter_with_op<R, E>(
+    op: &'static str,
+    records: impl IntoIterator<Item = Result<R, E>>,
+    config: BatcherConfig,
+) -> Result<Vec<AppendInput>, TryBatchError<E>>
+where
+    R: Into<AppendRecord>,
+{
+    config
+        .validate()
+        .map_err(|e| batch_validation_error(op, e))?;
     let iter = records.into_iter();
     let initial_cap = iter.size_hint().0.min(config.max_batch_records);
     let mut inputs = Vec::new();
@@ -281,15 +302,20 @@ where
 
     for item in iter {
         let record = item.map_err(TryBatchError::Input)?.into();
-        record.validate_for_write()?;
+        record
+            .validate_for_write()
+            .map_err(|e| batch_validation_error(op, e))?;
         let record_bytes = record.metered_bytes();
-        validate_record_size(record_bytes, config.max_batch_bytes)?;
+        validate_record_size(record_bytes, config.max_batch_bytes)
+            .map_err(|e| batch_validation_error(op, e))?;
 
         if !acc.is_empty() && acc.would_overflow(record_bytes) {
             inputs.push(acc.take());
         }
 
-        let seq = match_seq.claim_next()?;
+        let seq = match_seq
+            .claim_next()
+            .map_err(|e| batch_validation_error(op, e))?;
         acc.push(record, record_bytes, seq);
 
         if acc.is_full() {
@@ -336,7 +362,7 @@ impl<S> Batcher<S> {
     {
         Ok(Self {
             records,
-            core: BatcherCore::new(config)?,
+            core: BatcherCore::new("batcher", config)?,
         })
     }
 
@@ -420,7 +446,7 @@ impl<S> TryBatcher<S> {
     {
         Ok(Self {
             records,
-            core: BatcherCore::new(config)?,
+            core: BatcherCore::new("try_batcher", config)?,
         })
     }
 
@@ -658,6 +684,7 @@ impl Linger {
 }
 
 struct BatcherCore {
+    op: &'static str,
     config: BatcherConfig,
     acc: BatchAccumulator,
     match_seq: MatchSeqState,
@@ -668,8 +695,10 @@ struct BatcherCore {
 }
 
 impl BatcherCore {
-    fn new(config: BatcherConfig) -> Result<Self, ValidationError> {
-        config.validate()?;
+    fn new(op: &'static str, config: BatcherConfig) -> Result<Self, ValidationError> {
+        config
+            .validate()
+            .map_err(|e| batch_validation_error(op, e))?;
         let match_seq = MatchSeqState(config.match_seq_num);
         let acc = BatchAccumulator::with_capacity(
             config.max_batch_records,
@@ -679,6 +708,7 @@ impl BatcherCore {
         );
         let linger = Linger::new(config.linger);
         Ok(Self {
+            op,
             config,
             acc,
             match_seq,
@@ -715,6 +745,14 @@ impl BatcherCore {
         Poll::Ready(Some(Err(err)))
     }
 
+    fn fail_validation<E>(
+        &mut self,
+        err: ValidationError,
+    ) -> Poll<Option<Result<AppendInput, TryBatchError<E>>>> {
+        let err = batch_validation_error(self.op, err);
+        self.fail(TryBatchError::Validation(err))
+    }
+
     fn poll_next_with<E>(
         &mut self,
         cx: &mut Context<'_>,
@@ -731,7 +769,7 @@ impl BatcherCore {
             && let Some((record, record_bytes)) = self.overflowed_record.take()
         {
             if let Err(err) = self.push_record(record, record_bytes) {
-                return self.fail(TryBatchError::Validation(err));
+                return self.fail_validation(err);
             }
             if self.acc.is_full() {
                 return Poll::Ready(Some(Ok(self.take_batch())));
@@ -751,13 +789,13 @@ impl BatcherCore {
             match poll_input(cx) {
                 Poll::Ready(Some(Ok(record))) => {
                     if let Err(err) = record.validate_for_write() {
-                        return self.fail(TryBatchError::Validation(err));
+                        return self.fail_validation(err);
                     }
                     let record_bytes = record.metered_bytes();
                     if let Err(err) =
                         validate_record_size(record_bytes, self.config.max_batch_bytes)
                     {
-                        return self.fail(TryBatchError::Validation(err));
+                        return self.fail_validation(err);
                     }
 
                     if !self.acc.is_empty() && self.acc.would_overflow(record_bytes) {
@@ -767,7 +805,7 @@ impl BatcherCore {
 
                     let was_empty = self.acc.is_empty();
                     if let Err(err) = self.push_record(record, record_bytes) {
-                        return self.fail(TryBatchError::Validation(err));
+                        return self.fail_validation(err);
                     }
 
                     if self.acc.is_full() {

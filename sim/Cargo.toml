@@ -44,7 +44,7 @@ rand = "0.10"
 s2-lite = { path = "../lite" }
 s2-sdk = { path = "../sdk", features = ["_hidden"] }
 # CI derives the Go checker revision directly from `sim/Cargo.lock` (see `.github/workflows/ci.yml`).
-s2-verification = { git = "https://github.com/s2-streamstore/s2-verification", rev = "40da722b569d263fe2724ac010ff1c6b18c4334f", version = "0.4.0" }
+s2-verification = { git = "https://github.com/s2-streamstore/s2-verification", rev = "f6766f6b1cabd9cac84b6db8c5deec520ba9f461", version = "0.4.0" }
 s3s = "0.17.0"
 serde_json = "1.0"
 slatedb = { version = "0.18", features = ["lz4", "zstd"] }

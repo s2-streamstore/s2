@@ -1304,8 +1304,8 @@ fn encode_append_batch(
     compression: s2s::CompressionAlgorithm,
     input: AppendInput,
 ) -> (Bytes, BatchMeta) {
-    // Every A2-validated batch (<= 1 MiB) fits well within the 16 MiB S2S frame ceiling, and
-    // compressing into a Vec is infallible.
+    // Every A2-validated batch (<= 1 MiB) fits well within the 2.5 MiB - 1 S2S frame ceiling, and
+    // compressing into a Vec (with C6 uncompressed fallback) is infallible.
     let meta = BatchMeta {
         record_count: input.records().len() as u64,
         match_seq_num: input.match_seq_num(),
