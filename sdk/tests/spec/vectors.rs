@@ -1390,6 +1390,31 @@ async fn spec_d4_wall_clock_and_metrics_timestamps() {
             other => panic!("{label}: unexpected field {other:?}"),
         }
     }
+
+    // Distinct fractional endpoints ensure `start` and `end` are neither swapped nor duplicated.
+    let start_ts: Timestamp = "2025-01-01T00:00:01.900Z".parse().unwrap();
+    let end_ts: Timestamp = "2025-01-01T00:00:10.750Z".parse().unwrap();
+    s2.get_account_metrics(AccountMetricSet::AccountOps(start_ts..end_ts, None))
+        .await
+        .expect("distinct fractional range succeeds");
+    let query = last_query
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("metrics query captured");
+    let params: Vec<(&str, &str)> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+    assert_eq!(
+        params
+            .iter()
+            .find_map(|&(k, v)| (k == "start").then_some(v)),
+        Some("1735689601"),
+        "expected floored start in `{query}`"
+    );
+    assert_eq!(
+        params.iter().find_map(|&(k, v)| (k == "end").then_some(v)),
+        Some("1735689610"),
+        "expected floored end in `{query}`"
+    );
 }
 
 #[derive(Deserialize)]

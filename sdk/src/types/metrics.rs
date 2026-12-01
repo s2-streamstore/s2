@@ -112,45 +112,33 @@ impl AccountMetricSet {
     pub(crate) fn try_into_api(
         self,
     ) -> Result<api::metrics::AccountMetricSetRequest, ValidationError> {
-        let (set, start, end, interval, token_ids) = match self {
-            Self::ActiveBasins(range) => {
-                let (start, end) = validate_time_range(range)?;
-                (
-                    api::metrics::AccountMetricSet::ActiveBasins,
-                    Some(start),
-                    Some(end),
-                    None,
-                    Vec::new(),
-                )
-            }
-            Self::AccountOps(range, interval) => {
-                let (start, end) = validate_time_range(range)?;
-                (
-                    api::metrics::AccountMetricSet::AccountOps,
-                    Some(start),
-                    Some(end),
-                    interval,
-                    Vec::new(),
-                )
-            }
-            Self::EstimatedBillableUsage(range, interval) => {
-                let (start, end) = validate_time_range(range)?;
-                (
-                    api::metrics::AccountMetricSet::EstimatedBillableUsage,
-                    Some(start),
-                    Some(end),
-                    interval,
-                    Vec::new(),
-                )
-            }
+        let (set, range, interval, token_ids) = match self {
+            Self::ActiveBasins(range) => (
+                api::metrics::AccountMetricSet::ActiveBasins,
+                Some(range),
+                None,
+                Vec::new(),
+            ),
+            Self::AccountOps(range, interval) => (
+                api::metrics::AccountMetricSet::AccountOps,
+                Some(range),
+                interval,
+                Vec::new(),
+            ),
+            Self::EstimatedBillableUsage(range, interval) => (
+                api::metrics::AccountMetricSet::EstimatedBillableUsage,
+                Some(range),
+                interval,
+                Vec::new(),
+            ),
             Self::TokenActivity(token_ids) => (
                 api::metrics::AccountMetricSet::TokenActivity,
-                None,
                 None,
                 None,
                 token_ids,
             ),
         };
+        let (start, end) = range.map(validate_time_range).transpose()?.unzip();
         Ok(api::metrics::AccountMetricSetRequest {
             set,
             start,

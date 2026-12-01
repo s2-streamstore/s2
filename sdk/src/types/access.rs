@@ -248,6 +248,8 @@ pub enum ResourceSet<T> {
     Unknown(String),
 }
 
+type ApiResourceSet<T, P> = MaybeKnown<api::access::ResourceSet<api::access::MaybeEmpty<T>, P>>;
+
 impl<T> ResourceSet<T> {
     /// Match all resources (equivalent to an empty prefix).
     #[must_use]
@@ -261,30 +263,26 @@ impl<T> ResourceSet<T> {
         Self::Prefix(prefix.into())
     }
 
-    pub(crate) fn from_api<P: Into<String>>(
-        value: MaybeKnown<api::access::ResourceSet<api::access::MaybeEmpty<T>, P>>,
-    ) -> Self {
-        use api::access::{MaybeEmpty, ResourceSet as ApiResourceSet};
+    pub(crate) fn from_api<P: Into<String>>(value: ApiResourceSet<T, P>) -> Self {
+        use api::access::{MaybeEmpty, ResourceSet as WireResourceSet};
         match value {
-            MaybeKnown::Known(ApiResourceSet::Exact(MaybeEmpty::NonEmpty(e))) => Self::Exact(e),
-            MaybeKnown::Known(ApiResourceSet::Exact(MaybeEmpty::Empty)) => Self::None,
-            MaybeKnown::Known(ApiResourceSet::Prefix(p)) => Self::Prefix(p.into()),
+            MaybeKnown::Known(WireResourceSet::Exact(MaybeEmpty::NonEmpty(e))) => Self::Exact(e),
+            MaybeKnown::Known(WireResourceSet::Exact(MaybeEmpty::Empty)) => Self::None,
+            MaybeKnown::Known(WireResourceSet::Prefix(p)) => Self::Prefix(p.into()),
             MaybeKnown::Unknown(name) => Self::Unknown(name),
         }
     }
 
-    pub(crate) fn try_into_api<P>(
-        self,
-    ) -> Result<MaybeKnown<api::access::ResourceSet<api::access::MaybeEmpty<T>, P>>, ValidationError>
+    pub(crate) fn try_into_api<P>(self) -> Result<Option<ApiResourceSet<T, P>>, ValidationError>
     where
         P: TryFrom<String, Error = ValidationError>,
     {
-        use api::access::{MaybeEmpty, ResourceSet as ApiResourceSet};
+        use api::access::{MaybeEmpty, ResourceSet as WireResourceSet};
         Ok(match self {
-            Self::None => ApiResourceSet::Exact(MaybeEmpty::Empty).into(),
-            Self::Exact(e) => ApiResourceSet::Exact(MaybeEmpty::NonEmpty(e)).into(),
-            Self::Prefix(p) => ApiResourceSet::Prefix(P::try_from(p)?).into(),
-            Self::Unknown(name) => MaybeKnown::Unknown(name),
+            Self::None => None,
+            Self::Exact(e) => Some(WireResourceSet::Exact(MaybeEmpty::NonEmpty(e)).into()),
+            Self::Prefix(p) => Some(WireResourceSet::Prefix(P::try_from(p)?).into()),
+            Self::Unknown(name) => Some(MaybeKnown::Unknown(name)),
         })
     }
 }
@@ -727,22 +725,10 @@ impl AccessTokenScope {
     }
 
     pub(crate) fn try_into_api(self) -> Result<api::access::AccessTokenScope, ValidationError> {
-        let basins = match self.basins {
-            ResourceSet::None => None,
-            other => Some(other.try_into_api::<BasinNamePrefix>()?),
-        };
-        let streams = match self.streams {
-            ResourceSet::None => None,
-            other => Some(other.try_into_api::<StreamNamePrefix>()?),
-        };
-        let access_tokens = match self.access_tokens {
-            ResourceSet::None => None,
-            other => Some(other.try_into_api::<AccessTokenIdPrefix>()?),
-        };
         Ok(api::access::AccessTokenScope {
-            basins,
-            streams,
-            access_tokens,
+            basins: self.basins.try_into_api::<BasinNamePrefix>()?,
+            streams: self.streams.try_into_api::<StreamNamePrefix>()?,
+            access_tokens: self.access_tokens.try_into_api::<AccessTokenIdPrefix>()?,
             op_groups: self.op_group_perms.map(OperationGroupPermissions::into_api),
             ops: if self.ops.is_empty() {
                 None

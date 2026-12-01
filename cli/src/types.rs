@@ -1181,14 +1181,11 @@ mod tests {
     #[test]
     fn matcher_summaries_render_any_prefix_and_exact() {
         assert_eq!(
-            BasinMatcher::Prefix("".parse().unwrap()).summary(),
+            BasinMatcher::Prefix("".into()).summary(),
             "*",
             "an empty prefix matches any resource"
         );
-        assert_eq!(
-            BasinMatcher::Prefix("ls-".parse().unwrap()).summary(),
-            "ls-*"
-        );
+        assert_eq!(BasinMatcher::Prefix("ls-".into()).summary(), "ls-*");
         assert_eq!(
             BasinMatcher::Exact("exact-basin".parse().unwrap()).summary(),
             "exact-basin"
@@ -1268,8 +1265,8 @@ mod tests {
             auto_prefix_streams: false,
             network_policy: None,
             scope: AccessTokenScope {
-                basins: Some(BasinMatcher::Prefix("".parse().unwrap())),
-                streams: Some(StreamMatcher::Prefix("tenant/".parse().unwrap())),
+                basins: Some(BasinMatcher::Prefix("".into())),
+                streams: Some(StreamMatcher::Prefix("tenant/".into())),
                 access_tokens: None,
                 op_group_perms: Some(PermittedOperationGroups {
                     account: Some(rw(true, false)),

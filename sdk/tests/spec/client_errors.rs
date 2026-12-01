@@ -3068,42 +3068,23 @@ async fn spec_t3_session_handshakes_honor_retry_after_ms_above_max_base_delay() 
 
 // spec: r1 E7, M6, M7
 #[tokio::test]
-async fn plain_string_list_and_resource_set_validation_and_handle_ergonomics() {
-    use s2_sdk::{
-        read_session::{ReadSessionInput, ReadSessionRetryPolicy},
-        types::{
-            ListAccessTokensInput, ListAllAccessTokensInput, ListAllBasinsInput,
-            ListAllNetworkPoliciesInput, ListAllStreamsInput, ListNetworkPoliciesInput,
-            ListStreamsInput, ResourceSet,
-        },
+async fn plain_string_list_and_resource_set_validation() {
+    use s2_sdk::types::{
+        ListAccessTokensInput, ListAllAccessTokensInput, ListAllBasinsInput,
+        ListAllNetworkPoliciesInput, ListAllStreamsInput, ListNetworkPoliciesInput,
+        ListStreamsInput, ResourceSet,
     };
 
-    let server = MockH2Server::start(|_conn_id, req, respond| async move {
-        let path = req.uri().path();
-        if path.starts_with("/v1/basins") {
-            send_json(
-                respond,
-                201,
-                r#"{"name":"test-basin","created_at":"2026-01-01T00:00:00Z"}"#,
-            );
-        } else if path.starts_with("/v1/streams") {
-            send_json(
-                respond,
-                201,
-                r#"{"name":"test-stream","created_at":"2026-01-01T00:00:00Z"}"#,
-            );
-        } else {
-            send_json(respond, 200, "{}");
-        }
+    let server = MockH2Server::start(|_conn_id, _req, respond| async move {
+        send_json(respond, 200, "{}");
     })
     .await;
     let client = server.client(no_retry_config());
-    let (basin_name, stream_name) = test_basin_and_stream();
-    let basin = client.basin(basin_name.clone());
-    let stream = basin.stream(stream_name.clone());
+    let (basin_name, _stream_name) = test_basin_and_stream();
+    let basin = client.basin(basin_name);
 
-    // 1. Plain-string list prefix/start_after and ResourceSet::Prefix fail at call time with E7
-    //    context and zero HTTP requests.
+    // Plain-string list prefix/start_after and ResourceSet::Prefix fail at call time with E7
+    // context and zero HTTP requests.
     let assert_val = |label: &str, err: RequestError, ctx: &str| {
         assert!(
             matches!(err, RequestError::Validation(_)),
@@ -3205,8 +3186,37 @@ async fn plain_string_list_and_resource_set_validation_and_handle_ergonomics() {
         0,
         "validation failures must send zero HTTP requests"
     );
+}
 
-    // 2. From<BasinName> / From<StreamName> work directly on create_* and ensure_*.
+#[tokio::test]
+async fn handle_ergonomics_from_name_borrow_modifiers_and_read_session_input() {
+    use s2_sdk::read_session::{ReadSessionInput, ReadSessionRetryPolicy};
+
+    let server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let path = req.uri().path();
+        if path.starts_with("/v1/basins") {
+            send_json(
+                respond,
+                201,
+                r#"{"name":"test-basin","created_at":"2026-01-01T00:00:00Z"}"#,
+            );
+        } else if path.starts_with("/v1/streams") {
+            send_json(
+                respond,
+                201,
+                r#"{"name":"test-stream","created_at":"2026-01-01T00:00:00Z"}"#,
+            );
+        } else {
+            send_json(respond, 200, r#"{}"#);
+        }
+    })
+    .await;
+    let client = server.client(no_retry_config());
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let basin = client.basin(basin_name.clone());
+    let stream = basin.stream(stream_name.clone());
+
+    // 1. From<BasinName> / From<StreamName> work directly on create_* and ensure_*.
     assert_eq!(
         client.create_basin(basin_name.clone()).await.unwrap().name,
         basin_name
@@ -3234,7 +3244,7 @@ async fn plain_string_list_and_resource_set_validation_and_handle_ergonomics() {
         stream_name
     );
 
-    // 3. `&self` on with_retry and with_encryption_key leaves parent handles usable.
+    // 2. `&self` on with_retry and with_encryption_key leaves parent handles usable.
     let retry2 = RetryConfig::new().with_max_attempts(2);
     let _client2 = client.with_retry(retry2).unwrap();
     let _basin2 = basin.with_retry(retry2).unwrap();
@@ -3244,14 +3254,14 @@ async fn plain_string_list_and_resource_set_validation_and_handle_ergonomics() {
     assert!(format!("{enc_stream:?}").contains("encrypted: true"));
     assert!(format!("{stream:?}").contains("encrypted: false"));
 
-    // 4. ReadSessionInput builders & conversions.
+    // 3. ReadSessionInput builders & conversions.
     let rs_input = ReadSessionInput::new(ReadStart::SeqNum(0))
         .with_count(5)
         .with_clamp(true)
         .with_retry_policy(ReadSessionRetryPolicy::Unbounded);
-    assert_eq!(rs_input.start(), ReadStart::SeqNum(0));
-    assert_eq!(rs_input.count(), Some(5));
-    assert!(rs_input.clamp());
+    assert_eq!(rs_input.read_input().start(), ReadStart::SeqNum(0));
+    assert_eq!(rs_input.read_input().count(), Some(5));
+    assert!(rs_input.read_input().clamp());
     assert_eq!(rs_input.retry_policy(), ReadSessionRetryPolicy::Unbounded);
     let _ = stream.read_session(rs_input).unwrap();
     let _ = stream.read_batch_session(ReadStart::TAIL).unwrap();

@@ -131,48 +131,6 @@ impl ReadSessionInput {
         &self.read
     }
 
-    /// Return the starting position.
-    #[must_use]
-    pub fn start(&self) -> ReadStart {
-        self.read.start()
-    }
-
-    /// Return whether to start from the tail if the requested starting position is beyond it.
-    #[must_use]
-    pub fn clamp(&self) -> bool {
-        self.read.clamp()
-    }
-
-    /// Return the limit on number of records, if set.
-    #[must_use]
-    pub fn count(&self) -> Option<u64> {
-        self.read.count()
-    }
-
-    /// Return the limit on total metered bytes of records, if set.
-    #[must_use]
-    pub fn bytes(&self) -> Option<u64> {
-        self.read.bytes()
-    }
-
-    /// Return the exclusive stop timestamp, if set.
-    #[must_use]
-    pub fn until(&self) -> Option<u64> {
-        self.read.until()
-    }
-
-    /// Return the number of seconds to wait for new records before stopping, if set.
-    #[must_use]
-    pub fn wait_secs(&self) -> Option<u32> {
-        self.read.wait_secs()
-    }
-
-    /// Return the stream configuration to apply if the stream is created on read, if set.
-    #[must_use]
-    pub fn stream_config(&self) -> Option<&StreamConfig> {
-        self.read.stream_config()
-    }
-
     /// Return the configured retry policy.
     #[must_use]
     pub fn retry_policy(&self) -> ReadSessionRetryPolicy {

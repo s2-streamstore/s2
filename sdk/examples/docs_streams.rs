@@ -8,9 +8,7 @@ use s2_sdk::{
     S2,
     append_session::AppendSessionConfig,
     producer::ProducerConfig,
-    types::{
-        AppendRecord, BasinName, CreateStreamInput, ReadInput, ReadStart, StreamName, Timestamp,
-    },
+    types::{AppendRecord, BasinName, ReadInput, ReadStart, StreamName, Timestamp},
 };
 
 #[tokio::main]
@@ -25,9 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create a temporary stream for examples
     let stream_name: StreamName =
         format!("docs-streams-{}", Timestamp::now().as_millisecond()).parse()?;
-    basin
-        .create_stream(CreateStreamInput::new(stream_name.clone()))
-        .await?;
+    basin.create_stream(stream_name.clone()).await?;
 
     // ANCHOR: simple-append
     let stream = basin.stream(stream_name.clone());

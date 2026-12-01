@@ -305,12 +305,10 @@ impl BaseClient {
         retry: RetryConfig,
         scope: OpScope<'_>,
     ) -> Result<Self, ValidationError> {
-        retry
-            .validate()
-            .map_err(|err| scope.context(1).format_validation(err))?;
+        retry.validate().map_err(|err| scope.validation(err))?;
         Ok(Self {
-            inner: self.inner.clone(),
             retry,
+            ..self.clone()
         })
     }
 
@@ -802,10 +800,8 @@ impl BasinClient {
         };
         let base = self.base.with_retry(retry, scope)?;
         Ok(Self {
-            name: self.name.clone(),
             base,
-            base_url: self.base_url.clone(),
-            basin_header: self.basin_header.clone(),
+            ..self.clone()
         })
     }
 

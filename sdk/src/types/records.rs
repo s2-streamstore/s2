@@ -230,6 +230,11 @@ impl AppendRecord {
     }
 
     /// Return the metered byte size of this record.
+    ///
+    /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
+    /// Use this size when reserving capacity on an
+    /// [`AppendSession`](crate::append_session::AppendSession) or
+    /// [`Producer`](crate::producer::Producer).
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
         record_metered_bytes(&self.headers, &self.body)
@@ -1017,6 +1022,8 @@ impl SequencedRecord {
     }
 
     /// Return the metered byte size of this record.
+    ///
+    /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
         record_metered_bytes(&self.headers, &self.body)

@@ -79,6 +79,10 @@ impl<'a> OpScope<'a> {
             read_only: self.read_only,
         })))
     }
+
+    pub(crate) fn validation(self, detail: impl fmt::Display) -> ValidationError {
+        self.context(1).format_validation(detail)
+    }
 }
 
 /// Context attached to SDK errors for diagnostic display (`E7`) and read-only classification.

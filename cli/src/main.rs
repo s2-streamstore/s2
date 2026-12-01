@@ -1202,7 +1202,7 @@ fn print_time_range(range: Option<&ops::MetricsRange>) {
     if let Some(range) = range {
         print!(
             "{}",
-            metrics::render_time_range(range.range.start, range.range.end)
+            metrics::render_time_range(range.span.start, range.span.end)
         );
     }
 }

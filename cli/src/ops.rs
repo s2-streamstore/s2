@@ -466,12 +466,31 @@ pub async fn set_default_location(
 /// The time range and optional interval requested for a metrics query.
 #[derive(Debug, Clone)]
 pub struct MetricsRange {
-    pub range: Range<Timestamp>,
+    pub span: Range<Timestamp>,
     pub interval: Option<TimeseriesInterval>,
 }
 
 /// The time range and interval asked for, alongside the metrics, for a metric set that takes them.
 pub type MetricsInRange = (Option<MetricsRange>, Vec<Metric>);
+
+fn ranged_span<S>(
+    args: &TimeRangeArgs,
+    make: impl FnOnce(Range<Timestamp>) -> S,
+) -> (MetricsRange, S) {
+    let range = resolve_time_range(args, None::<Interval>);
+    let set = make(range.span.clone());
+    (range, set)
+}
+
+fn ranged<S>(
+    args: &TimeRangeArgs,
+    interval: Option<impl Into<TimeseriesInterval>>,
+    make: impl FnOnce(Range<Timestamp>, Option<TimeseriesInterval>) -> S,
+) -> (MetricsRange, S) {
+    let range = resolve_time_range(args, interval);
+    let set = make(range.span.clone(), range.interval.clone());
+    (range, set)
+}
 
 pub async fn get_account_metrics(
     s2: &S2,
@@ -481,22 +500,20 @@ pub async fn get_account_metrics(
 
     let (range, set) = match args.metric {
         AccountMetricCommand::ActiveBasins(t) => {
-            let range = resolve_time_range(&t, None::<Interval>);
-            let set = AccountMetricSet::ActiveBasins(range.range.clone());
-            (Some(range), set)
+            let (r, s) = ranged_span(&t, AccountMetricSet::ActiveBasins);
+            (Some(r), s)
         }
         AccountMetricCommand::AccountOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = AccountMetricSet::AccountOps(range.range.clone(), range.interval.clone());
-            (Some(range), set)
+            let (r, s) = ranged(&t.time_range, t.interval, AccountMetricSet::AccountOps);
+            (Some(r), s)
         }
         AccountMetricCommand::EstimatedBillableUsage(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = AccountMetricSet::EstimatedBillableUsage(
-                range.range.clone(),
-                range.interval.clone(),
+            let (r, s) = ranged(
+                &t.time_range,
+                t.interval,
+                AccountMetricSet::EstimatedBillableUsage,
             );
-            (Some(range), set)
+            (Some(r), s)
         }
         AccountMetricCommand::TokenActivity(t) => {
             (None, AccountMetricSet::TokenActivity(t.token_ids))
@@ -517,35 +534,21 @@ pub async fn get_basin_metrics(
     use crate::cli::BasinMetricCommand;
 
     let (range, set) = match args.metric {
-        BasinMetricCommand::Storage(t) => {
-            let range = resolve_time_range(&t, None::<Interval>);
-            let set = BasinMetricSet::Storage(range.range.clone());
-            (range, set)
-        }
+        BasinMetricCommand::Storage(t) => ranged_span(&t, BasinMetricSet::Storage),
         BasinMetricCommand::AppendOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = BasinMetricSet::AppendOps(range.range.clone(), range.interval.clone());
-            (range, set)
+            ranged(&t.time_range, t.interval, BasinMetricSet::AppendOps)
         }
         BasinMetricCommand::ReadOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = BasinMetricSet::ReadOps(range.range.clone(), range.interval.clone());
-            (range, set)
+            ranged(&t.time_range, t.interval, BasinMetricSet::ReadOps)
         }
         BasinMetricCommand::ReadThroughput(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = BasinMetricSet::ReadThroughput(range.range.clone(), range.interval.clone());
-            (range, set)
+            ranged(&t.time_range, t.interval, BasinMetricSet::ReadThroughput)
         }
         BasinMetricCommand::AppendThroughput(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = BasinMetricSet::AppendThroughput(range.range.clone(), range.interval.clone());
-            (range, set)
+            ranged(&t.time_range, t.interval, BasinMetricSet::AppendThroughput)
         }
         BasinMetricCommand::BasinOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = BasinMetricSet::BasinOps(range.range.clone(), range.interval.clone());
-            (range, set)
+            ranged(&t.time_range, t.interval, BasinMetricSet::BasinOps)
         }
     };
 
@@ -563,11 +566,7 @@ pub async fn get_stream_metrics(
     use crate::cli::StreamMetricCommand;
 
     let (range, set) = match args.metric {
-        StreamMetricCommand::Storage(t) => {
-            let range = resolve_time_range(&t, None::<Interval>);
-            let set = StreamMetricSet::Storage(range.range.clone());
-            (range, set)
-        }
+        StreamMetricCommand::Storage(t) => ranged_span(&t, StreamMetricSet::Storage),
     };
 
     let metrics = s2
@@ -983,7 +982,7 @@ fn resolve_time_range(
     let start = Timestamp::from_second(i64::from(start)).expect("u32 fits in Timestamp");
     let end = Timestamp::from_second(i64::from(end)).expect("u32 fits in Timestamp");
     MetricsRange {
-        range: start..end,
+        span: start..end,
         interval: interval.map(Into::into),
     }
 }
