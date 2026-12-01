@@ -16,7 +16,7 @@ use http::{
     header::HeaderValue,
     uri::{Authority, Scheme},
 };
-use rustls::crypto::CryptoProvider;
+use rustls::{RootCertStore, crypto::CryptoProvider};
 use s2_api::v1::stream::s2s::CompressionAlgorithm;
 use s2_common::basin::BasinName;
 use secrecy::{ExposeSecret, SecretBox, SecretString};
@@ -928,6 +928,202 @@ impl Http2Config {
 
 const DEFAULT_USER_AGENT: &str = concat!("s2-sdk-rust/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Clone, Default)]
+pub(crate) enum RootCerts {
+    #[default]
+    Default,
+    #[cfg(feature = "rustls-native-roots")]
+    Native,
+    #[cfg(feature = "rustls-webpki-roots")]
+    Webpki,
+    Custom(Arc<RootCertStore>),
+}
+
+impl fmt::Debug for RootCerts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            #[cfg(feature = "rustls-native-roots")]
+            Self::Native => f.write_str("Native"),
+            #[cfg(feature = "rustls-webpki-roots")]
+            Self::Webpki => f.write_str("Webpki"),
+            Self::Custom(store) => f.debug_tuple("Custom").field(&store.len()).finish(),
+        }
+    }
+}
+
+/// TLS settings for HTTPS connections made by [`S2`](crate::S2).
+///
+/// Defaults to verified TLS using the crate's enabled root-store and crypto-provider features
+/// (`rustls-native-roots` and `rustls-aws-lc-rs` by default). Plaintext `http://` endpoints do not
+/// initialize TLS.
+#[derive(Clone, Default)]
+#[must_use]
+pub struct TlsConfig {
+    pub(crate) insecure_skip_cert_verification: bool,
+    pub(crate) crypto_provider: Option<Arc<CryptoProvider>>,
+    pub(crate) root_certs: RootCerts,
+}
+
+impl fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field(
+                "insecure_skip_cert_verification",
+                &self.insecure_skip_cert_verification,
+            )
+            .field(
+                "crypto_provider",
+                &self.crypto_provider.as_ref().map(|_| ".."),
+            )
+            .field("root_certs", &self.root_certs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TlsConfig {
+    /// Start from the SDK TLS defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return whether TLS certificate verification is disabled.
+    #[must_use]
+    pub fn insecure_skip_cert_verification(&self) -> bool {
+        self.insecure_skip_cert_verification
+    }
+
+    /// Return the explicitly configured rustls crypto provider, if set.
+    #[must_use]
+    pub fn crypto_provider(&self) -> Option<&Arc<CryptoProvider>> {
+        self.crypto_provider.as_ref()
+    }
+
+    /// Return the explicitly configured custom rustls root certificate store, if set.
+    #[must_use]
+    pub fn root_cert_store(&self) -> Option<&Arc<RootCertStore>> {
+        match &self.root_certs {
+            RootCerts::Custom(store) => Some(store),
+            _ => None,
+        }
+    }
+
+    /// Skip TLS certificate verification (insecure).
+    ///
+    /// This is useful for connecting to endpoints with self-signed certificates
+    /// or certificates that don't match the hostname (similar to `curl -k`).
+    ///
+    /// # Warning
+    ///
+    /// This disables certificate verification and should only be used for
+    /// testing or development purposes. **Never use this in production.**
+    ///
+    /// Defaults to `false`.
+    pub fn with_insecure_skip_cert_verification(self, skip: bool) -> Self {
+        Self {
+            insecure_skip_cert_verification: skip,
+            ..self
+        }
+    }
+
+    /// Use a specific rustls crypto provider for SDK TLS connections.
+    ///
+    /// When not set explicitly on [`TlsConfig`], HTTPS connections resolve a provider in this
+    /// order:
+    ///
+    /// 1. Rustls's process-global default provider ([`CryptoProvider::get_default`], installed via
+    ///    [`CryptoProvider::install_default`]), if one has been installed.
+    /// 2. Compile-time crate feature fallback: `rustls-aws-lc-rs` (enabled by default), then
+    ///    `rustls-ring`.
+    /// 3. Otherwise, client initialization returns a [`ValidationError`] for HTTPS endpoints.
+    ///
+    /// Use this method to override the process-global or feature-default provider for a single
+    /// client (for example, to select a custom [`CryptoProvider`] or pick between `aws-lc-rs` and
+    /// `ring`).
+    pub fn with_crypto_provider(self, provider: impl Into<Arc<CryptoProvider>>) -> Self {
+        Self {
+            crypto_provider: Some(provider.into()),
+            ..self
+        }
+    }
+
+    /// Use rustls's `aws-lc-rs` crypto provider.
+    ///
+    /// Requires the `rustls-aws-lc-rs` crate feature.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    pub fn with_aws_lc_rs_crypto_provider(self) -> Self {
+        self.with_crypto_provider(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
+    /// Use rustls's `ring` crypto provider.
+    ///
+    /// Requires the `rustls-ring` crate feature.
+    #[cfg(feature = "rustls-ring")]
+    pub fn with_ring_crypto_provider(self) -> Self {
+        self.with_crypto_provider(rustls::crypto::ring::default_provider())
+    }
+
+    /// Use an explicit rustls [`RootCertStore`] for verifying server certificates.
+    ///
+    /// Replaces the default OS / `webpki-roots` trust store for this client, allowing verified TLS
+    /// against private CAs (or custom combined root stores) without enabling
+    /// [`with_insecure_skip_cert_verification`](Self::with_insecure_skip_cert_verification). Works
+    /// even when `default-features = false` (neither `rustls-native-roots` nor
+    /// `rustls-webpki-roots` is required).
+    ///
+    /// An empty store fails with [`ValidationError`] in [`Self::validate`] and
+    /// [`S2::new`](crate::S2::new).
+    pub fn with_root_cert_store(self, store: impl Into<Arc<RootCertStore>>) -> Self {
+        Self {
+            root_certs: RootCerts::Custom(store.into()),
+            ..self
+        }
+    }
+
+    /// Explicitly use the host operating system's native root certificates.
+    ///
+    /// Requires the `rustls-native-roots` crate feature.
+    #[cfg(feature = "rustls-native-roots")]
+    pub fn with_native_roots(self) -> Self {
+        Self {
+            root_certs: RootCerts::Native,
+            ..self
+        }
+    }
+
+    /// Explicitly use the bundled Mozilla (`webpki-roots`) root certificates.
+    ///
+    /// Useful when workspace feature unification enables both `rustls-native-roots` and
+    /// `rustls-webpki-roots` and you want deterministic bundled roots rather than probing the host
+    /// trust store.
+    ///
+    /// Requires the `rustls-webpki-roots` crate feature.
+    #[cfg(feature = "rustls-webpki-roots")]
+    pub fn with_webpki_roots(self) -> Self {
+        Self {
+            root_certs: RootCerts::Webpki,
+            ..self
+        }
+    }
+
+    /// Validate this TLS configuration.
+    ///
+    /// [`S2::new`](crate::S2::new) calls this automatically before initializing the transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if a custom [`RootCertStore`] was configured via
+    /// [`with_root_cert_store`](Self::with_root_cert_store) and is empty.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let RootCerts::Custom(store) = &self.root_certs
+            && store.is_empty()
+        {
+            return Err("TLS root certificate store must not be empty".into());
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for [`S2`](crate::S2).
 #[derive(Clone)]
 #[must_use]
@@ -941,8 +1137,7 @@ pub struct S2Config {
     pub(crate) compression: Compression,
     pub(crate) user_agent: Cow<'static, str>,
     pub(crate) default_headers: HeaderMap,
-    pub(crate) insecure_skip_cert_verification: bool,
-    pub(crate) rustls_crypto_provider: Option<Arc<CryptoProvider>>,
+    pub(crate) tls: TlsConfig,
 }
 
 impl fmt::Debug for S2Config {
@@ -956,14 +1151,7 @@ impl fmt::Debug for S2Config {
             .field("retry", &self.retry)
             .field("compression", &self.compression)
             .field("user_agent", &self.user_agent)
-            .field(
-                "insecure_skip_cert_verification",
-                &self.insecure_skip_cert_verification,
-            )
-            .field(
-                "rustls_crypto_provider",
-                &self.rustls_crypto_provider.as_ref().map(|_| ".."),
-            )
+            .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
 }
@@ -981,8 +1169,7 @@ impl S2Config {
             compression: Compression::None,
             user_agent: Cow::Borrowed(DEFAULT_USER_AGENT),
             default_headers: HeaderMap::new(),
-            insecure_skip_cert_verification: false,
-            rustls_crypto_provider: None,
+            tls: TlsConfig::new(),
         }
     }
 
@@ -1059,16 +1246,9 @@ impl S2Config {
         self.compression
     }
 
-    /// Return whether TLS certificate verification is disabled.
-    #[must_use]
-    pub fn insecure_skip_cert_verification(&self) -> bool {
-        self.insecure_skip_cert_verification
-    }
-
-    /// Return the explicitly configured rustls crypto provider, if set.
-    #[must_use]
-    pub fn rustls_crypto_provider(&self) -> Option<&Arc<CryptoProvider>> {
-        self.rustls_crypto_provider.as_ref()
+    /// Return the TLS configuration for HTTPS connections.
+    pub fn tls(&self) -> &TlsConfig {
+        &self.tls
     }
 
     pub(crate) fn validate_and_parse_user_agent(&self) -> Result<HeaderValue, ValidationError> {
@@ -1105,6 +1285,7 @@ impl S2Config {
         };
         self.retry.validate()?;
         self.http2.validate()?;
+        self.tls.validate()?;
         Ok(user_agent)
     }
 
@@ -1202,59 +1383,11 @@ impl S2Config {
         }
     }
 
-    /// Skip TLS certificate verification (insecure).
+    /// Override TLS settings for HTTPS connections.
     ///
-    /// This is useful for connecting to endpoints with self-signed certificates
-    /// or certificates that don't match the hostname (similar to `curl -k`).
-    ///
-    /// # Warning
-    ///
-    /// This disables certificate verification and should only be used for
-    /// testing or development purposes. **Never use this in production.**
-    ///
-    /// Defaults to `false`.
-    pub fn with_insecure_skip_cert_verification(self, skip: bool) -> Self {
-        Self {
-            insecure_skip_cert_verification: skip,
-            ..self
-        }
-    }
-
-    /// Use a specific rustls crypto provider for SDK TLS connections.
-    ///
-    /// When not set explicitly on [`S2Config`], HTTPS connections resolve a provider in this
-    /// order:
-    ///
-    /// 1. Rustls's process-global default provider ([`CryptoProvider::get_default`], installed via
-    ///    [`CryptoProvider::install_default`]), if one has been installed.
-    /// 2. Compile-time crate feature fallback: `rustls-aws-lc-rs` (enabled by default), then
-    ///    `rustls-ring`.
-    /// 3. Otherwise, client initialization returns a [`ValidationError`] for HTTPS endpoints.
-    ///
-    /// Use this method to override the process-global or feature-default provider for a single
-    /// client (for example, to select a custom [`CryptoProvider`] or pick between `aws-lc-rs` and
-    /// `ring`).
-    pub fn with_rustls_crypto_provider(self, provider: impl Into<Arc<CryptoProvider>>) -> Self {
-        Self {
-            rustls_crypto_provider: Some(provider.into()),
-            ..self
-        }
-    }
-
-    /// Use rustls's `aws-lc-rs` crypto provider.
-    ///
-    /// Requires the `rustls-aws-lc-rs` crate feature.
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    pub fn with_rustls_aws_lc_rs_crypto_provider(self) -> Self {
-        self.with_rustls_crypto_provider(rustls::crypto::aws_lc_rs::default_provider())
-    }
-
-    /// Use rustls's `ring` crypto provider.
-    ///
-    /// Requires the `rustls-ring` crate feature.
-    #[cfg(feature = "rustls-ring")]
-    pub fn with_rustls_ring_crypto_provider(self) -> Self {
-        self.with_rustls_crypto_provider(rustls::crypto::ring::default_provider())
+    /// See [`TlsConfig`] for defaults and root-certificate / crypto-provider options.
+    pub fn with_tls(self, tls: TlsConfig) -> Self {
+        Self { tls, ..self }
     }
 
     /// Set a custom `User-Agent` header value.

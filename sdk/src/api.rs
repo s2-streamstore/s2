@@ -204,12 +204,8 @@ impl BaseClient {
                 shutdown,
             ))
         } else {
-            let connector = client::default_connector(
-                Some(config.connection_timeout),
-                config.insecure_skip_cert_verification,
-                config.rustls_crypto_provider.clone(),
-            )
-            .map_err(|e| ValidationError(format!("failed to initialize TLS connector: {e}")))?;
+            let connector = client::default_connector(Some(config.connection_timeout), &config.tls)
+                .map_err(|e| ValidationError(format!("failed to initialize TLS connector: {e}")))?;
             Ok(Self::from_parts(
                 config,
                 default_headers,
@@ -1653,7 +1649,7 @@ mod tests {
             )
             // Skip native root CA loading so the test works in sandboxed
             // CI environments without keychain access.
-            .with_insecure_skip_cert_verification(true);
+            .with_tls(crate::types::TlsConfig::new().with_insecure_skip_cert_verification(true));
         let client = BaseClient::init(&config).expect("client init");
         let url = "https://no-such-basin.invalid/v1/streams"
             .parse::<Uri>()

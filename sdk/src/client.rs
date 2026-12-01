@@ -36,7 +36,7 @@ use tower_service::Service;
 
 use crate::{
     cancel::CancellationToken,
-    types::{Compression, Http2Config},
+    types::{Compression, Http2Config, RootCerts, TlsConfig},
 };
 
 const APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
@@ -874,8 +874,7 @@ pub(crate) fn default_http_connector(connect_timeout: Option<Duration>) -> HttpC
 
 pub(crate) fn default_connector(
     connect_timeout: Option<Duration>,
-    insecure_skip_cert_verification: bool,
-    rustls_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+    tls: &TlsConfig,
 ) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
@@ -883,9 +882,9 @@ pub(crate) fn default_connector(
     if let Some(timeout) = connect_timeout {
         connector.set_connect_timeout(Some(timeout));
     }
-    let rustls_crypto_provider = resolve_rustls_crypto_provider(rustls_crypto_provider)?;
+    let rustls_crypto_provider = resolve_rustls_crypto_provider(tls.crypto_provider.clone())?;
 
-    if insecure_skip_cert_verification {
+    if tls.insecure_skip_cert_verification {
         let builder = HttpsConnectorBuilder::new().with_tls_config(
             rustls::ClientConfig::builder_with_provider(rustls_crypto_provider.clone())
                 .with_safe_default_protocol_versions()
@@ -902,51 +901,80 @@ pub(crate) fn default_connector(
             .wrap_connector(connector));
     }
 
-    build_https_connector_with_roots(rustls_crypto_provider, connector)
+    build_https_connector_with_roots(rustls_crypto_provider, &tls.root_certs, connector)
 }
 
 fn build_https_connector_with_roots(
     rustls_crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+    root_certs: &RootCerts,
     connector: HttpConnector,
 ) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
-    #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
-    let builder = match HttpsConnectorBuilder::new()
-        .with_provider_and_native_roots(rustls_crypto_provider.clone())
-    {
-        Ok(builder) => builder,
-        Err(native_err) => {
-            tracing::debug!(
-                err = %native_err,
-                "native root certificates unavailable; falling back to webpki-roots"
-            );
-            HttpsConnectorBuilder::new()
-                .with_provider_and_webpki_roots(rustls_crypto_provider)
+    let builder = match root_certs {
+        RootCerts::Custom(store) => {
+            if store.is_empty() {
+                return Err(std::io::Error::other(
+                    "TLS root certificate store must not be empty",
+                ));
+            }
+            let tls_config = rustls::ClientConfig::builder_with_provider(rustls_crypto_provider)
+                .with_safe_default_protocol_versions()
                 .map_err(std::io::Error::other)?
+                .with_root_certificates(Arc::clone(store))
+                .with_no_client_auth();
+            HttpsConnectorBuilder::new().with_tls_config(tls_config)
+        }
+        #[cfg(feature = "rustls-native-roots")]
+        RootCerts::Native => {
+            HttpsConnectorBuilder::new().with_provider_and_native_roots(rustls_crypto_provider)?
+        }
+        #[cfg(feature = "rustls-webpki-roots")]
+        RootCerts::Webpki => HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(rustls_crypto_provider)
+            .map_err(std::io::Error::other)?,
+        RootCerts::Default => {
+            #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
+            {
+                match HttpsConnectorBuilder::new()
+                    .with_provider_and_native_roots(rustls_crypto_provider.clone())
+                {
+                    Ok(builder) => builder,
+                    Err(native_err) => {
+                        tracing::debug!(
+                            err = %native_err,
+                            "native root certificates unavailable; falling back to webpki-roots"
+                        );
+                        HttpsConnectorBuilder::new()
+                            .with_provider_and_webpki_roots(rustls_crypto_provider)
+                            .map_err(std::io::Error::other)?
+                    }
+                }
+            }
+            #[cfg(all(feature = "rustls-native-roots", not(feature = "rustls-webpki-roots")))]
+            {
+                HttpsConnectorBuilder::new()
+                    .with_provider_and_native_roots(rustls_crypto_provider)?
+            }
+            #[cfg(all(not(feature = "rustls-native-roots"), feature = "rustls-webpki-roots"))]
+            {
+                HttpsConnectorBuilder::new()
+                    .with_provider_and_webpki_roots(rustls_crypto_provider)
+                    .map_err(std::io::Error::other)?
+            }
+            #[cfg(all(
+                not(feature = "rustls-native-roots"),
+                not(feature = "rustls-webpki-roots")
+            ))]
+            {
+                let _ = (rustls_crypto_provider, connector);
+                return Err(std::io::Error::other(
+                    "no TLS root certificates configured; enable the `rustls-native-roots` or \
+                     `rustls-webpki-roots` feature on `s2-sdk`, or configure \
+                     `TlsConfig::with_root_cert_store(...)`",
+                ));
+            }
         }
     };
 
-    #[cfg(all(feature = "rustls-native-roots", not(feature = "rustls-webpki-roots")))]
-    let builder =
-        HttpsConnectorBuilder::new().with_provider_and_native_roots(rustls_crypto_provider)?;
-
-    #[cfg(all(not(feature = "rustls-native-roots"), feature = "rustls-webpki-roots"))]
-    let builder = HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls_crypto_provider)
-        .map_err(std::io::Error::other)?;
-
-    #[cfg(all(
-        not(feature = "rustls-native-roots"),
-        not(feature = "rustls-webpki-roots")
-    ))]
-    {
-        let _ = (rustls_crypto_provider, connector);
-        Err(std::io::Error::other(
-            "no TLS root certificates configured; enable the `rustls-native-roots` or \
-             `rustls-webpki-roots` feature on `s2-sdk`",
-        ))
-    }
-
-    #[cfg(any(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
     Ok(builder
         .https_only()
         .enable_http2()
@@ -979,7 +1007,7 @@ fn resolve_rustls_crypto_provider_with(
         .ok_or_else(|| {
             std::io::Error::other(
                 "no rustls crypto provider configured; configure \
-                 S2Config::with_rustls_crypto_provider(...) or install a \
+                 TlsConfig::with_crypto_provider(...) or install a \
                  process-global provider with \
                  rustls::crypto::CryptoProvider::install_default()",
             )
@@ -2693,8 +2721,37 @@ mod tests {
     #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     #[test]
     fn default_connector_accepts_explicit_crypto_provider_for_insecure_tls() {
-        let connector = default_connector(None, true, Some(test_rustls_crypto_provider()));
+        let tls = TlsConfig::new()
+            .with_insecure_skip_cert_verification(true)
+            .with_crypto_provider(test_rustls_crypto_provider());
+        let connector = default_connector(None, &tls);
         assert!(connector.is_ok());
+    }
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[test]
+    fn default_connector_accepts_custom_root_cert_store_and_rejects_empty() {
+        let empty_tls = TlsConfig::new()
+            .with_crypto_provider(test_rustls_crypto_provider())
+            .with_root_cert_store(rustls::RootCertStore::empty());
+        assert!(empty_tls.validate().is_err());
+        let err = default_connector(None, &empty_tls).err().unwrap();
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "unexpected error: {err}"
+        );
+
+        let store = rustls::RootCertStore::from_iter([rustls::pki_types::TrustAnchor {
+            subject: b"test-ca".as_slice().into(),
+            subject_public_key_info: b"test-spki".as_slice().into(),
+            name_constraints: None,
+        }]);
+        let custom_tls = TlsConfig::new()
+            .with_crypto_provider(test_rustls_crypto_provider())
+            .with_root_cert_store(store);
+        assert!(custom_tls.validate().is_ok());
+        assert_eq!(custom_tls.root_cert_store().unwrap().len(), 1);
+        assert!(default_connector(None, &custom_tls).is_ok());
     }
 
     #[cfg(all(
@@ -2703,8 +2760,12 @@ mod tests {
     ))]
     #[test]
     fn default_connector_builds_verified_tls_connector() {
-        let connector = default_connector(None, false, Some(test_rustls_crypto_provider()));
-        assert!(connector.is_ok());
+        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
+        assert!(default_connector(None, &tls).is_ok());
+        #[cfg(feature = "rustls-native-roots")]
+        assert!(default_connector(None, &tls.clone().with_native_roots()).is_ok());
+        #[cfg(feature = "rustls-webpki-roots")]
+        assert!(default_connector(None, &tls.with_webpki_roots()).is_ok());
     }
 
     #[cfg(all(
@@ -2714,9 +2775,8 @@ mod tests {
     ))]
     #[test]
     fn default_connector_errors_without_any_root_store_feature() {
-        let err = default_connector(None, false, Some(test_rustls_crypto_provider()))
-            .err()
-            .unwrap();
+        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
+        let err = default_connector(None, &tls).err().unwrap();
         assert!(
             err.to_string()
                 .contains("no TLS root certificates configured"),
@@ -3178,7 +3238,8 @@ mod tests {
         );
         assert!(
             crate::types::S2Config::new("test-token")
-                .rustls_crypto_provider
+                .tls()
+                .crypto_provider()
                 .is_none()
         );
     }
@@ -3214,8 +3275,8 @@ mod tests {
         // S2Config::new leaves the explicit provider unset so process defaults are honored, while
         // still resolving cleanly via the compile-time feature fallback.
         let config = crate::types::S2Config::new("test-token");
-        assert!(config.rustls_crypto_provider.is_none());
-        assert!(resolve_rustls_crypto_provider(config.rustls_crypto_provider).is_ok());
+        assert!(config.tls().crypto_provider().is_none());
+        assert!(resolve_rustls_crypto_provider(config.tls().crypto_provider().cloned()).is_ok());
     }
 
     // spec: r1 C13d
