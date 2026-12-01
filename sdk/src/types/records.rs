@@ -5,7 +5,7 @@ use rand::RngExt;
 use s2_api::v1 as api;
 use s2_common::record::MAX_FENCING_TOKEN_LENGTH;
 
-use super::{RECORD_BATCH_MAX, StreamConfig};
+use super::{RECORD_BATCH_MAX, ReadRetryPolicy, StreamConfig};
 use crate::error::{ProtocolError, ValidationError};
 
 /// Token for fencing appends to a stream.
@@ -766,7 +766,7 @@ pub struct ReadInput {
     until: Option<u64>,
     wait_secs: Option<u32>,
     stream_config: Option<StreamConfig>,
-    retry_policy: super::ReadRetryPolicy,
+    retry_policy: ReadRetryPolicy,
 }
 
 impl From<ReadStart> for ReadInput {
@@ -789,7 +789,7 @@ impl ReadInput {
             until: None,
             wait_secs: None,
             stream_config: None,
-            retry_policy: super::ReadRetryPolicy::default(),
+            retry_policy: ReadRetryPolicy::default(),
         }
     }
 
@@ -837,7 +837,7 @@ impl ReadInput {
 
     /// Return the configured retry policy (`T5b`).
     #[must_use]
-    pub fn retry_policy(&self) -> super::ReadRetryPolicy {
+    pub fn retry_policy(&self) -> ReadRetryPolicy {
         self.retry_policy
     }
 
@@ -897,7 +897,9 @@ impl ReadInput {
 
     /// Set the number of seconds to wait for new records before stopping.
     ///
-    /// Will be clamped to `60` seconds for [`read`](crate::S2Stream::read).
+    /// Will be clamped to `60` seconds for [`read`](crate::S2Stream::read), which replays
+    /// `wait_secs` unchanged on each retry with a per-attempt timeout of
+    /// `request_timeout + wait_secs`.
     ///
     /// Defaults to:
     /// - `0` (no wait) for [`read`](crate::S2Stream::read).
@@ -930,11 +932,12 @@ impl ReadInput {
     /// Applies to unary [`S2Stream::read`](crate::S2Stream::read),
     /// [`S2Stream::read_session`](crate::S2Stream::read_session), and
     /// [`S2Stream::read_batch_session`](crate::S2Stream::read_batch_session).
-    /// Non-retryable failures, cancellation, and [`S2::close`](crate::S2::close) always stop
-    /// retries immediately.
+    /// Non-retryable failures and [`S2::close`](crate::S2::close) stop retries immediately;
+    /// dropping a unary `read` future cancels the call, whereas dropping a session `next()`
+    /// future cancels only that wait (closing or dropping the session stops it).
     ///
-    /// Defaults to [`ReadRetryPolicy::Budgeted`](super::ReadRetryPolicy::Budgeted).
-    pub fn with_retry_policy(self, retry_policy: super::ReadRetryPolicy) -> Self {
+    /// Defaults to [`ReadRetryPolicy::Budgeted`].
+    pub fn with_retry_policy(self, retry_policy: ReadRetryPolicy) -> Self {
         Self {
             retry_policy,
             ..self

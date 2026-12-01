@@ -1014,12 +1014,12 @@ impl S2Stream {
             headers.apply(&mut req);
             req
         });
-        let (batch, _): (api::stream::proto::ReadBatch, u32) = self
-            .client
-            .unary(req, scope)
-            .read_retry_policy(retry_policy)
-            .send_proto::<_, ReadError>()
-            .await?;
+        let mut call = self.client.unary(req, scope);
+        if matches!(retry_policy, crate::types::ReadRetryPolicy::Unbounded) {
+            call = call.unbounded_retries();
+        }
+        let (batch, _): (api::stream::proto::ReadBatch, u32) =
+            call.send_proto::<_, ReadError>().await?;
         Ok(ReadBatch::from_proto(batch))
     }
 

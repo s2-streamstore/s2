@@ -78,10 +78,14 @@ impl RetryBackoff {
         Self::with_max_retries(config, Some(config.max_retries()))
     }
 
+    pub(crate) fn unbounded(config: &RetryConfig) -> Self {
+        Self::with_max_retries(config, None)
+    }
+
     pub(crate) fn for_read(config: &RetryConfig, policy: ReadRetryPolicy) -> Self {
         match policy {
             ReadRetryPolicy::Budgeted => Self::from_config(config),
-            ReadRetryPolicy::Unbounded => Self::with_max_retries(config, None),
+            ReadRetryPolicy::Unbounded => Self::unbounded(config),
         }
     }
 

@@ -1007,7 +1007,8 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
         "E7: expected 4 attempts in `{err}`"
     );
 
-    // 3. T8 cancellation and C12 `S2::close()` stop unbounded unary read promptly during backoff.
+    // 3. T8 cancellation and C12 `S2::close()` stop unbounded unary read during backoff, with zero
+    //    leaked retries even past the `retry-after-ms` deadline.
     let first_seen = Arc::new(tokio::sync::Notify::new());
     let backoff_attempts = Arc::new(AtomicUsize::new(0));
     let backoff_server = MockH2Server::start({
@@ -1021,7 +1022,7 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
                 let resp = http::Response::builder()
                     .status(503)
                     .header("content-type", "application/json")
-                    .header("retry-after-ms", "60000")
+                    .header("retry-after-ms", "80")
                     .body(())
                     .unwrap();
                 if let Ok(mut send) = respond.send_response(resp, false) {
@@ -1036,7 +1037,8 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
     })
     .await;
 
-    // 3a. T8: dropping future during retry-after backoff cancels with zero second request.
+    // 3a. T8: dropping future during the 80 ms retry-after backoff cancels cleanly and emits no
+    //     second request even after waiting past the 80 ms retry deadline.
     let cancel_stream = backoff_server.stream(retry_1);
     let mut read_fut =
         Box::pin(cancel_stream.read(
@@ -1046,11 +1048,18 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
         res = &mut read_fut => panic!("read unexpectedly finished before backoff: {res:?}"),
         _ = first_seen.notified() => {}
     }
+    // Keep polling `read_fut` briefly (well under the 80 ms retry-after) so the client reads the
+    // 503 body and enters the retry-after backoff sleep before dropping.
+    tokio::select! {
+        res = &mut read_fut => panic!("read unexpectedly finished during backoff: {res:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+    }
     drop(read_fut);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(backoff_attempts.load(Ordering::SeqCst), 1);
 
-    // 3b. C12: `S2::close()` during retry-after backoff aborts immediately with AbortedError.
+    // 3b. C12: `S2::close()` during the 80 ms retry-after backoff aborts immediately with
+    //     AbortedError and emits no subsequent request past the deadline.
     let close_client = backoff_server.client(retry_1);
     let (basin, stream_name) = test_basin_and_stream();
     let close_stream = close_client.basin(basin).stream(stream_name);
@@ -1062,8 +1071,7 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
             .await
     });
     first_seen.notified().await;
-    // Brief yield so the client receives the 503 and enters retry-after backoff.
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     close_client.close();
     let abort_err = tokio::time::timeout(Duration::from_secs(1), read_task)
         .await
@@ -1074,6 +1082,7 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
         matches!(abort_err, ReadError::Aborted(_)),
         "C12: expected Aborted, got {abort_err:?}"
     );
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(backoff_attempts.load(Ordering::SeqCst), 2);
 }
 

@@ -39,7 +39,7 @@ use crate::{
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
-        NetworkPolicySelector, ReadRetryPolicy, RetryConfig, S2Config, S2Endpoints, StreamName,
+        NetworkPolicySelector, RetryConfig, S2Config, S2Endpoints, StreamName,
     },
 };
 
@@ -391,7 +391,7 @@ impl BaseClient {
             request,
             scope,
             retry_safety: RetrySafety::All,
-            read_retry_policy: ReadRetryPolicy::Budgeted,
+            unbounded_retries: false,
         }
     }
 
@@ -540,7 +540,7 @@ pub(crate) struct UnaryCall<'a> {
     request: Result<client::Request, client::HttpError>,
     scope: OpScope<'a>,
     retry_safety: RetrySafety,
-    read_retry_policy: ReadRetryPolicy,
+    unbounded_retries: bool,
 }
 
 impl<'a> UnaryCall<'a> {
@@ -554,8 +554,8 @@ impl<'a> UnaryCall<'a> {
         self
     }
 
-    pub(crate) fn read_retry_policy(mut self, policy: ReadRetryPolicy) -> Self {
-        self.read_retry_policy = policy;
+    pub(crate) fn unbounded_retries(mut self) -> Self {
+        self.unbounded_retries = true;
         self
     }
 
@@ -584,8 +584,11 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        let mut retry_backoff =
-            RetryBackoff::for_read(&self.client.retry_config(), self.read_retry_policy);
+        let mut retry_backoff = if self.unbounded_retries {
+            RetryBackoff::unbounded(&self.client.retry_config())
+        } else {
+            RetryBackoff::from_config(&self.client.retry_config())
+        };
         let mut prior_uncertainty = false;
         let mut request = Some(request);
 

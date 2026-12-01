@@ -605,10 +605,10 @@ pub enum ReadRetryPolicy {
     /// Ignore [`RetryConfig::max_attempts`] and keep retrying retryable failures indefinitely using
     /// the client's backoff settings (`min_base_delay`, `max_base_delay`, and `retry-after-ms`).
     ///
-    /// Non-retryable failures, call cancellation, and [`S2::close`](crate::S2::close) still stop
-    /// retries immediately. On unary [`S2Stream::read`](crate::S2Stream::read), any configured
-    /// `wait_secs` is replayed unchanged on each retry attempt with a per-attempt timeout of
-    /// `request_timeout + wait_secs`.
+    /// Non-retryable failures and [`S2::close`](crate::S2::close) stop retries immediately. For
+    /// unary [`S2Stream::read`](crate::S2Stream::read), dropping the future cancels the call; for
+    /// continuous sessions, dropping a pending `next()` future cancels only that wait (resuming on
+    /// the next pull), while closing or dropping the session stops it.
     ///
     /// Retries are silent to the caller and logged only at `debug` level. If your application
     /// needs per-outage error callbacks or disconnected/unhealthy status reporting on a continuous
