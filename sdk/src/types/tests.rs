@@ -101,9 +101,9 @@ fn open_enums_from_newer_service_preserve_unknown_wire_names() {
     }))
     .unwrap();
     let scope = AccessTokenScope::from_api(empty_matchers);
-    assert_eq!(scope.basins(), &BasinMatcher::None);
-    assert_eq!(scope.streams(), &StreamMatcher::None);
-    assert_eq!(scope.access_tokens(), &AccessTokenMatcher::None);
+    assert_eq!(scope.basins(), &ResourceSet::None);
+    assert_eq!(scope.streams(), &ResourceSet::None);
+    assert_eq!(scope.access_tokens(), &ResourceSet::None);
 }
 
 #[test]
@@ -111,15 +111,13 @@ fn endpoint_validation_edge_cases() {
     // Unbracketed IPv6 hints brackets; unrelated invalid authorities do not.
     for unbracketed in ["http://::1:8080", "2001:db8::1"] {
         assert!(
-            unbracketed
-                .parse::<AccountEndpoint>()
+            S2Endpoints::new(unbracketed, "https://{basin}.b.s2.dev")
                 .unwrap_err()
                 .0
                 .contains("must be enclosed in brackets")
         );
         assert!(
-            unbracketed
-                .parse::<BasinEndpoint>()
+            S2Endpoints::new("https://a.s2.dev", unbracketed)
                 .unwrap_err()
                 .0
                 .contains("must be enclosed in brackets")
@@ -127,8 +125,7 @@ fn endpoint_validation_edge_cases() {
     }
     for other in ["http://bad host", "http://{basin}.[::1]:8080"] {
         assert!(
-            !other
-                .parse::<AccountEndpoint>()
+            !S2Endpoints::new(other, "http://localhost:8080")
                 .unwrap_err()
                 .0
                 .contains("brackets")
@@ -152,26 +149,36 @@ fn endpoint_validation_edge_cases() {
         "https://[::1]:0",
         "https://[::1]:99999",
     ] {
-        assert!(AccountEndpoint::new(bad).is_err(), "{bad:?}");
-        assert!(BasinEndpoint::new(bad).is_err(), "{bad:?}");
+        assert!(
+            S2Endpoints::new(bad, "https://{basin}.b.s2.dev").is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            S2Endpoints::new("https://a.s2.dev", bad).is_err(),
+            "{bad:?}"
+        );
     }
-    assert!(BasinEndpoint::new("https://{basin}.[::1::1]").is_err());
-    assert!(BasinEndpoint::new("https://{basin}..example.com").is_err());
+    assert!(S2Endpoints::new("https://a.s2.dev", "https://{basin}.[::1::1]").is_err());
+    assert!(S2Endpoints::new("https://a.s2.dev", "https://{basin}..example.com").is_err());
 
     // Valid Rust-specific cases (omitted scheme, portless IPv6, underscore DNS, trailing dot, max
     // port).
-    let ipv6_default: AccountEndpoint = "[2001:db8::1]".parse().unwrap();
+    let ipv6_default = S2Endpoints::new("[2001:db8::1]", "{basin}.b.s2.dev").unwrap();
     assert_eq!(ipv6_default.scheme, Scheme::HTTPS);
-    let parent_default: BasinEndpoint = "{basin}.b.s2.dev".parse().unwrap();
-    assert_eq!(parent_default.scheme, Scheme::HTTPS);
     assert!(matches!(
-        parent_default.authority,
+        ipv6_default.basin_authority,
         BasinAuthority::ParentZone(_)
     ));
-    assert!(AccountEndpoint::new("http://s2_lite:8080").is_ok());
-    assert!(BasinEndpoint::new("http://s2_lite:8080").is_ok());
-    assert!(AccountEndpoint::new("https://example.com:65535").is_ok());
-    assert!(BasinEndpoint::new("https://{basin}.b.example.com.").is_ok());
+    assert_eq!(ipv6_default.account_origin(), "https://[2001:db8::1]");
+    assert_eq!(ipv6_default.basin_endpoint(), "https://{basin}.b.s2.dev");
+    assert!(S2Endpoints::new("http://s2_lite:8080", "http://s2_lite:8080").is_ok());
+    assert!(
+        S2Endpoints::new(
+            "https://example.com:65535",
+            "https://{basin}.b.example.com."
+        )
+        .is_ok()
+    );
 
     // S2Endpoints::for_endpoint convenience constructor.
     let ep = S2Endpoints::for_endpoint("localhost:8080").unwrap();
@@ -179,6 +186,7 @@ fn endpoint_validation_edge_cases() {
     assert_eq!(ep.scheme, Scheme::HTTPS);
     assert_eq!(ep.account_authority, authority);
     assert_eq!(ep.basin_authority, BasinAuthority::Direct(authority));
+    assert_eq!(ep.basin_endpoint(), "https://localhost:8080");
     assert_eq!(
         S2Endpoints::for_endpoint("http://localhost:8080")
             .unwrap()
@@ -565,10 +573,6 @@ fn sequenced_record_command_roundtrip_and_metered_bytes() {
         read_batch.metered_bytes(),
         seq.metered_bytes() + normal_seq.metered_bytes()
     );
-    assert_eq!(
-        <ReadBatch as MeteredBytes>::metered_bytes(&read_batch),
-        read_batch.metered_bytes()
-    );
 }
 
 #[test]
@@ -576,8 +580,8 @@ fn error_helpers_debug_and_conversions() {
     use http::StatusCode;
 
     use crate::error::{
-        AppendError, AppendSessionError, ErrorCode, ErrorContext, IndefiniteAppendError,
-        ProtocolError, RequestError, S2Error, ServerError, SessionClosedError,
+        AppendError, ErrorCode, ErrorContext, IndefiniteAppendError, ProtocolError, RequestError,
+        S2Error, ServerError, SessionClosedError,
     };
 
     let server =
@@ -608,23 +612,22 @@ fn error_helpers_debug_and_conversions() {
     )));
     let s2_from_indef: S2Error = indef.clone().into();
     assert!(matches!(s2_from_indef, S2Error::IndefiniteAppend(_)));
-    let session_from_indef: AppendSessionError = indef.clone().into();
+    let append_from_indef: AppendError = indef.clone().into();
     assert!(matches!(
-        session_from_indef,
-        AppendSessionError::IndefiniteAppend(_)
+        append_from_indef,
+        AppendError::IndefiniteAppend(_)
     ));
     assert!(matches!(
         indef.into_final_attempt_error(),
         AppendError::Server(_)
     ));
 
-    let closed =
-        SessionClosedError::<AppendSessionError>::new(Some(AppendSessionError::Protocol(proto)));
+    let closed = SessionClosedError::<AppendError>::new(Some(AppendError::Protocol(proto)));
     let s2_from_closed: S2Error = closed.clone().into();
     assert!(matches!(s2_from_closed, S2Error::SessionClosed(_)));
     assert!(matches!(
         closed.into_failure(),
-        Some(AppendSessionError::Protocol(_))
+        Some(AppendError::Protocol(_))
     ));
 }
 
@@ -642,10 +645,7 @@ fn page_next_start_after_cursors_and_deleted_items() {
         ],
         true,
     );
-    assert_eq!(
-        basin_page.next_start_after(),
-        Some(BasinNameStartAfter::from(basin_b.clone()))
-    );
+    assert_eq!(basin_page.next_start_after(), Some(basin_b.to_string()));
     assert_eq!(
         Page::new(vec![BasinInfo::new(basin_a, ts)], false).next_start_after(),
         None
@@ -665,10 +665,7 @@ fn page_next_start_after_cursors_and_deleted_items() {
         ],
         true,
     );
-    assert_eq!(
-        stream_page.next_start_after(),
-        Some(StreamNameStartAfter::from(stream_b))
-    );
+    assert_eq!(stream_page.next_start_after(), Some(stream_b.to_string()));
     assert_eq!(
         Page::new(vec![StreamInfo::new(stream_a, ts)], false).next_start_after(),
         None
@@ -688,10 +685,7 @@ fn page_next_start_after_cursors_and_deleted_items() {
         ],
         true,
     );
-    assert_eq!(
-        tok_page.next_start_after(),
-        Some(AccessTokenIdStartAfter::from(tok_b))
-    );
+    assert_eq!(tok_page.next_start_after(), Some(tok_b.to_string()));
     assert_eq!(
         Page::new(
             vec![AccessTokenInfo::new(tok_a, AccessTokenScope::default())],
@@ -715,10 +709,7 @@ fn page_next_start_after_cursors_and_deleted_items() {
         ],
         true,
     );
-    assert_eq!(
-        np_page.next_start_after(),
-        Some(NetworkPolicySlugStartAfter::from(ref_b.slug().clone()))
-    );
+    assert_eq!(np_page.next_start_after(), Some(ref_b.slug().to_string()));
     assert_eq!(
         Page::new(
             vec![NetworkPolicyInfo::new(ref_a, ts, NetworkPolicy::new())],
@@ -735,28 +726,91 @@ fn page_next_start_after_cursors_and_deleted_items() {
 
 #[test]
 fn endpoint_host_rejects_invalid_ipv4_and_trailing_dot_ipv4_placeholder() {
-    assert!(AccountEndpoint::new("127.0.0.999").is_err());
-    assert!(BasinEndpoint::new("127.0.0.999").is_err());
-    assert!(BasinEndpoint::new("https://{basin}.127.0.0.1.").is_err());
-    assert!(AccountEndpoint::new("127.0.0.1.").is_err());
+    assert!(S2Endpoints::new("127.0.0.999", "{basin}.b.s2.dev").is_err());
+    assert!(S2Endpoints::new("a.s2.dev", "127.0.0.999").is_err());
+    assert!(S2Endpoints::new("https://a.s2.dev", "https://{basin}.127.0.0.1.").is_err());
+    assert!(S2Endpoints::new("127.0.0.1.", "{basin}.b.s2.dev").is_err());
     // Valid DNS names with trailing dot or numeric non-TLD labels remain accepted.
-    assert!(AccountEndpoint::new("a.s2.dev.").is_ok());
-    assert!(BasinEndpoint::new("https://{basin}.123.example.com").is_ok());
+    assert!(S2Endpoints::new("a.s2.dev.", "https://{basin}.123.example.com").is_ok());
 }
 
 #[test]
-fn list_inputs_omit_empty_prefix_and_start_after_on_wire() {
-    let b = ListBasinsInput::new().into_api();
+fn list_inputs_omit_empty_prefix_and_start_after_on_wire_and_validate_invalid() {
+    let b = ListBasinsInput::new().try_into_api().unwrap();
     assert!(b.prefix.is_none() && b.start_after.is_none());
+    assert!(
+        ListBasinsInput::new()
+            .with_prefix("INVALID")
+            .try_into_api()
+            .is_err()
+    );
+    assert!(
+        ListBasinsInput::new()
+            .with_start_after("-bad")
+            .try_into_api()
+            .is_err()
+    );
 
-    let s = ListStreamsInput::new().into_api();
+    let s = ListStreamsInput::new().try_into_api().unwrap();
     assert!(s.prefix.is_none() && s.start_after.is_none());
+    assert!(
+        ListStreamsInput::new()
+            .with_prefix("bad\0name")
+            .try_into_api()
+            .is_err()
+    );
+    assert!(
+        ListStreamsInput::new()
+            .with_start_after("bad\0")
+            .try_into_api()
+            .is_err()
+    );
 
-    let t = ListAccessTokensInput::new().into_api();
+    let t = ListAccessTokensInput::new().try_into_api().unwrap();
     assert!(t.prefix.is_none() && t.start_after.is_none());
+    assert!(
+        ListAccessTokensInput::new()
+            .with_prefix("bad\0id")
+            .try_into_api()
+            .is_err()
+    );
 
-    let n = ListNetworkPoliciesInput::new().into_api();
+    let n = ListNetworkPoliciesInput::new().try_into_api().unwrap();
     assert!(n.prefix.is_none() && n.start_after.is_none());
+    assert!(
+        ListNetworkPoliciesInput::new()
+            .with_prefix("bad slug!")
+            .try_into_api()
+            .is_err()
+    );
+
+    // ResourceSet::Prefix validates on AccessTokenScope::try_into_api.
+    assert!(
+        AccessTokenScope::new()
+            .with_basins(ResourceSet::prefix("INVALID"))
+            .try_into_api()
+            .is_err()
+    );
+    assert!(
+        AccessTokenScope::new()
+            .with_streams(ResourceSet::prefix("bad\0stream"))
+            .try_into_api()
+            .is_err()
+    );
+    assert!(
+        AccessTokenScope::new()
+            .with_access_tokens(ResourceSet::prefix("bad\0tok"))
+            .try_into_api()
+            .is_err()
+    );
+    assert!(
+        AccessTokenScope::new()
+            .with_basins(ResourceSet::all())
+            .with_streams(ResourceSet::all())
+            .with_access_tokens(ResourceSet::all())
+            .try_into_api()
+            .is_ok()
+    );
 }
 
 // spec: r1 A2c
@@ -793,7 +847,7 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
         .producer(crate::producer::ProducerConfig::new().with_fencing_token(oversized.clone()))
         .expect_err("oversized fencing token must fail when opening producer");
     assert!(
-        matches!(err, crate::error::AppendSessionError::Validation(_)),
+        matches!(err, crate::error::AppendError::Validation(_)),
         "{err:?}"
     );
     assert!(err.to_string().contains("producer"), "{err}");
@@ -839,5 +893,33 @@ fn append_input_validate_for_write_enforces_batch_and_record_limits() {
         AppendInput::new([half_plus.clone(), half_plus])
             .validate_for_write()
             .is_err()
+    );
+}
+
+// spec: r1 T5b
+#[test]
+fn read_retry_policy_roundtrip_and_read_input_default() {
+    assert_eq!(ReadRetryPolicy::default(), ReadRetryPolicy::Budgeted);
+    assert_eq!(ReadRetryPolicy::Budgeted.as_str(), "budgeted");
+    assert_eq!(ReadRetryPolicy::Unbounded.as_str(), "unbounded");
+    assert_eq!(
+        "budgeted".parse::<ReadRetryPolicy>().unwrap(),
+        ReadRetryPolicy::Budgeted
+    );
+    assert_eq!(
+        "unbounded".parse::<ReadRetryPolicy>().unwrap(),
+        ReadRetryPolicy::Unbounded
+    );
+    assert_eq!(ReadRetryPolicy::Unbounded.to_string(), "unbounded");
+    assert_eq!(ReadRetryPolicy::Budgeted.as_ref(), "budgeted");
+    assert!("invalid".parse::<ReadRetryPolicy>().is_err());
+
+    let input = ReadInput::new(ReadStart::SeqNum(0));
+    assert_eq!(input.retry_policy(), ReadRetryPolicy::Budgeted);
+    assert_eq!(
+        input
+            .with_retry_policy(ReadRetryPolicy::Unbounded)
+            .retry_policy(),
+        ReadRetryPolicy::Unbounded
     );
 }

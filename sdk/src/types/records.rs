@@ -5,7 +5,7 @@ use rand::RngExt;
 use s2_api::v1 as api;
 use s2_common::record::MAX_FENCING_TOKEN_LENGTH;
 
-use super::{RECORD_BATCH_MAX, StreamConfig};
+use super::{RECORD_BATCH_MAX, ReadRetryPolicy, StreamConfig};
 use crate::error::{ProtocolError, ValidationError};
 
 /// Token for fencing appends to a stream.
@@ -179,21 +179,6 @@ impl Header {
     }
 }
 
-/// Metered byte size calculation.
-///
-/// Formula for a record:
-/// ```text
-/// 8 + 2 * len(headers) + sum(len(h.name) + len(h.value) for h in headers) + len(body)
-/// ```
-///
-/// Every record, batch, and input type also exposes an inherent `metered_bytes(&self) -> usize`
-/// method so callers do not need to import this trait for concrete types.
-pub trait MeteredBytes {
-    /// Returns the metered byte size.
-    #[must_use]
-    fn metered_bytes(&self) -> usize;
-}
-
 fn record_metered_bytes(headers: &[Header], body: &[u8]) -> usize {
     let mut total = 8usize.saturating_add(headers.len().saturating_mul(2));
     for h in headers {
@@ -245,6 +230,11 @@ impl AppendRecord {
     }
 
     /// Return the metered byte size of this record.
+    ///
+    /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
+    /// Use this size when reserving capacity on an
+    /// [`AppendSession`](crate::append_session::AppendSession) or
+    /// [`Producer`](crate::producer::Producer).
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
         record_metered_bytes(&self.headers, &self.body)
@@ -291,12 +281,6 @@ impl AppendRecord {
             headers: self.headers.into_iter().map(Header::into_proto).collect(),
             body: self.body,
         }
-    }
-}
-
-impl MeteredBytes for AppendRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -390,12 +374,6 @@ impl CommandRecord {
 impl From<Command> for CommandRecord {
     fn from(command: Command) -> Self {
         Self::new(command)
-    }
-}
-
-impl MeteredBytes for CommandRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -571,12 +549,6 @@ impl AppendInput {
             match_seq_num: self.match_seq_num,
             fencing_token: self.fencing_token.map(|t| t.0),
         }
-    }
-}
-
-impl MeteredBytes for AppendInput {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -794,6 +766,7 @@ pub struct ReadInput {
     until: Option<u64>,
     wait_secs: Option<u32>,
     stream_config: Option<StreamConfig>,
+    retry_policy: ReadRetryPolicy,
 }
 
 impl From<ReadStart> for ReadInput {
@@ -816,6 +789,7 @@ impl ReadInput {
             until: None,
             wait_secs: None,
             stream_config: None,
+            retry_policy: ReadRetryPolicy::default(),
         }
     }
 
@@ -859,6 +833,12 @@ impl ReadInput {
     #[must_use]
     pub fn stream_config(&self) -> Option<&StreamConfig> {
         self.stream_config.as_ref()
+    }
+
+    /// Return the configured retry policy (`T5b`).
+    #[must_use]
+    pub fn retry_policy(&self) -> ReadRetryPolicy {
+        self.retry_policy
     }
 
     /// Set the starting position.
@@ -917,7 +897,9 @@ impl ReadInput {
 
     /// Set the number of seconds to wait for new records before stopping.
     ///
-    /// Will be clamped to `60` seconds for [`read`](crate::S2Stream::read).
+    /// Will be clamped to `60` seconds for [`read`](crate::S2Stream::read), which replays
+    /// `wait_secs` unchanged on each retry with a per-attempt timeout of
+    /// `request_timeout + wait_secs`.
     ///
     /// Defaults to:
     /// - `0` (no wait) for [`read`](crate::S2Stream::read).
@@ -941,6 +923,23 @@ impl ReadInput {
     pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
         Self {
             stream_config: Some(stream_config),
+            ..self
+        }
+    }
+
+    /// Set the retry policy for retryable failures (`T5b`).
+    ///
+    /// Applies to unary [`S2Stream::read`](crate::S2Stream::read),
+    /// [`S2Stream::read_session`](crate::S2Stream::read_session), and
+    /// [`S2Stream::read_batch_session`](crate::S2Stream::read_batch_session).
+    /// Non-retryable failures and [`S2::close`](crate::S2::close) stop retries immediately;
+    /// dropping a unary `read` future cancels the call, whereas dropping a session `next()`
+    /// future cancels only that wait (closing or dropping the session stops it).
+    ///
+    /// Defaults to [`ReadRetryPolicy::Budgeted`].
+    pub fn with_retry_policy(self, retry_policy: ReadRetryPolicy) -> Self {
+        Self {
+            retry_policy,
             ..self
         }
     }
@@ -1050,6 +1049,8 @@ impl SequencedRecord {
     }
 
     /// Return the metered byte size of this record.
+    ///
+    /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
         record_metered_bytes(&self.headers, &self.body)
@@ -1062,12 +1063,6 @@ impl SequencedRecord {
             headers: value.headers.into_iter().map(Header::from_proto).collect(),
             timestamp: value.timestamp,
         }
-    }
-}
-
-impl MeteredBytes for SequencedRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -1114,11 +1109,5 @@ impl ReadBatch {
                 .collect(),
             tail: batch.tail.map(StreamPosition::from_proto),
         }
-    }
-}
-
-impl MeteredBytes for ReadBatch {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }

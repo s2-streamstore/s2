@@ -15,14 +15,11 @@ use crate::{
     },
     client,
     error::{
-        AppendError, AppendSessionError, ClientClosedError, ErrorCode, ErrorContext, OpScope,
-        ReadError, RequestError, ValidationError,
+        AppendError, ClientClosedError, ErrorCode, ErrorContext, OpScope, ReadError, RequestError,
+        ValidationError,
     },
     producer::{Producer, ProducerConfig},
-    session::{
-        AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, ReadSessionConfig,
-        StreamHeaders,
-    },
+    session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, StreamHeaders},
     types::{
         AccessTokenId, AccessTokenInfo, AccountMetricSet, AppendAck, AppendInput, BasinConfig,
         BasinInfo, BasinMetricSet, BasinName, BasinReconfiguration, CreateBasinInput,
@@ -44,10 +41,11 @@ fn encode_stream_config(config: &StreamConfig) -> HeaderValue {
     config.clone().into_api().to_header_value()
 }
 
-fn paginate_list<Item, Cursor, Fetch, Fut, Advance, Keep>(
+fn paginate_list<Item, Cursor, Fetch, Fut, Keep>(
     mut cursor: Cursor,
     fetch: Fetch,
-    advance: Advance,
+    next_start_after: fn(&Page<Item>) -> Option<String>,
+    set_start_after: fn(&mut Cursor, String),
     keep: Keep,
 ) -> ListStream<Item>
 where
@@ -55,13 +53,19 @@ where
     Cursor: Clone + Send + 'static,
     Fetch: Fn(Cursor) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Page<Item>, RequestError>> + Send + 'static,
-    Advance: Fn(&mut Cursor, &Page<Item>) -> bool + Send + 'static,
     Keep: Fn(&Item) -> bool + Send + 'static,
 {
     ListStream::new(async_stream::try_stream! {
         loop {
             let page = fetch(cursor.clone()).await?;
-            let continue_paging = page.has_more && advance(&mut cursor, &page);
+            let continue_paging = if page.has_more
+                && let Some(next) = next_start_after(&page)
+            {
+                set_start_after(&mut cursor, next);
+                true
+            } else {
+                false
+            };
 
             for item in page.values {
                 if keep(&item) {
@@ -172,8 +176,8 @@ impl S2 {
         self.base.delete(self.uri(path))
     }
 
-    /// Return this client configured with a different [`RetryConfig`] while sharing the same
-    /// underlying connection pool and [`close`](Self::close) lifecycle.
+    /// Return a clone of this client configured with a different [`RetryConfig`] while sharing the
+    /// same underlying connection pool and [`close`](Self::close) lifecycle.
     ///
     /// Handles and sessions subsequently opened from the returned client inherit `retry`; sibling
     /// handles and already-opened sessions keep their own retry settings.
@@ -182,11 +186,14 @@ impl S2 {
     ///
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
-    pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
+    pub fn with_retry(&self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let base = self
             .base
             .with_retry(retry, OpScope::account("S2::with_retry", true))?;
-        Ok(Self { base, ..self })
+        Ok(Self {
+            base,
+            ..self.clone()
+        })
     }
 
     /// Close the client, aborting all active sessions and in-flight requests and terminating all
@@ -216,13 +223,11 @@ impl S2 {
         &self,
         input: ListBasinsInput,
     ) -> Result<Page<BasinInfo>, RequestError> {
-        let req = input.into_api();
+        let scope = OpScope::account("list_basins", true);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::basin::ListBasinsResponse = self
             .base
-            .unary(
-                self.get("/v1/basins").query(&req).build(),
-                OpScope::account("list_basins", true),
-            )
+            .unary(self.get("/v1/basins").query(&req).build(), scope)
             .send_json()
             .await?;
         Ok(Page::from_api(
@@ -245,21 +250,20 @@ impl S2 {
                 let s2 = s2.clone();
                 async move { s2.list_basins(req).await }
             },
-            |req, page| {
-                if let Some(next) = page.next_start_after() {
-                    req.set_start_after(next);
-                    true
-                } else {
-                    false
-                }
-            },
+            Page::<BasinInfo>::next_start_after,
+            ListBasinsInput::set_start_after,
             move |info| include_deleted || info.deleted_at.is_none(),
         )
     }
 
     /// Create a basin.
-    pub async fn create_basin(&self, input: CreateBasinInput) -> Result<BasinInfo, RequestError> {
-        let req = input.into_api();
+    ///
+    /// Accepts a [`CreateBasinInput`] or a [`BasinName`].
+    pub async fn create_basin(
+        &self,
+        input: impl Into<CreateBasinInput>,
+    ) -> Result<BasinInfo, RequestError> {
+        let req = input.into().into_api();
         let basin_name = req.basin.clone();
         let info: api::basin::BasinInfo = self
             .base
@@ -277,6 +281,8 @@ impl S2 {
 
     /// Ensure a basin exists with the specified configuration.
     ///
+    /// Accepts an [`EnsureBasinInput`] or a [`BasinName`].
+    ///
     /// If the basin does not exist, creates it with the specified configuration.
     ///
     /// If the basin already exists, replaces its configuration with the specified configuration
@@ -288,9 +294,9 @@ impl S2 {
     /// succeeded on the server may report [`EnsureOutput::Updated`] or [`EnsureOutput::Noop`].
     pub async fn ensure_basin(
         &self,
-        input: EnsureBasinInput,
+        input: impl Into<EnsureBasinInput>,
     ) -> Result<EnsureOutput<BasinInfo>, RequestError> {
-        let (name, body) = input.into_parts();
+        let (name, body) = input.into().into_parts();
         let path = basin_path(&name);
         let req = match body {
             Some(body) => self.put(path).json(&body).build(),
@@ -355,13 +361,11 @@ impl S2 {
         &self,
         input: ListAccessTokensInput,
     ) -> Result<Page<AccessTokenInfo>, RequestError> {
-        let req = input.into_api();
+        let scope = OpScope::account("list_access_tokens", true);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::access::ListAccessTokensResponse = self
             .base
-            .unary(
-                self.get("/v1/access-tokens").query(&req).build(),
-                OpScope::account("list_access_tokens", true),
-            )
+            .unary(self.get("/v1/access-tokens").query(&req).build(), scope)
             .send_json()
             .await?;
         Ok(Page::from_api(
@@ -384,14 +388,8 @@ impl S2 {
                 let s2 = s2.clone();
                 async move { s2.list_access_tokens(req).await }
             },
-            |req, page| {
-                if let Some(next) = page.next_start_after() {
-                    req.set_start_after(next);
-                    true
-                } else {
-                    false
-                }
-            },
+            Page::<AccessTokenInfo>::next_start_after,
+            ListAccessTokensInput::set_start_after,
             |_| true,
         )
     }
@@ -402,9 +400,7 @@ impl S2 {
         input: IssueAccessTokenInput,
     ) -> Result<String, RequestError> {
         let scope = OpScope::account("issue_access_token", false);
-        let req = input
-            .try_into_api()
-            .map_err(|e| scope.context(1).format_validation(e))?;
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         if self.base.is_closed() {
             return Err(ClientClosedError::new_with_context(scope.context(1)).into());
         }
@@ -438,13 +434,11 @@ impl S2 {
         &self,
         input: ListNetworkPoliciesInput,
     ) -> Result<Page<NetworkPolicyInfo>, RequestError> {
-        let req = input.into_api();
+        let scope = OpScope::account("list_network_policies", true);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::network_policy::ListNetworkPoliciesResponse = self
             .base
-            .unary(
-                self.get("/v1/network-policies").query(&req).build(),
-                OpScope::account("list_network_policies", true),
-            )
+            .unary(self.get("/v1/network-policies").query(&req).build(), scope)
             .send_json()
             .await?;
         Ok(Page::from_api(
@@ -467,14 +461,8 @@ impl S2 {
                 let s2 = s2.clone();
                 async move { s2.list_network_policies(req).await }
             },
-            |req, page| {
-                if let Some(next) = page.next_start_after() {
-                    req.set_start_after(next);
-                    true
-                } else {
-                    false
-                }
-            },
+            Page::<NetworkPolicyInfo>::next_start_after,
+            ListNetworkPoliciesInput::set_start_after,
             |_| true,
         )
     }
@@ -585,13 +573,11 @@ impl S2 {
         &self,
         set: AccountMetricSet,
     ) -> Result<Vec<Metric>, RequestError> {
-        let req = set.into_api();
+        let scope = OpScope::account("get_account_metrics", true);
+        let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::metrics::MetricSetResponse = self
             .base
-            .unary(
-                self.get("/v1/metrics").query(&req).build(),
-                OpScope::account("get_account_metrics", true),
-            )
+            .unary(self.get("/v1/metrics").query(&req).build(), scope)
             .send_json()
             .await?;
         Ok(response.values.into_iter().map(Metric::from_api).collect())
@@ -603,12 +589,13 @@ impl S2 {
         basin: BasinName,
         set: BasinMetricSet,
     ) -> Result<Vec<Metric>, RequestError> {
-        let req = set.into_api();
+        let scope = OpScope::basin("get_basin_metrics", basin.as_ref(), true);
+        let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::metrics::MetricSetResponse = self
             .base
             .unary(
                 self.get(metrics_basin_path(&basin)).query(&req).build(),
-                OpScope::basin("get_basin_metrics", basin.as_ref(), true),
+                scope,
             )
             .send_json()
             .await?;
@@ -622,14 +609,15 @@ impl S2 {
         stream: StreamName,
         set: StreamMetricSet,
     ) -> Result<Vec<Metric>, RequestError> {
-        let req = set.into_api();
+        let scope = OpScope::stream("get_stream_metrics", basin.as_ref(), stream.as_ref(), true);
+        let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::metrics::MetricSetResponse = self
             .base
             .unary(
                 self.get(metrics_stream_path(&basin, &stream))
                     .query(&req)
                     .build(),
-                OpScope::stream("get_stream_metrics", basin.as_ref(), stream.as_ref(), true),
+                scope,
             )
             .send_json()
             .await?;
@@ -661,8 +649,8 @@ impl S2Basin {
         &self.client.name
     }
 
-    /// Return this basin handle configured with a different [`RetryConfig`] while sharing the same
-    /// underlying connection pool and [`S2::close`] lifecycle.
+    /// Return a clone of this basin handle configured with a different [`RetryConfig`] while
+    /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
     ///
     /// Stream handles and sessions subsequently opened from the returned handle inherit `retry`;
     /// sibling handles and already-opened sessions keep their own retry settings.
@@ -671,7 +659,7 @@ impl S2Basin {
     ///
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
-    pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
+    pub fn with_retry(&self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let client = self.client.with_retry(retry, "S2Basin::with_retry", None)?;
         Ok(Self { client })
     }
@@ -695,13 +683,11 @@ impl S2Basin {
         &self,
         input: ListStreamsInput,
     ) -> Result<Page<StreamInfo>, RequestError> {
-        let req = input.into_api();
+        let scope = self.client.basin_scope("list_streams", true);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::stream::ListStreamsResponse = self
             .client
-            .unary(
-                self.client.get("/v1/streams").query(&req).build(),
-                self.client.basin_scope("list_streams", true),
-            )
+            .unary(self.client.get("/v1/streams").query(&req).build(), scope)
             .send_json()
             .await?;
         Ok(Page::from_api(
@@ -724,24 +710,20 @@ impl S2Basin {
                 let basin = basin.clone();
                 async move { basin.list_streams(req).await }
             },
-            |req, page| {
-                if let Some(next) = page.next_start_after() {
-                    req.set_start_after(next);
-                    true
-                } else {
-                    false
-                }
-            },
+            Page::<StreamInfo>::next_start_after,
+            ListStreamsInput::set_start_after,
             move |info| include_deleted || info.deleted_at.is_none(),
         )
     }
 
     /// Create a stream.
+    ///
+    /// Accepts a [`CreateStreamInput`] or a [`StreamName`].
     pub async fn create_stream(
         &self,
-        input: CreateStreamInput,
+        input: impl Into<CreateStreamInput>,
     ) -> Result<StreamInfo, RequestError> {
-        let req = input.into_api();
+        let req = input.into().into_api();
         let stream_name = req.stream.clone();
         let info: api::stream::StreamInfo = self
             .client
@@ -761,6 +743,8 @@ impl S2Basin {
 
     /// Ensure a stream exists with the specified configuration.
     ///
+    /// Accepts an [`EnsureStreamInput`] or a [`StreamName`].
+    ///
     /// If the stream does not exist, creates it with the specified configuration.
     ///
     /// If the stream already exists, replaces its configuration with the specified configuration
@@ -772,9 +756,9 @@ impl S2Basin {
     /// succeeded on the server may report [`EnsureOutput::Updated`] or [`EnsureOutput::Noop`].
     pub async fn ensure_stream(
         &self,
-        input: EnsureStreamInput,
+        input: impl Into<EnsureStreamInput>,
     ) -> Result<EnsureOutput<StreamInfo>, RequestError> {
-        let (name, config) = input.into_parts();
+        let (name, config) = input.into().into_parts();
         let path = stream_path(&name);
         let req = match config {
             Some(body) => self.client.put(path).json(&body).build(),
@@ -867,21 +851,22 @@ impl S2Stream {
         &self.client.name
     }
 
-    /// Return this stream handle configured with an [`EncryptionKey`] for record data-plane calls
-    /// (`append`, `append_with_stream_config`, `read`, and sessions opened from this handle).
+    /// Return a clone of this stream handle configured with an [`EncryptionKey`] for record
+    /// data-plane calls (`append`, `append_with_stream_config`, `read`, and sessions opened from
+    /// this handle).
     ///
     /// Sibling handles and already-opened sessions are unaffected. `check_tail` never sends an
     /// encryption key header.
     #[must_use]
-    pub fn with_encryption_key(self, encryption: EncryptionKey) -> Self {
+    pub fn with_encryption_key(&self, encryption: EncryptionKey) -> Self {
         Self {
             encryption: Some(encryption.to_header_value()),
-            ..self
+            ..self.clone()
         }
     }
 
-    /// Return this stream handle configured with a different [`RetryConfig`] while sharing the
-    /// same underlying connection pool and [`S2::close`] lifecycle.
+    /// Return a clone of this stream handle configured with a different [`RetryConfig`] while
+    /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
     ///
     /// Operations and sessions subsequently opened from the returned handle use `retry`; sibling
     /// handles and already-opened sessions keep their own retry settings.
@@ -890,11 +875,14 @@ impl S2Stream {
     ///
     /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
     /// `retry.min_base_delay() > retry.max_base_delay()`.
-    pub fn with_retry(self, retry: RetryConfig) -> Result<Self, ValidationError> {
+    pub fn with_retry(&self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let client = self
             .client
             .with_retry(retry, "S2Stream::with_retry", Some(&self.name))?;
-        Ok(Self { client, ..self })
+        Ok(Self {
+            client,
+            ..self.clone()
+        })
     }
 
     fn headers(&self, stream_config: Option<&StreamConfig>) -> StreamHeaders {
@@ -968,7 +956,7 @@ impl S2Stream {
         // Validate inputs before encoding or sending (`A2`, `C12`).
         input
             .validate_for_write()
-            .map_err(|e| scope.context(1).format_validation(e))?;
+            .map_err(|e| scope.validation(e))?;
         self.ensure_open("append")?;
         let expected_records = input.records().len() as u64;
         let expected_match_seq = input.match_seq_num();
@@ -1002,7 +990,9 @@ impl S2Stream {
     ///
     /// Accepts a [`ReadInput`] or a [`ReadStart`](crate::types::ReadStart).
     pub async fn read(&self, input: impl Into<ReadInput>) -> Result<ReadBatch, ReadError> {
-        let (start, end, stream_config) = input.into().into_api_parts();
+        let input = input.into();
+        let retry_policy = input.retry_policy();
+        let (start, end, stream_config) = input.into_api_parts();
         let headers = self.headers(stream_config.as_ref());
         let scope = self.client.stream_scope("read", &self.name, true);
         let mut builder = self
@@ -1024,11 +1014,12 @@ impl S2Stream {
             headers.apply(&mut req);
             req
         });
-        let (batch, _): (api::stream::proto::ReadBatch, u32) = self
-            .client
-            .unary(req, scope)
-            .send_proto::<_, ReadError>()
-            .await?;
+        let mut call = self.client.unary(req, scope);
+        if matches!(retry_policy, crate::types::ReadRetryPolicy::Unbounded) {
+            call = call.unbounded_retries();
+        }
+        let (batch, _): (api::stream::proto::ReadBatch, u32) =
+            call.send_proto::<_, ReadError>().await?;
         Ok(ReadBatch::from_proto(batch))
     }
 
@@ -1036,8 +1027,8 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendSessionError::Validation`] if `config` is invalid, or
-    /// [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called.
+    /// Returns [`AppendError::Validation`] if `config` is invalid, or
+    /// [`AppendError::ClientClosed`] if [`S2::close`] has already been called.
     ///
     /// # Panics
     ///
@@ -1045,13 +1036,11 @@ impl S2Stream {
     pub fn append_session(
         &self,
         config: AppendSessionConfig,
-    ) -> Result<AppendSession, AppendSessionError> {
+    ) -> Result<AppendSession, AppendError> {
         let scope = self
             .client
             .stream_scope("append_session", &self.name, false);
-        config
-            .validate()
-            .map_err(|e| scope.context(1).format_validation(e))?;
+        config.validate().map_err(|e| scope.validation(e))?;
         self.ensure_open("append_session")?;
         Ok(AppendSession::new(
             self.client.clone(),
@@ -1065,17 +1054,15 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`AppendSessionError::Validation`] if `config` is invalid, or
-    /// [`AppendSessionError::ClientClosed`] if [`S2::close`] has already been called.
+    /// Returns [`AppendError::Validation`] if `config` is invalid, or
+    /// [`AppendError::ClientClosed`] if [`S2::close`] has already been called.
     ///
     /// # Panics
     ///
     /// Panics if called outside the context of a Tokio runtime.
-    pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendSessionError> {
+    pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendError> {
         let scope = self.client.stream_scope("producer", &self.name, false);
-        config
-            .validate()
-            .map_err(|e| scope.context(1).format_validation(e))?;
+        config.validate().map_err(|e| scope.validation(e))?;
         self.ensure_open("producer")?;
         Ok(Producer::new(
             self.client.clone(),
@@ -1088,7 +1075,7 @@ impl S2Stream {
     /// Create a continuous read session yielding individual
     /// [`SequencedRecord`](crate::types::SequencedRecord)s.
     ///
-    /// Accepts a [`ReadInput`] or a [`ReadStart`](crate::types::ReadStart).
+    /// Accepts a [`ReadInput`] or [`ReadStart`](crate::types::ReadStart).
     /// Reading is on-demand (no session-level read-ahead): opening validates options and sends no
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
@@ -1096,27 +1083,17 @@ impl S2Stream {
     /// # Errors
     ///
     /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has
-    /// already been called.
-    pub fn read_session(
-        &self,
-        input: impl Into<ReadInput>,
-        config: ReadSessionConfig,
-    ) -> Result<ReadSession, ReadError> {
+    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has already
+    /// been called.
+    pub fn read_session(&self, input: impl Into<ReadInput>) -> Result<ReadSession, ReadError> {
         let input = input.into();
         let headers = self.headers(input.stream_config());
-        ReadSession::open(
-            self.client.clone(),
-            self.name.clone(),
-            headers,
-            input,
-            config,
-        )
+        ReadSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
 
     /// Create a continuous read session yielding whole non-empty [`ReadBatch`]es.
     ///
-    /// Accepts a [`ReadInput`] or a [`ReadStart`](crate::types::ReadStart).
+    /// Accepts a [`ReadInput`] or [`ReadStart`](crate::types::ReadStart).
     /// Reading is on-demand (no session-level read-ahead): opening validates options and sends no
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
@@ -1124,21 +1101,14 @@ impl S2Stream {
     /// # Errors
     ///
     /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has
-    /// already been called.
+    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has already
+    /// been called.
     pub fn read_batch_session(
         &self,
         input: impl Into<ReadInput>,
-        config: ReadSessionConfig,
     ) -> Result<ReadBatchSession, ReadError> {
         let input = input.into();
         let headers = self.headers(input.stream_config());
-        ReadBatchSession::open(
-            self.client.clone(),
-            self.name.clone(),
-            headers,
-            input,
-            config,
-        )
+        ReadBatchSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
 }

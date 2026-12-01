@@ -14,7 +14,7 @@ use futures_core::FusedFuture as _;
 use futures_util::FutureExt as _;
 use s2_sdk::{
     append_session::AppendSessionConfig,
-    error::{AppendError, AppendSessionError},
+    error::AppendError,
     producer::ProducerConfig,
     types::{AppendInput, AppendRecord, AppendRetryPolicy, Header, Http2Config, RetryConfig},
 };
@@ -587,14 +587,14 @@ async fn spec_a6_e5_backoff_abort_coalesced_ack_412_and_wrapper_methods() {
         assert!(!ea.has_no_side_effects());
         assert!(
             ea.source()
-                .and_then(|s| s.downcast_ref::<AppendSessionError>())
+                .and_then(|s| s.downcast_ref::<AppendError>())
                 .is_some(),
-            "IndefiniteAppend::source() must expose inner AppendSessionError"
+            "IndefiniteAppend::source() must expose inner AppendError"
         );
         for (label, err) in [("A", &ea), ("B", &eb), ("C", &ec), ("close", &eclose)] {
             assert!(err.server_error().is_none(), "E5a {label}: {err:?}");
             assert!(
-                matches!(err.root_cause(), AppendSessionError::SeqNumMismatch(_)),
+                matches!(err.root_cause(), AppendError::SeqNumMismatch(_)),
                 "E5c {label}: {err:?}"
             );
             let s2_err: s2_sdk::S2Error = err.clone().into();
@@ -816,26 +816,26 @@ async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
 
 // spec: r1 A4c, A6a, A8c, E6
 #[tokio::test]
-async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
+async fn spec_a8c_ticket_fused_and_h2_window_abort() {
     let mut srv = ScriptedServer::start().await;
     let stream = srv.stream(no_retry_config());
 
-    // 1. try_ack() + FusedFuture + cached re-await on both AppendSession (sent -> Aborted) and
+    // 1. now_or_never() + FusedFuture + cached re-await on both AppendSession (sent -> Aborted) and
     //    lingering Producer (unsent -> SessionClosed(Aborted)).
     {
         let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
         let mut ticket = sess.submit(sample_append_input()).await.unwrap();
         let mut attempt = srv.accept().await;
         let _ = attempt.recv().await;
-        assert!(!ticket.is_terminated() && ticket.try_ack().is_none());
+        assert!(!ticket.is_terminated() && (&mut ticket).now_or_never().is_none());
 
         sess.abort();
         assert_eq!(err_kind(&sess.close().await.unwrap_err()), "Aborted");
         assert_eq!(
-            err_kind(&ticket.try_ack().expect("settled").unwrap_err()),
+            err_kind(&(&mut ticket).now_or_never().expect("settled").unwrap_err()),
             "Aborted"
         );
-        assert!(ticket.is_terminated() && ticket.try_ack().is_none());
+        assert!(ticket.is_terminated());
         assert_eq!(err_kind(&ticket.await.unwrap_err()), "Aborted");
     }
     {
@@ -843,15 +843,15 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
             .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
             .unwrap();
         let mut ticket = prod.submit(AppendRecord::new("hi")).await.unwrap();
-        assert!(!ticket.is_terminated() && ticket.try_ack().is_none());
+        assert!(!ticket.is_terminated() && (&mut ticket).now_or_never().is_none());
 
         prod.abort();
         assert_eq!(err_kind(&prod.close().await.unwrap_err()), "Aborted");
         assert_eq!(
-            err_kind(&ticket.try_ack().expect("settled").unwrap_err()),
+            err_kind(&(&mut ticket).now_or_never().expect("settled").unwrap_err()),
             "SessionClosed(Aborted)"
         );
-        assert!(ticket.is_terminated() && ticket.try_ack().is_none());
+        assert!(ticket.is_terminated());
         assert_eq!(
             err_kind(&ticket.await.unwrap_err()),
             "SessionClosed(Aborted)"
@@ -964,7 +964,7 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
 
     let err0 = t0.await.unwrap_err();
     assert!(
-        matches!(err0, AppendSessionError::SeqNumMismatch(ref e) if e.assignable_seq_num == 42),
+        matches!(err0, AppendError::SeqNumMismatch(ref e) if e.assignable_seq_num == 42),
         "{err0:?}"
     );
 
@@ -972,8 +972,8 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
     assert!(
         matches!(
             permit_err,
-            AppendSessionError::SessionClosed(ref c)
-                if matches!(c.failure(), Some(AppendSessionError::SeqNumMismatch(e)) if e.assignable_seq_num == 42)
+            AppendError::SessionClosed(ref c)
+                if matches!(c.failure(), Some(AppendError::SeqNumMismatch(e)) if e.assignable_seq_num == 42)
         ),
         "{permit_err:?}"
     );
@@ -985,7 +985,7 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
     assert_eq!(err_kind(&submit_err), "SessionClosed(SeqNumMismatch)");
     assert!(matches!(
         prod.close().await,
-        Err(AppendSessionError::SeqNumMismatch(ref e)) if e.assignable_seq_num == 42
+        Err(AppendError::SeqNumMismatch(ref e)) if e.assignable_seq_num == 42
     ));
 }
 
@@ -1258,8 +1258,8 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
         // Lingering Producer settles with Aborted on close() and definite SessionClosed(Aborted)
         // on the record ticket BEFORE close() wakes.
         assert_eq!(err_kind(&linger_prod.close().await.unwrap_err()), "Aborted");
-        let lt_err = linger_ticket
-            .try_ack()
+        let lt_err = (&mut linger_ticket)
+            .now_or_never()
             .expect("lingering ticket must be settled before close() wakes")
             .unwrap_err();
         assert_eq!(err_kind(&lt_err), "SessionClosed(Aborted)");
@@ -1269,14 +1269,14 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
         // SessionClosed(Aborted), both BEFORE close() wakes.
         assert_eq!(err_kind(&active_sess.close().await.unwrap_err()), "Aborted");
         assert!(!active_sess.is_open() && active_sess.unacked_bytes() == 0);
-        let sent_err = t_sent
-            .try_ack()
+        let sent_err = (&mut t_sent)
+            .now_or_never()
             .expect("sent batch must be settled before close() wakes")
             .unwrap_err();
         assert_eq!(err_kind(&sent_err), "Aborted");
         assert!(!sent_err.has_no_side_effects());
-        let unsent_err = t_unsent
-            .try_ack()
+        let unsent_err = (&mut t_unsent)
+            .now_or_never()
             .expect("unsent batch must be settled before close() wakes")
             .unwrap_err();
         assert_eq!(err_kind(&unsent_err), "SessionClosed(Aborted)");
@@ -2085,7 +2085,8 @@ async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() 
 
     for iter in 0..20 {
         for mode in HandleMode::ALL {
-            // Clean final-ack close: every ticket must be try_ack() == Some(Ok) on return.
+            // Clean final-ack close: every ticket must be immediately ready with Some(Ok) on
+            // return.
             let handle = Arc::new(AppendHandle::open(
                 mode,
                 &ack_server.stream(no_retry_config()),
@@ -2103,12 +2104,12 @@ async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() 
             .unwrap();
             for (idx, t) in tickets.iter_mut().enumerate() {
                 assert!(
-                    matches!(t.try_ack_ok(), Some(Ok(_))),
+                    matches!(t.poll_now(), Some(Ok(_))),
                     "iter {iter} {mode:?} ticket {idx}: clean close returned before ticket ready"
                 );
             }
 
-            // Failed close: every ticket must be try_ack() == Some(Err) on return.
+            // Failed close: every ticket must be immediately ready with Some(Err) on return.
             let handle = Arc::new(AppendHandle::open(
                 mode,
                 &err_server.stream(no_retry_config()),
@@ -2131,7 +2132,7 @@ async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() 
             );
             for (idx, t) in tickets.iter_mut().enumerate() {
                 assert!(
-                    matches!(t.try_ack_ok(), Some(Err(_))),
+                    matches!(t.poll_now(), Some(Err(_))),
                     "iter {iter} {mode:?} ticket {idx}: failed close returned before ticket ready"
                 );
             }
@@ -2160,9 +2161,9 @@ async fn spec_a7_a9_multithreaded_flush_exposes_ready_ticket_and_last_ack() {
             .unwrap();
 
             let seq = ticket
-                .try_ack_ok()
+                .poll_now()
                 .unwrap_or_else(|| {
-                    panic!("{mode:?} iter {i}: ticket.try_ack() must be ready after flush()")
+                    panic!("{mode:?} iter {i}: ticket must be immediately ready after flush()")
                 })
                 .unwrap();
             assert_eq!(seq, i);
@@ -2312,8 +2313,8 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
         assert_eq!(prod.unacked_records(), 0);
         assert_eq!(prod.unacked_bytes(), 0);
         assert_eq!(
-            ticket
-                .try_ack()
+            (&mut ticket)
+                .now_or_never()
                 .expect("committed ack must be ready before abort returned")
                 .unwrap()
                 .seq_num,
@@ -2369,7 +2370,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
         }
     }
 
-    // 4. Concurrent multithreaded race matrix: ticket.try_ack(), held permit, close(), and A9
+    // 4. Concurrent multithreaded race matrix: immediate ticket poll, held permit, close(), and A9
     //    counters must always agree atomically on one outcome.
     for mode in HandleMode::ALL {
         for trigger in [Trigger::Abort, Trigger::ClientClose] {
@@ -2398,7 +2399,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                         Trigger::ClientClose => client.close(),
                     }
                     assert!(!handle.is_open());
-                    let immediate = ticket.try_ack_ok();
+                    let immediate = ticket.poll_now();
                     let immediate_ok = matches!(immediate, Some(Ok(0)));
                     let immediate_any_ok = matches!(immediate, Some(Ok(_)));
                     let held_err = held.submit_sample().unwrap_err();
@@ -2422,7 +2423,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                             if trigger == Trigger::Abort {
                                 assert!(
                                     immediate_ok,
-                                    "{ctx}: ack won before abort(), so try_ack() must be ready"
+                                    "{ctx}: ack won before abort(), so ticket must be immediately ready"
                                 );
                             }
                             assert_eq!(err_kind(&held_err), "SessionClosed(None)", "{ctx}");
@@ -2520,8 +2521,8 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
             },
         });
         let ticket = sess.submit(AppendRecord::new(body)).await.unwrap();
-        assert!(dropped_ok.load(Ordering::SeqCst));
         assert_eq!(ticket.await.unwrap().end.seq_num, 1);
+        assert!(dropped_ok.load(Ordering::SeqCst));
 
         let permit = sess.reserve(64).await.unwrap();
         sess.close().await.unwrap();

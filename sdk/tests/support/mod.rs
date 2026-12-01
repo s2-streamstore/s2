@@ -15,6 +15,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use flate2::{Compression as GzCompression, write::GzEncoder};
+use futures_util::FutureExt as _;
 use h2::server::SendResponse;
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use prost::Message as _;
@@ -28,7 +29,7 @@ use s2_api::v1::stream::{
 use s2_sdk::{
     S2, S2Stream,
     append_session::{AppendSession, AppendSessionConfig, BatchSubmitPermit, BatchSubmitTicket},
-    error::AppendSessionError,
+    error::AppendError,
     producer::{Producer, ProducerConfig, RecordSubmitPermit, RecordSubmitTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, BasinName, RetryConfig, S2Config, S2Endpoints,
@@ -763,27 +764,27 @@ pub async fn auto_ack_s2s_server() -> MockH2Server {
     .await
 }
 
-/// Compact structured name for [`AppendSessionError`] chains, e.g. `"SessionClosed(Aborted)"`,
+/// Compact structured name for [`AppendError`] chains, e.g. `"SessionClosed(Aborted)"`,
 /// `"Indefinite(SeqNumMismatch)"`, `"Server(503)"`, `"SessionClosed(None)"`.
-pub fn err_kind(err: &AppendSessionError) -> String {
+pub fn err_kind(err: &AppendError) -> String {
     match err {
-        AppendSessionError::SessionClosed(c) => match c.failure() {
+        AppendError::SessionClosed(c) => match c.failure() {
             Some(inner) => format!("SessionClosed({})", err_kind(inner)),
             None => "SessionClosed(None)".to_owned(),
         },
-        AppendSessionError::IndefiniteAppend(w) => {
+        AppendError::IndefiniteAppend(w) => {
             format!("Indefinite({})", err_kind(w.final_attempt_error()))
         }
-        AppendSessionError::SeqNumMismatch(_) => "SeqNumMismatch".to_owned(),
-        AppendSessionError::FencingTokenMismatch(_) => "FencingTokenMismatch".to_owned(),
-        AppendSessionError::Server(se) => format!("Server({})", se.status.as_u16()),
-        AppendSessionError::Validation(_) => "Validation".to_owned(),
-        AppendSessionError::Connect(_) => "Connect".to_owned(),
-        AppendSessionError::ConnectionLost(_) => "ConnectionLost".to_owned(),
-        AppendSessionError::Timeout(_) => "Timeout".to_owned(),
-        AppendSessionError::Protocol(_) => "Protocol".to_owned(),
-        AppendSessionError::ClientClosed(_) => "ClientClosed".to_owned(),
-        AppendSessionError::Aborted(_) => "Aborted".to_owned(),
+        AppendError::SeqNumMismatch(_) => "SeqNumMismatch".to_owned(),
+        AppendError::FencingTokenMismatch(_) => "FencingTokenMismatch".to_owned(),
+        AppendError::Server(se) => format!("Server({})", se.status.as_u16()),
+        AppendError::Validation(_) => "Validation".to_owned(),
+        AppendError::Connect(_) => "Connect".to_owned(),
+        AppendError::ConnectionLost(_) => "ConnectionLost".to_owned(),
+        AppendError::Timeout(_) => "Timeout".to_owned(),
+        AppendError::Protocol(_) => "Protocol".to_owned(),
+        AppendError::ClientClosed(_) => "ClientClosed".to_owned(),
+        AppendError::Aborted(_) => "Aborted".to_owned(),
         _ => "Unknown".to_owned(),
     }
 }
@@ -1063,14 +1064,14 @@ impl AppendHandle {
         }
     }
 
-    pub async fn reserve(&self, bytes: usize) -> Result<AppendPermitHandle, AppendSessionError> {
+    pub async fn reserve(&self, bytes: usize) -> Result<AppendPermitHandle, AppendError> {
         match self {
             Self::Session(s) => s.reserve(bytes).await.map(AppendPermitHandle::Batch),
             Self::Producer(p) => p.reserve(bytes).await.map(AppendPermitHandle::Record),
         }
     }
 
-    pub async fn submit_sample(&self) -> Result<AppendTicket, AppendSessionError> {
+    pub async fn submit_sample(&self) -> Result<AppendTicket, AppendError> {
         match self {
             Self::Session(s) => s
                 .submit(sample_append_input())
@@ -1083,7 +1084,7 @@ impl AppendHandle {
         }
     }
 
-    pub async fn submit_sized(&self, body_len: usize) -> Result<AppendTicket, AppendSessionError> {
+    pub async fn submit_sized(&self, body_len: usize) -> Result<AppendTicket, AppendError> {
         match self {
             Self::Session(s) => s
                 .submit(sized_append_input(body_len))
@@ -1131,14 +1132,14 @@ impl AppendHandle {
         }
     }
 
-    pub async fn flush(&self) -> Result<(), AppendSessionError> {
+    pub async fn flush(&self) -> Result<(), AppendError> {
         match self {
             Self::Session(s) => s.flush().await,
             Self::Producer(p) => p.flush().await,
         }
     }
 
-    pub async fn close(&self) -> Result<(), AppendSessionError> {
+    pub async fn close(&self) -> Result<(), AppendError> {
         match self {
             Self::Session(s) => s.close().await,
             Self::Producer(p) => p.close().await,
@@ -1154,7 +1155,7 @@ impl AppendHandle {
 }
 
 impl AppendPermitHandle {
-    pub fn submit_sample(self) -> Result<AppendTicket, AppendSessionError> {
+    pub fn submit_sample(self) -> Result<AppendTicket, AppendError> {
         match self {
             Self::Batch(p) => p.submit(sample_append_input()).map(AppendTicket::Batch),
             Self::Record(p) => p
@@ -1165,16 +1166,13 @@ impl AppendPermitHandle {
 }
 
 impl AppendTicket {
-    pub fn try_ack_ok(&mut self) -> Option<Result<u64, AppendSessionError>> {
-        match self {
-            Self::Batch(t) => t.try_ack().map(|r| r.map(|a| a.start.seq_num)),
-            Self::Record(t) => t.try_ack().map(|r| r.map(|a| a.seq_num)),
-        }
+    pub fn poll_now(&mut self) -> Option<Result<u64, AppendError>> {
+        self.now_or_never()
     }
 }
 
 impl Future for AppendTicket {
-    type Output = Result<u64, AppendSessionError>;
+    type Output = Result<u64, AppendError>;
 
     fn poll(
         self: Pin<&mut Self>,
@@ -1229,7 +1227,7 @@ pub async fn assert_append_input_validation(
         );
         let session = stream.append_session(Default::default()).unwrap();
         let session_res = session.submit(input).await;
-        let Err(s2_sdk::error::AppendSessionError::Validation(session_err)) = session_res else {
+        let Err(s2_sdk::error::AppendError::Validation(session_err)) = session_res else {
             panic!("{label}: session expected ValidationError, got {session_res:?}");
         };
         let session_msg = session_err.to_string();

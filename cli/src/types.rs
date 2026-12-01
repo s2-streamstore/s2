@@ -2,12 +2,10 @@ use std::{str::FromStr, time::Duration};
 
 use clap::{Args, Parser, ValueEnum};
 use colored::Colorize;
+use s2_common::stream::StreamNamePrefix;
 use s2_sdk::{
     self as sdk,
-    types::{
-        AccessTokenId, AccessTokenIdPrefix, BasinName, BasinNamePrefix, StreamName,
-        StreamNamePrefix, TimeseriesInterval,
-    },
+    types::{AccessTokenId, BasinName, StreamName, TimeseriesInterval},
 };
 use serde::Serialize;
 
@@ -560,39 +558,18 @@ impl From<TimestampingConfig> for sdk::types::TimestampingReconfiguration {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BasinMatcher {
+pub enum ResourceMatcher<T: std::fmt::Display> {
     #[serde(serialize_with = "serialize_display")]
-    Exact(BasinName),
-    #[serde(serialize_with = "serialize_display")]
-    Prefix(BasinNamePrefix),
+    Exact(T),
+    Prefix(String),
     /// Not recognized by this version of the CLI.
     #[serde(untagged)]
     Unknown(String),
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamMatcher {
-    #[serde(serialize_with = "serialize_display")]
-    Exact(StreamName),
-    #[serde(serialize_with = "serialize_display")]
-    Prefix(StreamNamePrefix),
-    /// Not recognized by this version of the CLI.
-    #[serde(untagged)]
-    Unknown(String),
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessTokenMatcher {
-    #[serde(serialize_with = "serialize_display")]
-    Exact(AccessTokenId),
-    #[serde(serialize_with = "serialize_display")]
-    Prefix(AccessTokenIdPrefix),
-    /// Not recognized by this version of the CLI.
-    #[serde(untagged)]
-    Unknown(String),
-}
+pub type BasinMatcher = ResourceMatcher<BasinName>;
+pub type StreamMatcher = ResourceMatcher<StreamName>;
+pub type AccessTokenMatcher = ResourceMatcher<AccessTokenId>;
 
 fn serialize_display<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -617,66 +594,31 @@ where
     serializer.serialize_str(&humantime::format_duration(*value).to_string())
 }
 
-impl BasinMatcher {
-    /// Converts an SDK matcher, returning `None` for a matcher that matches no resources.
-    fn from_sdk(matcher: sdk::types::BasinMatcher) -> Option<Self> {
-        match matcher {
-            sdk::types::BasinMatcher::Exact(v) => Some(BasinMatcher::Exact(v)),
-            sdk::types::BasinMatcher::Prefix(v) => Some(BasinMatcher::Prefix(v)),
-            sdk::types::BasinMatcher::None => None,
-            sdk::types::BasinMatcher::Unknown(kind) => Some(BasinMatcher::Unknown(kind)),
-            other => Some(BasinMatcher::Unknown(format!("{other:?}"))),
+impl<T: std::fmt::Display + std::fmt::Debug> ResourceMatcher<T> {
+    /// Converts an SDK resource set, returning `None` for a set that matches no resources.
+    fn from_sdk(set: sdk::types::ResourceSet<T>) -> Option<Self> {
+        match set {
+            sdk::types::ResourceSet::Exact(v) => Some(Self::Exact(v)),
+            sdk::types::ResourceSet::Prefix(v) => Some(Self::Prefix(v)),
+            sdk::types::ResourceSet::None => None,
+            sdk::types::ResourceSet::Unknown(kind) => Some(Self::Unknown(kind)),
+            other => Some(Self::Unknown(format!("{other:?}"))),
+        }
+    }
+
+    /// Compact human summary for a resource matcher, used in `s2 access-token list`:
+    ///
+    /// - `*` matches any resource (an empty prefix).
+    /// - `<prefix>*` matches names beginning with `<prefix>`.
+    /// - `<name>` matches exactly that name.
+    fn summary(&self) -> String {
+        match self {
+            Self::Exact(name) => name.to_string(),
+            Self::Prefix(prefix) => format!("{prefix}*"),
+            Self::Unknown(kind) => format!("<{kind}>"),
         }
     }
 }
-
-impl StreamMatcher {
-    /// Converts an SDK matcher, returning `None` for a matcher that matches no resources.
-    fn from_sdk(matcher: sdk::types::StreamMatcher) -> Option<Self> {
-        match matcher {
-            sdk::types::StreamMatcher::Exact(v) => Some(StreamMatcher::Exact(v)),
-            sdk::types::StreamMatcher::Prefix(v) => Some(StreamMatcher::Prefix(v)),
-            sdk::types::StreamMatcher::None => None,
-            sdk::types::StreamMatcher::Unknown(kind) => Some(StreamMatcher::Unknown(kind)),
-            other => Some(StreamMatcher::Unknown(format!("{other:?}"))),
-        }
-    }
-}
-
-impl AccessTokenMatcher {
-    /// Converts an SDK matcher, returning `None` for a matcher that matches no resources.
-    fn from_sdk(matcher: sdk::types::AccessTokenMatcher) -> Option<Self> {
-        match matcher {
-            sdk::types::AccessTokenMatcher::Exact(v) => Some(AccessTokenMatcher::Exact(v)),
-            sdk::types::AccessTokenMatcher::Prefix(v) => Some(AccessTokenMatcher::Prefix(v)),
-            sdk::types::AccessTokenMatcher::None => None,
-            sdk::types::AccessTokenMatcher::Unknown(kind) => {
-                Some(AccessTokenMatcher::Unknown(kind))
-            }
-            other => Some(AccessTokenMatcher::Unknown(format!("{other:?}"))),
-        }
-    }
-}
-
-/// Compact human summary for a resource matcher, used in `s2 access-token list`:
-///
-/// - `*` matches any resource (an empty prefix).
-/// - `<prefix>*` matches names beginning with `<prefix>`.
-/// - `<name>` matches exactly that name.
-macro_rules! impl_matcher_summary {
-    ($($matcher:ty),+ $(,)?) => {$(
-        impl $matcher {
-            fn summary(&self) -> String {
-                match self {
-                    Self::Exact(name) => name.to_string(),
-                    Self::Prefix(prefix) => format!("{prefix}*"),
-                    Self::Unknown(kind) => format!("<{kind}>"),
-                }
-            }
-        }
-    )+};
-}
-impl_matcher_summary!(BasinMatcher, StreamMatcher, AccessTokenMatcher);
 
 /// Renders an optional matcher, using `∅` when the scope grants no access to that resource.
 fn matcher_summary(matcher: Option<String>) -> String {
@@ -1239,14 +1181,11 @@ mod tests {
     #[test]
     fn matcher_summaries_render_any_prefix_and_exact() {
         assert_eq!(
-            BasinMatcher::Prefix("".parse().unwrap()).summary(),
+            BasinMatcher::Prefix("".into()).summary(),
             "*",
             "an empty prefix matches any resource"
         );
-        assert_eq!(
-            BasinMatcher::Prefix("ls-".parse().unwrap()).summary(),
-            "ls-*"
-        );
+        assert_eq!(BasinMatcher::Prefix("ls-".into()).summary(), "ls-*");
         assert_eq!(
             BasinMatcher::Exact("exact-basin".parse().unwrap()).summary(),
             "exact-basin"
@@ -1263,9 +1202,9 @@ mod tests {
         colored::control::set_override(false);
 
         let scope = s2_sdk::types::AccessTokenScope::new()
-            .with_basins(s2_sdk::types::BasinMatcher::None)
-            .with_streams(s2_sdk::types::StreamMatcher::None)
-            .with_access_tokens(s2_sdk::types::AccessTokenMatcher::None);
+            .with_basins(s2_sdk::types::ResourceSet::None)
+            .with_streams(s2_sdk::types::ResourceSet::None)
+            .with_access_tokens(s2_sdk::types::ResourceSet::None);
         let info = AccessTokenInfo {
             id: "tok".to_owned(),
             expires_at: None,
@@ -1326,8 +1265,8 @@ mod tests {
             auto_prefix_streams: false,
             network_policy: None,
             scope: AccessTokenScope {
-                basins: Some(BasinMatcher::Prefix("".parse().unwrap())),
-                streams: Some(StreamMatcher::Prefix("tenant/".parse().unwrap())),
+                basins: Some(BasinMatcher::Prefix("".into())),
+                streams: Some(StreamMatcher::Prefix("tenant/".into())),
                 access_tokens: None,
                 op_group_perms: Some(PermittedOperationGroups {
                     account: Some(rw(true, false)),

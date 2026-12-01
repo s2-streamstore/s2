@@ -122,7 +122,7 @@ async fn list_streams_pagination_and_filters(
         .create_stream(CreateStreamInput::new(eu_name.clone()))
         .await?;
 
-    let ca_prefix: StreamNamePrefix = format!("{root}/ca/").parse().expect("valid prefix");
+    let ca_prefix = format!("{root}/ca/");
 
     // Prefix filter returns matching streams in lexicographic order.
     let by_prefix = basin
@@ -146,7 +146,7 @@ async fn list_streams_pagination_and_filters(
         .list_streams(
             ListStreamsInput::new()
                 .with_prefix(ca_prefix.clone())
-                .with_start_after(ca_names[1].clone().into())
+                .with_start_after(ca_names[1].to_string())
                 .with_limit(2),
         )
         .await?;
@@ -157,7 +157,7 @@ async fn list_streams_pagination_and_filters(
         .list_streams(
             ListStreamsInput::new()
                 .with_prefix(ca_prefix.clone())
-                .with_start_after(ca_names[2].clone().into()),
+                .with_start_after(ca_names[2].to_string()),
         )
         .await?;
     assert!(empty.values.is_empty());

@@ -1,11 +1,15 @@
 use std::{num::NonZeroU64, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::styling};
+use s2_common::{
+    access::{AccessTokenIdPrefix, AccessTokenIdStartAfter},
+    basin::{BasinNamePrefix, BasinNameStartAfter},
+    network_policy::{NetworkPolicySlugPrefix, NetworkPolicySlugStartAfter},
+    stream::{StreamNamePrefix, StreamNameStartAfter},
+};
 use s2_sdk::types::{
-    AccessTokenId, AccessTokenIdPrefix, AccessTokenIdStartAfter, BasinName, BasinNamePrefix,
-    BasinNameStartAfter, Cidr, EncryptionKey, FencingToken, NetworkPolicySelector,
-    NetworkPolicySlug, NetworkPolicySlugPrefix, NetworkPolicySlugStartAfter, StreamName,
-    StreamNamePrefix, StreamNameStartAfter, VpcEndpointId,
+    AccessTokenId, BasinName, Cidr, EncryptionKey, FencingToken, NetworkPolicySelector,
+    NetworkPolicySlug, StreamName, VpcEndpointId,
 };
 use sha2::{Digest as _, Sha256};
 

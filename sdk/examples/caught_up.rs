@@ -1,10 +1,6 @@
 use s2_sdk::{
     S2,
-    read_session::ReadSessionConfig,
-    types::{
-        AppendRecord, BasinName, CreateBasinInput, CreateStreamInput, ReadStart, StreamName,
-        Timestamp,
-    },
+    types::{AppendRecord, BasinName, ReadStart, StreamName, Timestamp},
 };
 
 #[tokio::main]
@@ -16,18 +12,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream_name: StreamName = "example".parse()?;
     let basin = s2.basin(basin_name.clone());
 
-    s2.create_basin(CreateBasinInput::new(basin_name.clone()))
-        .await?;
-    basin
-        .create_stream(CreateStreamInput::new(stream_name.clone()))
-        .await?;
+    s2.create_basin(basin_name.clone()).await?;
+    basin.create_stream(stream_name.clone()).await?;
     let stream = basin.stream(stream_name.clone());
 
     stream
         .append([AppendRecord::new("first"), AppendRecord::new("second")])
         .await?;
 
-    let mut session = stream.read_session(ReadStart::TailOffset(2), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::TailOffset(2))?;
     let mut catching_up = session.until_caught_up();
     while let Some(record) = catching_up.next().await {
         let record = record?;

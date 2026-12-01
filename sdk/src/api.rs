@@ -32,8 +32,8 @@ use crate::{
     cancel::CancellationToken,
     client::{self, StreamingResponse, UnaryResponse},
     error::{
-        AbortedError, AppendSessionError, ClientClosedError, ConnectionLostError, ErrorCode,
-        ErrorContext, OpScope, ProtocolError, ReadError, TransportError, ValidationError,
+        AbortedError, AppendError, ClientClosedError, ConnectionLostError, ErrorCode, ErrorContext,
+        OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
     retry::{MAX_RETRY_AFTER, RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
@@ -301,14 +301,15 @@ impl BaseClient {
     }
 
     pub(crate) fn with_retry(
-        self,
+        &self,
         retry: RetryConfig,
         scope: OpScope<'_>,
     ) -> Result<Self, ValidationError> {
-        retry
-            .validate()
-            .map_err(|err| scope.context(1).format_validation(err))?;
-        Ok(Self { retry, ..self })
+        retry.validate().map_err(|err| scope.validation(err))?;
+        Ok(Self {
+            retry,
+            ..self.clone()
+        })
     }
 
     pub(crate) fn close(&self) {
@@ -390,6 +391,7 @@ impl BaseClient {
             request,
             scope,
             retry_safety: RetrySafety::All,
+            unbounded_retries: false,
         }
     }
 
@@ -538,6 +540,7 @@ pub(crate) struct UnaryCall<'a> {
     request: Result<client::Request, client::HttpError>,
     scope: OpScope<'a>,
     retry_safety: RetrySafety,
+    unbounded_retries: bool,
 }
 
 impl<'a> UnaryCall<'a> {
@@ -548,6 +551,11 @@ impl<'a> UnaryCall<'a> {
 
     pub(crate) fn append_retry_policy(mut self) -> Self {
         self.retry_safety = RetrySafety::Append(self.client.retry_config().append_retry_policy);
+        self
+    }
+
+    pub(crate) fn unbounded_retries(mut self) -> Self {
+        self.unbounded_retries = true;
         self
     }
 
@@ -576,7 +584,11 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        let mut retry_backoff = RetryBackoff::from_config(&self.client.retry_config());
+        let mut retry_backoff = if self.unbounded_retries {
+            RetryBackoff::unbounded(&self.client.retry_config())
+        } else {
+            RetryBackoff::from_config(&self.client.retry_config())
+        };
         let mut prior_uncertainty = false;
         let mut request = Some(request);
 
@@ -640,7 +652,7 @@ impl<'a> UnaryCall<'a> {
                     attempt = attempts,
                     ?delay,
                     ?retry_after,
-                    retries_remaining = retry_backoff.remaining(),
+                    retries_remaining = ?retry_backoff.remaining(),
                     "retrying request"
                 );
                 if matches!(self.retry_safety, RetrySafety::Append(_)) && !err.has_no_side_effects()
@@ -788,7 +800,7 @@ impl BasinClient {
     }
 
     pub(crate) fn with_retry(
-        self,
+        &self,
         retry: RetryConfig,
         op: &'static str,
         stream: Option<&StreamName>,
@@ -798,7 +810,10 @@ impl BasinClient {
             None => OpScope::basin(op, self.name.as_ref(), true),
         };
         let base = self.base.with_retry(retry, scope)?;
-        Ok(Self { base, ..self })
+        Ok(Self {
+            base,
+            ..self.clone()
+        })
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -1034,11 +1049,8 @@ impl BasinClient {
         headers: &StreamHeaders,
         attempt: u32,
     ) -> Result<
-        (
-            Streaming<AppendAck, AppendSessionError>,
-            client::H2SendStream,
-        ),
-        SessionOpenError<AppendSessionError>,
+        (Streaming<AppendAck, AppendError>, client::H2SendStream),
+        SessionOpenError<AppendError>,
     > {
         // Keep attempts at 1 here; the session task owns retry accounting across budget resets
         // (`T5a`) and attaches the real attempt count when settling an error (`E7`).
@@ -1047,7 +1059,7 @@ impl BasinClient {
             .post(stream_records_path(name))
             .body(client::Body::bidi());
         let (response, access_token) = self
-            .init_s2s_response::<AppendSessionError>(builder, headers, attempt, ctx.clone())
+            .init_s2s_response::<AppendError>(builder, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, send_stream, retire_handle) = response.into_bidi_stream();
         let streaming = self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx);

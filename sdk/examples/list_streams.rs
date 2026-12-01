@@ -12,7 +12,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = S2::from_env()?;
     let basin = s2.basin(basin_name);
 
-    let input = ListStreamsInput::new().with_prefix("my-".parse()?);
+    let input = ListStreamsInput::new().with_prefix("my-");
     let page = basin.list_streams(input).await?;
     println!("{page:#?}");
 

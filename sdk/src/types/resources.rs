@@ -14,7 +14,7 @@ use s2_common::{
     stream::{StreamName, StreamNamePrefix, StreamNameStartAfter},
 };
 
-use crate::error::RequestError;
+use crate::error::{RequestError, ValidationError};
 
 /// A page of values.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
@@ -50,9 +50,9 @@ impl Page<BasinInfo> {
     /// pagination still advances past pages consisting entirely of deleting basins. Returns `None`
     /// when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is empty.
     #[must_use]
-    pub fn next_start_after(&self) -> Option<BasinNameStartAfter> {
+    pub fn next_start_after(&self) -> Option<String> {
         self.has_more
-            .then(|| self.values.last().map(|info| info.name.clone().into()))
+            .then(|| self.values.last().map(|info| info.name.to_string()))
             .flatten()
     }
 }
@@ -64,9 +64,9 @@ impl Page<StreamInfo> {
     /// pagination still advances past pages consisting entirely of deleting streams. Returns `None`
     /// when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is empty.
     #[must_use]
-    pub fn next_start_after(&self) -> Option<StreamNameStartAfter> {
+    pub fn next_start_after(&self) -> Option<String> {
         self.has_more
-            .then(|| self.values.last().map(|info| info.name.clone().into()))
+            .then(|| self.values.last().map(|info| info.name.to_string()))
             .flatten()
     }
 }
@@ -681,6 +681,12 @@ impl CreateBasinInput {
     }
 }
 
+impl From<BasinName> for CreateBasinInput {
+    fn from(name: BasinName) -> Self {
+        Self::new(name)
+    }
+}
+
 /// Input for [`ensure_basin`](crate::S2::ensure_basin) operation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
@@ -747,6 +753,12 @@ impl EnsureBasinInput {
     }
 }
 
+impl From<BasinName> for EnsureBasinInput {
+    fn from(name: BasinName) -> Self {
+        Self::new(name)
+    }
+}
+
 /// Output for `ensure` operations ([`ensure_basin`](crate::S2::ensure_basin),
 /// [`ensure_stream`](crate::S2Basin::ensure_stream)).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -790,8 +802,8 @@ impl<T> EnsureOutput<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListBasinsInput {
-    prefix: BasinNamePrefix,
-    start_after: BasinNameStartAfter,
+    prefix: String,
+    start_after: String,
     limit: Option<usize>,
 }
 
@@ -803,13 +815,13 @@ impl ListBasinsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &BasinNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &BasinNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -820,15 +832,22 @@ impl ListBasinsInput {
     }
 
     /// Set the prefix used to filter basins whose names begin with this value.
-    pub fn with_prefix(self, prefix: BasinNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated when passed to [`S2::list_basins`](crate::S2::list_basins).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter basins whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: BasinNameStartAfter) -> Self {
+    ///
+    /// Validated when passed to [`S2::list_basins`](crate::S2::list_basins).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -841,16 +860,22 @@ impl ListBasinsInput {
         }
     }
 
-    pub(crate) fn set_start_after(&mut self, start_after: BasinNameStartAfter) {
+    pub(crate) fn set_start_after(&mut self, start_after: String) {
         self.start_after = start_after;
     }
 
-    pub(crate) fn into_api(self) -> api::basin::ListBasinsRequest {
-        api::basin::ListBasinsRequest {
-            prefix: (!self.prefix.is_empty()).then_some(self.prefix),
-            start_after: (!self.start_after.is_empty()).then_some(self.start_after),
+    pub(crate) fn try_into_api(self) -> Result<api::basin::ListBasinsRequest, ValidationError> {
+        let prefix = (!self.prefix.is_empty())
+            .then(|| BasinNamePrefix::try_from(self.prefix))
+            .transpose()?;
+        let start_after = (!self.start_after.is_empty())
+            .then(|| BasinNameStartAfter::try_from(self.start_after))
+            .transpose()?;
+        Ok(api::basin::ListBasinsRequest {
+            prefix,
+            start_after,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -858,8 +883,8 @@ impl ListBasinsInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAllBasinsInput {
-    prefix: BasinNamePrefix,
-    start_after: BasinNameStartAfter,
+    prefix: String,
+    start_after: String,
     include_deleted: bool,
 }
 
@@ -871,13 +896,13 @@ impl ListAllBasinsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &BasinNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &BasinNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -888,15 +913,24 @@ impl ListAllBasinsInput {
     }
 
     /// Set the prefix used to filter basins whose names begin with this value.
-    pub fn with_prefix(self, prefix: BasinNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_basins`](crate::S2::list_all_basins).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter basins whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: BasinNameStartAfter) -> Self {
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_basins`](crate::S2::list_all_basins).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -1463,8 +1497,8 @@ impl LocationInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListStreamsInput {
-    prefix: StreamNamePrefix,
-    start_after: StreamNameStartAfter,
+    prefix: String,
+    start_after: String,
     limit: Option<usize>,
 }
 
@@ -1476,13 +1510,13 @@ impl ListStreamsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &StreamNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &StreamNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -1493,15 +1527,22 @@ impl ListStreamsInput {
     }
 
     /// Set the prefix used to filter streams whose names begin with this value.
-    pub fn with_prefix(self, prefix: StreamNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated when passed to [`S2Basin::list_streams`](crate::S2Basin::list_streams).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter streams whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: StreamNameStartAfter) -> Self {
+    ///
+    /// Validated when passed to [`S2Basin::list_streams`](crate::S2Basin::list_streams).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -1514,16 +1555,22 @@ impl ListStreamsInput {
         }
     }
 
-    pub(crate) fn set_start_after(&mut self, start_after: StreamNameStartAfter) {
+    pub(crate) fn set_start_after(&mut self, start_after: String) {
         self.start_after = start_after;
     }
 
-    pub(crate) fn into_api(self) -> api::stream::ListStreamsRequest {
-        api::stream::ListStreamsRequest {
-            prefix: (!self.prefix.is_empty()).then_some(self.prefix),
-            start_after: (!self.start_after.is_empty()).then_some(self.start_after),
+    pub(crate) fn try_into_api(self) -> Result<api::stream::ListStreamsRequest, ValidationError> {
+        let prefix = (!self.prefix.is_empty())
+            .then(|| StreamNamePrefix::try_from(self.prefix))
+            .transpose()?;
+        let start_after = (!self.start_after.is_empty())
+            .then(|| StreamNameStartAfter::try_from(self.start_after))
+            .transpose()?;
+        Ok(api::stream::ListStreamsRequest {
+            prefix,
+            start_after,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -1531,8 +1578,8 @@ impl ListStreamsInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAllStreamsInput {
-    prefix: StreamNamePrefix,
-    start_after: StreamNameStartAfter,
+    prefix: String,
+    start_after: String,
     include_deleted: bool,
 }
 
@@ -1544,13 +1591,13 @@ impl ListAllStreamsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &StreamNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &StreamNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -1561,15 +1608,24 @@ impl ListAllStreamsInput {
     }
 
     /// Set the prefix used to filter streams whose names begin with this value.
-    pub fn with_prefix(self, prefix: StreamNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2Basin::list_all_streams`](crate::S2Basin::list_all_streams).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter streams whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: StreamNameStartAfter) -> Self {
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2Basin::list_all_streams`](crate::S2Basin::list_all_streams).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -1686,6 +1742,12 @@ impl CreateStreamInput {
     }
 }
 
+impl From<StreamName> for CreateStreamInput {
+    fn from(name: StreamName) -> Self {
+        Self::new(name)
+    }
+}
+
 /// Input for [`ensure_stream`](crate::S2Basin::ensure_stream) operation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
@@ -1722,5 +1784,11 @@ impl EnsureStreamInput {
 
     pub(crate) fn into_parts(self) -> (StreamName, Option<api::config::StreamConfig>) {
         (self.name, self.config.map(StreamConfig::into_api))
+    }
+}
+
+impl From<StreamName> for EnsureStreamInput {
+    fn from(name: StreamName) -> Self {
+        Self::new(name)
     }
 }

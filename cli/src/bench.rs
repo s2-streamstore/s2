@@ -21,9 +21,8 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rand::{Rng, SeedableRng};
 use s2_sdk::{
     S2Stream,
-    error::AppendSessionError,
+    error::AppendError,
     producer::{ProducerConfig, RecordAck},
-    read_session::ReadSessionConfig,
     types::{AppendRecord, Header, RECORD_BATCH_MAX, ReadInput, ReadStart, SequencedRecord},
 };
 use tokio::{
@@ -61,8 +60,7 @@ pub fn default_linger(target_mibps: NonZeroU64, record_size: u32) -> Duration {
     }
 }
 
-type PendingAck =
-    Pin<Box<dyn Future<Output = (Instant, Result<RecordAck, AppendSessionError>)> + Send>>;
+type PendingAck = Pin<Box<dyn Future<Output = (Instant, Result<RecordAck, AppendError>)> + Send>>;
 
 pub struct BenchWriteSample {
     pub bytes: u64,
@@ -597,7 +595,7 @@ fn bench_read_inner(
 ) -> impl Stream<Item = Result<BenchReadSample, CliError>> + Send {
     async_stream::stream! {
         let mut read_session = stream
-            .read_batch_session(read_input, ReadSessionConfig::default())
+            .read_batch_session(read_input)
             .map_err(|e| CliError::op(OpKind::Bench, e))?;
 
         let collect_latencies = write_done_records.is_some();

@@ -628,7 +628,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 print_token_activity(&metrics);
             } else if billable_usage {
                 print_time_range(range.as_ref());
-                let by_interval = range.is_some_and(|range| range.interval().is_some());
+                let by_interval = range.is_some_and(|range| range.interval.is_some());
                 print_estimated_billable_usage(&metrics, by_interval);
             } else {
                 print_metrics(&metrics, output, range.as_ref());
@@ -1198,9 +1198,12 @@ fn print_estimated_billable_usage(metrics: &[Metric], by_interval: bool) {
     print!("{rendered}");
 }
 
-fn print_time_range(range: Option<&s2_sdk::types::TimeRangeAndInterval>) {
+fn print_time_range(range: Option<&ops::MetricsRange>) {
     if let Some(range) = range {
-        print!("{}", metrics::render_time_range(range.start(), range.end()));
+        print!(
+            "{}",
+            metrics::render_time_range(range.span.start, range.span.end)
+        );
     }
 }
 
@@ -1209,7 +1212,7 @@ fn print_time_range(range: Option<&s2_sdk::types::TimeRangeAndInterval>) {
 fn print_metrics(
     metrics: &[Metric],
     output: cli::MetricsOutput,
-    range: Option<&s2_sdk::types::TimeRangeAndInterval>,
+    range: Option<&ops::MetricsRange>,
 ) {
     if output == cli::MetricsOutput::Json {
         println!(
@@ -1226,7 +1229,7 @@ fn print_metrics(
     }
 
     print_time_range(range);
-    let summed = range.is_some_and(|range| range.interval().is_none());
+    let summed = range.is_some_and(|range| range.interval.is_none());
     if summed {
         let series: Vec<_> = metrics
             .iter()

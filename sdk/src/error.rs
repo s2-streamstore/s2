@@ -5,10 +5,9 @@
 //! return [`ValidationError`]. Every client, basin, stream, and session operation (including
 //! synchronous session/producer openers `append_session`, `producer`, `read_session`, and
 //! `read_batch_session`) returns the narrowest error enum for its surface ([`RequestError`],
-//! [`ReadError`], [`AppendError`], or [`AppendSessionError`]), and every error converts into the
-//! catch-all [`S2Error`].
+//! [`ReadError`], or [`AppendError`]), and every error converts into the catch-all [`S2Error`].
 //!
-//! [`S2Error`], the four operation error enums, and leaf error types whose classification varies
+//! [`S2Error`], the three operation error enums, and leaf error types whose classification varies
 //! per instance ([`ServerError`], [`ConnectionLostError`], [`TimeoutError`], [`ProtocolError`],
 //! [`AbortedError`], and [`IndefiniteAppendError`]) expose
 //! [`is_retryable`](S2Error::is_retryable) (whether repeating the operation may succeed) and
@@ -79,6 +78,10 @@ impl<'a> OpScope<'a> {
             attempts,
             read_only: self.read_only,
         })))
+    }
+
+    pub(crate) fn validation(self, detail: impl fmt::Display) -> ValidationError {
+        self.context(1).format_validation(detail)
     }
 }
 
@@ -937,23 +940,11 @@ macro_rules! impl_indefinite_is_retryable {
     };
 }
 
-impl_indefinite_is_retryable!(AppendError, AppendSessionError, S2Error);
+impl_indefinite_is_retryable!(AppendError, S2Error);
 
 impl From<IndefiniteAppendError<AppendError>> for S2Error {
     fn from(error: IndefiniteAppendError<AppendError>) -> Self {
         Self::IndefiniteAppend(error.map(S2Error::from))
-    }
-}
-
-impl From<IndefiniteAppendError<AppendSessionError>> for S2Error {
-    fn from(error: IndefiniteAppendError<AppendSessionError>) -> Self {
-        Self::IndefiniteAppend(error.map(S2Error::from))
-    }
-}
-
-impl From<IndefiniteAppendError<AppendError>> for AppendSessionError {
-    fn from(error: IndefiniteAppendError<AppendError>) -> Self {
-        Self::IndefiniteAppend(error.map(AppendSessionError::from))
     }
 }
 
@@ -1040,8 +1031,8 @@ impl<E> SessionClosedError<E> {
     }
 }
 
-impl From<SessionClosedError<AppendSessionError>> for S2Error {
-    fn from(error: SessionClosedError<AppendSessionError>) -> Self {
+impl From<SessionClosedError<AppendError>> for S2Error {
+    fn from(error: SessionClosedError<AppendError>) -> Self {
         Self::SessionClosed(error.map(S2Error::from))
     }
 }
@@ -1565,156 +1556,11 @@ impl_error_upcast!(ReadError => S2Error {
     mapped: [],
 });
 
-/// Errors returned by unary append operations.
+/// Errors returned by append operations, [`AppendSession`](crate::append_session::AppendSession),
+/// and [`Producer`](crate::producer::Producer).
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum AppendError {
-    /// A non-2xx HTTP response from the server.
-    #[error(transparent)]
-    Server(#[from] ServerError),
-    /// `match_seq_num` did not match the stream's next sequence number.
-    #[error(transparent)]
-    SeqNumMismatch(#[from] SeqNumMismatchError),
-    /// `fencing_token` did not match the stream's current fencing token.
-    #[error(transparent)]
-    FencingTokenMismatch(#[from] FencingTokenMismatchError),
-    /// The final attempt failed definitively, but an earlier attempt may have taken effect.
-    #[error(transparent)]
-    IndefiniteAppend(#[from] IndefiniteAppendError<Self>),
-    /// Input validation failed.
-    #[error(transparent)]
-    Validation(#[from] ValidationError),
-    /// Failed to establish a connection or `connection_timeout` elapsed.
-    #[error(transparent)]
-    Connect(#[from] ConnectError),
-    /// A request or connection broke, or a response ended prematurely.
-    #[error(transparent)]
-    ConnectionLost(#[from] ConnectionLostError),
-    /// The request timed out.
-    #[error(transparent)]
-    Timeout(#[from] TimeoutError),
-    /// A successful response violated protocol checks.
-    #[error(transparent)]
-    Protocol(#[from] ProtocolError),
-    /// A call was made on a closed client.
-    #[error(transparent)]
-    ClientClosed(#[from] ClientClosedError),
-    /// The in-flight append was aborted (for example by client `close()`).
-    #[error(transparent)]
-    Aborted(#[from] AbortedError),
-    #[cfg(feature = "_hidden")]
-    #[doc(hidden)]
-    #[error("access token provider failed: {0}")]
-    AccessTokenProvider(#[source] crate::types::AccessTokenProviderError),
-}
-
-impl AppendError {
-    /// Whether retrying the operation may succeed.
-    #[must_use]
-    pub fn is_retryable(&self) -> bool {
-        delegate_is_retryable!(
-            self,
-            [
-                Server,
-                SeqNumMismatch,
-                FencingTokenMismatch,
-                IndefiniteAppend,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
-    }
-
-    /// Whether the failed attempt certainly had no side effects.
-    #[must_use]
-    pub fn has_no_side_effects(&self) -> bool {
-        delegate_has_no_side_effects!(
-            self,
-            [
-                Server,
-                SeqNumMismatch,
-                FencingTokenMismatch,
-                IndefiniteAppend,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
-    }
-
-    /// Return the underlying [`ServerError`] for direct server errors (including `412` mismatches).
-    ///
-    /// Returns `None` for [`IndefiniteAppend`](Self::IndefiniteAppend); inspect
-    /// [`final_attempt_error`](Self::final_attempt_error) or [`root_cause`](Self::root_cause)
-    /// instead.
-    #[must_use]
-    pub fn server_error(&self) -> Option<&ServerError> {
-        match self {
-            Self::Server(e) => Some(e),
-            Self::SeqNumMismatch(e) => Some(&e.server),
-            Self::FencingTokenMismatch(e) => Some(&e.server),
-            _ => None,
-        }
-    }
-
-    /// Return the recognized server [`ErrorCode`] if this is a direct server error with a known
-    /// code paired with its defined HTTP status.
-    #[must_use]
-    pub fn known_code(&self) -> Option<ErrorCode> {
-        self.server_error().and_then(ServerError::known_code)
-    }
-
-    /// Whether this is a direct server error matching `code` (paired with its defined HTTP status).
-    #[must_use]
-    pub fn has_error_code(&self, code: ErrorCode) -> bool {
-        self.known_code() == Some(code)
-    }
-
-    /// Return the final attempt's error if this is [`IndefiniteAppend`](Self::IndefiniteAppend).
-    #[must_use]
-    pub fn final_attempt_error(&self) -> Option<&Self> {
-        match self {
-            Self::IndefiniteAppend(e) => Some(e.final_attempt_error()),
-            _ => None,
-        }
-    }
-
-    /// Recursively unwrap [`IndefiniteAppend`](Self::IndefiniteAppend) wrappers to return the
-    /// underlying root error.
-    ///
-    /// Check [`has_no_side_effects`](Self::has_no_side_effects) and
-    /// [`is_retryable`](Self::is_retryable) on the **outer** error rather than the returned root
-    /// cause: wrapper errors carry side-effect and retry semantics that the unwrapped error does
-    /// not.
-    #[must_use]
-    pub fn root_cause(&self) -> &Self {
-        let mut err = self;
-        while let Self::IndefiniteAppend(e) = err {
-            err = e.final_attempt_error();
-        }
-        err
-    }
-}
-
-impl_error_upcast!(AppendError => S2Error {
-    direct: [Server, SeqNumMismatch, FencingTokenMismatch, Validation, Connect, ConnectionLost, Timeout, Protocol, ClientClosed, Aborted],
-    mapped: [IndefiniteAppend],
-});
-
-/// Errors returned by [`AppendSession`](crate::append_session::AppendSession) and
-/// [`Producer`](crate::producer::Producer).
-#[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum AppendSessionError {
     /// A non-2xx HTTP response from the server (including session terminal frames).
     #[error(transparent)]
     Server(#[from] ServerError),
@@ -1729,6 +1575,9 @@ pub enum AppendSessionError {
     IndefiniteAppend(#[from] IndefiniteAppendError<Self>),
     /// The session closed or began closing before handling the call, or closed without sending
     /// this batch (including batches queued behind a definite rejection).
+    ///
+    /// Only produced by append sessions and producers; never returned by one-shot
+    /// [`S2Stream::append`](crate::S2Stream::append).
     #[error(transparent)]
     SessionClosed(#[from] SessionClosedError<Self>),
     /// Input validation failed.
@@ -1737,7 +1586,7 @@ pub enum AppendSessionError {
     /// Failed to establish a connection or `connection_timeout` elapsed.
     #[error(transparent)]
     Connect(#[from] ConnectError),
-    /// The session stream or connection broke, or ended prematurely with unacked batches.
+    /// A request, session stream, or connection broke, or ended prematurely.
     #[error(transparent)]
     ConnectionLost(#[from] ConnectionLostError),
     /// Request or acknowledgement timeout elapsed.
@@ -1749,7 +1598,7 @@ pub enum AppendSessionError {
     /// A call was made on a closed client.
     #[error(transparent)]
     ClientClosed(#[from] ClientClosedError),
-    /// The session was aborted (dropped, explicitly aborted, or client closed).
+    /// The in-flight append or session was aborted (dropped, explicitly aborted, or client closed).
     #[error(transparent)]
     Aborted(#[from] AbortedError),
     #[cfg(feature = "_hidden")]
@@ -1758,7 +1607,7 @@ pub enum AppendSessionError {
     AccessTokenProvider(#[source] crate::types::AccessTokenProviderError),
 }
 
-impl AppendSessionError {
+impl AppendError {
     /// Whether retrying the operation may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
@@ -1897,17 +1746,12 @@ impl AppendSessionError {
     }
 }
 
-impl_error_upcast!(AppendError => AppendSessionError {
-    direct: [Server, SeqNumMismatch, FencingTokenMismatch, Validation, Connect, ConnectionLost, Timeout, Protocol, ClientClosed, Aborted],
-    mapped: [IndefiniteAppend],
-});
-
-impl_error_upcast!(AppendSessionError => S2Error {
+impl_error_upcast!(AppendError => S2Error {
     direct: [Server, SeqNumMismatch, FencingTokenMismatch, Validation, Connect, ConnectionLost, Timeout, Protocol, ClientClosed, Aborted],
     mapped: [IndefiniteAppend, SessionClosed],
 });
 
-/// Internal transport-layer error abstraction implemented directly by the four public operation
+/// Internal transport-layer error abstraction implemented directly by the three public operation
 /// error enums, allowing `api.rs` unary and streaming paths to construct the exact return type
 /// without an intermediate `ApiError` wrapper.
 pub(crate) trait TransportError:
@@ -2113,11 +1957,6 @@ impl_transport_error!(
 impl_transport_error!(
     AppendError,
     from_http_response: parse_append_response,
-    prior_uncertainty: true,
-);
-impl_transport_error!(
-    AppendSessionError,
-    from_http_response: parse_append_response,
     unsent_conn_lost: true,
     prior_uncertainty: true,
 );
@@ -2243,7 +2082,7 @@ mod tests {
 
         // Clean SessionClosed(None) has no source and formats with context.
         let closed_clean =
-            AppendSessionError::SessionClosed(SessionClosedError::new_with_context(None, ctx));
+            AppendError::SessionClosed(SessionClosedError::new_with_context(None, ctx));
         assert!(closed_clean.has_no_side_effects());
         assert!(!closed_clean.is_retryable());
         assert!(closed_clean.failure().is_none());
@@ -2251,7 +2090,7 @@ mod tests {
         assert!(closed_clean.to_string().contains("my-basin"));
         assert!(matches!(
             closed_clean.root_cause(),
-            AppendSessionError::SessionClosed(c) if c.failure().is_none()
+            AppendError::SessionClosed(c) if c.failure().is_none()
         ));
     }
 
@@ -2261,17 +2100,14 @@ mod tests {
         let not_found = response(StatusCode::NOT_FOUND, Some("stream_not_found"));
 
         // 1. Direct leaf returns itself.
-        let direct = AppendSessionError::Server(not_found.clone());
+        let direct = AppendError::Server(not_found.clone());
         assert!(
             direct
                 .root_cause()
                 .has_error_code(ErrorCode::StreamNotFound)
         );
-        let aborted = AppendSessionError::Aborted(AbortedError::new("client closed"));
-        assert!(matches!(
-            aborted.root_cause(),
-            AppendSessionError::Aborted(_)
-        ));
+        let aborted = AppendError::Aborted(AbortedError::new("client closed"));
+        assert!(matches!(aborted.root_cause(), AppendError::Aborted(_)));
 
         // 2. AppendError 1-layer IndefiniteAppend.
         let append_indef = AppendError::IndefiniteAppend(IndefiniteAppendError::new(
@@ -2286,12 +2122,11 @@ mod tests {
         );
         assert!(append_indef.root_cause().has_no_side_effects());
 
-        // 3. AppendSessionError 2-layer SessionClosed(IndefiniteAppend(StreamNotFound)).
-        let sess_indef = AppendSessionError::IndefiniteAppend(IndefiniteAppendError::new(
-            AppendSessionError::Server(not_found),
+        // 3. AppendError 2-layer SessionClosed(IndefiniteAppend(StreamNotFound)).
+        let sess_indef = AppendError::IndefiniteAppend(IndefiniteAppendError::new(
+            AppendError::Server(not_found),
         ));
-        let two_layer =
-            AppendSessionError::SessionClosed(SessionClosedError::new(Some(sess_indef)));
+        let two_layer = AppendError::SessionClosed(SessionClosedError::new(Some(sess_indef)));
         assert!(two_layer.has_no_side_effects());
         assert!(!two_layer.has_error_code(ErrorCode::StreamNotFound));
         assert!(
@@ -2307,26 +2142,24 @@ mod tests {
                 .has_error_code(ErrorCode::StreamNotFound)
         );
 
-        // 4. AppendSessionError 2-layer SessionClosed(IndefiniteAppend(412)) (`E5`: SDK produces
-        // at most 2 layers and never wraps SessionClosedError) plus synthetic deep unwrap check.
-        let inner_indef = AppendSessionError::IndefiniteAppend(IndefiniteAppendError::new(
-            AppendSessionError::SeqNumMismatch(SeqNumMismatchError::new(42)),
+        // 4. AppendError 2-layer SessionClosed(IndefiniteAppend(412)) (`E5`: SDK produces at most
+        // 2 layers and never wraps SessionClosedError) plus synthetic deep unwrap check.
+        let inner_indef = AppendError::IndefiniteAppend(IndefiniteAppendError::new(
+            AppendError::SeqNumMismatch(SeqNumMismatchError::new(42)),
         ));
-        let mid_closed =
-            AppendSessionError::SessionClosed(SessionClosedError::new(Some(inner_indef)));
+        let mid_closed = AppendError::SessionClosed(SessionClosedError::new(Some(inner_indef)));
         assert!(mid_closed.has_no_side_effects());
         assert!(!mid_closed.is_retryable());
         assert!(matches!(
             mid_closed.root_cause(),
-            AppendSessionError::SeqNumMismatch(e) if e.assignable_seq_num == 42
+            AppendError::SeqNumMismatch(e) if e.assignable_seq_num == 42
         ));
-        let three_layer =
-            AppendSessionError::IndefiniteAppend(IndefiniteAppendError::new(mid_closed));
+        let three_layer = AppendError::IndefiniteAppend(IndefiniteAppendError::new(mid_closed));
         assert!(!three_layer.has_no_side_effects());
         assert!(three_layer.server_error().is_none());
         assert!(matches!(
             three_layer.root_cause(),
-            AppendSessionError::SeqNumMismatch(e) if e.assignable_seq_num == 42
+            AppendError::SeqNumMismatch(e) if e.assignable_seq_num == 42
         ));
         assert_eq!(
             three_layer.root_cause().server_error().unwrap().status,

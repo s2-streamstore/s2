@@ -26,18 +26,17 @@ use s2_sdk::{
     S2,
     append_session::AppendSessionConfig,
     batching::{Batcher, BatcherConfig, TryBatchError, TryBatcher, batch_iter, try_batch_iter},
-    error::{AppendError, AppendSessionError, ReadError, RequestError, S2Error, ValidationError},
+    error::{AppendError, ReadError, RequestError, S2Error, ValidationError},
     producer::ProducerConfig,
-    read_session::{ReadBatchSession, ReadSession, ReadSessionConfig},
+    read_session::{ReadBatchSession, ReadSession},
     types::{
-        AccessTokenMatcher, AccessTokenScope, AccountEndpoint, AccountMetricSet, AppendInput,
-        AppendRecord, BasinEndpoint, BasinMatcher, BasinMetricSet, BasinName, CommandRecord,
-        Compression, DeleteOnEmptyConfig, DeleteOnEmptyReconfiguration, EncryptionAlgorithm,
-        EncryptionKey, FencingToken, Header, IssueAccessTokenInput, ListAccessTokensInput, Metric,
-        MetricUnit, NetworkPolicySlug, Operation, OperationGroupPermissions, PrivateNet,
-        PrivateNetPolicy, PublicNetPolicy, ReadInput, ReadStart, RetentionPolicy, RetryConfig,
-        S2Config, S2Endpoints, SequencedRecord, StreamMatcher, StreamMetricSet, TimeRange,
-        TimeRangeAndInterval, TimeseriesInterval, Timestamp, TimestampingMode,
+        AccessTokenScope, AccountMetricSet, AppendInput, AppendRecord, BasinMetricSet, BasinName,
+        CommandRecord, Compression, DeleteOnEmptyConfig, DeleteOnEmptyReconfiguration,
+        EncryptionAlgorithm, EncryptionKey, FencingToken, Header, IssueAccessTokenInput,
+        ListAccessTokensInput, Metric, MetricUnit, NetworkPolicySlug, Operation,
+        OperationGroupPermissions, PrivateNet, PrivateNetPolicy, PublicNetPolicy, ReadInput,
+        ReadStart, ResourceSet, RetentionPolicy, RetryConfig, S2Config, S2Endpoints,
+        SequencedRecord, StreamMetricSet, TimeseriesInterval, Timestamp, TimestampingMode,
     },
 };
 use serde::Deserialize;
@@ -184,9 +183,7 @@ fn spec_vectors_endpoints() {
         } else if let Some(endpoints) = &case.endpoints {
             let result: Result<S2Endpoints, ValidationError> =
                 match (&endpoints.account, &endpoints.basin) {
-                    (Some(account), Some(basin_ep)) => AccountEndpoint::new(account)
-                        .and_then(|a| BasinEndpoint::new(basin_ep).map(|b| (a, b)))
-                        .and_then(|(a, b)| S2Endpoints::new(a, b)),
+                    (Some(account), Some(basin_ep)) => S2Endpoints::new(account, basin_ep),
                     (Some(account), None) => S2Endpoints::from_env_with(|key| match key {
                         "S2_ACCOUNT_ENDPOINT" => Ok(account.clone()),
                         _ => Err(VarError::NotPresent),
@@ -403,10 +400,7 @@ async fn assert_batching_cfg(
             matches!(try_iter_res, Err(TryBatchError::Validation(_))),
             "{label}"
         );
-        assert!(
-            matches!(prod, Err(AppendSessionError::Validation(_))),
-            "{label}"
-        );
+        assert!(matches!(prod, Err(AppendError::Validation(_))), "{label}");
     }
     if let Ok(p) = prod {
         p.close().await.unwrap();
@@ -573,10 +567,8 @@ async fn spec_vectors_numbers() {
                     match raw.parse::<u64>() {
                         Ok(v) => {
                             let input = apply_limit(ReadInput::new(ReadStart::TAIL), v);
-                            let rs =
-                                stream.read_session(input.clone(), ReadSessionConfig::default());
-                            let rbs =
-                                stream.read_batch_session(input, ReadSessionConfig::default());
+                            let rs = stream.read_session(input.clone());
+                            let rbs = stream.read_batch_session(input);
                             assert_eq!(rs.is_ok(), expect_valid, "{label}");
                             assert_eq!(rbs.is_ok(), expect_valid, "{label}");
                             if !expect_valid {
@@ -614,10 +606,7 @@ async fn spec_vectors_numbers() {
                             .append_session(AppendSessionConfig::new().with_max_unacked_bytes(v));
                         assert_eq!(sess.is_ok(), expect_valid, "{label}");
                         if !expect_valid {
-                            assert!(
-                                matches!(sess, Err(AppendSessionError::Validation(_))),
-                                "{label}"
-                            );
+                            assert!(matches!(sess, Err(AppendError::Validation(_))), "{label}");
                         }
                     }
                     Err(_) => skip_unrepresentable(),
@@ -627,10 +616,7 @@ async fn spec_vectors_numbers() {
                         let prod = stream.producer(ProducerConfig::new().with_max_unacked_bytes(v));
                         assert_eq!(prod.is_ok(), expect_valid, "{label}");
                         if !expect_valid {
-                            assert!(
-                                matches!(prod, Err(AppendSessionError::Validation(_))),
-                                "{label}"
-                            );
+                            assert!(matches!(prod, Err(AppendError::Validation(_))), "{label}");
                         }
                     }
                     Err(_) => skip_unrepresentable(),
@@ -893,7 +879,7 @@ async fn spec_vectors_records() {
                     ticket.await.unwrap();
                     assert!(iter_res.is_ok(), "{label}: batch_iter expected valid");
                 } else {
-                    let Err(AppendSessionError::Validation(prod_err)) = prod_res else {
+                    let Err(AppendError::Validation(prod_err)) = prod_res else {
                         panic!("{label}: producer expected ValidationError, got {prod_res:?}");
                     };
                     let prod_msg = prod_err.to_string();
@@ -1171,10 +1157,7 @@ async fn spec_vectors_s2s_frames() {
         //    through the SDK's real ReadError::from_terminal_message & stream decoder!
         *pending_wire.lock().unwrap() = Bytes::copy_from_slice(&wire[end_slice_offset..]);
         let mut sess = stream
-            .read_session(
-                ReadInput::new(ReadStart::TAIL).with_count(1),
-                ReadSessionConfig::default(),
-            )
+            .read_session(ReadInput::new(ReadStart::TAIL).with_count(1))
             .unwrap();
         let outcome = sess.next().await;
         match case.expect.end.kind.as_str() {
@@ -1225,18 +1208,29 @@ struct DateCase {
     expect: serde_json::Value,
 }
 
-// spec: r1 D4
+// spec: r1 D4, E7
 #[tokio::test]
 async fn spec_d4_wall_clock_and_metrics_timestamps() {
     let file: DatesFile = read_json("sdk/vectors/dates.json");
     assert!(!file.cases.is_empty());
 
     let scope = AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all());
-    let server = MockH2Server::start(|_conn_id, _req, respond| async move {
-        send_json(respond, 200, r#"{"access_token":"tok-secret"}"#);
+    let last_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let last_query_srv = last_query.clone();
+    let server = MockH2Server::start(move |_conn_id, req, respond| {
+        let last_query = last_query_srv.clone();
+        async move {
+            if req.uri().path().starts_with("/v1/metrics") {
+                *last_query.lock().unwrap() = req.uri().query().map(str::to_owned);
+                send_json(respond, 200, r#"{"values":[]}"#);
+            } else {
+                send_json(respond, 200, r#"{"access_token":"tok-secret"}"#);
+            }
+        }
     })
     .await;
     let s2 = server.client(no_retry_config());
+    let (basin_name, stream_name) = test_basin_and_stream();
 
     for case in &file.cases {
         let label = format!("[{}] {}", case.rule, case.name);
@@ -1293,44 +1287,134 @@ async fn spec_d4_wall_clock_and_metrics_timestamps() {
             }
             "metrics.timestamp" => {
                 let ts = ts.unwrap_or_else(|e| panic!("{label}: unexpected Timestamp err {e}"));
+                let before = server.request_count();
                 if case.expect.as_str() == Some("ValidationError") {
-                    assert!(
-                        TimeRange::new(ts, Timestamp::UNIX_EPOCH).is_err(),
-                        "{label}: start"
-                    );
-                    assert!(
-                        TimeRange::new(Timestamp::UNIX_EPOCH, ts).is_err(),
-                        "{label}: end"
-                    );
-                    assert!(
-                        TimeRangeAndInterval::new(ts, Timestamp::UNIX_EPOCH).is_err(),
-                        "{label}: start"
-                    );
-                    assert!(
-                        TimeRangeAndInterval::new(Timestamp::UNIX_EPOCH, ts).is_err(),
-                        "{label}: end"
+                    for (sub_label, res, expected_ctx) in [
+                        (
+                            "account start",
+                            s2.get_account_metrics(AccountMetricSet::ActiveBasins(
+                                ts..Timestamp::UNIX_EPOCH,
+                            ))
+                            .await,
+                            "get_account_metrics",
+                        ),
+                        (
+                            "account end",
+                            s2.get_account_metrics(AccountMetricSet::ActiveBasins(
+                                Timestamp::UNIX_EPOCH..ts,
+                            ))
+                            .await,
+                            "get_account_metrics",
+                        ),
+                        (
+                            "account ops start",
+                            s2.get_account_metrics(AccountMetricSet::AccountOps(
+                                ts..Timestamp::UNIX_EPOCH,
+                                None,
+                            ))
+                            .await,
+                            "get_account_metrics",
+                        ),
+                        (
+                            "basin start",
+                            s2.get_basin_metrics(
+                                basin_name.clone(),
+                                BasinMetricSet::Storage(ts..Timestamp::UNIX_EPOCH),
+                            )
+                            .await,
+                            "get_basin_metrics (basin=test-basin)",
+                        ),
+                        (
+                            "stream end",
+                            s2.get_stream_metrics(
+                                basin_name.clone(),
+                                stream_name.clone(),
+                                StreamMetricSet::Storage(Timestamp::UNIX_EPOCH..ts),
+                            )
+                            .await,
+                            "get_stream_metrics (basin=test-basin, stream=test-stream)",
+                        ),
+                    ] {
+                        let err = res.expect_err(&format!("{label} ({sub_label})"));
+                        assert!(
+                            matches!(err, RequestError::Validation(_)),
+                            "{label} ({sub_label}): {err:?}"
+                        );
+                        assert!(err.has_no_side_effects(), "{label} ({sub_label})");
+                        assert!(!err.is_retryable(), "{label} ({sub_label})");
+                        assert!(
+                            err.to_string().contains(expected_ctx),
+                            "{label} ({sub_label}): missing E7 context `{expected_ctx}` in `{err}`"
+                        );
+                    }
+                    assert_eq!(
+                        server.request_count(),
+                        before,
+                        "{label}: invalid metrics timestamps must fail before sending request"
                     );
                 } else {
-                    let expected_secs: i64 = case.expect["unix_secs"]
-                        .as_str()
-                        .expect("unix_secs string")
-                        .parse()
-                        .expect("valid i64 unix_secs");
-                    let range = TimeRange::new(ts, ts)
-                        .unwrap_or_else(|e| panic!("{label}: unexpected error {e}"));
-                    assert_eq!(range.start().as_second(), expected_secs, "{label}");
-                    assert_eq!(range.end().as_second(), expected_secs, "{label}");
-                    assert_eq!(range.start().subsec_nanosecond(), 0, "{label}");
-                    let tri = TimeRangeAndInterval::new(ts, ts)
-                        .unwrap_or_else(|e| panic!("{label}: unexpected error {e}"));
-                    assert_eq!(tri.start().as_second(), expected_secs, "{label}");
-                    assert_eq!(tri.end().as_second(), expected_secs, "{label}");
-                    assert_eq!(tri.start().subsec_nanosecond(), 0, "{label}");
+                    let expected_secs =
+                        case.expect["unix_secs"].as_str().expect("unix_secs string");
+                    let _: i64 = expected_secs.parse().expect("valid i64 unix_secs");
+                    for set in [
+                        AccountMetricSet::ActiveBasins(ts..ts),
+                        AccountMetricSet::AccountOps(ts..ts, None),
+                    ] {
+                        s2.get_account_metrics(set)
+                            .await
+                            .unwrap_or_else(|e| panic!("{label}: unexpected error {e}"));
+                        let query = last_query
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .expect("metrics query captured");
+                        let params: Vec<(&str, &str)> =
+                            query.split('&').filter_map(|p| p.split_once('=')).collect();
+                        let start = params
+                            .iter()
+                            .find_map(|&(k, v)| (k == "start").then_some(v));
+                        let end = params.iter().find_map(|&(k, v)| (k == "end").then_some(v));
+                        assert_eq!(
+                            start,
+                            Some(expected_secs),
+                            "{label}: expected exact start={expected_secs} in `{query}`"
+                        );
+                        assert_eq!(
+                            end,
+                            Some(expected_secs),
+                            "{label}: expected exact end={expected_secs} in `{query}`"
+                        );
+                    }
                 }
             }
             other => panic!("{label}: unexpected field {other:?}"),
         }
     }
+
+    // Distinct fractional endpoints ensure `start` and `end` are neither swapped nor duplicated.
+    let start_ts: Timestamp = "2025-01-01T00:00:01.900Z".parse().unwrap();
+    let end_ts: Timestamp = "2025-01-01T00:00:10.750Z".parse().unwrap();
+    s2.get_account_metrics(AccountMetricSet::AccountOps(start_ts..end_ts, None))
+        .await
+        .expect("distinct fractional range succeeds");
+    let query = last_query
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("metrics query captured");
+    let params: Vec<(&str, &str)> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+    assert_eq!(
+        params
+            .iter()
+            .find_map(|&(k, v)| (k == "start").then_some(v)),
+        Some("1735689601"),
+        "expected floored start in `{query}`"
+    );
+    assert_eq!(
+        params.iter().find_map(|&(k, v)| (k == "end").then_some(v)),
+        Some("1735689610"),
+        "expected floored end in `{query}`"
+    );
 }
 
 #[derive(Deserialize)]
@@ -1575,11 +1659,7 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
 
     let metrics = s2
         .get_account_metrics(AccountMetricSet::ActiveBasins(
-            TimeRange::new(
-                Timestamp::UNIX_EPOCH,
-                Timestamp::UNIX_EPOCH + Duration::from_secs(60),
-            )
-            .unwrap(),
+            Timestamp::UNIX_EPOCH..(Timestamp::UNIX_EPOCH + Duration::from_secs(60)),
         ))
         .await
         .unwrap();
@@ -1642,11 +1722,11 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
             .ops()
             .contains(&Operation::Unknown("future-op".to_owned()))
     );
-    assert_eq!(scope.basins(), &BasinMatcher::Unknown("glob".to_owned()));
-    assert_eq!(scope.streams(), &StreamMatcher::Unknown("regex".to_owned()));
+    assert_eq!(scope.basins(), &ResourceSet::Unknown("glob".to_owned()));
+    assert_eq!(scope.streams(), &ResourceSet::Unknown("regex".to_owned()));
     assert_eq!(
         scope.access_tokens(),
-        &AccessTokenMatcher::Unknown("tag".to_owned())
+        &ResourceSet::Unknown("tag".to_owned())
     );
 
     // F3: Client-sent-only enums are closed (verified by exhaustive match with no wildcard and no
@@ -1666,32 +1746,28 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         }
         match am {
             AccountMetricSet::ActiveBasins(_)
-            | AccountMetricSet::AccountOps(_)
-            | AccountMetricSet::EstimatedBillableUsage(_)
+            | AccountMetricSet::AccountOps(_, _)
+            | AccountMetricSet::EstimatedBillableUsage(_, _)
             | AccountMetricSet::TokenActivity(_) => {}
         }
         match bm {
             BasinMetricSet::Storage(_)
-            | BasinMetricSet::AppendOps(_)
-            | BasinMetricSet::ReadOps(_)
-            | BasinMetricSet::ReadThroughput(_)
-            | BasinMetricSet::AppendThroughput(_)
-            | BasinMetricSet::BasinOps(_) => {}
+            | BasinMetricSet::AppendOps(_, _)
+            | BasinMetricSet::ReadOps(_, _)
+            | BasinMetricSet::ReadThroughput(_, _)
+            | BasinMetricSet::AppendThroughput(_, _)
+            | BasinMetricSet::BasinOps(_, _) => {}
         }
         match sm {
             StreamMetricSet::Storage(_) => {}
         }
     }
-    let range = TimeRange::new(
-        Timestamp::from_second(0).unwrap(),
-        Timestamp::from_second(60).unwrap(),
-    )
-    .unwrap();
+    let range = Timestamp::from_second(0).unwrap()..Timestamp::from_second(60).unwrap();
     check_closed_request_enums(
         Compression::None,
         ReadStart::SeqNum(0),
-        AccountMetricSet::ActiveBasins(range),
-        BasinMetricSet::Storage(range),
+        AccountMetricSet::ActiveBasins(range.clone()),
+        BasinMetricSet::Storage(range.clone()),
         StreamMetricSet::Storage(range),
     );
 }
@@ -2430,13 +2506,13 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
     let session = if batch_view {
         ReadStateSession::Batches(
             stream
-                .read_batch_session(input, ReadSessionConfig::default())
+                .read_batch_session(input)
                 .unwrap_or_else(|e| panic!("{case_label}: failed to open batch session: {e:?}")),
         )
     } else {
         ReadStateSession::Records(
             stream
-                .read_session(input, ReadSessionConfig::default())
+                .read_session(input)
                 .unwrap_or_else(|e| panic!("{case_label}: failed to open session: {e:?}")),
         )
     };
@@ -2814,7 +2890,7 @@ async fn spec_vectors_acks() {
                 "ProtocolError" => {
                     let err = res.expect_err(&format!("{label}: session expected ProtocolError"));
                     assert!(
-                        matches!(err, AppendSessionError::Protocol(_)),
+                        matches!(err, AppendError::Protocol(_)),
                         "{label}: session expected ProtocolError, got {err:?}"
                     );
                     assert!(!err.has_no_side_effects(), "{label}: session indefinite");
@@ -2839,7 +2915,7 @@ async fn spec_vectors_acks() {
                     );
                     let close_err = session.close().await.unwrap_err();
                     assert!(
-                        matches!(close_err, AppendSessionError::Protocol(_)),
+                        matches!(close_err, AppendError::Protocol(_)),
                         "{label}: close error {close_err:?}"
                     );
                 }
@@ -2859,7 +2935,7 @@ async fn spec_vectors_acks() {
             .await
             .unwrap_or_else(|_| panic!("{label}: timed out waiting for unsolicited ack failure"));
             assert!(
-                matches!(close_err, AppendSessionError::Protocol(_)),
+                matches!(close_err, AppendError::Protocol(_)),
                 "{label}: expected ProtocolError, got {close_err:?}"
             );
             assert_eq!(

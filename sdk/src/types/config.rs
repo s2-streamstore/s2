@@ -296,138 +296,29 @@ fn is_ip_literal(authority: &Authority) -> bool {
     host.parse::<IpAddr>().is_ok()
 }
 
-/// Account endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[must_use]
-pub struct AccountEndpoint {
-    pub(super) scheme: Scheme,
-    pub(super) authority: Authority,
+fn parse_account_endpoint(s: &str) -> Result<(Scheme, Authority), ValidationError> {
+    let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "account")?;
+    Ok((scheme, parse_endpoint_authority(authority, "account")?))
 }
 
-impl AccountEndpoint {
-    /// Create a new [`AccountEndpoint`] with the given endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the scheme, host, or port is invalid.
-    pub fn new(endpoint: impl AsRef<str>) -> Result<Self, ValidationError> {
-        endpoint.as_ref().parse()
-    }
-}
-
-impl FromStr for AccountEndpoint {
-    type Err = ValidationError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "account")?;
-        Ok(Self {
-            scheme,
-            authority: parse_endpoint_authority(authority, "account")?,
-        })
-    }
-}
-
-impl TryFrom<&str> for AccountEndpoint {
-    type Error = ValidationError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
-impl TryFrom<String> for AccountEndpoint {
-    type Error = ValidationError;
-
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
-impl fmt::Display for AccountEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}://{}", self.scheme, self.authority)
-    }
-}
-
-impl From<AccountEndpoint> for String {
-    fn from(value: AccountEndpoint) -> Self {
-        value.to_string()
-    }
-}
-
-/// Basin endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[must_use]
-pub struct BasinEndpoint {
-    pub(super) scheme: Scheme,
-    pub(super) authority: BasinAuthority,
-}
-
-impl BasinEndpoint {
-    /// Create a new [`BasinEndpoint`] with the given endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the scheme, host, or port is invalid, or if the `{basin}.`
-    /// placeholder is used with an IP address (which cannot have basin subdomains).
-    pub fn new(endpoint: impl AsRef<str>) -> Result<Self, ValidationError> {
-        endpoint.as_ref().parse()
-    }
-}
-
-impl FromStr for BasinEndpoint {
-    type Err = ValidationError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "basin")?;
-        let authority = if let Some(authority) = authority.strip_prefix("{basin}.") {
-            let zone = parse_endpoint_authority(authority, "basin")?;
-            if is_ip_literal(&zone) {
-                return Err(format!(
-                    "invalid basin endpoint: the {{basin}}. placeholder requires a DNS name, but \
-                     {} is an IP address; remove the placeholder to connect to the address \
-                     directly",
-                    zone.host()
-                )
-                .into());
-            }
-            BasinAuthority::ParentZone(zone)
-        } else {
-            BasinAuthority::Direct(parse_endpoint_authority(authority, "basin")?)
-        };
-        Ok(Self { scheme, authority })
-    }
-}
-
-impl TryFrom<&str> for BasinEndpoint {
-    type Error = ValidationError;
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
-impl TryFrom<String> for BasinEndpoint {
-    type Error = ValidationError;
-
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        s.parse()
-    }
-}
-
-impl fmt::Display for BasinEndpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.authority {
-            BasinAuthority::ParentZone(zone) => write!(f, "{}://{{basin}}.{zone}", self.scheme),
-            BasinAuthority::Direct(authority) => write!(f, "{}://{authority}", self.scheme),
+fn parse_basin_endpoint(s: &str) -> Result<(Scheme, BasinAuthority), ValidationError> {
+    let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "basin")?;
+    let authority = if let Some(authority) = authority.strip_prefix("{basin}.") {
+        let zone = parse_endpoint_authority(authority, "basin")?;
+        if is_ip_literal(&zone) {
+            return Err(format!(
+                "invalid basin endpoint: the {{basin}}. placeholder requires a DNS name, but \
+                 {} is an IP address; remove the placeholder to connect to the address \
+                 directly",
+                zone.host()
+            )
+            .into());
         }
-    }
-}
-
-impl From<BasinEndpoint> for String {
-    fn from(value: BasinEndpoint) -> Self {
-        value.to_string()
-    }
+        BasinAuthority::ParentZone(zone)
+    } else {
+        BasinAuthority::Direct(parse_endpoint_authority(authority, "basin")?)
+    };
+    Ok((scheme, authority))
 }
 
 /// Endpoints for the S2 environment.
@@ -447,38 +338,38 @@ impl Default for S2Endpoints {
 
 impl fmt::Display for S2Endpoints {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.basin_authority {
-            BasinAuthority::ParentZone(zone) => write!(
-                f,
-                "account={}://{}, basin={}://{{basin}}.{zone}",
-                self.scheme, self.account_authority, self.scheme
-            ),
-            BasinAuthority::Direct(authority) => write!(
-                f,
-                "account={}://{}, basin={}://{authority}",
-                self.scheme, self.account_authority, self.scheme
-            ),
-        }
+        write!(
+            f,
+            "account={}, basin={}",
+            self.account_origin(),
+            self.basin_endpoint()
+        )
     }
 }
 
 impl S2Endpoints {
     /// Create a new [`S2Endpoints`] with the given account and basin endpoints.
     ///
+    /// Both endpoints accept `http://` or `https://` (defaulting to `https://` when omitted).
+    /// `basin` may begin with `{basin}.` before a DNS zone (for example,
+    /// `https://{basin}.b.s2.dev`) to route via per-basin subdomains, or point directly to an
+    /// authority (sending the `s2-basin` header).
+    ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if the two endpoints do not use the same scheme.
-    pub fn new(
-        account_endpoint: AccountEndpoint,
-        basin_endpoint: BasinEndpoint,
-    ) -> Result<Self, ValidationError> {
-        if account_endpoint.scheme != basin_endpoint.scheme {
+    /// Returns [`ValidationError`] if either endpoint has an invalid scheme, host, or port, if
+    /// `{basin}.` is combined with an IP literal, or if the two endpoints do not use the same
+    /// scheme.
+    pub fn new(account: impl AsRef<str>, basin: impl AsRef<str>) -> Result<Self, ValidationError> {
+        let (account_scheme, account_authority) = parse_account_endpoint(account.as_ref())?;
+        let (basin_scheme, basin_authority) = parse_basin_endpoint(basin.as_ref())?;
+        if account_scheme != basin_scheme {
             return Err("account and basin endpoints must have the same scheme".into());
         }
         Ok(Self {
-            scheme: account_endpoint.scheme,
-            account_authority: account_endpoint.authority,
-            basin_authority: basin_endpoint.authority,
+            scheme: account_scheme,
+            account_authority,
+            basin_authority,
         })
     }
 
@@ -490,11 +381,11 @@ impl S2Endpoints {
     ///
     /// Returns [`ValidationError`] if `endpoint` is not a valid endpoint.
     pub fn for_endpoint(endpoint: impl AsRef<str>) -> Result<Self, ValidationError> {
-        let account = AccountEndpoint::new(endpoint)?;
+        let (scheme, authority) = parse_account_endpoint(endpoint.as_ref())?;
         Ok(Self {
-            scheme: account.scheme,
-            account_authority: account.authority.clone(),
-            basin_authority: BasinAuthority::Direct(account.authority),
+            scheme,
+            account_authority: authority.clone(),
+            basin_authority: BasinAuthority::Direct(authority),
         })
     }
 
@@ -541,7 +432,7 @@ impl S2Endpoints {
             (None, None) => Ok(Self::for_cloud()),
             (Some(_), None) => Err("S2_ACCOUNT_ENDPOINT is set without S2_BASIN_ENDPOINT".into()),
             (None, Some(_)) => Err("S2_BASIN_ENDPOINT is set without S2_ACCOUNT_ENDPOINT".into()),
-            (Some(account), Some(basin)) => Self::new(account.parse()?, basin.parse()?),
+            (Some(account), Some(basin)) => Self::new(account, basin),
         }
     }
 
@@ -560,6 +451,20 @@ impl S2Endpoints {
     #[must_use]
     pub fn account_origin(&self) -> String {
         format!("{}://{}", self.scheme, self.account_authority)
+    }
+
+    /// Return the configured basin endpoint (e.g. `https://{basin}.b.s2.dev` or
+    /// `http://localhost:8080`).
+    ///
+    /// Unlike [`basin_origin`](Self::basin_origin), this preserves any `{basin}` template
+    /// placeholder. For the account endpoint, [`account_origin`](Self::account_origin) already
+    /// returns the configured value because account endpoints have no template placeholder.
+    #[must_use]
+    pub fn basin_endpoint(&self) -> String {
+        match &self.basin_authority {
+            BasinAuthority::ParentZone(zone) => format!("{}://{{basin}}.{zone}", self.scheme),
+            BasinAuthority::Direct(authority) => format!("{}://{authority}", self.scheme),
+        }
     }
 
     /// Return the resolved origin for requests targeting `basin`.
@@ -686,6 +591,65 @@ impl FromStr for AppendRetryPolicy {
 }
 
 impl fmt::Display for AppendRetryPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Retry policy for unary reads and continuous read sessions (`T5b`).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash)]
+pub enum ReadRetryPolicy {
+    /// Stop after the retry budget configured by [`RetryConfig`] is exhausted.
+    #[default]
+    Budgeted,
+    /// Ignore [`RetryConfig::max_attempts`] and keep retrying retryable failures indefinitely using
+    /// the client's backoff settings (`min_base_delay`, `max_base_delay`, and `retry-after-ms`).
+    ///
+    /// Non-retryable failures and [`S2::close`](crate::S2::close) stop retries immediately. For
+    /// unary [`S2Stream::read`](crate::S2Stream::read), dropping the future cancels the call; for
+    /// continuous sessions, dropping a pending `next()` future cancels only that wait (resuming on
+    /// the next pull), while closing or dropping the session stops it.
+    ///
+    /// Retries are silent to the caller and logged only at `debug` level. If your application
+    /// needs per-outage error callbacks or disconnected/unhealthy status reporting on a continuous
+    /// session, prefer [`Budgeted`](Self::Budgeted) inside an outer reconnect loop that resumes
+    /// from [`ReadSession::next_seq_num`](crate::read_session::ReadSession::next_seq_num) (or
+    /// [`ReadBatchSession::next_seq_num`](crate::read_session::ReadBatchSession::next_seq_num)).
+    Unbounded,
+}
+
+impl ReadRetryPolicy {
+    /// Return the setting name of this retry policy.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Budgeted => "budgeted",
+            Self::Unbounded => "unbounded",
+        }
+    }
+}
+
+impl AsRef<str> for ReadRetryPolicy {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for ReadRetryPolicy {
+    type Err = ValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "budgeted" => Ok(Self::Budgeted),
+            "unbounded" => Ok(Self::Unbounded),
+            _ => Err(ValidationError(format!(
+                "invalid read retry policy `{s}`: expected `budgeted` or `unbounded`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for ReadRetryPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }

@@ -2,8 +2,8 @@
 
 use colored::Colorize;
 use s2_sdk::types::{
-    AccessTokenId, AccessTokenInfo, AccessTokenMatcher, AccessTokenScope, BasinConfig,
-    BasinMatcher, ReadWritePermissions, StreamConfig, StreamMatcher, Timestamp,
+    AccessTokenId, AccessTokenInfo, AccessTokenScope, BasinConfig, ReadWritePermissions,
+    ResourceSet, StreamConfig, Timestamp,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -436,28 +436,20 @@ impl From<&AccessTokenScope> for AccessTokenScopeView {
             .collect::<Vec<_>>();
         ops.sort();
 
+        fn resource_set_view<T: std::fmt::Display>(set: &ResourceSet<T>) -> String {
+            match set {
+                ResourceSet::None => "none".to_owned(),
+                ResourceSet::Exact(exact) => format!("exact: \"{exact}\""),
+                ResourceSet::Prefix(prefix) => format!("prefix: \"{prefix}\""),
+                ResourceSet::Unknown(kind) => kind.clone(),
+                _ => "unknown".to_owned(),
+            }
+        }
+
         Self {
-            basins: match scope.basins() {
-                BasinMatcher::None => "none".to_owned(),
-                BasinMatcher::Exact(exact) => format!("exact: \"{exact}\""),
-                BasinMatcher::Prefix(prefix) => format!("prefix: \"{prefix}\""),
-                BasinMatcher::Unknown(kind) => kind.clone(),
-                _ => "unknown".to_owned(),
-            },
-            streams: match scope.streams() {
-                StreamMatcher::None => "none".to_owned(),
-                StreamMatcher::Exact(exact) => format!("exact: \"{exact}\""),
-                StreamMatcher::Prefix(prefix) => format!("prefix: \"{prefix}\""),
-                StreamMatcher::Unknown(kind) => kind.clone(),
-                _ => "unknown".to_owned(),
-            },
-            access_tokens: match scope.access_tokens() {
-                AccessTokenMatcher::None => "none".to_owned(),
-                AccessTokenMatcher::Exact(exact) => format!("exact: \"{exact}\""),
-                AccessTokenMatcher::Prefix(prefix) => format!("prefix: \"{prefix}\""),
-                AccessTokenMatcher::Unknown(kind) => kind.clone(),
-                _ => "unknown".to_owned(),
-            },
+            basins: resource_set_view(scope.basins()),
+            streams: resource_set_view(scope.streams()),
+            access_tokens: resource_set_view(scope.access_tokens()),
             op_groups: OperationGroupsView {
                 account: permissions_view(op_groups.account()),
                 basin: permissions_view(op_groups.basin()),
@@ -926,14 +918,14 @@ mod tests {
     #[test]
     fn access_token_views_canonicalize_ops_and_drop_identity() {
         use s2_sdk::types::{
-            AccessTokenInfo, AccessTokenScope, BasinMatcher, Operation, OperationGroupPermissions,
-            ReadWritePermissions,
+            AccessTokenInfo, AccessTokenScope, Operation, OperationGroupPermissions,
+            ReadWritePermissions, ResourceSet,
         };
 
         let left = AccessTokenInfo::new(
             "left-token".parse().unwrap(),
             AccessTokenScope::new()
-                .with_basins(BasinMatcher::Prefix("prod-".parse().unwrap()))
+                .with_basins(ResourceSet::prefix("prod-"))
                 .with_op_group_perms(
                     OperationGroupPermissions::new()
                         .with_account(ReadWritePermissions::read_only()),
@@ -948,7 +940,7 @@ mod tests {
         let right = AccessTokenInfo::new(
             "right-token".parse().unwrap(),
             AccessTokenScope::new()
-                .with_basins(BasinMatcher::Prefix("prod-".parse().unwrap()))
+                .with_basins(ResourceSet::prefix("prod-"))
                 .with_op_group_perms(
                     OperationGroupPermissions::new()
                         .with_account(ReadWritePermissions::read_only()),
@@ -985,17 +977,14 @@ mod tests {
 
     #[test]
     fn access_token_views_preserve_unknown_resource_matchers() {
-        use s2_sdk::types::{
-            AccessTokenInfo, AccessTokenMatcher, AccessTokenScope, BasinMatcher, Operation,
-            StreamMatcher,
-        };
+        use s2_sdk::types::{AccessTokenInfo, AccessTokenScope, Operation, ResourceSet};
 
         let info = AccessTokenInfo::new(
             "future-token".parse().unwrap(),
             AccessTokenScope::from_ops([Operation::Read])
-                .with_basins(BasinMatcher::Unknown("regex".to_owned()))
-                .with_streams(StreamMatcher::Unknown("glob".to_owned()))
-                .with_access_tokens(AccessTokenMatcher::Unknown("tag".to_owned())),
+                .with_basins(ResourceSet::Unknown("regex".to_owned()))
+                .with_streams(ResourceSet::Unknown("glob".to_owned()))
+                .with_access_tokens(ResourceSet::Unknown("tag".to_owned())),
         );
 
         let view =

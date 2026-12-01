@@ -54,7 +54,7 @@ HTTP/2 connection pool:
 * Call [`S2::close`] to abort active sessions and in-flight requests and close pooled connections
   immediately. Dropping [`S2`] without calling `close()` keeps the underlying pool alive until all
   derived handles and sessions are dropped.
-* Single-page listings (`list_*`) return a [`Page`](types::Page) with a typed `next_start_after()`
+* Single-page listings (`list_*`) return a [`Page`](types::Page) with a `next_start_after()`
   cursor helper; full listings (`list_all_*`) return a lazy [`ListStream`](types::ListStream)
   (`Unpin` + `Stream` with an inherent `.next().await` method).
 
@@ -96,9 +96,10 @@ Choose the append surface that matches your workload:
 * **Continuous sessions**: [`S2Stream::read_session`] yields individual
   [`SequencedRecord`](types::SequencedRecord)s via [`ReadSession`](read_session::ReadSession), and
   [`S2Stream::read_batch_session`] yields server batches via
-  [`ReadBatchSession`](read_session::ReadBatchSession). Both open synchronously, expose an
-  inherent `.next().await` method (as well as [`futures_core::Stream`]), reconnect automatically
-  according to [`ReadSessionConfig`](read_session::ReadSessionConfig), and provide
+  [`ReadBatchSession`](read_session::ReadBatchSession). Both open synchronously, accept the same
+  [`ReadInput`](types::ReadInput) (or [`ReadStart`](types::ReadStart)), expose an inherent
+  `.next().await` method (as well as [`futures_core::Stream`]), reconnect automatically according
+  to [`ReadRetryPolicy`](types::ReadRetryPolicy), and provide
   [`until_caught_up`](read_session::ReadSession::until_caught_up) for pull-driven catch-up before
   switching to live tailing.
 
@@ -108,10 +109,10 @@ Every operation returns the narrowest flat error enum for its surface:
 
 * [`RequestError`](error::RequestError) — account, basin, stream-management, and metrics ops
 * [`ReadError`](error::ReadError) — `check_tail`, unary reads, and opening/iterating continuous read sessions
-* [`AppendError`](error::AppendError) / [`AppendSessionError`](error::AppendSessionError) — unary appends, and opening/using append sessions and producers
+* [`AppendError`](error::AppendError) — unary appends, and opening/using append sessions and producers
 * [`ValidationError`](error::ValidationError) — returned by client constructors, [`with_retry`](S2::with_retry), standalone batchers, and validated value types
 
-All of these convert into [`S2Error`]; [`S2Error`] and the four operation error enums expose
+All of these convert into [`S2Error`]; [`S2Error`] and the three operation error enums expose
 [`is_retryable`](S2Error::is_retryable),
 [`has_no_side_effects`](S2Error::has_no_side_effects),
 [`server_error`](S2Error::server_error), [`known_code`](S2Error::known_code), and
@@ -226,7 +227,5 @@ pub mod append_session {
 /// See [`ReadSession`](read_session::ReadSession) and
 /// [`ReadBatchSession`](read_session::ReadBatchSession).
 pub mod read_session {
-    pub use crate::session::read::{
-        ReadBatchSession, ReadSession, ReadSessionConfig, ReadSessionRetryPolicy, UntilCaughtUp,
-    };
+    pub use crate::session::read::{ReadBatchSession, ReadSession, UntilCaughtUp};
 }
