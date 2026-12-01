@@ -2104,7 +2104,7 @@ async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() 
             .unwrap();
             for (idx, t) in tickets.iter_mut().enumerate() {
                 assert!(
-                    matches!(t.try_ack_ok(), Some(Ok(_))),
+                    matches!(t.poll_now(), Some(Ok(_))),
                     "iter {iter} {mode:?} ticket {idx}: clean close returned before ticket ready"
                 );
             }
@@ -2132,7 +2132,7 @@ async fn spec_a8a_a9_multithreaded_close_returns_only_after_all_tickets_ready() 
             );
             for (idx, t) in tickets.iter_mut().enumerate() {
                 assert!(
-                    matches!(t.try_ack_ok(), Some(Err(_))),
+                    matches!(t.poll_now(), Some(Err(_))),
                     "iter {iter} {mode:?} ticket {idx}: failed close returned before ticket ready"
                 );
             }
@@ -2161,7 +2161,7 @@ async fn spec_a7_a9_multithreaded_flush_exposes_ready_ticket_and_last_ack() {
             .unwrap();
 
             let seq = ticket
-                .try_ack_ok()
+                .poll_now()
                 .unwrap_or_else(|| {
                     panic!("{mode:?} iter {i}: ticket must be immediately ready after flush()")
                 })
@@ -2399,7 +2399,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
                         Trigger::ClientClose => client.close(),
                     }
                     assert!(!handle.is_open());
-                    let immediate = ticket.try_ack_ok();
+                    let immediate = ticket.poll_now();
                     let immediate_ok = matches!(immediate, Some(Ok(0)));
                     let immediate_any_ok = matches!(immediate, Some(Ok(_)));
                     let held_err = held.submit_sample().unwrap_err();

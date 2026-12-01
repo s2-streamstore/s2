@@ -455,6 +455,10 @@ impl S2Endpoints {
 
     /// Return the configured basin endpoint (e.g. `https://{basin}.b.s2.dev` or
     /// `http://localhost:8080`).
+    ///
+    /// Unlike [`basin_origin`](Self::basin_origin), this preserves any `{basin}` template
+    /// placeholder. For the account endpoint, [`account_origin`](Self::account_origin) already
+    /// returns the configured value because account endpoints have no template placeholder.
     #[must_use]
     pub fn basin_endpoint(&self) -> String {
         match &self.basin_authority {

@@ -1353,13 +1353,9 @@ async fn spec_d4_wall_clock_and_metrics_timestamps() {
                         "{label}: invalid metrics timestamps must fail before sending request"
                     );
                 } else {
-                    let expected_secs: i64 = case.expect["unix_secs"]
-                        .as_str()
-                        .expect("unix_secs string")
-                        .parse()
-                        .expect("valid i64 unix_secs");
-                    let expected_start = format!("start={expected_secs}");
-                    let expected_end = format!("end={expected_secs}");
+                    let expected_secs =
+                        case.expect["unix_secs"].as_str().expect("unix_secs string");
+                    let _: i64 = expected_secs.parse().expect("valid i64 unix_secs");
                     for set in [
                         AccountMetricSet::ActiveBasins(ts..ts),
                         AccountMetricSet::AccountOps(ts..ts, None),
@@ -1372,9 +1368,21 @@ async fn spec_d4_wall_clock_and_metrics_timestamps() {
                             .unwrap()
                             .clone()
                             .expect("metrics query captured");
-                        assert!(
-                            query.contains(&expected_start) && query.contains(&expected_end),
-                            "{label}: expected `{expected_start}` and `{expected_end}` in `{query}`"
+                        let params: Vec<(&str, &str)> =
+                            query.split('&').filter_map(|p| p.split_once('=')).collect();
+                        let start = params
+                            .iter()
+                            .find_map(|&(k, v)| (k == "start").then_some(v));
+                        let end = params.iter().find_map(|&(k, v)| (k == "end").then_some(v));
+                        assert_eq!(
+                            start,
+                            Some(expected_secs),
+                            "{label}: expected exact start={expected_secs} in `{query}`"
+                        );
+                        assert_eq!(
+                            end,
+                            Some(expected_secs),
+                            "{label}: expected exact end={expected_secs} in `{query}`"
                         );
                     }
                 }

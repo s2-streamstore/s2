@@ -125,6 +125,12 @@ impl ReadSessionInput {
         Self::from(ReadInput::new(start))
     }
 
+    /// Return the underlying [`ReadInput`].
+    #[must_use]
+    pub fn read_input(&self) -> &ReadInput {
+        &self.read
+    }
+
     /// Return the starting position.
     #[must_use]
     pub fn start(&self) -> ReadStart {

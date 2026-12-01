@@ -1166,7 +1166,7 @@ impl AppendPermitHandle {
 }
 
 impl AppendTicket {
-    pub fn try_ack_ok(&mut self) -> Option<Result<u64, AppendError>> {
+    pub fn poll_now(&mut self) -> Option<Result<u64, AppendError>> {
         self.now_or_never()
     }
 }

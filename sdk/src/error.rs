@@ -1571,6 +1571,9 @@ pub enum AppendError {
     IndefiniteAppend(#[from] IndefiniteAppendError<Self>),
     /// The session closed or began closing before handling the call, or closed without sending
     /// this batch (including batches queued behind a definite rejection).
+    ///
+    /// Only produced by append sessions and producers; never returned by one-shot
+    /// [`S2Stream::append`](crate::S2Stream::append).
     #[error(transparent)]
     SessionClosed(#[from] SessionClosedError<Self>),
     /// Input validation failed.

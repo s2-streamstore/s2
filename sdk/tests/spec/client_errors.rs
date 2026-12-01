@@ -3066,7 +3066,7 @@ async fn spec_t3_session_handshakes_honor_retry_after_ms_above_max_base_delay() 
     );
 }
 
-// spec: r1 E7, C12
+// spec: r1 E7, M6, M7
 #[tokio::test]
 async fn plain_string_list_and_resource_set_validation_and_handle_ergonomics() {
     use s2_sdk::{
