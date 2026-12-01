@@ -225,15 +225,48 @@ fn parse_endpoint_authority(authority: &str, kind: &str) -> Result<Authority, Va
     if parsed.host().is_empty() {
         return Err(format!("invalid {kind} endpoint authority: empty host").into());
     }
-    // Userinfo (`@`) is already rejected above, so any suffix beyond `host()` is a `:port`.
-    // `Authority::port_u16()` returns `None` for out-of-range ports (e.g. `:99999`), so require a
-    // parsed non-zero `u16` whenever a port suffix is present (`C3`).
-    if parsed.as_str().len() != parsed.host().len() && !parsed.port_u16().is_some_and(|p| p != 0) {
-        return Err(
-            format!("invalid {kind} endpoint authority: port must be between 1 and 65535").into(),
-        );
-    }
-    validate_endpoint_host(parsed.host(), kind)?;
+    // Userinfo (`@`) is already rejected above, so the authority must be either `host` alone or
+    // `host:port` with a decimal port in `1..=65535`. Checking the exact suffix after `host()`
+    // also rejects malformed IPv6 authorities like `[::1]extra:443` that `http::uri::Authority`
+    // accepts (`C3`). Canonicalize leading-zero ports so arbitrarily long zero-padded ports cannot
+    // exceed `http::Uri`'s length limit.
+    let host = parsed.host();
+    validate_endpoint_host(host, kind)?;
+    let parsed = match &parsed.as_str()[host.len()..] {
+        "" => parsed,
+        rest => match rest.strip_prefix(':') {
+            Some(port_str) if port_str.bytes().all(|b| b.is_ascii_digit()) => {
+                let port = port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p != 0)
+                    .ok_or_else(|| {
+                        ValidationError::new(format!(
+                            "invalid {kind} endpoint authority: port must be between 1 and 65535"
+                        ))
+                    })?;
+                if port_str.starts_with('0') {
+                    format!("{host}:{port}").parse().map_err(|e| {
+                        ValidationError::new(format!("invalid {kind} endpoint authority: {e}"))
+                    })?
+                } else {
+                    parsed
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "invalid {kind} endpoint authority: port must be between 1 and 65535"
+                )
+                .into());
+            }
+            None => {
+                return Err(format!(
+                    "invalid {kind} endpoint authority `{authority}`: unexpected characters after host"
+                )
+                .into());
+            }
+        },
+    };
     Ok(parsed)
 }
 
@@ -310,6 +343,15 @@ fn parse_basin_endpoint(s: &str) -> Result<(Scheme, BasinAuthority), ValidationE
                 "invalid basin endpoint: the {{basin}}. placeholder requires a DNS name, but \
                  {} is an IP address; remove the placeholder to connect to the address \
                  directly",
+                zone.host()
+            )
+            .into());
+        }
+        let zone_dns = zone.host().strip_suffix('.').unwrap_or(zone.host());
+        if s2_common::caps::MIN_BASIN_NAME_LEN + 1 + zone_dns.len() > 253 {
+            return Err(format!(
+                "invalid basin endpoint: parent zone `{}` leaves no room for a basin subdomain \
+                 within the 253-byte DNS name limit",
                 zone.host()
             )
             .into());
