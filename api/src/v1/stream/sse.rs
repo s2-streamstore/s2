@@ -4,7 +4,7 @@ use s2_common::http::ParseableHeader;
 use serde::Serialize;
 
 use super::{ReadBatch, StreamPosition};
-use crate::v1::error::{ErrorInfo, StandardError};
+use crate::v1::error::{ErrorInfo, ErrorResponse, StandardError};
 
 static LAST_EVENT_ID_HEADER: http::HeaderName = http::HeaderName::from_static("last-event-id");
 
@@ -206,6 +206,17 @@ impl From<StandardError> for ErrorEventData {
     }
 }
 
+impl TryFrom<ErrorResponse> for ErrorEventData {
+    type Error = ErrorResponse;
+
+    fn try_from(response: ErrorResponse) -> Result<Self, Self::Error> {
+        match response {
+            ErrorResponse::Standard(error) => Ok(error.into()),
+            other => Err(other),
+        }
+    }
+}
+
 /// Heartbeat carrying the tail, sent only when the server has nothing earlier to send.
 /// Emitted immediately upon reaching the tail when switching to live following (if the last `batch` did not already reach it), at least every 15 seconds while waiting at the tail for new records, or as a final message before `[DONE]` when ending cleanly at the tail if the last `batch` did not already reach it.
 #[rustfmt::skip]
@@ -216,4 +227,46 @@ pub struct PingEventData {
     pub timestamp: u64,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
     pub tail: StreamPosition,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::{
+        error::ErrorCode,
+        stream::{AppendConditionFailed, TailResponse},
+    };
+
+    #[test]
+    fn error_event_data_try_from_error_response() {
+        let standard = ErrorResponse::Standard(StandardError {
+            status: ErrorCode::RateLimited.status(),
+            info: ErrorInfo {
+                code: ErrorCode::RateLimited.into(),
+                message: "slow down".to_owned(),
+            },
+        });
+        let data = ErrorEventData::try_from(standard).expect("standard error converts");
+        assert_eq!(data.status, 429);
+        assert_eq!(data.info.code, "rate_limited");
+        assert_eq!(data.info.message, "slow down");
+
+        let unwritten = ErrorResponse::Unwritten(TailResponse {
+            tail: StreamPosition {
+                seq_num: 10,
+                timestamp: 1_000,
+            },
+        });
+        assert!(matches!(
+            ErrorEventData::try_from(unwritten),
+            Err(ErrorResponse::Unwritten(_))
+        ));
+
+        let cond_failed =
+            ErrorResponse::AppendConditionFailed(AppendConditionFailed::SeqNumMismatch(5));
+        assert!(matches!(
+            ErrorEventData::try_from(cond_failed),
+            Err(ErrorResponse::AppendConditionFailed(_))
+        ));
+    }
 }

@@ -266,14 +266,14 @@ pub async fn read(
                             yield v1t::stream::sse::read_batch_event(format, &batch, id);
                         },
                         Err(err) => {
-                            let error = match ServiceError::from(err).to_response() {
-                                v1t::error::ErrorResponse::Standard(err) => err,
-                                other => {
-                                    unreachable!(
-                                        "unexpected non-standard mid-stream read error: {other:?}"
-                                    )
-                                }
-                            };
+                            let error = v1t::stream::sse::ErrorEventData::try_from(
+                                ServiceError::from(err).to_response(),
+                            )
+                            .unwrap_or_else(|other| {
+                                unreachable!(
+                                    "unexpected non-standard mid-stream read error: {other:?}"
+                                )
+                            });
                             yield v1t::stream::sse::error_event(error);
                             errored = true;
                         }

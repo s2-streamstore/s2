@@ -3266,3 +3266,117 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
     let _ = stream.read_session(read_input).unwrap();
     let _ = stream.read_batch_session(ReadStart::TAIL).unwrap();
 }
+
+// spec: r1 C1, C2
+#[test]
+fn public_config_validate_checks_bounds_and_cross_field_constraints() {
+    use s2_sdk::{
+        append_session::AppendSessionConfig, batching::BatcherConfig, producer::ProducerConfig,
+        types::Http2Config,
+    };
+
+    // Valid defaults pass on every config type.
+    S2Config::new("token").validate().unwrap();
+    RetryConfig::new().validate().unwrap();
+    Http2Config::new().validate().unwrap();
+    AppendSessionConfig::new().validate().unwrap();
+    ProducerConfig::new().validate().unwrap();
+    BatcherConfig::new().validate().unwrap();
+
+    // S2Config: empty/invalid static token, zero timeouts, nested invalid retry/http2.
+    assert!(S2Config::new("").validate().is_err());
+    assert!(S2Config::new("bad\ntoken").validate().is_err());
+    assert!(
+        S2Config::new("token")
+            .with_connection_timeout(Duration::ZERO)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        S2Config::new("token")
+            .with_request_timeout(Duration::ZERO)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        S2Config::new("token")
+            .with_retry(RetryConfig::new().with_max_attempts(0))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        S2Config::new("token")
+            .with_http2(Http2Config::new().with_max_concurrent_requests(0))
+            .validate()
+            .is_err()
+    );
+
+    // RetryConfig: max_attempts == 0 and min > max.
+    assert!(RetryConfig::new().with_max_attempts(0).validate().is_err());
+    assert!(
+        RetryConfig::new()
+            .with_min_base_delay(Duration::from_secs(2))
+            .with_max_base_delay(Duration::from_secs(1))
+            .validate()
+            .is_err()
+    );
+
+    // Http2Config: out-of-range limit and connection_window < max_concurrent * stream_window.
+    assert!(
+        Http2Config::new()
+            .with_max_concurrent_requests(Http2Config::MAX_CONCURRENT_REQUESTS + 1)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        Http2Config::new()
+            .with_max_concurrent_requests(10)
+            .with_stream_receive_window(100_000)
+            .with_connection_receive_window(500_000)
+            .validate()
+            .is_err()
+    );
+
+    // AppendSessionConfig: max_unacked_bytes < 1 MiB.
+    assert!(
+        AppendSessionConfig::new()
+            .with_max_unacked_bytes(1024 * 1024 - 1)
+            .validate()
+            .is_err()
+    );
+
+    // ProducerConfig: max_unacked_bytes < 1 MiB, < 2 * max_batch_bytes, and batching bounds.
+    assert!(
+        ProducerConfig::new()
+            .with_max_unacked_bytes(1024 * 1024 - 1)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        ProducerConfig::new()
+            .with_max_batch_bytes(1024 * 1024)
+            .with_max_unacked_bytes(1024 * 1024)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        ProducerConfig::new()
+            .with_max_batch_records(0)
+            .validate()
+            .is_err()
+    );
+
+    // BatcherConfig: max_batch_records and max_batch_bytes bounds.
+    assert!(
+        BatcherConfig::new()
+            .with_max_batch_records(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        BatcherConfig::new()
+            .with_max_batch_bytes(7)
+            .validate()
+            .is_err()
+    );
+}

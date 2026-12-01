@@ -765,7 +765,16 @@ impl RetryConfig {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+    /// Validate this retry configuration.
+    ///
+    /// [`S2::new`](crate::S2::new) and `with_retry` methods call this automatically. Calling
+    /// `validate()` directly lets callers check parsed configuration eagerly at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `max_attempts` is zero or `min_base_delay` exceeds
+    /// `max_base_delay`.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         if self.max_attempts == 0 {
             return Err("max_attempts must be at least 1".into());
         }
@@ -872,7 +881,17 @@ impl Http2Config {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+    /// Validate this HTTP/2 transport configuration.
+    ///
+    /// [`S2::new`](crate::S2::new) calls this automatically. Calling `validate()` directly lets
+    /// callers check parsed configuration eagerly at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if any limit or receive window is outside its valid range, or
+    /// if the connection receive window is smaller than `max_concurrent_requests ×
+    /// stream_receive_window`.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         if let Some(max_concurrent_requests) = self.max_concurrent_requests
             && !(1..=Self::MAX_CONCURRENT_REQUESTS).contains(&max_concurrent_requests)
         {
@@ -1069,6 +1088,29 @@ impl S2Config {
     #[must_use]
     pub fn rustls_crypto_provider(&self) -> Option<&Arc<CryptoProvider>> {
         self.rustls_crypto_provider.as_ref()
+    }
+
+    /// Validate this client configuration.
+    ///
+    /// [`S2::new`](crate::S2::new) calls this automatically before initializing the transport (and
+    /// additionally initializes TLS for `https://` endpoints). Calling `validate()` directly lets
+    /// callers check parsed configuration eagerly at startup before constructing a client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `connection_timeout` or `request_timeout` is zero, the
+    /// static access token is empty or contains invalid HTTP header characters, or
+    /// [`retry`](Self::retry) or [`http2`](Self::http2) is invalid.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_and_parse_user_agent()?;
+        match &self.access_token {
+            AccessToken::Static(access_token) => {
+                crate::api::authorization_header(access_token.expose_secret())?;
+            }
+            #[cfg(feature = "_hidden")]
+            AccessToken::Provider(_) => {}
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_and_parse_user_agent(&self) -> Result<HeaderValue, ValidationError> {

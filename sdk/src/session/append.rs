@@ -271,7 +271,16 @@ impl AppendSessionConfig {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+    /// Validate this append session configuration.
+    ///
+    /// [`S2Stream::append_session`](crate::S2Stream::append_session) calls this automatically.
+    /// Calling `validate()` directly lets callers storing an [`AppendSessionConfig`] for lazy
+    /// per-stream opening fail fast at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `max_unacked_bytes` is below 1 MiB.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         validate_max_unacked_bytes(self.max_unacked_bytes)
     }
 }
