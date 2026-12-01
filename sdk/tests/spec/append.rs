@@ -2521,8 +2521,8 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
             },
         });
         let ticket = sess.submit(AppendRecord::new(body)).await.unwrap();
-        assert!(dropped_ok.load(Ordering::SeqCst));
         assert_eq!(ticket.await.unwrap().end.seq_num, 1);
+        assert!(dropped_ok.load(Ordering::SeqCst));
 
         let permit = sess.reserve(64).await.unwrap();
         sess.close().await.unwrap();
