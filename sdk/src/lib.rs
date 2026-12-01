@@ -96,11 +96,10 @@ Choose the append surface that matches your workload:
 * **Continuous sessions**: [`S2Stream::read_session`] yields individual
   [`SequencedRecord`](types::SequencedRecord)s via [`ReadSession`](read_session::ReadSession), and
   [`S2Stream::read_batch_session`] yields server batches via
-  [`ReadBatchSession`](read_session::ReadBatchSession). Both open synchronously, accept a
-  [`ReadSessionInput`](read_session::ReadSessionInput) (or [`ReadInput`](types::ReadInput) /
-  [`ReadStart`](types::ReadStart)), expose an inherent `.next().await` method (as well as
-  [`futures_core::Stream`]), reconnect automatically according to
-  [`ReadSessionRetryPolicy`](read_session::ReadSessionRetryPolicy), and provide
+  [`ReadBatchSession`](read_session::ReadBatchSession). Both open synchronously, accept the same
+  [`ReadInput`](types::ReadInput) (or [`ReadStart`](types::ReadStart)), expose an inherent
+  `.next().await` method (as well as [`futures_core::Stream`]), reconnect automatically according
+  to [`ReadRetryPolicy`](types::ReadRetryPolicy), and provide
   [`until_caught_up`](read_session::ReadSession::until_caught_up) for pull-driven catch-up before
   switching to live tailing.
 
@@ -228,7 +227,5 @@ pub mod append_session {
 /// See [`ReadSession`](read_session::ReadSession) and
 /// [`ReadBatchSession`](read_session::ReadBatchSession).
 pub mod read_session {
-    pub use crate::session::read::{
-        ReadBatchSession, ReadSession, ReadSessionInput, ReadSessionRetryPolicy, UntilCaughtUp,
-    };
+    pub use crate::session::read::{ReadBatchSession, ReadSession, UntilCaughtUp};
 }

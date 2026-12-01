@@ -3189,8 +3189,8 @@ async fn plain_string_list_and_resource_set_validation() {
 }
 
 #[tokio::test]
-async fn handle_ergonomics_from_name_borrow_modifiers_and_read_session_input() {
-    use s2_sdk::read_session::{ReadSessionInput, ReadSessionRetryPolicy};
+async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
+    use s2_sdk::types::ReadRetryPolicy;
 
     let server = MockH2Server::start(|_conn_id, req, respond| async move {
         let path = req.uri().path();
@@ -3254,15 +3254,15 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_session_input() {
     assert!(format!("{enc_stream:?}").contains("encrypted: true"));
     assert!(format!("{stream:?}").contains("encrypted: false"));
 
-    // 3. ReadSessionInput builders & conversions.
-    let rs_input = ReadSessionInput::new(ReadStart::SeqNum(0))
+    // 3. Unified ReadInput builders & ReadRetryPolicy conversions.
+    let read_input = ReadInput::new(ReadStart::SeqNum(0))
         .with_count(5)
         .with_clamp(true)
-        .with_retry_policy(ReadSessionRetryPolicy::Unbounded);
-    assert_eq!(rs_input.read_input().start(), ReadStart::SeqNum(0));
-    assert_eq!(rs_input.read_input().count(), Some(5));
-    assert!(rs_input.read_input().clamp());
-    assert_eq!(rs_input.retry_policy(), ReadSessionRetryPolicy::Unbounded);
-    let _ = stream.read_session(rs_input).unwrap();
+        .with_retry_policy(ReadRetryPolicy::Unbounded);
+    assert_eq!(read_input.start(), ReadStart::SeqNum(0));
+    assert_eq!(read_input.count(), Some(5));
+    assert!(read_input.clamp());
+    assert_eq!(read_input.retry_policy(), ReadRetryPolicy::Unbounded);
+    let _ = stream.read_session(read_input).unwrap();
     let _ = stream.read_batch_session(ReadStart::TAIL).unwrap();
 }

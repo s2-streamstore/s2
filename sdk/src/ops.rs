@@ -19,10 +19,7 @@ use crate::{
         ValidationError,
     },
     producer::{Producer, ProducerConfig},
-    session::{
-        AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, ReadSessionInput,
-        StreamHeaders,
-    },
+    session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, StreamHeaders},
     types::{
         AccessTokenId, AccessTokenInfo, AccountMetricSet, AppendAck, AppendInput, BasinConfig,
         BasinInfo, BasinMetricSet, BasinName, BasinReconfiguration, CreateBasinInput,
@@ -993,7 +990,9 @@ impl S2Stream {
     ///
     /// Accepts a [`ReadInput`] or a [`ReadStart`](crate::types::ReadStart).
     pub async fn read(&self, input: impl Into<ReadInput>) -> Result<ReadBatch, ReadError> {
-        let (start, end, stream_config) = input.into().into_api_parts();
+        let input = input.into();
+        let retry_policy = input.retry_policy();
+        let (start, end, stream_config) = input.into_api_parts();
         let headers = self.headers(stream_config.as_ref());
         let scope = self.client.stream_scope("read", &self.name, true);
         let mut builder = self
@@ -1018,6 +1017,7 @@ impl S2Stream {
         let (batch, _): (api::stream::proto::ReadBatch, u32) = self
             .client
             .unary(req, scope)
+            .read_retry_policy(retry_policy)
             .send_proto::<_, ReadError>()
             .await?;
         Ok(ReadBatch::from_proto(batch))
@@ -1075,43 +1075,40 @@ impl S2Stream {
     /// Create a continuous read session yielding individual
     /// [`SequencedRecord`](crate::types::SequencedRecord)s.
     ///
-    /// Accepts a [`ReadSessionInput`], [`ReadInput`], or [`ReadStart`](crate::types::ReadStart).
+    /// Accepts a [`ReadInput`] or [`ReadStart`](crate::types::ReadStart).
     /// Reading is on-demand (no session-level read-ahead): opening validates options and sends no
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
     ///
     /// # Errors
     ///
-    /// Returns [`ReadError::Validation`] if `input.read_input().count() == Some(0)` or
-    /// `input.read_input().bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`]
-    /// has already been called.
-    pub fn read_session(
-        &self,
-        input: impl Into<ReadSessionInput>,
-    ) -> Result<ReadSession, ReadError> {
+    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has already
+    /// been called.
+    pub fn read_session(&self, input: impl Into<ReadInput>) -> Result<ReadSession, ReadError> {
         let input = input.into();
-        let headers = self.headers(input.read_input().stream_config());
+        let headers = self.headers(input.stream_config());
         ReadSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
 
     /// Create a continuous read session yielding whole non-empty [`ReadBatch`]es.
     ///
-    /// Accepts a [`ReadSessionInput`], [`ReadInput`], or [`ReadStart`](crate::types::ReadStart).
+    /// Accepts a [`ReadInput`] or [`ReadStart`](crate::types::ReadStart).
     /// Reading is on-demand (no session-level read-ahead): opening validates options and sends no
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
     ///
     /// # Errors
     ///
-    /// Returns [`ReadError::Validation`] if `input.read_input().count() == Some(0)` or
-    /// `input.read_input().bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`]
-    /// has already been called.
+    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
+    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has already
+    /// been called.
     pub fn read_batch_session(
         &self,
-        input: impl Into<ReadSessionInput>,
+        input: impl Into<ReadInput>,
     ) -> Result<ReadBatchSession, ReadError> {
         let input = input.into();
-        let headers = self.headers(input.read_input().stream_config());
+        let headers = self.headers(input.stream_config());
         ReadBatchSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
 }

@@ -39,7 +39,7 @@ use crate::{
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
-        NetworkPolicySelector, RetryConfig, S2Config, S2Endpoints, StreamName,
+        NetworkPolicySelector, ReadRetryPolicy, RetryConfig, S2Config, S2Endpoints, StreamName,
     },
 };
 
@@ -391,6 +391,7 @@ impl BaseClient {
             request,
             scope,
             retry_safety: RetrySafety::All,
+            read_retry_policy: ReadRetryPolicy::Budgeted,
         }
     }
 
@@ -539,6 +540,7 @@ pub(crate) struct UnaryCall<'a> {
     request: Result<client::Request, client::HttpError>,
     scope: OpScope<'a>,
     retry_safety: RetrySafety,
+    read_retry_policy: ReadRetryPolicy,
 }
 
 impl<'a> UnaryCall<'a> {
@@ -549,6 +551,11 @@ impl<'a> UnaryCall<'a> {
 
     pub(crate) fn append_retry_policy(mut self) -> Self {
         self.retry_safety = RetrySafety::Append(self.client.retry_config().append_retry_policy);
+        self
+    }
+
+    pub(crate) fn read_retry_policy(mut self, policy: ReadRetryPolicy) -> Self {
+        self.read_retry_policy = policy;
         self
     }
 
@@ -577,7 +584,8 @@ impl<'a> UnaryCall<'a> {
             .compress(compression)
             .map_err(|e| E::from_http(e, self.scope.context(1)))?;
 
-        let mut retry_backoff = RetryBackoff::from_config(&self.client.retry_config());
+        let mut retry_backoff =
+            RetryBackoff::for_read(&self.client.retry_config(), self.read_retry_policy);
         let mut prior_uncertainty = false;
         let mut request = Some(request);
 
@@ -641,7 +649,7 @@ impl<'a> UnaryCall<'a> {
                     attempt = attempts,
                     ?delay,
                     ?retry_after,
-                    retries_remaining = retry_backoff.remaining(),
+                    retries_remaining = ?retry_backoff.remaining(),
                     "retrying request"
                 );
                 if matches!(self.retry_safety, RetrySafety::Append(_)) && !err.has_no_side_effects()

@@ -9,8 +9,8 @@ use std::{
 
 use s2_sdk::{
     error::ReadError,
-    read_session::{ReadSession, ReadSessionInput, ReadSessionRetryPolicy},
-    types::{EncryptionKey, ReadInput, ReadStart},
+    read_session::ReadSession,
+    types::{EncryptionKey, ReadInput, ReadRetryPolicy, ReadStart},
 };
 
 use crate::support::*;
@@ -875,7 +875,7 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         );
     }
 
-    // 3. T5 + T5b: ReadSessionRetryPolicy::Unbounded retries past max_attempts (2) and succeeds!
+    // 3. T5 + T5b: ReadRetryPolicy::Unbounded retries past max_attempts (2) and succeeds!
     let unbounded_attempts = Arc::new(AtomicUsize::new(0));
     let unbounded_server = MockH2Server::start({
         let unbounded_attempts = unbounded_attempts.clone();
@@ -896,14 +896,185 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
     let mut unbounded_sess = unbounded_server
         .stream(fast_retry_2)
         .read_session(
-            ReadSessionInput::new(ReadStart::SeqNum(0))
+            ReadInput::new(ReadStart::SeqNum(0))
                 .with_count(1)
-                .with_retry_policy(ReadSessionRetryPolicy::Unbounded),
+                .with_retry_policy(ReadRetryPolicy::Unbounded),
         )
         .unwrap();
     assert_eq!(unbounded_sess.next().await.unwrap().unwrap().seq_num, 0);
     assert!(unbounded_sess.next().await.is_none());
     assert_eq!(unbounded_attempts.load(Ordering::SeqCst), 6);
+}
+
+// spec: r1 T3, T4, T5b, T7b, T8, C12, E7
+#[tokio::test]
+async fn spec_t5b_unary_read_unbounded_retry_policy() {
+    use s2_sdk::types::RetryConfig;
+
+    let retry_1 = RetryConfig::new()
+        .with_max_attempts(1)
+        .with_min_base_delay(Duration::from_millis(1))
+        .with_max_base_delay(Duration::from_millis(2));
+
+    // 1. Retries past max_attempts (1), increments `s2-attempt` (1..=5), replays `wait` unchanged
+    //    on every attempt, and returns the batch once the server succeeds.
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let server = MockH2Server::start({
+        let seen = seen.clone();
+        move |_conn_id, req, respond| {
+            let seen = seen.clone();
+            async move {
+                let attempt = req
+                    .headers()
+                    .get("s2-attempt")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let wait = req.uri().query().and_then(|q| {
+                    q.split('&')
+                        .filter_map(|p| p.split_once('='))
+                        .find_map(|(k, v)| (k == "wait").then(|| v.to_owned()))
+                });
+                let idx = {
+                    let mut guard = seen.lock().unwrap();
+                    guard.push((attempt, wait));
+                    guard.len()
+                };
+                if idx <= 4 {
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"retry"}"#);
+                } else {
+                    send_proto(respond, proto_read_batch_records(&[7], Some(8)));
+                }
+            }
+        }
+    })
+    .await;
+
+    let batch = server
+        .stream(retry_1)
+        .read(
+            ReadInput::new(ReadStart::SeqNum(7))
+                .with_wait_secs(5)
+                .with_retry_policy(ReadRetryPolicy::Unbounded),
+        )
+        .await
+        .expect("unbounded unary read retries past max_attempts=1");
+    assert_eq!(batch.records.len(), 1);
+    assert_eq!(batch.records[0].seq_num, 7);
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            ("1".to_owned(), Some("5".to_owned())),
+            ("2".to_owned(), Some("5".to_owned())),
+            ("3".to_owned(), Some("5".to_owned())),
+            ("4".to_owned(), Some("5".to_owned())),
+            ("5".to_owned(), Some("5".to_owned())),
+        ]
+    );
+
+    // 2. Non-retryable error after earlier retries stops immediately with exact E7 attempt count.
+    let non_retryable_attempts = Arc::new(AtomicUsize::new(0));
+    let non_retryable_server = MockH2Server::start({
+        let non_retryable_attempts = non_retryable_attempts.clone();
+        move |_conn_id, _req, respond| {
+            let non_retryable_attempts = non_retryable_attempts.clone();
+            async move {
+                let idx = non_retryable_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if idx <= 3 {
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"retry"}"#);
+                } else {
+                    send_json(
+                        respond,
+                        404,
+                        r#"{"code":"stream_not_found","message":"missing"}"#,
+                    );
+                }
+            }
+        }
+    })
+    .await;
+
+    let err = non_retryable_server
+        .stream(retry_1)
+        .read(ReadInput::new(ReadStart::SeqNum(0)).with_retry_policy(ReadRetryPolicy::Unbounded))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ReadError::Server(ref e) if e.status == 404));
+    assert_eq!(non_retryable_attempts.load(Ordering::SeqCst), 4);
+    assert!(
+        err.to_string().contains("4 attempts"),
+        "E7: expected 4 attempts in `{err}`"
+    );
+
+    // 3. T8 cancellation and C12 `S2::close()` stop unbounded unary read promptly during backoff.
+    let first_seen = Arc::new(tokio::sync::Notify::new());
+    let backoff_attempts = Arc::new(AtomicUsize::new(0));
+    let backoff_server = MockH2Server::start({
+        let first_seen = first_seen.clone();
+        let backoff_attempts = backoff_attempts.clone();
+        move |_conn_id, _req, mut respond| {
+            let first_seen = first_seen.clone();
+            let backoff_attempts = backoff_attempts.clone();
+            async move {
+                backoff_attempts.fetch_add(1, Ordering::SeqCst);
+                let resp = http::Response::builder()
+                    .status(503)
+                    .header("content-type", "application/json")
+                    .header("retry-after-ms", "60000")
+                    .body(())
+                    .unwrap();
+                if let Ok(mut send) = respond.send_response(resp, false) {
+                    let _ = send.send_data(
+                        bytes::Bytes::from_static(br#"{"code":"unavailable","message":"wait"}"#),
+                        true,
+                    );
+                }
+                first_seen.notify_one();
+            }
+        }
+    })
+    .await;
+
+    // 3a. T8: dropping future during retry-after backoff cancels with zero second request.
+    let cancel_stream = backoff_server.stream(retry_1);
+    let mut read_fut =
+        Box::pin(cancel_stream.read(
+            ReadInput::new(ReadStart::SeqNum(0)).with_retry_policy(ReadRetryPolicy::Unbounded),
+        ));
+    tokio::select! {
+        res = &mut read_fut => panic!("read unexpectedly finished before backoff: {res:?}"),
+        _ = first_seen.notified() => {}
+    }
+    drop(read_fut);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(backoff_attempts.load(Ordering::SeqCst), 1);
+
+    // 3b. C12: `S2::close()` during retry-after backoff aborts immediately with AbortedError.
+    let close_client = backoff_server.client(retry_1);
+    let (basin, stream_name) = test_basin_and_stream();
+    let close_stream = close_client.basin(basin).stream(stream_name);
+    let read_task = tokio::spawn(async move {
+        close_stream
+            .read(
+                ReadInput::new(ReadStart::SeqNum(0)).with_retry_policy(ReadRetryPolicy::Unbounded),
+            )
+            .await
+    });
+    first_seen.notified().await;
+    // Brief yield so the client receives the 503 and enters retry-after backoff.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    close_client.close();
+    let abort_err = tokio::time::timeout(Duration::from_secs(1), read_task)
+        .await
+        .expect("S2::close() must abort unbounded read promptly")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(abort_err, ReadError::Aborted(_)),
+        "C12: expected Aborted, got {abort_err:?}"
+    );
+    assert_eq!(backoff_attempts.load(Ordering::SeqCst), 2);
 }
 
 // spec: r1 T6a, R7c, R8

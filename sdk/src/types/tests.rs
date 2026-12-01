@@ -895,3 +895,31 @@ fn append_input_validate_for_write_enforces_batch_and_record_limits() {
             .is_err()
     );
 }
+
+// spec: r1 T5b
+#[test]
+fn read_retry_policy_roundtrip_and_read_input_default() {
+    assert_eq!(ReadRetryPolicy::default(), ReadRetryPolicy::Budgeted);
+    assert_eq!(ReadRetryPolicy::Budgeted.as_str(), "budgeted");
+    assert_eq!(ReadRetryPolicy::Unbounded.as_str(), "unbounded");
+    assert_eq!(
+        "budgeted".parse::<ReadRetryPolicy>().unwrap(),
+        ReadRetryPolicy::Budgeted
+    );
+    assert_eq!(
+        "unbounded".parse::<ReadRetryPolicy>().unwrap(),
+        ReadRetryPolicy::Unbounded
+    );
+    assert_eq!(ReadRetryPolicy::Unbounded.to_string(), "unbounded");
+    assert_eq!(ReadRetryPolicy::Budgeted.as_ref(), "budgeted");
+    assert!("invalid".parse::<ReadRetryPolicy>().is_err());
+
+    let input = ReadInput::new(ReadStart::SeqNum(0));
+    assert_eq!(input.retry_policy(), ReadRetryPolicy::Budgeted);
+    assert_eq!(
+        input
+            .with_retry_policy(ReadRetryPolicy::Unbounded)
+            .retry_policy(),
+        ReadRetryPolicy::Unbounded
+    );
+}

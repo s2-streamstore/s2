@@ -596,6 +596,65 @@ impl fmt::Display for AppendRetryPolicy {
     }
 }
 
+/// Retry policy for unary reads and continuous read sessions (`T5b`).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash)]
+pub enum ReadRetryPolicy {
+    /// Stop after the retry budget configured by [`RetryConfig`] is exhausted.
+    #[default]
+    Budgeted,
+    /// Ignore [`RetryConfig::max_attempts`] and keep retrying retryable failures indefinitely using
+    /// the client's backoff settings (`min_base_delay`, `max_base_delay`, and `retry-after-ms`).
+    ///
+    /// Non-retryable failures, call cancellation, and [`S2::close`](crate::S2::close) still stop
+    /// retries immediately. On unary [`S2Stream::read`](crate::S2Stream::read), any configured
+    /// `wait_secs` is replayed unchanged on each retry attempt with a per-attempt timeout of
+    /// `request_timeout + wait_secs`.
+    ///
+    /// Retries are silent to the caller and logged only at `debug` level. If your application
+    /// needs per-outage error callbacks or disconnected/unhealthy status reporting on a continuous
+    /// session, prefer [`Budgeted`](Self::Budgeted) inside an outer reconnect loop that resumes
+    /// from [`ReadSession::next_seq_num`](crate::read_session::ReadSession::next_seq_num) (or
+    /// [`ReadBatchSession::next_seq_num`](crate::read_session::ReadBatchSession::next_seq_num)).
+    Unbounded,
+}
+
+impl ReadRetryPolicy {
+    /// Return the setting name of this retry policy.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Budgeted => "budgeted",
+            Self::Unbounded => "unbounded",
+        }
+    }
+}
+
+impl AsRef<str> for ReadRetryPolicy {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for ReadRetryPolicy {
+    type Err = ValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "budgeted" => Ok(Self::Budgeted),
+            "unbounded" => Ok(Self::Unbounded),
+            _ => Err(ValidationError(format!(
+                "invalid read retry policy `{s}`: expected `budgeted` or `unbounded`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for ReadRetryPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Configuration for retrying requests in case of transient failures.
 ///
 /// Exponential backoff with jitter is the retry strategy. Below is the pseudocode for the strategy:

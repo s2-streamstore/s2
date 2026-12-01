@@ -8,7 +8,10 @@ use std::{
 use rand::{RngExt, rng};
 use tokio::time::Instant;
 
-use crate::{batching::ReusableSleep, types::RetryConfig};
+use crate::{
+    batching::ReusableSleep,
+    types::{ReadRetryPolicy, RetryConfig},
+};
 
 /// Maximum `retry-after-ms` floor applied to retry delays (`T3`).
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -65,16 +68,28 @@ impl Future for RetrySleep {
 pub(crate) struct RetryBackoff {
     min_base_delay: Duration,
     max_base_delay: Duration,
-    max_retries: u32,
+    /// `None` for unbounded retries (`T5b`).
+    max_retries: Option<u32>,
     cur_retry: u32,
 }
 
 impl RetryBackoff {
     pub(crate) fn from_config(config: &RetryConfig) -> Self {
+        Self::with_max_retries(config, Some(config.max_retries()))
+    }
+
+    pub(crate) fn for_read(config: &RetryConfig, policy: ReadRetryPolicy) -> Self {
+        match policy {
+            ReadRetryPolicy::Budgeted => Self::from_config(config),
+            ReadRetryPolicy::Unbounded => Self::with_max_retries(config, None),
+        }
+    }
+
+    fn with_max_retries(config: &RetryConfig, max_retries: Option<u32>) -> Self {
         Self {
             min_base_delay: config.min_base_delay,
             max_base_delay: config.max_base_delay,
-            max_retries: config.max_retries(),
+            max_retries,
             cur_retry: 0,
         }
     }
@@ -95,19 +110,13 @@ impl RetryBackoff {
         delay
     }
 
-    /// Return the next exponential-backoff delay ignoring `max_retries` (`T3`, `T5b`).
-    pub(crate) fn next_unbounded(&mut self) -> Duration {
-        let base_delay = self.base_delay_for(self.cur_retry);
-        self.cur_retry = self.cur_retry.saturating_add(1);
-        jittered_delay(base_delay)
-    }
-
-    pub(crate) fn remaining(&self) -> u32 {
-        self.max_retries.saturating_sub(self.cur_retry)
+    pub(crate) fn remaining(&self) -> Option<u32> {
+        self.max_retries
+            .map(|max| max.saturating_sub(self.cur_retry))
     }
 
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.cur_retry >= self.max_retries
+        self.max_retries.is_some_and(|max| self.cur_retry >= max)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -127,7 +136,9 @@ impl Iterator for RetryBackoff {
         if self.is_exhausted() {
             return None;
         }
-        Some(self.next_unbounded())
+        let base_delay = self.base_delay_for(self.cur_retry);
+        self.cur_retry = self.cur_retry.saturating_add(1);
+        Some(jittered_delay(base_delay))
     }
 }
 
@@ -156,16 +167,23 @@ mod tests {
             .with_max_attempts(max_attempts)
             .with_min_base_delay(min)
             .with_max_base_delay(max_base_delay);
-        let mut backoff = RetryBackoff::from_config(&config);
+        let mut backoff = RetryBackoff::for_read(
+            &config,
+            if budgeted {
+                ReadRetryPolicy::Budgeted
+            } else {
+                ReadRetryPolicy::Unbounded
+            },
+        );
 
         if budgeted {
             assert_eq!(backoff.attempt_number(), 1);
-            assert_eq!(backoff.remaining(), max_attempts - 1);
+            assert_eq!(backoff.remaining(), Some(max_attempts - 1));
             assert!(backoff.next().is_some());
             assert_eq!(backoff.attempt_number(), 2);
             backoff.reset();
             assert_eq!(backoff.attempt_number(), 1);
-            assert_eq!(backoff.remaining(), max_attempts - 1);
+            assert_eq!(backoff.remaining(), Some(max_attempts - 1));
 
             let delays: Vec<_> = backoff.by_ref().collect();
             assert_eq!(delays.len(), (max_attempts - 1) as usize);
@@ -175,17 +193,20 @@ mod tests {
                 assert!(d >= expected && d <= expected * 2, "step {i}: {d:?}");
             }
         } else {
-            // Exhaust budgeted retries first (if any), then verify unbounded ramp + cap.
+            // Unbounded ignores max_attempts, never exhausts, and ramps + caps normally.
+            assert_eq!(backoff.remaining(), None);
+            assert!(!backoff.is_exhausted());
             for i in 0..8u32 {
                 let expected = min.saturating_mul(2u32.pow(i)).min(max_base_delay);
-                let d = backoff.next().unwrap_or_else(|| backoff.next_unbounded());
+                let d = backoff.next().expect("unbounded backoff never exhausts");
                 assert!(d >= expected && d <= expected * 2, "step {i}: {d:?}");
             }
-            assert!(backoff.is_exhausted());
+            assert!(!backoff.is_exhausted());
+            assert_eq!(backoff.remaining(), None);
             assert_eq!(backoff.attempt_number(), 9);
 
             backoff.reset();
-            let after_reset = backoff.next_unbounded();
+            let after_reset = backoff.next().expect("unbounded backoff after reset");
             assert!(after_reset >= min && after_reset <= min * 2);
         }
     }

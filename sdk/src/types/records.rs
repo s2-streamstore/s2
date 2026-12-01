@@ -766,6 +766,7 @@ pub struct ReadInput {
     until: Option<u64>,
     wait_secs: Option<u32>,
     stream_config: Option<StreamConfig>,
+    retry_policy: super::ReadRetryPolicy,
 }
 
 impl From<ReadStart> for ReadInput {
@@ -788,6 +789,7 @@ impl ReadInput {
             until: None,
             wait_secs: None,
             stream_config: None,
+            retry_policy: super::ReadRetryPolicy::default(),
         }
     }
 
@@ -831,6 +833,12 @@ impl ReadInput {
     #[must_use]
     pub fn stream_config(&self) -> Option<&StreamConfig> {
         self.stream_config.as_ref()
+    }
+
+    /// Return the configured retry policy (`T5b`).
+    #[must_use]
+    pub fn retry_policy(&self) -> super::ReadRetryPolicy {
+        self.retry_policy
     }
 
     /// Set the starting position.
@@ -913,6 +921,22 @@ impl ReadInput {
     pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
         Self {
             stream_config: Some(stream_config),
+            ..self
+        }
+    }
+
+    /// Set the retry policy for retryable failures (`T5b`).
+    ///
+    /// Applies to unary [`S2Stream::read`](crate::S2Stream::read),
+    /// [`S2Stream::read_session`](crate::S2Stream::read_session), and
+    /// [`S2Stream::read_batch_session`](crate::S2Stream::read_batch_session).
+    /// Non-retryable failures, cancellation, and [`S2::close`](crate::S2::close) always stop
+    /// retries immediately.
+    ///
+    /// Defaults to [`ReadRetryPolicy::Budgeted`](super::ReadRetryPolicy::Budgeted).
+    pub fn with_retry_policy(self, retry_policy: super::ReadRetryPolicy) -> Self {
+        Self {
+            retry_policy,
             ..self
         }
     }

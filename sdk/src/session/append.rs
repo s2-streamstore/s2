@@ -1879,7 +1879,7 @@ impl AppendSessionTask {
                             attempt = attempts,
                             ?delay,
                             ?retry_after,
-                            retries_remaining = retry_backoff.remaining(),
+                            retries_remaining = ?retry_backoff.remaining(),
                             "retrying append session"
                         );
                         tokio::select! {
