@@ -20,7 +20,7 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     api::{BasinClient, SessionOpenError, Streaming},
-    batching::{BatchAccumulator, Linger, MatchSeqState, RECORD_BATCH_MIN},
+    batching::{BatchAccumulator, Linger, MatchSeqState},
     cancel::CancellationToken,
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
@@ -49,10 +49,10 @@ pub(crate) fn validate_reserve_bytes(
     max_bytes: usize,
     context: &ErrorContext,
 ) -> Result<(), AppendError> {
-    if bytes < RECORD_BATCH_MIN.bytes {
+    if bytes < BatchLimits::MIN.bytes {
         return Err(AppendError::Validation(context.format_validation(format!(
             "reserved bytes ({bytes}) must be at least {}",
-            RECORD_BATCH_MIN.bytes
+            BatchLimits::MIN.bytes
         ))));
     }
     if bytes > max_bytes {
@@ -1509,7 +1509,7 @@ impl ProducerBatcher {
         Self {
             acc: BatchAccumulator::new_validated_limits(
                 BatchLimits {
-                    count: max_batch_records,
+                    records: max_batch_records,
                     bytes: max_batch_bytes,
                 },
                 fencing_token,

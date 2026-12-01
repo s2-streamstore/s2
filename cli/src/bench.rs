@@ -23,7 +23,7 @@ use s2_sdk::{
     S2Stream,
     error::AppendError,
     producer::{ProducerConfig, RecordAck},
-    types::{AppendRecord, Header, RECORD_BATCH_MAX, ReadInput, ReadStart, SequencedRecord},
+    types::{AppendRecord, BatchLimits, Header, ReadInput, ReadStart, SequencedRecord},
 };
 use tokio::{
     sync::mpsc,
@@ -743,7 +743,7 @@ pub async fn run(
     duration: Duration,
     catchup_delay: Duration,
 ) -> Result<(), CliError> {
-    assert!(record_size <= RECORD_BATCH_MAX.bytes);
+    assert!(record_size <= BatchLimits::MAX.bytes);
 
     let bench_start = Instant::now();
 

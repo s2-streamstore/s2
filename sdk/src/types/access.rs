@@ -84,6 +84,9 @@ impl ListAccessTokensInput {
     /// [`S2::list_access_tokens`](crate::S2::list_access_tokens). Calling `validate()` directly
     /// lets callers reject invalid filters eagerly.
     ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID

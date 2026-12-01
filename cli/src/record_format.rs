@@ -86,7 +86,7 @@ where
     F: std::io::Read + Send + 'static,
 {
     let lines = std::io::BufReader::new(f).lines();
-    let (tx, rx) = mpsc::channel(s2_sdk::types::RECORD_BATCH_MAX.count);
+    let (tx, rx) = mpsc::channel(s2_sdk::types::BatchLimits::MAX.records);
     let _handle = std::thread::spawn(move || {
         for line in lines {
             if tx.blocking_send(line).is_err() {

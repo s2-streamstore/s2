@@ -919,7 +919,14 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     // Batcher and Producer options reject oversized server tokens when opened (`A2c`).
     let rec = AppendRecord::new("payload");
     let cfg = crate::batching::BatcherConfig::new().with_fencing_token(oversized.clone());
-    assert!(crate::batching::batch_iter([rec], cfg.clone()).is_err());
+    assert!(crate::batching::BatchIter::new([rec], cfg.clone()).is_err());
+    assert!(
+        crate::batching::TryBatchIter::new(
+            std::iter::empty::<Result<AppendRecord, ()>>(),
+            cfg.clone(),
+        )
+        .is_err()
+    );
     assert!(
         crate::batching::Batcher::new(futures_util::stream::empty::<AppendRecord>(), cfg.clone())
             .is_err()
@@ -951,24 +958,18 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     assert!(err.to_string().contains("test-basin"), "{err}");
     assert!(err.to_string().contains("test-stream"), "{err}");
 
-    // BatchAccumulator::from_config and with_fencing_token both reject oversized server tokens
-    // eagerly, and a pre-validated batch stamped with one via AppendInput::with_fencing_token is
-    // still rejected by AppendInput::validate().
+    // BatchAccumulator::from_config rejects oversized server tokens eagerly, and a batch stamped
+    // with one via AppendInput::with_fencing_token is still rejected by AppendInput::validate().
     assert!(
         crate::batching::BatchAccumulator::from_config(
             crate::batching::BatcherConfig::new().with_fencing_token(oversized.clone()),
         )
         .is_err()
     );
-    assert!(
-        crate::batching::BatchAccumulator::new()
-            .with_fencing_token(oversized.clone())
-            .is_err()
-    );
     let mut acc = crate::batching::BatchAccumulator::new();
     assert_eq!(
         acc.try_push(AppendRecord::new("ok")).unwrap(),
-        crate::batching::BatchPush::Added
+        crate::batching::BatchPush::Pushed
     );
     assert!(
         acc.finish()
@@ -983,7 +984,10 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     assert!(fence_cmd.validate().is_err());
     assert!(AppendInput::from(fence_cmd.clone()).validate().is_err());
     assert!(
-        crate::batching::batch_iter([fence_cmd], crate::batching::BatcherConfig::new()).is_err()
+        crate::batching::BatchIter::new([fence_cmd], crate::batching::BatcherConfig::new())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .is_err()
     );
 }
 
@@ -995,10 +999,10 @@ fn append_record_and_input_validate_enforces_limits_and_equality() {
     let empty_rec = AppendRecord::new("");
     assert!(empty_rec.validate().is_ok());
 
-    let max_rec = AppendRecord::new(vec![0u8; RECORD_BATCH_MAX.bytes - 8]);
+    let max_rec = AppendRecord::new(vec![0u8; BatchLimits::MAX.bytes - 8]);
     assert!(max_rec.validate().is_ok());
 
-    let oversized_record = AppendRecord::new(vec![0u8; RECORD_BATCH_MAX.bytes]);
+    let oversized_record = AppendRecord::new(vec![0u8; BatchLimits::MAX.bytes]);
     let oversized_err = oversized_record.validate().unwrap_err();
     assert!(
         oversized_err
@@ -1016,7 +1020,7 @@ fn append_record_and_input_validate_enforces_limits_and_equality() {
             .is_err()
     );
 
-    let too_many = AppendInput::new((0..=RECORD_BATCH_MAX.count).map(|_| AppendRecord::new("")));
+    let too_many = AppendInput::new((0..=BatchLimits::MAX.records).map(|_| AppendRecord::new("")));
     assert!(too_many.validate().is_err());
 
     let single_oversized_err = AppendInput::from(oversized_record).validate().unwrap_err();
@@ -1027,7 +1031,7 @@ fn append_record_and_input_validate_enforces_limits_and_equality() {
         "{single_oversized_err}"
     );
 
-    let half_plus = AppendRecord::new(vec![0u8; RECORD_BATCH_MAX.bytes / 2]);
+    let half_plus = AppendRecord::new(vec![0u8; BatchLimits::MAX.bytes / 2]);
     assert!(half_plus.validate().is_ok());
     let batch_oversized_err = AppendInput::new([half_plus.clone(), half_plus])
         .validate()
@@ -1042,7 +1046,7 @@ fn append_record_and_input_validate_enforces_limits_and_equality() {
     // Invalid fence command inside an otherwise <= 1 MiB batch is rejected.
     assert!(AppendInput::from(invalid_fence).validate().is_err());
 
-    // match_seq_num + len overflow is rejected on both direct and pre-validated inputs.
+    // match_seq_num + len overflow is rejected on both direct and accumulated inputs.
     assert!(
         AppendInput::from(empty_rec.clone())
             .with_match_seq_num(u64::MAX)
@@ -1050,17 +1054,17 @@ fn append_record_and_input_validate_enforces_limits_and_equality() {
             .is_err()
     );
 
-    // Pre-validated AppendInput from BatchAccumulator equals & hashes identically to a directly
-    // constructed AppendInput, and still enforces match_seq_num overflow.
+    // AppendInput from BatchAccumulator equals & hashes identically to a directly constructed
+    // AppendInput, and still enforces match_seq_num overflow.
     let direct = AppendInput::new([AppendRecord::new("a"), AppendRecord::new("b")]);
     let mut acc = crate::batching::BatchAccumulator::new();
     assert_eq!(
         acc.try_push(AppendRecord::new("a")).unwrap(),
-        crate::batching::BatchPush::Added
+        crate::batching::BatchPush::Pushed
     );
     assert_eq!(
         acc.try_push(AppendRecord::new("b")).unwrap(),
-        crate::batching::BatchPush::Added
+        crate::batching::BatchPush::Pushed
     );
     let accumulated = acc.finish().unwrap();
     assert!(accumulated.validate().is_ok());

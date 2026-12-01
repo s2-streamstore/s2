@@ -5,18 +5,21 @@ use rand::RngExt;
 use s2_api::v1 as api;
 use s2_common::record::MAX_FENCING_TOKEN_LENGTH;
 
-use super::{RECORD_BATCH_MAX, ReadRetryPolicy, StreamConfig};
+use super::{BatchLimits, ReadRetryPolicy, StreamConfig};
 use crate::error::{ProtocolError, ValidationError};
 
 /// Token for fencing appends to a stream.
 ///
-/// **Note:** It must not exceed 36 bytes in length.
+/// **Note:** It must not exceed [`FencingToken::MAX_LEN`] (`36`) bytes in length.
 ///
 /// See [`CommandRecord::fence`] and [`AppendInput::fencing_token`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FencingToken(String);
 
 impl FencingToken {
+    /// Maximum length of a fencing token in bytes (`36`).
+    pub const MAX_LEN: usize = MAX_FENCING_TOKEN_LENGTH;
+
     pub(crate) fn from_server(value: String) -> Self {
         Self(value)
     }
@@ -288,10 +291,10 @@ impl AppendRecord {
 
     pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
         let metered_bytes = self.metered_bytes();
-        if metered_bytes > RECORD_BATCH_MAX.bytes {
+        if metered_bytes > BatchLimits::MAX.bytes {
             return Err(ValidationError::new(format!(
                 "record size in metered bytes ({metered_bytes}) exceeds {}",
-                RECORD_BATCH_MAX.bytes
+                BatchLimits::MAX.bytes
             )));
         }
         self.validate_fence_command()?;
@@ -435,38 +438,15 @@ impl From<CommandRecord> for AppendRecord {
 /// eagerly via [`AppendInput::validate`]).
 ///
 /// See [`BatchAccumulator`](crate::batching::BatchAccumulator) for building suitably-sized
-/// batches imperatively, [`BatchIter`](crate::batching::BatchIter) /
-/// [`batch_iter`](crate::batching::batch_iter) for iterators, and
+/// batches imperatively, [`BatchIter`](crate::batching::BatchIter) for iterators, and
 /// [`Batcher`](crate::batching::Batcher) for async record streams.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct AppendInput {
     records: Vec<AppendRecord>,
     metered_bytes: usize,
     match_seq_num: Option<u64>,
     fencing_token: Option<FencingToken>,
-    /// True when `records` and `metered_bytes` were produced by a validated batching source
-    /// (`BatchAccumulator`, `BatchIter`, `TryBatchIter`, `Batcher`, `TryBatcher`, or
-    /// `ProducerBatcher`).
-    records_validated: bool,
-}
-
-impl PartialEq for AppendInput {
-    fn eq(&self, other: &Self) -> bool {
-        self.records == other.records
-            && self.match_seq_num == other.match_seq_num
-            && self.fencing_token == other.fencing_token
-    }
-}
-
-impl Eq for AppendInput {}
-
-impl Hash for AppendInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.records.hash(state);
-        self.match_seq_num.hash(state);
-        self.fencing_token.hash(state);
-    }
 }
 
 impl fmt::Debug for AppendInput {
@@ -486,20 +466,6 @@ impl AppendInput {
             metered_bytes,
             match_seq_num: None,
             fencing_token: None,
-            records_validated: false,
-        }
-    }
-
-    pub(crate) fn from_validated_parts(records: Vec<AppendRecord>, metered_bytes: usize) -> Self {
-        debug_assert!(!records.is_empty());
-        debug_assert!(records.len() <= RECORD_BATCH_MAX.count);
-        debug_assert!(metered_bytes <= RECORD_BATCH_MAX.bytes);
-        Self {
-            records,
-            metered_bytes,
-            match_seq_num: None,
-            fencing_token: None,
-            records_validated: true,
         }
     }
 
@@ -508,10 +474,10 @@ impl AppendInput {
     ///
     /// Consumes the entire iterator eagerly into memory; to accumulate a single suitably-sized
     /// batch use [`BatchAccumulator`](crate::batching::BatchAccumulator), for large finite
-    /// iterators use [`BatchIter`](crate::batching::BatchIter) or
-    /// [`batch_iter`](crate::batching::batch_iter), and for unbounded record streams use
-    /// [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If you
-    /// already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation directly.
+    /// iterators use [`BatchIter`](crate::batching::BatchIter), and for unbounded record streams
+    /// use [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If
+    /// you already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation
+    /// directly.
     ///
     /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
     /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and
@@ -522,7 +488,7 @@ impl AppendInput {
         R: Into<AppendRecord>,
     {
         let iter = records.into_iter();
-        let cap = iter.size_hint().0.min(RECORD_BATCH_MAX.count);
+        let cap = iter.size_hint().0.min(BatchLimits::MAX.records);
         let mut records = Vec::with_capacity(cap);
         let mut metered_bytes = 0usize;
         for record in iter {
@@ -565,14 +531,6 @@ impl AppendInput {
     /// automatically. Calling `validate()` directly lets callers reject invalid batches before
     /// doing pre-write work.
     ///
-    /// Batches produced by [`BatchAccumulator`](crate::batching::BatchAccumulator),
-    /// [`BatchIter`](crate::batching::BatchIter), [`TryBatchIter`](crate::batching::TryBatchIter),
-    /// [`batch_iter`](crate::batching::batch_iter),
-    /// [`try_batch_iter`](crate::batching::try_batch_iter),
-    /// [`Batcher`](crate::batching::Batcher), and [`TryBatcher`](crate::batching::TryBatcher)
-    /// already have their records validated, so validating or submitting them skips re-scanning
-    /// the records.
-    ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] if the batch is empty, contains more than `1000` records,
@@ -584,31 +542,30 @@ impl AppendInput {
     }
 
     pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
-        if !self.records_validated {
-            if self.records.is_empty() {
-                return Err(ValidationError::new("batch is empty"));
-            }
-            if self.records.len() > RECORD_BATCH_MAX.count {
-                return Err(ValidationError::new(format!(
-                    "number of records in the batch ({}) exceeds {}",
-                    self.records.len(),
-                    RECORD_BATCH_MAX.count
-                )));
-            }
-            if self.metered_bytes > RECORD_BATCH_MAX.bytes {
-                // Check individual records first so a single oversized record gets the specific
-                // per-record size error before reporting the aggregate batch size error.
-                for record in &self.records {
-                    record.validate_for_write()?;
-                }
-                return Err(ValidationError::new(format!(
-                    "batch size in metered bytes ({}) exceeds {}",
-                    self.metered_bytes, RECORD_BATCH_MAX.bytes
-                )));
-            }
+        if self.records.is_empty() {
+            return Err(ValidationError::new("batch is empty"));
+        }
+        if self.records.len() > BatchLimits::MAX.records {
+            return Err(ValidationError::new(format!(
+                "number of records in the batch ({}) exceeds {}",
+                self.records.len(),
+                BatchLimits::MAX.records
+            )));
+        }
+        if self.metered_bytes > BatchLimits::MAX.bytes {
+            // Check individual records first so a single oversized record gets the specific
+            // per-record size error before reporting the aggregate batch size error.
             for record in &self.records {
-                record.validate_fence_command()?;
+                record.validate_for_write()?;
             }
+            return Err(ValidationError::new(format!(
+                "batch size in metered bytes ({}) exceeds {}",
+                self.metered_bytes,
+                BatchLimits::MAX.bytes
+            )));
+        }
+        for record in &self.records {
+            record.validate_fence_command()?;
         }
         if let Some(match_seq_num) = self.match_seq_num
             && match_seq_num

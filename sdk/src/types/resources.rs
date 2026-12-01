@@ -916,6 +916,9 @@ impl ListBasinsInput {
     /// `validate()` directly lets callers reject invalid filters eagerly (for example, at
     /// configuration parse time).
     ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid basin name prefix
@@ -1646,6 +1649,9 @@ impl ListStreamsInput {
     /// Enforces the same filter checks as
     /// [`S2Basin::list_streams`](crate::S2Basin::list_streams). Calling `validate()` directly
     /// lets callers reject invalid filters eagerly (for example, at configuration parse time).
+    ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
     ///
     /// # Errors
     ///

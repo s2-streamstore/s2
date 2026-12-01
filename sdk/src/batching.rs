@@ -2,8 +2,7 @@
 //!
 //! - [`BatchAccumulator`] — imperative, push-based accumulation of suitably-sized batches (single
 //!   batch or reusable across [`take`](BatchAccumulator::take) calls).
-//! - [`BatchIter`] / [`TryBatchIter`] — lazy [`Iterator`] adapters over sync record iterators (with
-//!   eager [`batch_iter`] / [`try_batch_iter`] conveniences).
+//! - [`BatchIter`] / [`TryBatchIter`] — lazy [`Iterator`] adapters over sync record iterators.
 //! - [`Batcher`] / [`TryBatcher`] — async [`Stream`] adapters with `linger` support.
 
 use std::{
@@ -20,40 +19,39 @@ use futures_core::{FusedStream, Stream};
 use pin_project_lite::pin_project;
 use tokio::time::{Instant, Sleep};
 
+pub use crate::types::BatchLimits;
 use crate::{
     error::ValidationError,
-    types::{AppendInput, AppendRecord, BatchLimits, FencingToken, RECORD_BATCH_MAX},
+    types::{AppendInput, AppendRecord, FencingToken},
 };
 
-pub(crate) const RECORD_BATCH_MIN: BatchLimits = BatchLimits { count: 1, bytes: 8 };
-
 pub(crate) fn validate_max_batch_bytes(max_batch_bytes: usize) -> Result<(), ValidationError> {
-    if max_batch_bytes < RECORD_BATCH_MIN.bytes {
+    if max_batch_bytes < BatchLimits::MIN.bytes {
         return Err(ValidationError::new(format!(
             "max_batch_bytes ({max_batch_bytes}) must be at least {}",
-            RECORD_BATCH_MIN.bytes
+            BatchLimits::MIN.bytes
         )));
     }
-    if max_batch_bytes > RECORD_BATCH_MAX.bytes {
+    if max_batch_bytes > BatchLimits::MAX.bytes {
         return Err(ValidationError::new(format!(
             "max_batch_bytes ({max_batch_bytes}) must not exceed {}",
-            RECORD_BATCH_MAX.bytes
+            BatchLimits::MAX.bytes
         )));
     }
     Ok(())
 }
 
 pub(crate) fn validate_max_batch_records(max_batch_records: usize) -> Result<(), ValidationError> {
-    if max_batch_records < RECORD_BATCH_MIN.count {
+    if max_batch_records < BatchLimits::MIN.records {
         return Err(ValidationError::new(format!(
             "max_batch_records ({max_batch_records}) must be at least {}",
-            RECORD_BATCH_MIN.count
+            BatchLimits::MIN.records
         )));
     }
-    if max_batch_records > RECORD_BATCH_MAX.count {
+    if max_batch_records > BatchLimits::MAX.records {
         return Err(ValidationError::new(format!(
             "max_batch_records ({max_batch_records}) must not exceed {}",
-            RECORD_BATCH_MAX.count
+            BatchLimits::MAX.records
         )));
     }
     Ok(())
@@ -97,8 +95,8 @@ impl MatchSeqState {
     }
 }
 
-/// Configuration for [`Batcher`], [`TryBatcher`], [`BatchIter`], [`TryBatchIter`],
-/// [`batch_iter`], [`try_batch_iter`], and [`BatchAccumulator::from_config`].
+/// Configuration for [`Batcher`], [`TryBatcher`], [`BatchIter`], [`TryBatchIter`], and
+/// [`BatchAccumulator::from_config`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct BatcherConfig {
@@ -113,8 +111,8 @@ impl Default for BatcherConfig {
     fn default() -> Self {
         Self {
             linger: Duration::from_millis(5),
-            max_batch_records: RECORD_BATCH_MAX.count,
-            max_batch_bytes: RECORD_BATCH_MAX.bytes,
+            max_batch_records: BatchLimits::MAX.records,
+            max_batch_bytes: BatchLimits::MAX.bytes,
             fencing_token: None,
             match_seq_num: None,
         }
@@ -159,8 +157,8 @@ impl BatcherConfig {
 
     /// Set how long to wait after the first record in a batch arrives before flushing it.
     ///
-    /// Defaults to `5ms`. Ignored by [`BatchAccumulator::from_config`], [`BatchIter`],
-    /// [`TryBatchIter`], [`batch_iter`], and [`try_batch_iter`].
+    /// Defaults to `5ms`. Ignored by [`BatchAccumulator::from_config`], [`BatchIter`], and
+    /// [`TryBatchIter`].
     pub fn with_linger(self, linger: Duration) -> Self {
         Self { linger, ..self }
     }
@@ -168,8 +166,8 @@ impl BatcherConfig {
     /// Set the maximum number of records per batch.
     ///
     /// Must be within `1..=1000`; out-of-range values fail with [`ValidationError`] in
-    /// [`Batcher::new`], [`TryBatcher::new`], [`BatchIter::new`], [`TryBatchIter::new`],
-    /// [`batch_iter`], [`try_batch_iter`], or [`BatchAccumulator::from_config`].
+    /// [`Batcher::new`], [`TryBatcher::new`], [`BatchIter::new`], [`TryBatchIter::new`], or
+    /// [`BatchAccumulator::from_config`].
     ///
     /// Defaults to `1000`.
     pub fn with_max_batch_records(self, max_batch_records: usize) -> Self {
@@ -182,8 +180,8 @@ impl BatcherConfig {
     /// Set the maximum metered bytes per batch.
     ///
     /// Must be within `8..=1_048_576`; out-of-range values fail with [`ValidationError`] in
-    /// [`Batcher::new`], [`TryBatcher::new`], [`BatchIter::new`], [`TryBatchIter::new`],
-    /// [`batch_iter`], [`try_batch_iter`], or [`BatchAccumulator::from_config`].
+    /// [`Batcher::new`], [`TryBatcher::new`], [`BatchIter::new`], [`TryBatchIter::new`], or
+    /// [`BatchAccumulator::from_config`].
     ///
     /// Defaults to `1 MiB`.
     pub fn with_max_batch_bytes(self, max_batch_bytes: usize) -> Self {
@@ -213,10 +211,9 @@ impl BatcherConfig {
 
     /// Validate this batcher configuration.
     ///
-    /// [`Batcher::new`], [`TryBatcher::new`], [`BatchIter::new`], [`TryBatchIter::new`],
-    /// [`batch_iter`], [`try_batch_iter`], and [`BatchAccumulator::from_config`] call this
-    /// automatically. Calling `validate()` directly lets callers check parsed configuration
-    /// eagerly at startup.
+    /// [`Batcher::new`], [`TryBatcher::new`], [`BatchIter::new`], [`TryBatchIter::new`], and
+    /// [`BatchAccumulator::from_config`] call this automatically. Calling `validate()` directly
+    /// lets callers check parsed configuration eagerly at startup.
     ///
     /// # Errors
     ///
@@ -236,9 +233,9 @@ impl BatcherConfig {
 #[derive(Clone, PartialEq, Eq, Hash)]
 #[must_use = "handle `BatchPush::Full(record)` so the overflowed record is not dropped"]
 pub enum BatchPush {
-    /// The record was added to the current batch.
-    Added,
-    /// The record is valid on its own, but adding it would exceed the accumulator's record count
+    /// The record was pushed into the current batch.
+    Pushed,
+    /// The record is valid on its own, but pushing it would exceed the accumulator's record count
     /// or metered byte limit.
     ///
     /// The original record is returned untouched so the caller can [`take`](BatchAccumulator::take)
@@ -249,7 +246,7 @@ pub enum BatchPush {
 impl fmt::Debug for BatchPush {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Added => f.write_str("Added"),
+            Self::Pushed => f.write_str("Pushed"),
             Self::Full(record) => f
                 .debug_struct("Full")
                 .field("metered_bytes", &record.metered_bytes())
@@ -262,22 +259,20 @@ impl fmt::Debug for BatchPush {
 ///
 /// Enforces record count (`1..=1000`) and metered byte (`8..=1 MiB`) limits, validates each
 /// pushed record up front, and optionally stamps a [`FencingToken`] and auto-incrementing
-/// `match_seq_num` across [`take`](Self::take) calls.
+/// `match_seq_num` across [`take`](Self::take) calls (configured via
+/// [`from_config`](Self::from_config)).
 ///
-/// Batches produced by [`take`](Self::take) or [`finish`](Self::finish) have already validated
-/// their records and cached `metered_bytes`, so passing them to
-/// [`S2Stream::append`](crate::S2Stream::append) or
-/// [`AppendSession::submit`](crate::append_session::AppendSession::submit) skips re-scanning the
-/// records.
+/// Batches produced by [`take`](Self::take) or [`finish`](Self::finish) are already sized within
+/// the configured limits and carry cached `metered_bytes`.
 ///
 /// # Examples
 ///
 /// ```rust
-/// # use s2_sdk::batching::{BatchAccumulator, BatchPush};
-/// # use s2_sdk::types::{AppendRecord, BatchLimits, RECORD_BATCH_MAX};
-/// let mut acc = BatchAccumulator::with_limits(BatchLimits {
-///     count: 2,
-///     ..RECORD_BATCH_MAX
+/// # use s2_sdk::batching::{BatchAccumulator, BatchLimits, BatchPush};
+/// # use s2_sdk::types::AppendRecord;
+/// let mut acc = BatchAccumulator::from_limits(BatchLimits {
+///     records: 2,
+///     ..BatchLimits::MAX
 /// })?;
 /// let mut ready = Vec::new();
 /// for payload in ["one", "two", "three"] {
@@ -324,11 +319,11 @@ impl fmt::Debug for BatchAccumulator {
 }
 
 impl BatchAccumulator {
-    /// Create a new [`BatchAccumulator`] using [`RECORD_BATCH_MAX`] (`1000` records, `1 MiB`
+    /// Create a new [`BatchAccumulator`] using [`BatchLimits::MAX`] (`1000` records, `1 MiB`
     /// metered bytes).
     pub fn new() -> Self {
         Self {
-            limits: RECORD_BATCH_MAX,
+            limits: BatchLimits::MAX,
             fencing_token: None,
             next_match_seq: None,
             records: Vec::new(),
@@ -339,15 +334,15 @@ impl BatchAccumulator {
 
     /// Create a new [`BatchAccumulator`] with custom record count and metered byte limits.
     ///
-    /// Use struct update syntax with [`RECORD_BATCH_MAX`] to tighten just one limit, e.g.
-    /// `BatchLimits { bytes: 256 * 1024, ..RECORD_BATCH_MAX }`.
+    /// Use struct update syntax with [`BatchLimits::MAX`] to tighten just one limit, e.g.
+    /// `BatchLimits { bytes: 256 * 1024, ..BatchLimits::MAX }`.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `limits.count` is outside `1..=1000` or `limits.bytes` is
+    /// Returns [`ValidationError`] if `limits.records` is outside `1..=1000` or `limits.bytes` is
     /// outside `8..=1 MiB`.
-    pub fn with_limits(limits: BatchLimits) -> Result<Self, ValidationError> {
-        validate_max_batch_records(limits.count)?;
+    pub fn from_limits(limits: BatchLimits) -> Result<Self, ValidationError> {
+        validate_max_batch_records(limits.records)?;
         validate_max_batch_bytes(limits.bytes)?;
         Ok(Self {
             limits,
@@ -363,7 +358,7 @@ impl BatchAccumulator {
         debug_assert!(config.validate().is_ok());
         Self {
             limits: BatchLimits {
-                count: config.max_batch_records,
+                records: config.max_batch_records,
                 bytes: config.max_batch_bytes,
             },
             fencing_token: config.fencing_token,
@@ -378,7 +373,7 @@ impl BatchAccumulator {
         limits: BatchLimits,
         fencing_token: Option<FencingToken>,
     ) -> Self {
-        debug_assert!(validate_max_batch_records(limits.count).is_ok());
+        debug_assert!(validate_max_batch_records(limits.records).is_ok());
         debug_assert!(validate_max_batch_bytes(limits.bytes).is_ok());
         debug_assert!(fencing_token.as_ref().is_none_or(|t| t.validate().is_ok()));
         Self {
@@ -402,44 +397,6 @@ impl BatchAccumulator {
     pub fn from_config(config: BatcherConfig) -> Result<Self, ValidationError> {
         config.validate()?;
         Ok(Self::from_validated_config(config, 0))
-    }
-
-    /// Attach a [`FencingToken`] to every [`AppendInput`] produced by this accumulator.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `fencing_token` exceeds `36` bytes (for example, an
-    /// oversized token returned by the service).
-    pub fn with_fencing_token(self, fencing_token: FencingToken) -> Result<Self, ValidationError> {
-        fencing_token.validate()?;
-        Ok(Self {
-            fencing_token: Some(fencing_token),
-            ..self
-        })
-    }
-
-    /// Set the starting `match_seq_num` for the current (or next) [`AppendInput`] produced by
-    /// this accumulator.
-    ///
-    /// Each [`take`](Self::take) advances `match_seq_num` by the taken batch's record count;
-    /// [`clear`](Self::clear) leaves it unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if records are already buffered and
-    /// `match_seq_num + len()` would overflow `u64::MAX`.
-    pub fn with_match_seq_num(self, match_seq_num: u64) -> Result<Self, ValidationError> {
-        if !self.records.is_empty()
-            && match_seq_num
-                .checked_add(self.records.len() as u64)
-                .is_none()
-        {
-            return Err(match_seq_overflow_error());
-        }
-        Ok(Self {
-            next_match_seq: Some(match_seq_num),
-            ..self
-        })
     }
 
     /// Return the configured batch limits.
@@ -487,10 +444,10 @@ impl BatchAccumulator {
         self.metered_bytes
     }
 
-    /// Return how many more records can fit before reaching `limits().count`.
+    /// Return how many more records can fit before reaching `limits().records`.
     #[must_use]
     pub fn remaining_records(&self) -> usize {
-        self.limits.count.saturating_sub(self.records.len())
+        self.limits.records.saturating_sub(self.records.len())
     }
 
     /// Return how many more metered bytes can fit before reaching `limits().bytes`.
@@ -501,11 +458,11 @@ impl BatchAccumulator {
 
     /// Return whether no further record can fit in the current batch.
     ///
-    /// True once `records().len() == limits().count` or fewer than `8` metered bytes remain
+    /// True once `records().len() == limits().records` or fewer than `8` metered bytes remain
     /// (since every record is at least `8` metered bytes, `D3`/`A5`).
     #[must_use]
     pub fn is_full(&self) -> bool {
-        self.records.len() >= self.limits.count || self.remaining_bytes() < RECORD_BATCH_MIN.bytes
+        self.records.len() >= self.limits.records || self.remaining_bytes() < BatchLimits::MIN.bytes
     }
 
     /// Return whether a record of `metered_bytes` fits in the remaining count and byte budget.
@@ -513,7 +470,7 @@ impl BatchAccumulator {
     /// Pure capacity check; does not validate fence command bodies or `match_seq_num` overflow.
     #[must_use]
     pub fn can_fit_bytes(&self, metered_bytes: usize) -> bool {
-        self.records.len() < self.limits.count && metered_bytes <= self.remaining_bytes()
+        self.records.len() < self.limits.records && metered_bytes <= self.remaining_bytes()
     }
 
     /// Return whether `record` fits in the remaining count and byte budget.
@@ -535,7 +492,7 @@ impl BatchAccumulator {
     /// - Returns `Ok(BatchPush::Full(record))` if `record` is valid but does not fit in the current
     ///   non-empty batch; `record` is returned untouched and is guaranteed to fit after
     ///   [`take`](Self::take) (barring `match_seq_num` exhaustion).
-    /// - Returns `Ok(BatchPush::Added)` once the record has been appended to the current batch.
+    /// - Returns `Ok(BatchPush::Pushed)` once the record has been appended to the current batch.
     ///
     /// # Errors
     ///
@@ -546,7 +503,7 @@ impl BatchAccumulator {
         record: impl Into<AppendRecord>,
     ) -> Result<BatchPush, ValidationError> {
         match self.try_push_metered(record.into())? {
-            InternalPush::Added => Ok(BatchPush::Added),
+            InternalPush::Pushed => Ok(BatchPush::Pushed),
             InternalPush::Full(record, _) => Ok(BatchPush::Full(record)),
         }
     }
@@ -573,7 +530,7 @@ impl BatchAccumulator {
         }
 
         self.push_inner(record, record_bytes);
-        Ok(InternalPush::Added)
+        Ok(InternalPush::Pushed)
     }
 
     fn push_inner(&mut self, record: AppendRecord, record_bytes: usize) {
@@ -617,7 +574,7 @@ impl BatchAccumulator {
         self.next_cap = len;
         let records = std::mem::take(&mut self.records);
         let metered_bytes = std::mem::take(&mut self.metered_bytes);
-        let mut input = AppendInput::from_validated_parts(records, metered_bytes);
+        let mut input = AppendInput::from_parts(records, metered_bytes);
         if let Some(seq) = self.next_match_seq {
             debug_assert!(seq.checked_add(len as u64).is_some());
             input = input.with_match_seq_num(seq);
@@ -633,7 +590,7 @@ impl BatchAccumulator {
     /// ([`is_full`](Self::is_full)), resetting the accumulator for reuse.
     ///
     /// Useful in eager-flushing loops after [`try_push`](Self::try_push) returns
-    /// [`BatchPush::Added`].
+    /// [`BatchPush::Pushed`].
     #[must_use]
     pub fn take_if_full(&mut self) -> Option<AppendInput> {
         if self.is_full() { self.take() } else { None }
@@ -646,7 +603,7 @@ impl BatchAccumulator {
         if self.records.is_empty() {
             return None;
         }
-        let mut input = AppendInput::from_validated_parts(self.records, self.metered_bytes);
+        let mut input = AppendInput::from_parts(self.records, self.metered_bytes);
         if let Some(seq) = self.next_match_seq {
             input = input.with_match_seq_num(seq);
         }
@@ -666,12 +623,12 @@ impl BatchAccumulator {
 }
 
 enum InternalPush {
-    Added,
+    Pushed,
     Full(AppendRecord, usize),
 }
 
-/// Error yielded by [`TryBatcher`], [`TryBatchIter`], or [`try_batch_iter`] when either the input
-/// fails or batch validation fails.
+/// Error yielded by [`TryBatcher`] or [`TryBatchIter`] when either the input fails or batch
+/// validation fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TryBatchError<E> {
     /// Invalid [`BatcherConfig`], a record exceeded `max_batch_bytes`, or advancing
@@ -727,7 +684,7 @@ impl BatchIterCore {
             && let Some((record, record_bytes)) = self.overflowed_record.take()
         {
             match self.acc.try_push_validated_bytes(record, record_bytes) {
-                Ok(InternalPush::Added) => {
+                Ok(InternalPush::Pushed) => {
                     if let Some(batch) = self.acc.take_if_full() {
                         return Some(Ok(batch));
                     }
@@ -742,7 +699,7 @@ impl BatchIterCore {
         loop {
             match next_input() {
                 Some(Ok(record)) => match self.acc.try_push_metered(record) {
-                    Ok(InternalPush::Added) => {
+                    Ok(InternalPush::Pushed) => {
                         if let Some(batch) = self.acc.take_if_full() {
                             return Some(Ok(batch));
                         }
@@ -923,55 +880,6 @@ impl<I> fmt::Debug for TryBatchIter<I> {
             .field("exhausted", &self.core.exhausted)
             .finish_non_exhaustive()
     }
-}
-
-/// Eagerly batch an in-memory iterator of records into [`AppendInput`]s.
-///
-/// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
-/// `match_seq_num` from `config` (`linger` does not apply to an already-materialized iterator).
-/// For lazy batching without materializing all batches in memory, use [`BatchIter`].
-///
-/// # Errors
-///
-/// Returns [`ValidationError`] if `config` is invalid, if any record exceeds `max_batch_bytes`, or
-/// if advancing `match_seq_num` overflows `u64`.
-///
-/// ```rust
-/// # use s2_sdk::batching::{BatcherConfig, batch_iter};
-/// # use s2_sdk::types::AppendRecord;
-/// let records = [AppendRecord::new("one"), AppendRecord::new("two")];
-/// let inputs = batch_iter(records, BatcherConfig::new())?;
-/// assert_eq!(inputs.len(), 1);
-/// # Ok::<(), s2_sdk::error::ValidationError>(())
-/// ```
-pub fn batch_iter(
-    records: impl IntoIterator<Item = impl Into<AppendRecord>>,
-    config: BatcherConfig,
-) -> Result<Vec<AppendInput>, ValidationError> {
-    BatchIter::new(records, config)?.collect()
-}
-
-/// Eagerly batch a fallible in-memory iterator of records into [`AppendInput`]s.
-///
-/// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
-/// `match_seq_num` from `config` (`linger` does not apply to an already-materialized iterator).
-/// For lazy batching without materializing all batches in memory, use [`TryBatchIter`].
-///
-/// # Errors
-///
-/// Returns [`TryBatchError::Validation`] if `config` is invalid, if any record exceeds
-/// `max_batch_bytes`, or if advancing `match_seq_num` overflows `u64`; returns
-/// [`TryBatchError::Input`] on the first input error.
-pub fn try_batch_iter<R, E>(
-    records: impl IntoIterator<Item = Result<R, E>>,
-    config: BatcherConfig,
-) -> Result<Vec<AppendInput>, TryBatchError<E>>
-where
-    R: Into<AppendRecord>,
-{
-    TryBatchIter::new(records, config)
-        .map_err(TryBatchError::Validation)?
-        .collect()
 }
 
 fn batch_validation_error(op: &'static str, err: ValidationError) -> ValidationError {
@@ -1325,7 +1233,7 @@ impl BatcherCore {
             && let Some((record, record_bytes)) = self.overflowed_record.take()
         {
             match self.acc.try_push_validated_bytes(record, record_bytes) {
-                Ok(InternalPush::Added) => {}
+                Ok(InternalPush::Pushed) => {}
                 Ok(InternalPush::Full(_, _)) => {
                     unreachable!("validated overflow record must fit in empty accumulator");
                 }
@@ -1350,7 +1258,7 @@ impl BatcherCore {
                 Poll::Ready(Some(Ok(record))) => {
                     let was_empty = self.acc.is_empty();
                     match self.acc.try_push_metered(record) {
-                        Ok(InternalPush::Added) => {
+                        Ok(InternalPush::Pushed) => {
                             if self.acc.is_full() {
                                 return Poll::Ready(Some(Ok(self.take_batch())));
                             }
@@ -1450,17 +1358,6 @@ mod tests {
         Ok(())
     }
 
-    // spec: r1 C2
-    #[test]
-    fn try_batch_iter_validates_config_before_input_error() {
-        let err = try_batch_iter(
-            [Err::<AppendRecord, _>("boom")],
-            BatcherConfig::new().with_max_batch_records(0),
-        )
-        .unwrap_err();
-        assert_matches!(err, TryBatchError::Validation(_));
-    }
-
     // spec: r1 A5, A5b
     #[tokio::test(start_paused = true)]
     async fn batcher_emits_immediately_when_fewer_than_8_bytes_remain()
@@ -1556,12 +1453,12 @@ mod tests {
     #[test]
     fn batch_accumulator_limits_budget_validation_and_reuse() {
         let mut acc = BatchAccumulator::new();
-        assert_eq!(acc.limits(), RECORD_BATCH_MAX);
+        assert_eq!(acc.limits(), BatchLimits::MAX);
         assert!(acc.is_empty());
         assert_eq!(acc.len(), 0);
         assert_eq!(acc.metered_bytes(), 0);
-        assert_eq!(acc.remaining_records(), RECORD_BATCH_MAX.count);
-        assert_eq!(acc.remaining_bytes(), RECORD_BATCH_MAX.bytes);
+        assert_eq!(acc.remaining_records(), BatchLimits::MAX.records);
+        assert_eq!(acc.remaining_bytes(), BatchLimits::MAX.bytes);
         assert!(!acc.is_full());
         assert!(!acc.can_fit_bytes(usize::MAX));
         assert!(acc.take().is_none());
@@ -1569,43 +1466,43 @@ mod tests {
 
         // Out-of-range limits fail eagerly.
         assert!(
-            BatchAccumulator::with_limits(BatchLimits {
-                count: 0,
-                ..RECORD_BATCH_MAX
+            BatchAccumulator::from_limits(BatchLimits {
+                records: 0,
+                ..BatchLimits::MAX
             })
             .is_err()
         );
         assert!(
-            BatchAccumulator::with_limits(BatchLimits {
-                count: RECORD_BATCH_MAX.count + 1,
-                ..RECORD_BATCH_MAX
+            BatchAccumulator::from_limits(BatchLimits {
+                records: BatchLimits::MAX.records + 1,
+                ..BatchLimits::MAX
             })
             .is_err()
         );
         assert!(
-            BatchAccumulator::with_limits(BatchLimits {
+            BatchAccumulator::from_limits(BatchLimits {
                 bytes: 7,
-                ..RECORD_BATCH_MAX
+                ..BatchLimits::MAX
             })
             .is_err()
         );
         assert!(
-            BatchAccumulator::with_limits(BatchLimits {
-                bytes: RECORD_BATCH_MAX.bytes + 1,
-                ..RECORD_BATCH_MAX
+            BatchAccumulator::from_limits(BatchLimits {
+                bytes: BatchLimits::MAX.bytes + 1,
+                ..BatchLimits::MAX
             })
             .is_err()
         );
 
         // Exact boundary limits succeed.
-        assert!(BatchAccumulator::with_limits(BatchLimits { count: 1, bytes: 8 }).is_ok());
-        assert!(BatchAccumulator::with_limits(RECORD_BATCH_MAX).is_ok());
+        assert!(BatchAccumulator::from_limits(BatchLimits::MIN).is_ok());
+        assert!(BatchAccumulator::from_limits(BatchLimits::MAX).is_ok());
 
         // Byte-limited accumulator: 25 bytes fits one 14-byte record (11 >= 8 left -> not full),
         // rejects a second 14-byte record with Full(record), and validates oversized/invalid
         // records *before* checking remaining capacity without disturbing buffered state.
-        let mut acc = BatchAccumulator::with_limits(BatchLimits {
-            count: 3,
+        let mut acc = BatchAccumulator::from_limits(BatchLimits {
+            records: 3,
             bytes: 25,
         })
         .unwrap();
@@ -1613,7 +1510,7 @@ mod tests {
         let r2 = AppendRecord::new("ghijkl"); // 14 bytes
         let r_small = AppendRecord::new("xy"); // 10 bytes (14 + 10 = 24 -> 1 byte left < 8 -> full)
         assert!(acc.can_fit(&r1));
-        assert_eq!(acc.try_push(r1.clone()).unwrap(), BatchPush::Added);
+        assert_eq!(acc.try_push(r1.clone()).unwrap(), BatchPush::Pushed);
         assert_eq!(acc.len(), 1);
         assert_eq!(acc.records(), std::slice::from_ref(&r1));
         assert_eq!(acc.metered_bytes(), 14);
@@ -1642,7 +1539,7 @@ mod tests {
 
         // Smaller record fits and makes remaining_bytes = 1 (< 8) -> is_full() == true.
         assert!(acc.take_if_full().is_none());
-        assert_eq!(acc.try_push(r_small.clone()).unwrap(), BatchPush::Added);
+        assert_eq!(acc.try_push(r_small.clone()).unwrap(), BatchPush::Pushed);
         assert_eq!(acc.remaining_bytes(), 1);
         assert!(acc.is_full());
 
@@ -1653,7 +1550,7 @@ mod tests {
         assert!(acc.take_if_full().is_none());
 
         // Returned overflow record now fits into the reset accumulator.
-        assert_eq!(acc.try_push(r2.clone()).unwrap(), BatchPush::Added);
+        assert_eq!(acc.try_push(r2.clone()).unwrap(), BatchPush::Pushed);
         let second = acc.finish().unwrap();
         assert_eq!(second.records(), &[r2]);
         assert_eq!(second.metered_bytes(), 14);
@@ -1663,14 +1560,13 @@ mod tests {
     #[test]
     fn batch_accumulator_fencing_match_seq_chaining_clear_and_overflow() {
         let token: FencingToken = "tok-1".parse().unwrap();
-        let mut acc = BatchAccumulator::with_limits(BatchLimits {
-            count: 2,
-            bytes: 25,
-        })
-        .unwrap()
-        .with_fencing_token(token.clone())
-        .unwrap()
-        .with_match_seq_num(10)
+        let mut acc = BatchAccumulator::from_config(
+            BatcherConfig::new()
+                .with_max_batch_records(2)
+                .with_max_batch_bytes(25)
+                .with_fencing_token(token.clone())
+                .with_match_seq_num(10),
+        )
         .unwrap();
 
         assert_eq!(acc.fencing_token(), Some(&token));
@@ -1678,7 +1574,7 @@ mod tests {
 
         assert_eq!(
             acc.try_push(AppendRecord::new("a")).unwrap(),
-            BatchPush::Added
+            BatchPush::Pushed
         );
         assert_eq!(acc.match_seq_num(), Some(10));
 
@@ -1690,11 +1586,11 @@ mod tests {
         // Two records fit, take() stamps seq 10 and advances to 12.
         assert_eq!(
             acc.try_push(AppendRecord::new("a")).unwrap(),
-            BatchPush::Added
+            BatchPush::Pushed
         );
         assert_eq!(
             acc.try_push(AppendRecord::new("b")).unwrap(),
-            BatchPush::Added
+            BatchPush::Pushed
         );
         assert!(acc.is_full());
         let b1 = acc.take().unwrap();
@@ -1704,16 +1600,16 @@ mod tests {
 
         // Overflow near u64::MAX:
         // Case 1: record fits in partial batch -> fails without mutating partial batch.
-        let mut acc = BatchAccumulator::with_limits(BatchLimits {
-            count: 2,
-            bytes: 64,
-        })
-        .unwrap()
-        .with_match_seq_num(u64::MAX - 1)
+        let mut acc = BatchAccumulator::from_config(
+            BatcherConfig::new()
+                .with_max_batch_records(2)
+                .with_max_batch_bytes(64)
+                .with_match_seq_num(u64::MAX - 1),
+        )
         .unwrap();
         assert_eq!(
             acc.try_push(AppendRecord::new("a")).unwrap(),
-            BatchPush::Added
+            BatchPush::Pushed
         );
         assert!(acc.try_push(AppendRecord::new("b")).is_err());
         assert_eq!(acc.len(), 1);
@@ -1724,16 +1620,16 @@ mod tests {
 
         // Case 2: record does NOT fit in partial batch -> returns Full(record) first so partial
         // batch with end == u64::MAX can be taken, then next push fails with overflow.
-        let mut acc = BatchAccumulator::with_limits(BatchLimits {
-            count: 2,
-            bytes: 20,
-        })
-        .unwrap()
-        .with_match_seq_num(u64::MAX - 1)
+        let mut acc = BatchAccumulator::from_config(
+            BatcherConfig::new()
+                .with_max_batch_records(2)
+                .with_max_batch_bytes(20)
+                .with_match_seq_num(u64::MAX - 1),
+        )
         .unwrap();
         assert_eq!(
             acc.try_push(AppendRecord::new("aa")).unwrap(),
-            BatchPush::Added
+            BatchPush::Pushed
         ); // 10 bytes
         let overflow_rec = AppendRecord::new("bbbbbbb"); // 15 bytes (> 10 remaining, <= 20 limit)
         assert_eq!(
@@ -1745,27 +1641,17 @@ mod tests {
         assert_eq!(b_last.records().len(), 1);
         assert!(acc.try_push(overflow_rec).is_err());
 
-        // Case 3: setting with_match_seq_num(u64::MAX) after buffering records fails with
-        // ValidationError rather than allowing an invalid batch to be emitted, while
-        // with_match_seq_num(u64::MAX - 1) with 1 buffered record succeeds and advances to
-        // u64::MAX.
-        let mut acc = BatchAccumulator::new();
-        assert_eq!(
-            acc.try_push(AppendRecord::new("a")).unwrap(),
-            BatchPush::Added
-        );
-        assert!(acc.clone().with_match_seq_num(u64::MAX).is_err());
-        let mut acc = acc.with_match_seq_num(u64::MAX - 1).unwrap();
-        let valid_input = acc.take().unwrap();
-        assert!(valid_input.validate().is_ok());
-        assert_eq!(valid_input.match_seq_num(), Some(u64::MAX - 1));
-        assert_eq!(acc.match_seq_num(), Some(u64::MAX));
-        assert!(acc.try_push(AppendRecord::new("b")).is_err());
+        // Case 3: starting at u64::MAX rejects the very first record.
+        let mut acc =
+            BatchAccumulator::from_config(BatcherConfig::new().with_match_seq_num(u64::MAX))
+                .unwrap();
+        assert!(acc.try_push(AppendRecord::new("a")).is_err());
+        assert!(acc.is_empty());
 
         // Debug does not leak record bodies on BatchAccumulator or BatchPush::Full (L3).
-        let mut acc = BatchAccumulator::with_limits(BatchLimits {
-            count: 1,
-            ..RECORD_BATCH_MAX
+        let mut acc = BatchAccumulator::from_limits(BatchLimits {
+            records: 1,
+            ..BatchLimits::MAX
         })
         .unwrap();
         let _ = acc
