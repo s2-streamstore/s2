@@ -245,6 +245,10 @@ impl AppendSessionConfig {
         self.stream_config.as_ref()
     }
 
+    pub(crate) fn take_stream_config(&mut self) -> Option<StreamConfig> {
+        self.stream_config.take()
+    }
+
     /// Set the limit on total metered bytes of unacknowledged [`AppendInput`]s held in memory.
     ///
     /// Must be at least `1 MiB`; smaller values fail with [`ValidationError`] in

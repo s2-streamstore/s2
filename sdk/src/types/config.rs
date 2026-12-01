@@ -1284,7 +1284,7 @@ impl S2Config {
     ///
     /// Returns [`ValidationError`] if `connection_timeout` or `request_timeout` is zero, the
     /// static access token is empty or contains invalid HTTP header characters, or
-    /// [`retry`](Self::retry) or [`http2`](Self::http2) is invalid.
+    /// [`retry`](Self::retry), [`http2`](Self::http2), or [`tls`](Self::tls) is invalid.
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.validate_and_parse_user_agent()?;
         match &self.access_token {

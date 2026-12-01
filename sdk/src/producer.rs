@@ -110,6 +110,10 @@ impl ProducerConfig {
         self.stream_config.as_ref()
     }
 
+    pub(crate) fn take_stream_config(&mut self) -> Option<StreamConfig> {
+        self.stream_config.take()
+    }
+
     /// Set the limit on total metered bytes of unacknowledged [`AppendRecord`]s held in memory.
     ///
     /// Must be at least `max(1 MiB, 2 × max_batch_bytes)`; smaller values fail with

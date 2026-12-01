@@ -462,7 +462,7 @@ async fn spec_m4_delete_idempotency_and_error_discrimination() {
     ));
 }
 
-// spec: r1 C12, M7
+// spec: r1 C12, E7, M7
 #[tokio::test]
 async fn spec_c12_m7_list_all_after_client_close() {
     // 1. Lazy iterators created before or after `S2::close()` fail with `ClientClosedError` on
@@ -484,6 +484,7 @@ async fn spec_c12_m7_list_all_after_client_close() {
         .expect("must yield ClientClosedError")
         .unwrap_err();
     assert!(matches!(err, RequestError::ClientClosed(_)), "{err:?}");
+    assert!(err.to_string().contains("list_all_basins"), "{err}");
     assert!(err.has_no_side_effects());
     assert!(!err.is_retryable());
     assert!(
@@ -497,6 +498,7 @@ async fn spec_c12_m7_list_all_after_client_close() {
         .expect("must yield ClientClosedError")
         .unwrap_err();
     assert!(matches!(err, RequestError::ClientClosed(_)), "{err:?}");
+    assert!(err.to_string().contains("list_all_streams"), "{err}");
     assert!(streams_before.next().await.is_none());
 
     let mut basins_after = s2.list_all_basins(ListAllBasinsInput::new());

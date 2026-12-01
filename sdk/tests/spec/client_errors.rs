@@ -3115,7 +3115,7 @@ async fn plain_string_list_and_resource_set_validation() {
             .await
             .unwrap()
             .unwrap_err(),
-        "list_basins",
+        "list_all_basins",
     );
     assert_val(
         "list_streams prefix",
@@ -3133,7 +3133,7 @@ async fn plain_string_list_and_resource_set_validation() {
             .await
             .unwrap()
             .unwrap_err(),
-        "list_streams (basin=test-basin)",
+        "list_all_streams (basin=test-basin)",
     );
     assert_val(
         "list_access_tokens prefix",
@@ -3151,7 +3151,7 @@ async fn plain_string_list_and_resource_set_validation() {
             .await
             .unwrap()
             .unwrap_err(),
-        "list_access_tokens",
+        "list_all_access_tokens",
     );
     assert_val(
         "list_network_policies prefix",
@@ -3169,7 +3169,7 @@ async fn plain_string_list_and_resource_set_validation() {
             .await
             .unwrap()
             .unwrap_err(),
-        "list_network_policies",
+        "list_all_network_policies",
     );
     assert_val(
         "issue_access_token ResourceSet::Prefix",

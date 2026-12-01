@@ -1090,3 +1090,86 @@ fn validation_error_shape_and_certificate_der_reexport() {
     let mut store = RootCertStore::empty();
     let _ = store.add(cert);
 }
+
+#[test]
+fn identifier_debug_is_quoted() {
+    // Quoted Debug protects arbitrary UTF-8 names from corrupting struct Debug output.
+    let tricky_stream: StreamName = "foo, bar\n\"baz\"".parse().unwrap();
+    assert_eq!(format!("{tricky_stream:?}"), "\"foo, bar\\n\\\"baz\\\"\"");
+    let basin: BasinName = "my-basin-01".parse().unwrap();
+    assert_eq!(format!("{basin:?}"), "\"my-basin-01\"");
+    let tok: AccessTokenId = "tok, 1".parse().unwrap();
+    assert_eq!(format!("{tok:?}"), "\"tok, 1\"");
+    let loc: LocationName = "aws:us-east-1".parse().unwrap();
+    assert_eq!(format!("{loc:?}"), "\"aws:us-east-1\"");
+    let slug: NetworkPolicySlug = "corp_net".parse().unwrap();
+    assert_eq!(format!("{slug:?}"), "\"corp_net\"");
+    let pref: NetworkPolicyRef = "corp_net.a1b2c3d4".parse().unwrap();
+    assert_eq!(format!("{pref:?}"), "\"corp_net.a1b2c3d4\"");
+    assert_eq!(format!("{:?}", pref.nonce()), "\"a1b2c3d4\"");
+    let cidr: Cidr = "203.0.113.0/24".parse().unwrap();
+    assert_eq!(format!("{cidr:?}"), "\"203.0.113.0/24\"");
+    let vpce: VpcEndpointId = "vpce-0a1b2c3d".parse().unwrap();
+    assert_eq!(format!("{vpce:?}"), "\"vpce-0a1b2c3d\"");
+}
+
+#[test]
+fn list_stream_is_send_sync_unpin() {
+    fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+    assert_send_sync_unpin::<ListStream<BasinInfo>>();
+    assert_send_sync_unpin::<ListStream<StreamInfo>>();
+}
+
+#[test]
+fn resource_set_exact_matches_variant() {
+    let basin: BasinName = "my-basin-01".parse().unwrap();
+    assert_eq!(ResourceSet::exact(basin.clone()), ResourceSet::Exact(basin));
+}
+
+#[test]
+fn server_error_with_no_side_effects_preserves_definite_guarantees() {
+    use http::StatusCode;
+
+    use crate::error::{ErrorCode, ServerError};
+
+    let err_500 = ServerError::new(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+    assert!(!err_500.has_no_side_effects());
+    let err_500_ro = err_500.with_no_side_effects(true);
+    assert!(err_500_ro.has_no_side_effects());
+    assert!(!err_500_ro.with_no_side_effects(false).has_no_side_effects());
+
+    // HTTP 412 and definite known ErrorCodes stay definite even when the flag is cleared.
+    let err_412 =
+        ServerError::new(StatusCode::PRECONDITION_FAILED, "mismatch").with_no_side_effects(false);
+    assert!(err_412.has_no_side_effects());
+
+    let err_404_definite = ServerError::new(StatusCode::NOT_FOUND, "missing")
+        .with_code(ErrorCode::StreamNotFound)
+        .with_no_side_effects(false);
+    assert!(err_404_definite.has_no_side_effects());
+}
+
+#[test]
+fn command_record_fence_preserves_zero_copy_tight_strings_and_drops_spare_capacity() {
+    // Tightly sized token moves into Bytes without copying.
+    let tight: FencingToken = "tight-token".parse().unwrap();
+    let tight_ptr = tight.as_bytes().as_ptr();
+    let tight_rec = AppendRecord::from(CommandRecord::fence(tight));
+    assert_eq!(tight_rec.body().as_ref(), b"tight-token");
+    assert_eq!(tight_rec.body().as_ptr(), tight_ptr);
+
+    // Over-allocated caller String copies only the token bytes instead of pinning spare capacity.
+    let mut oversized = String::with_capacity(4096);
+    oversized.push_str("small");
+    let oversized_ptr = oversized.as_ptr();
+    let tok = FencingToken::try_from(oversized).unwrap();
+    let rec = AppendRecord::from(CommandRecord::fence(tok));
+    assert_eq!(rec.body().as_ref(), b"small");
+    assert_ne!(rec.body().as_ptr(), oversized_ptr);
+
+    // Empty token with large spare capacity produces an empty Bytes without pinning the buffer.
+    let empty_oversized = String::with_capacity(4096);
+    let empty_tok = FencingToken::try_from(empty_oversized).unwrap();
+    let empty_rec = AppendRecord::from(CommandRecord::fence(empty_tok));
+    assert!(empty_rec.body().is_empty());
+}

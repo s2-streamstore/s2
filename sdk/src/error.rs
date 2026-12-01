@@ -287,6 +287,17 @@ impl ServerError {
         self
     }
 
+    /// Mark whether the failure occurred on a read-only operation with no side effects.
+    ///
+    /// HTTP `412` responses and known definite [`ErrorCode`]s always report
+    /// [`has_no_side_effects`](Self::has_no_side_effects) as `true` regardless of this flag.
+    /// Intended for building fixtures in downstream tests.
+    #[must_use]
+    pub fn with_no_side_effects(mut self, no_side_effects: bool) -> Self {
+        self.context.set_read_only_flag(no_side_effects);
+        self
+    }
+
     pub(crate) fn from_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         if let Ok(parsed) = serde_json::from_slice::<ServerErrorBody>(body) {
             return Self {

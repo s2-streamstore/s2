@@ -200,7 +200,7 @@ impl Deref for NetworkPolicyNonce {
 
 impl fmt::Debug for NetworkPolicyNonce {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        fmt::Debug::fmt(&self.0, f)
     }
 }
 
@@ -309,7 +309,7 @@ impl From<NetworkPolicyRef> for String {
 
 impl fmt::Debug for NetworkPolicyRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+        write!(f, "\"{self}\"")
     }
 }
 
@@ -588,7 +588,7 @@ impl<'de> serde::Deserialize<'de> for Cidr {
 
 impl fmt::Debug for Cidr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+        write!(f, "\"{self}\"")
     }
 }
 
