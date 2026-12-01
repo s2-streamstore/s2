@@ -996,7 +996,7 @@ impl From<sdk::types::AccessTokenScope> for AccessTokenScope {
             basins: BasinMatcher::from_sdk(scope.basins().clone()),
             streams: StreamMatcher::from_sdk(scope.streams().clone()),
             access_tokens: AccessTokenMatcher::from_sdk(scope.access_tokens().clone()),
-            op_group_perms: scope.op_group_perms().map(Into::into),
+            op_group_perms: scope.op_groups().map(Into::into),
             ops: scope.ops().iter().cloned().map(Operation::from).collect(),
         }
     }

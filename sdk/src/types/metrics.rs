@@ -1,14 +1,14 @@
-use std::{collections::BTreeMap, fmt, ops::Range};
+use std::{collections::BTreeMap, ops::Range};
 
 use jiff::Timestamp;
 use s2_api::v1::{self as api, MaybeKnown};
 use s2_common::access::AccessTokenId;
 
-use super::{timestamp_from_epoch_secs, validate_metrics_timestamp};
+use super::{impl_open_string_enum_traits, timestamp_from_epoch_secs, validate_metrics_timestamp};
 use crate::error::ValidationError;
 
 /// Interval to accumulate over for timeseries metric sets.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum TimeseriesInterval {
     /// Minute.
@@ -30,6 +30,15 @@ impl TimeseriesInterval {
             Self::Hour => "hour",
             Self::Day => "day",
             Self::Unknown(name) => name,
+        }
+    }
+
+    fn from_known_str(s: &str) -> Option<Self> {
+        match s {
+            "minute" => Some(Self::Minute),
+            "hour" => Some(Self::Hour),
+            "day" => Some(Self::Day),
+            _ => None,
         }
     }
 
@@ -56,17 +65,7 @@ impl TimeseriesInterval {
     }
 }
 
-impl AsRef<str> for TimeseriesInterval {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for TimeseriesInterval {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(TimeseriesInterval);
 
 fn validate_time_range(range: Range<Timestamp>) -> Result<(u32, u32), ValidationError> {
     let start = validate_metrics_timestamp(range.start, "start")?;
@@ -80,6 +79,7 @@ fn validate_time_range(range: Range<Timestamp>) -> Result<(u32, u32), Validation
 /// precision is floored to whole Unix seconds and timestamps outside `0..=u32::MAX` fail with
 /// [`ValidationError`] in [`S2::get_account_metrics`](crate::S2::get_account_metrics).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AccountMetricSet {
     /// Returns a [`LabelMetric`] representing all basins which had at least one stream within the
     /// specified time range.
@@ -155,6 +155,7 @@ impl AccountMetricSet {
 /// precision is floored to whole Unix seconds and timestamps outside `0..=u32::MAX` fail with
 /// [`ValidationError`] in [`S2::get_basin_metrics`](crate::S2::get_basin_metrics).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BasinMetricSet {
     /// Returns a [`GaugeMetric`] representing a timeseries of total stored bytes across all streams
     /// in the basin, with one observed value for each hour over the requested time range.
@@ -236,6 +237,7 @@ impl BasinMetricSet {
 /// precision is floored to whole Unix seconds and timestamps outside `0..=u32::MAX` fail with
 /// [`ValidationError`] in [`S2::get_stream_metrics`](crate::S2::get_stream_metrics).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StreamMetricSet {
     /// Returns a [`GaugeMetric`] representing a timeseries of total stored bytes for the stream,
     /// with one observed value for each minute over the requested time range.
@@ -261,7 +263,7 @@ impl StreamMetricSet {
 }
 
 /// Unit in which metric values are measured.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum MetricUnit {
     /// Size in bytes.
@@ -286,6 +288,15 @@ impl MetricUnit {
         }
     }
 
+    fn from_known_str(s: &str) -> Option<Self> {
+        match s {
+            "bytes" => Some(Self::Bytes),
+            "operations" => Some(Self::Operations),
+            "usd" => Some(Self::Usd),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_api(value: MaybeKnown<api::metrics::MetricUnit>) -> Self {
         let value = match value {
             MaybeKnown::Known(value) => value,
@@ -299,17 +310,7 @@ impl MetricUnit {
     }
 }
 
-impl AsRef<str> for MetricUnit {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for MetricUnit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(MetricUnit);
 
 /// Single named value.
 #[derive(Debug, Clone, PartialEq)]

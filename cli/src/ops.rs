@@ -258,7 +258,7 @@ fn access_token_scope(args: &IssueAccessTokenArgs) -> Result<AccessTokenScope, C
         scope = scope.with_access_tokens(ResourceSet::all());
     }
     if let Some(op_group_perms) = op_group_perms {
-        scope = scope.with_op_group_perms(op_group_perms.into());
+        scope = scope.with_op_groups(op_group_perms.into());
     }
     Ok(scope)
 }

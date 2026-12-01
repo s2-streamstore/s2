@@ -112,13 +112,13 @@ fn endpoint_validation_edge_cases() {
         assert!(
             S2Endpoints::new(unbracketed, "https://{basin}.b.s2.dev")
                 .unwrap_err()
-                .0
+                .message
                 .contains("must be enclosed in brackets")
         );
         assert!(
             S2Endpoints::new("https://a.s2.dev", unbracketed)
                 .unwrap_err()
-                .0
+                .message
                 .contains("must be enclosed in brackets")
         );
     }
@@ -126,7 +126,7 @@ fn endpoint_validation_edge_cases() {
         assert!(
             !S2Endpoints::new(other, "http://localhost:8080")
                 .unwrap_err()
-                .0
+                .message
                 .contains("brackets")
         );
     }
@@ -210,7 +210,7 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
             )])),
     )
     .unwrap_err();
-    assert!(err.0.contains("Content-Encoding") && err.0.contains("with_compression"));
+    assert!(err.message.contains("Content-Encoding") && err.message.contains("with_compression"));
 
     for name in [
         http::header::CONTENT_TYPE,
@@ -222,7 +222,7 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
             HeaderValue::from_static("val"),
         )])))
         .unwrap_err();
-        assert!(err.0.contains(name.as_str()) && err.0.contains("framing"));
+        assert!(err.message.contains(name.as_str()) && err.message.contains("framing"));
     }
 
     // Replacing invalid default headers with valid ones before S2::new succeeds.
@@ -240,7 +240,7 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
 
     // Invalid user agent fails at S2::new; valid custom user agent succeeds.
     let err = crate::S2::new(base().with_user_agent("bad\r\nagent")).unwrap_err();
-    assert!(err.0.contains("invalid user agent"), "{err}");
+    assert!(err.message.contains("invalid user agent"), "{err}");
     assert!(crate::S2::new(base().with_user_agent("custom-agent/1.0")).is_ok());
 }
 
@@ -921,4 +921,172 @@ fn read_retry_policy_roundtrip_and_read_input_default() {
             .retry_policy(),
         ReadRetryPolicy::Unbounded
     );
+}
+
+fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[test]
+fn open_string_enums_wire_identity_eq_hash_ord_and_canonical_parsing() {
+    fn assert_open_enum<T>(
+        known: T,
+        unknown_same: T,
+        wire: &str,
+        unknown_other: T,
+        other_wire: &str,
+    ) where
+        T: Clone
+            + Eq
+            + Ord
+            + std::hash::Hash
+            + std::fmt::Debug
+            + std::fmt::Display
+            + AsRef<str>
+            + for<'a> From<&'a str>
+            + From<String>
+            + std::str::FromStr<Err = std::convert::Infallible>,
+    {
+        assert_eq!(known, unknown_same);
+        assert_eq!(hash_of(&known), hash_of(&unknown_same));
+        assert_eq!(known.cmp(&unknown_same), std::cmp::Ordering::Equal);
+        assert_ne!(known, unknown_other);
+        assert_eq!(known.cmp(&unknown_other), wire.cmp(other_wire));
+
+        // Canonical parsing turns known wire strings into the typed variant, not Unknown.
+        let parsed_ref = T::from(wire);
+        let parsed_owned = T::from(wire.to_owned());
+        let parsed_str: T = wire.parse().unwrap();
+        assert_eq!(format!("{parsed_ref:?}"), format!("{known:?}"));
+        assert_eq!(format!("{parsed_owned:?}"), format!("{known:?}"));
+        assert_eq!(format!("{parsed_str:?}"), format!("{known:?}"));
+
+        // Unrecognized wire names round-trip cleanly via Unknown.
+        assert_eq!(T::from(other_wire), unknown_other);
+        assert_eq!(T::from(other_wire.to_owned()), unknown_other);
+        assert_eq!(other_wire.parse::<T>().unwrap(), unknown_other);
+        assert_eq!(unknown_other.as_ref(), other_wire);
+        assert_eq!(unknown_other.to_string(), other_wire);
+    }
+
+    assert_open_enum(
+        EncryptionAlgorithm::Aegis256,
+        EncryptionAlgorithm::Unknown("aegis-256".to_owned()),
+        "aegis-256",
+        EncryptionAlgorithm::Unknown("xchacha20".to_owned()),
+        "xchacha20",
+    );
+    assert_open_enum(
+        TimestampingMode::ClientRequire,
+        TimestampingMode::Unknown("client-require".to_owned()),
+        "client-require",
+        TimestampingMode::Unknown("server-strict".to_owned()),
+        "server-strict",
+    );
+    assert_open_enum(
+        Operation::Read,
+        Operation::Unknown("read".to_owned()),
+        "read",
+        Operation::Unknown("future-op".to_owned()),
+        "future-op",
+    );
+    assert_open_enum(
+        TimeseriesInterval::Hour,
+        TimeseriesInterval::Unknown("hour".to_owned()),
+        "hour",
+        TimeseriesInterval::Unknown("week".to_owned()),
+        "week",
+    );
+    assert_open_enum(
+        MetricUnit::Usd,
+        MetricUnit::Unknown("usd".to_owned()),
+        "usd",
+        MetricUnit::Unknown("seconds".to_owned()),
+        "seconds",
+    );
+}
+
+#[test]
+fn access_token_scope_ops_are_deduped_sorted_and_hashable() {
+    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::read_only_all())
+        .with_ops([
+            Operation::Read,
+            Operation::Unknown("read".to_owned()),
+            Operation::Append,
+            Operation::Unknown("zzz-future".to_owned()),
+        ]);
+    assert_eq!(
+        scope.op_groups(),
+        Some(OperationGroupPermissions::read_only_all())
+    );
+    let ordered: Vec<&str> = scope.ops().iter().map(Operation::as_str).collect();
+    assert_eq!(ordered, vec!["append", "read", "zzz-future"]);
+
+    let info = AccessTokenInfo::new("tok-1".parse().unwrap(), scope.clone());
+    let issue = IssueAccessTokenInput::new("tok-1".parse().unwrap(), scope.clone());
+    assert_eq!(hash_of(&scope), hash_of(&scope.clone()));
+    assert_eq!(hash_of(&info), hash_of(&info.clone()));
+    assert_eq!(hash_of(&issue), hash_of(&issue.clone()));
+
+    let api_scope = scope.try_into_api().unwrap();
+    let api_ops_raw = api_scope.ops.unwrap();
+    let api_ops: Vec<&str> = api_ops_raw
+        .iter()
+        .map(|op| match op {
+            api::MaybeKnown::Known(k) => match k {
+                api::access::Operation::Append => "append",
+                api::access::Operation::Read => "read",
+                _ => "other",
+            },
+            api::MaybeKnown::Unknown(s) => s.as_str(),
+        })
+        .collect();
+    assert_eq!(api_ops, vec!["append", "read", "zzz-future"]);
+}
+
+// spec: r1 F3
+#[test]
+fn metric_set_enums_are_closed_internally() {
+    fn assert_closed(am: AccountMetricSet, bm: BasinMetricSet, sm: StreamMetricSet) {
+        match am {
+            AccountMetricSet::ActiveBasins(_)
+            | AccountMetricSet::AccountOps(_, _)
+            | AccountMetricSet::EstimatedBillableUsage(_, _)
+            | AccountMetricSet::TokenActivity(_) => {}
+        }
+        match bm {
+            BasinMetricSet::Storage(_)
+            | BasinMetricSet::AppendOps(_, _)
+            | BasinMetricSet::ReadOps(_, _)
+            | BasinMetricSet::ReadThroughput(_, _)
+            | BasinMetricSet::AppendThroughput(_, _)
+            | BasinMetricSet::BasinOps(_, _) => {}
+        }
+        match sm {
+            StreamMetricSet::Storage(_) => {}
+        }
+    }
+    let range = Timestamp::from_second(0).unwrap()..Timestamp::from_second(60).unwrap();
+    assert_closed(
+        AccountMetricSet::ActiveBasins(range.clone()),
+        BasinMetricSet::Storage(range.clone()),
+        StreamMetricSet::Storage(range),
+    );
+}
+
+#[test]
+fn validation_error_shape_and_certificate_der_reexport() {
+    let err = ValidationError::new("bad config");
+    assert_eq!(err.message, "bad config");
+    assert_eq!(err.to_string(), "bad config");
+    assert_eq!(ValidationError::from("bad config"), err);
+    assert_eq!(ValidationError::from(String::from("bad config")), err);
+
+    // CertificateDer is re-exported alongside RootCertStore so callers need no extra dependency.
+    let cert = CertificateDer::from(vec![0x30, 0x00]);
+    let mut store = RootCertStore::empty();
+    let _ = store.add(cert);
 }

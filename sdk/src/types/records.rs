@@ -27,7 +27,7 @@ impl FencingToken {
 
     pub(crate) fn validate_len(len: usize) -> Result<(), ValidationError> {
         if len > MAX_FENCING_TOKEN_LENGTH {
-            return Err(ValidationError(format!(
+            return Err(ValidationError::new(format!(
                 "fencing token exceeds {MAX_FENCING_TOKEN_LENGTH} bytes in length",
             )));
         }
@@ -261,7 +261,7 @@ impl AppendRecord {
     pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
         let metered_bytes = self.metered_bytes();
         if metered_bytes > RECORD_BATCH_MAX.bytes {
-            return Err(ValidationError(format!(
+            return Err(ValidationError::new(format!(
                 "record size in metered bytes ({metered_bytes}) exceeds {}",
                 RECORD_BATCH_MAX.bytes
             )));
@@ -489,10 +489,10 @@ impl AppendInput {
 
     pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
         if self.records.is_empty() {
-            return Err(ValidationError("batch is empty".into()));
+            return Err(ValidationError::new("batch is empty"));
         }
         if self.records.len() > RECORD_BATCH_MAX.count {
-            return Err(ValidationError(format!(
+            return Err(ValidationError::new(format!(
                 "number of records in the batch ({}) exceeds {}",
                 self.records.len(),
                 RECORD_BATCH_MAX.count
@@ -502,7 +502,7 @@ impl AppendInput {
             record.validate_for_write()?;
         }
         if self.metered_bytes > RECORD_BATCH_MAX.bytes {
-            return Err(ValidationError(format!(
+            return Err(ValidationError::new(format!(
                 "batch size in metered bytes ({}) exceeds {}",
                 self.metered_bytes, RECORD_BATCH_MAX.bytes
             )));
@@ -512,7 +512,7 @@ impl AppendInput {
                 .checked_add(self.records.len() as u64)
                 .is_none()
         {
-            return Err(ValidationError(format!(
+            return Err(ValidationError::new(format!(
                 "match_seq_num ({match_seq_num}) + record count ({}) exceeds u64::MAX",
                 self.records.len()
             )));
@@ -946,13 +946,13 @@ impl ReadInput {
 
     pub(crate) fn validate_for_session(&self) -> Result<(), ValidationError> {
         if self.count == Some(0) {
-            return Err(ValidationError(
-                "read session count must be at least 1".to_owned(),
+            return Err(ValidationError::new(
+                "read session count must be at least 1",
             ));
         }
         if self.bytes == Some(0) {
-            return Err(ValidationError(
-                "read session bytes must be at least 1".to_owned(),
+            return Err(ValidationError::new(
+                "read session bytes must be at least 1",
             ));
         }
         Ok(())

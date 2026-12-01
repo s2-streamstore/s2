@@ -207,7 +207,7 @@ impl ErrorContext {
                 self.0.format_with(f, &self.1)
             }
         }
-        ValidationError(ContextDisplay(self, detail).to_string())
+        ValidationError::new(ContextDisplay(self, detail).to_string())
     }
 
     fn debug_fields(&self, ds: &mut fmt::DebugStruct<'_, '_>) {
@@ -827,6 +827,7 @@ define_message_error! {
 
 /// A call was made on a client after `close()`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ClientClosedError {
     pub(crate) context: ErrorContext,
 }

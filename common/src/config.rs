@@ -44,11 +44,11 @@ impl RetentionPolicy {
 
     pub fn validate(self) -> Result<Self, ValidationError> {
         match self {
-            Self::Age(duration) if duration.is_zero() => Err(ValidationError(
-                "age must be greater than 0 seconds".to_string(),
-            )),
-            Self::Age(duration) if duration.subsec_nanos() != 0 => Err(ValidationError(
-                "age must be a whole number of seconds".to_string(),
+            Self::Age(duration) if duration.is_zero() => {
+                Err(ValidationError::new("age must be greater than 0 seconds"))
+            }
+            Self::Age(duration) if duration.subsec_nanos() != 0 => Err(ValidationError::new(
+                "age must be a whole number of seconds",
             )),
             policy => Ok(policy),
         }
@@ -89,8 +89,8 @@ impl DeleteOnEmptyConfig {
 
     pub fn validate(self) -> Result<Self, ValidationError> {
         if self.min_age.subsec_nanos() != 0 {
-            return Err(ValidationError(
-                "delete_on_empty.min_age must be a whole number of seconds".to_string(),
+            return Err(ValidationError::new(
+                "delete_on_empty.min_age must be a whole number of seconds",
             ));
         }
         Ok(self)
@@ -179,8 +179,8 @@ impl OptionalDeleteOnEmptyConfig {
         if let Some(min_age) = self.min_age
             && min_age.subsec_nanos() != 0
         {
-            return Err(ValidationError(
-                "delete_on_empty.min_age must be a whole number of seconds".to_string(),
+            return Err(ValidationError::new(
+                "delete_on_empty.min_age must be a whole number of seconds",
             ));
         }
         Ok(self)

@@ -156,12 +156,12 @@ pub(crate) fn metrics_stream_path(basin: &BasinName, stream: &StreamName) -> Str
 
 pub(crate) fn authorization_header(access_token: &str) -> Result<HeaderValue, ValidationError> {
     if access_token.is_empty() {
-        return Err(ValidationError(
-            "invalid access token: must not be empty".into(),
+        return Err(ValidationError::new(
+            "invalid access token: must not be empty",
         ));
     }
     let mut header = HeaderValue::try_from(format!("Bearer {access_token}"))
-        .map_err(|error| ValidationError(format!("invalid access token: {error}")))?;
+        .map_err(|error| ValidationError::new(format!("invalid access token: {error}")))?;
     header.set_sensitive(true);
     Ok(header)
 }
@@ -205,7 +205,9 @@ impl BaseClient {
             ))
         } else {
             let connector = client::default_connector(Some(config.connection_timeout), &config.tls)
-                .map_err(|e| ValidationError(format!("failed to initialize TLS connector: {e}")))?;
+                .map_err(|e| {
+                    ValidationError::new(format!("failed to initialize TLS connector: {e}"))
+                })?;
             Ok(Self::from_parts(
                 config,
                 default_headers,

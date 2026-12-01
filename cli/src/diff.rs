@@ -428,7 +428,7 @@ struct OperationGroupsView {
 
 impl From<&AccessTokenScope> for AccessTokenScopeView {
     fn from(scope: &AccessTokenScope) -> Self {
-        let op_groups = scope.op_group_perms().unwrap_or_default();
+        let op_groups = scope.op_groups().unwrap_or_default();
         let mut ops = scope
             .ops()
             .iter()
@@ -926,7 +926,7 @@ mod tests {
             "left-token".parse().unwrap(),
             AccessTokenScope::new()
                 .with_basins(ResourceSet::prefix("prod-"))
-                .with_op_group_perms(
+                .with_op_groups(
                     OperationGroupPermissions::new()
                         .with_account(ReadWritePermissions::read_only()),
                 )
@@ -941,7 +941,7 @@ mod tests {
             "right-token".parse().unwrap(),
             AccessTokenScope::new()
                 .with_basins(ResourceSet::prefix("prod-"))
-                .with_op_group_perms(
+                .with_op_groups(
                     OperationGroupPermissions::new()
                         .with_account(ReadWritePermissions::read_only()),
                 )

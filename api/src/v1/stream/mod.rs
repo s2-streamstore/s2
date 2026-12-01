@@ -166,8 +166,8 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
             (None, None, Some(tail_offset)) => s2_common::stream::ReadFrom::TailOffset(tail_offset),
             (None, None, None) => s2_common::stream::ReadFrom::TailOffset(0),
             _ => {
-                return Err(s2_common::ValidationError(
-                    "only one of seq_num, timestamp, or tail_offset can be provided".to_owned(),
+                return Err(s2_common::ValidationError::new(
+                    "only one of seq_num, timestamp, or tail_offset can be provided",
                 ));
             }
         };
@@ -386,7 +386,7 @@ impl AppendRecord {
         };
 
         s2_common::stream::AppendRecord::try_from(parts)
-            .map_err(|e| s2_common::ValidationError(e.to_string()))
+            .map_err(|e| s2_common::ValidationError::new(e.to_string()))
     }
 }
 

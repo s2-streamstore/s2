@@ -228,7 +228,7 @@ impl std::str::FromStr for ErrorCode {
             .iter()
             .copied()
             .find(|code| code.as_str() == s)
-            .ok_or_else(|| s2_common::ValidationError(format!("unknown error code: {s}")))
+            .ok_or_else(|| s2_common::ValidationError::new(format!("unknown error code: {s}")))
     }
 }
 
