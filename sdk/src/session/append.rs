@@ -1110,9 +1110,8 @@ impl AppendSession {
 
     /// Submit a batch of records for appending.
     ///
-    /// Accepts an [`AppendInput`], [`AppendRecordBatch`](crate::types::AppendRecordBatch),
-    /// [`AppendRecord`](crate::types::AppendRecord), or
-    /// [`CommandRecord`](crate::types::CommandRecord).
+    /// Accepts an [`AppendInput`], [`AppendRecord`](crate::types::AppendRecord),
+    /// [`CommandRecord`](crate::types::CommandRecord), array, or [`Vec`] of records.
     ///
     /// Internally, it waits on [`reserve`](Self::reserve), then submits using the permit.
     /// This provides backpressure when unacknowledged limits are reached.
@@ -1276,8 +1275,10 @@ impl BatchSubmitPermit {
     /// immediately so waiting callers can proceed.
     ///
     /// Fails with [`ValidationError`] (releasing the reservation and leaving the session open) if
-    /// the batch's metered size exceeds the reserved bytes. Fails with [`SessionClosedError`] if
-    /// the session closed or began closing after the permit was reserved.
+    /// the batch violates `A2` limits (empty, `> 1000` records, `> 1 MiB` metered bytes,
+    /// `match_seq_num` overflow, or invalid fencing token / fence command) or if its metered size
+    /// exceeds the reserved bytes. Fails with [`SessionClosedError`] if the session closed or
+    /// began closing after the permit was reserved.
     pub fn submit(
         self,
         input: impl Into<AppendInput>,
@@ -1305,8 +1306,8 @@ fn encode_append_batch(
     compression: s2s::CompressionAlgorithm,
     input: AppendInput,
 ) -> (Bytes, BatchMeta) {
-    // Every A2-validated batch (<= 1 MiB) fits well within the 16 MiB S2S frame ceiling, and
-    // compressing into a Vec is infallible.
+    // Every A2-validated batch (<= 1 MiB) fits well within the 2.5 MiB - 1 S2S frame ceiling, and
+    // compressing into a Vec (with C6 uncompressed fallback) is infallible.
     let meta = BatchMeta {
         record_count: input.records().len() as u64,
         match_seq_num: input.match_seq_num(),

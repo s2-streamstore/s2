@@ -55,7 +55,7 @@ fn invalid_time_ranges(now: Timestamp) -> [(Timestamp, Timestamp); 3] {
 }
 
 async fn append_sample(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
-    stream.append(AppendRecord::new("metrics")?).await?;
+    stream.append(AppendRecord::new("metrics")).await?;
     Ok(())
 }
 

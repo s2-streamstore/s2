@@ -10,14 +10,17 @@ use tokio::time::Instant;
 
 use crate::{batching::ReusableSleep, types::RetryConfig};
 
+/// Maximum `retry-after-ms` floor applied to retry delays (`T3`).
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// Apply an optional `retry-after-ms` floor to a computed backoff delay (`T3`: raises the delay
-/// to at least `retry-after-ms`, uncapped by `max_base_delay`).
+/// to at least `min(retry-after-ms, 60 s)`, uncapped by `max_base_delay`).
 pub(crate) fn apply_retry_after(backoff: Duration, retry_after: Option<Duration>) -> Duration {
-    retry_after.map_or(backoff, |ra| ra.max(backoff))
+    retry_after.map_or(backoff, |ra| ra.min(MAX_RETRY_AFTER).max(backoff))
 }
 
 /// Sleep for a retry delay (`T3`), safely handling extreme durations (such as `Duration::MAX` or
-/// `retry-after-ms` values beyond `Instant`'s representable range) without panicking or firing
+/// `max_base_delay` values beyond `Instant`'s representable range) without panicking or firing
 /// early.
 ///
 /// Usable both as a [`Future`] (for unary and append-session retries) and via [`Self::poll`] (for
@@ -248,5 +251,31 @@ mod tests {
         assert!(poll!(extreme.as_mut()).is_pending());
         tokio::time::advance(thirty_years).await;
         assert!(poll!(extreme.as_mut()).is_pending());
+    }
+
+    // spec: r1 T3
+    #[test]
+    fn apply_retry_after_caps_hint_at_60s_without_capping_backoff() {
+        assert_eq!(
+            apply_retry_after(Duration::from_millis(50), None),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            apply_retry_after(Duration::from_millis(200), Some(Duration::from_millis(50))),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            apply_retry_after(Duration::from_millis(10), Some(Duration::from_millis(160))),
+            Duration::from_millis(160)
+        );
+        assert_eq!(
+            apply_retry_after(Duration::from_millis(10), Some(Duration::from_secs(120))),
+            MAX_RETRY_AFTER
+        );
+        // If configured backoff itself exceeds 60 s, the capped hint does not shrink backoff.
+        assert_eq!(
+            apply_retry_after(Duration::from_secs(120), Some(Duration::from_secs(300))),
+            Duration::from_secs(120)
+        );
     }
 }

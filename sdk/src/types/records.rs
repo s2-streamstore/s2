@@ -1,9 +1,4 @@
-use std::{
-    fmt,
-    hash::{Hash, Hasher},
-    ops::Deref,
-    str::FromStr,
-};
+use std::{fmt, hash::Hash, ops::Deref, str::FromStr};
 
 use bytes::Bytes;
 use rand::RngExt;
@@ -219,30 +214,16 @@ pub struct AppendRecord {
 }
 
 impl AppendRecord {
-    fn validate(self) -> Result<Self, ValidationError> {
-        if self.metered_bytes() > RECORD_BATCH_MAX.bytes {
-            Err(ValidationError(format!(
-                "metered_bytes: {} exceeds {}",
-                self.metered_bytes(),
-                RECORD_BATCH_MAX.bytes
-            )))
-        } else {
-            Ok(self)
-        }
-    }
-
     /// Create a new [`AppendRecord`] with the given record body.
     ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the record's metered size exceeds `1 MiB`.
-    pub fn new(body: impl Into<Bytes>) -> Result<Self, ValidationError> {
-        let record = Self {
+    /// Size and command constraints (`1 MiB` metered limit, `36`-byte fencing token limit) are
+    /// validated when the record is appended or submitted (`A2`).
+    pub fn new(body: impl Into<Bytes>) -> Self {
+        Self {
             body: body.into(),
             headers: Vec::default(),
             timestamp: None,
-        };
-        record.validate()
+        }
     }
 
     /// Return the body of this record.
@@ -270,19 +251,11 @@ impl AppendRecord {
     }
 
     /// Set the headers for this record.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the resulting record's metered size exceeds `1 MiB`.
-    pub fn with_headers(
-        self,
-        headers: impl IntoIterator<Item = Header>,
-    ) -> Result<Self, ValidationError> {
-        let record = Self {
+    pub fn with_headers(self, headers: impl IntoIterator<Item = Header>) -> Self {
+        Self {
             headers: headers.into_iter().collect(),
             ..self
-        };
-        record.validate()
+        }
     }
 
     /// Set the timestamp for this record.
@@ -295,14 +268,21 @@ impl AppendRecord {
         }
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
+        let metered_bytes = self.metered_bytes();
+        if metered_bytes > RECORD_BATCH_MAX.bytes {
+            return Err(ValidationError(format!(
+                "record size in metered bytes ({metered_bytes}) exceeds {}",
+                RECORD_BATCH_MAX.bytes
+            )));
+        }
         if self.headers.len() == 1
             && self.headers[0].name.is_empty()
             && self.headers[0].value.as_ref() == CommandRecord::FENCE
         {
             FencingToken::validate_len(self.body.len())?;
         }
-        Ok(())
+        Ok(metered_bytes)
     }
 
     pub(crate) fn into_proto(self) -> api::stream::proto::AppendRecord {
@@ -317,151 +297,6 @@ impl AppendRecord {
 impl MeteredBytes for AppendRecord {
     fn metered_bytes(&self) -> usize {
         Self::metered_bytes(self)
-    }
-}
-
-/// A batch of records to append atomically.
-///
-/// Must contain at least `1` record and no more than `1000`, with a total metered size not
-/// exceeding `1 MiB`.
-///
-/// See [`Batcher`](crate::batching::Batcher) for automatic batching of records that handles these
-/// constraints.
-#[derive(Clone)]
-#[must_use]
-pub struct AppendRecordBatch {
-    records: Vec<AppendRecord>,
-    metered_bytes: usize,
-}
-
-impl fmt::Debug for AppendRecordBatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AppendRecordBatch")
-            .field(&self.records)
-            .finish()
-    }
-}
-
-impl PartialEq for AppendRecordBatch {
-    fn eq(&self, other: &Self) -> bool {
-        self.records == other.records
-    }
-}
-
-impl Eq for AppendRecordBatch {}
-
-impl Hash for AppendRecordBatch {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.records.hash(state);
-    }
-}
-
-impl From<AppendRecord> for AppendRecordBatch {
-    fn from(record: AppendRecord) -> Self {
-        let metered_bytes = record.metered_bytes();
-        Self {
-            records: vec![record],
-            metered_bytes,
-        }
-    }
-}
-
-impl From<CommandRecord> for AppendRecordBatch {
-    fn from(record: CommandRecord) -> Self {
-        Self::from(AppendRecord::from(record))
-    }
-}
-
-impl AppendRecordBatch {
-    pub(crate) fn from_parts(records: Vec<AppendRecord>, metered_bytes: usize) -> Self {
-        debug_assert!(!records.is_empty());
-        debug_assert!(records.len() <= RECORD_BATCH_MAX.count);
-        debug_assert!(metered_bytes <= RECORD_BATCH_MAX.bytes);
-        Self {
-            records,
-            metered_bytes,
-        }
-    }
-
-    /// Try to create an [`AppendRecordBatch`] from an iterator of records.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the iterator is empty, contains more than `1000` records,
-    /// or exceeds `1 MiB` in total metered bytes.
-    pub fn try_from_iter<I, R>(iter: I) -> Result<Self, ValidationError>
-    where
-        I: IntoIterator<Item = R>,
-        R: Into<AppendRecord>,
-    {
-        let iter = iter.into_iter();
-        let cap = iter.size_hint().0.min(RECORD_BATCH_MAX.count);
-        let mut records = Vec::with_capacity(cap);
-        let mut metered_bytes = 0usize;
-
-        for record in iter {
-            let record = record.into();
-            metered_bytes = metered_bytes.saturating_add(record.metered_bytes());
-            records.push(record);
-
-            if metered_bytes > RECORD_BATCH_MAX.bytes {
-                return Err(ValidationError(format!(
-                    "batch size in metered bytes ({metered_bytes}) exceeds {}",
-                    RECORD_BATCH_MAX.bytes
-                )));
-            }
-
-            if records.len() > RECORD_BATCH_MAX.count {
-                return Err(ValidationError(format!(
-                    "number of records in the batch exceeds {}",
-                    RECORD_BATCH_MAX.count
-                )));
-            }
-        }
-
-        if records.is_empty() {
-            return Err(ValidationError("batch is empty".into()));
-        }
-
-        Ok(Self::from_parts(records, metered_bytes))
-    }
-
-    /// Return the total metered byte size of this batch.
-    #[must_use]
-    pub fn metered_bytes(&self) -> usize {
-        self.metered_bytes
-    }
-}
-
-impl Deref for AppendRecordBatch {
-    type Target = [AppendRecord];
-
-    fn deref(&self) -> &Self::Target {
-        &self.records
-    }
-}
-
-impl MeteredBytes for AppendRecordBatch {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
-impl IntoIterator for AppendRecordBatch {
-    type Item = AppendRecord;
-    type IntoIter = std::vec::IntoIter<AppendRecord>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.records.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a AppendRecordBatch {
-    type Item = &'a AppendRecord;
-    type IntoIter = std::slice::Iter<'a, AppendRecord>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.records.iter()
     }
 }
 
@@ -587,29 +422,72 @@ impl From<CommandRecord> for AppendRecord {
 /// Input for [`append`](crate::S2Stream::append),
 /// [`append_with_stream_config`](crate::S2Stream::append_with_stream_config), and
 /// [`AppendSession::submit`](crate::append_session::AppendSession::submit).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// A valid batch contains between `1` and `1000` records with a total metered size not exceeding
+/// `1 MiB` (`A2`). Validation is performed when the input is passed to an append operation.
+///
+/// See [`Batcher`](crate::batching::Batcher) for automatic batching of records that handles these
+/// constraints.
+#[derive(Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct AppendInput {
-    records: AppendRecordBatch,
+    records: Vec<AppendRecord>,
+    metered_bytes: usize,
     match_seq_num: Option<u64>,
     fencing_token: Option<FencingToken>,
 }
 
+impl fmt::Debug for AppendInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppendInput")
+            .field("records", &self.records)
+            .field("match_seq_num", &self.match_seq_num)
+            .field("fencing_token", &self.fencing_token)
+            .finish()
+    }
+}
+
 impl AppendInput {
-    /// Create a new [`AppendInput`] with the given batch or record.
-    ///
-    /// Accepts an [`AppendRecordBatch`], [`AppendRecord`], or [`CommandRecord`].
-    pub fn new(records: impl Into<AppendRecordBatch>) -> Self {
+    pub(crate) fn from_parts(records: Vec<AppendRecord>, metered_bytes: usize) -> Self {
         Self {
-            records: records.into(),
+            records,
+            metered_bytes,
             match_seq_num: None,
             fencing_token: None,
         }
     }
 
-    /// Return the batch of records to append atomically.
+    /// Create a new [`AppendInput`] from an iterator of records (such as an array, [`Vec`], or
+    /// iterator of [`AppendRecord`] or [`CommandRecord`]).
+    ///
+    /// Consumes the entire iterator eagerly into memory; for large finite iterators use
+    /// [`batch_iter`](crate::batching::batch_iter), and for unbounded record streams use
+    /// [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If you
+    /// already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation directly.
+    ///
+    /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
+    /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and
+    /// [`AppendSession::submit`](crate::append_session::AppendSession::submit).
+    pub fn new<I, R>(records: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<AppendRecord>,
+    {
+        let iter = records.into_iter();
+        let cap = iter.size_hint().0.min(RECORD_BATCH_MAX.count);
+        let mut records = Vec::with_capacity(cap);
+        let mut metered_bytes = 0usize;
+        for record in iter {
+            let record = record.into();
+            metered_bytes = metered_bytes.saturating_add(record.metered_bytes());
+            records.push(record);
+        }
+        Self::from_parts(records, metered_bytes)
+    }
+
+    /// Return the records to append atomically.
     #[must_use]
-    pub fn records(&self) -> &AppendRecordBatch {
+    pub fn records(&self) -> &[AppendRecord] {
         &self.records
     }
 
@@ -628,10 +506,29 @@ impl AppendInput {
     /// Return the total metered byte size of the records in this input.
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
-        self.records.metered_bytes()
+        self.metered_bytes
     }
 
     pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+        if self.records.is_empty() {
+            return Err(ValidationError("batch is empty".into()));
+        }
+        if self.records.len() > RECORD_BATCH_MAX.count {
+            return Err(ValidationError(format!(
+                "number of records in the batch ({}) exceeds {}",
+                self.records.len(),
+                RECORD_BATCH_MAX.count
+            )));
+        }
+        for record in &self.records {
+            record.validate_for_write()?;
+        }
+        if self.metered_bytes > RECORD_BATCH_MAX.bytes {
+            return Err(ValidationError(format!(
+                "batch size in metered bytes ({}) exceeds {}",
+                self.metered_bytes, RECORD_BATCH_MAX.bytes
+            )));
+        }
         if let Some(match_seq_num) = self.match_seq_num
             && match_seq_num
                 .checked_add(self.records.len() as u64)
@@ -644,9 +541,6 @@ impl AppendInput {
         }
         if let Some(token) = &self.fencing_token {
             token.validate()?;
-        }
-        for record in &self.records.records {
-            record.validate_for_write()?;
         }
         Ok(())
     }
@@ -686,21 +580,49 @@ impl MeteredBytes for AppendInput {
     }
 }
 
-impl From<AppendRecordBatch> for AppendInput {
-    fn from(records: AppendRecordBatch) -> Self {
-        Self::new(records)
+impl<R: Into<AppendRecord>> FromIterator<R> for AppendInput {
+    fn from_iter<T: IntoIterator<Item = R>>(iter: T) -> Self {
+        Self::new(iter)
     }
 }
 
 impl From<AppendRecord> for AppendInput {
     fn from(record: AppendRecord) -> Self {
-        Self::new(record)
+        let metered_bytes = record.metered_bytes();
+        Self::from_parts(vec![record], metered_bytes)
     }
 }
 
 impl From<CommandRecord> for AppendInput {
     fn from(record: CommandRecord) -> Self {
-        Self::new(record)
+        Self::from(AppendRecord::from(record))
+    }
+}
+
+impl<const N: usize> From<[AppendRecord; N]> for AppendInput {
+    fn from(records: [AppendRecord; N]) -> Self {
+        Self::new(records)
+    }
+}
+
+impl<const N: usize> From<[CommandRecord; N]> for AppendInput {
+    fn from(records: [CommandRecord; N]) -> Self {
+        Self::new(records)
+    }
+}
+
+impl From<Vec<AppendRecord>> for AppendInput {
+    fn from(records: Vec<AppendRecord>) -> Self {
+        let metered_bytes = records
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.metered_bytes()));
+        Self::from_parts(records, metered_bytes)
+    }
+}
+
+impl From<Vec<CommandRecord>> for AppendInput {
+    fn from(records: Vec<CommandRecord>) -> Self {
+        Self::new(records)
     }
 }
 

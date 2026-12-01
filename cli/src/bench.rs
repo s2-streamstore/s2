@@ -380,10 +380,7 @@ fn record_body(record_size: usize, rng: &mut rand::rngs::StdRng) -> Bytes {
 
 fn new_record(body: Bytes, timestamp: u64, hash: u64) -> AppendRecord {
     AppendRecord::new(body)
-        .and_then(|record| {
-            record.with_headers([Header::new(HASH_HEADER_NAME, hash.to_be_bytes().to_vec())])
-        })
-        .expect("valid")
+        .with_headers([Header::new(HASH_HEADER_NAME, hash.to_be_bytes().to_vec())])
         .with_timestamp(timestamp)
 }
 

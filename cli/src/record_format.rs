@@ -180,9 +180,7 @@ mod body {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
-                Poll::Ready(Some(Ok(s))) => Poll::Ready(Some(
-                    AppendRecord::new(s).map_err(|e| RecordParseError::Parse(e.to_string())),
-                )),
+                Poll::Ready(Some(Ok(s))) => Poll::Ready(Some(Ok(AppendRecord::new(s)))),
             }
         }
     }
@@ -341,7 +339,7 @@ mod json {
             } = value;
 
             let body_bytes: Bytes = body.try_into()?;
-            let mut record = AppendRecord::new(body_bytes).map_err(|e| e.to_string())?;
+            let mut record = AppendRecord::new(body_bytes);
 
             if !headers.is_empty() {
                 let parsed_headers: Vec<Header> = headers
@@ -352,9 +350,7 @@ mod json {
                         Ok(Header::new(name_bytes, value_bytes))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                record = record
-                    .with_headers(parsed_headers)
-                    .map_err(|e| e.to_string())?;
+                record = record.with_headers(parsed_headers);
             }
 
             if let Some(ts) = timestamp {

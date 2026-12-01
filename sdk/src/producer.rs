@@ -274,10 +274,9 @@ impl Producer {
         record: impl Into<AppendRecord>,
     ) -> Result<RecordSubmitTicket, AppendSessionError> {
         let record = record.into();
-        record
+        let bytes = record
             .validate_for_write()
             .map_err(|e| self.shared.context().format_validation(e))?;
-        let bytes = record.metered_bytes();
         validate_record_size(bytes, self.max_batch_bytes)
             .map_err(|e| self.shared.context().format_validation(e))?;
         let permit = self.shared.reserve(bytes).await?;
@@ -426,18 +425,19 @@ impl RecordSubmitPermit {
     /// waiting callers can proceed.
     ///
     /// Fails with [`ValidationError`] (releasing the reservation and leaving the producer open) if
-    /// the record's metered size exceeds the reserved bytes or if advancing `match_seq_num` would
-    /// overflow `u64`. Fails with [`SessionClosedError`](crate::error::SessionClosedError) if the
-    /// producer closed or began closing after the permit was reserved.
+    /// the record violates `A2` limits (such as exceeding `1 MiB` metered bytes or a `36`-byte
+    /// fence command body), if its metered size exceeds the reserved bytes, or if advancing
+    /// `match_seq_num` would overflow `u64`. Fails with
+    /// [`SessionClosedError`](crate::error::SessionClosedError) if the producer closed or began
+    /// closing after the permit was reserved.
     pub fn submit(
         self,
         record: impl Into<AppendRecord>,
     ) -> Result<RecordSubmitTicket, AppendSessionError> {
         let record = record.into();
-        record
+        let metered = record
             .validate_for_write()
             .map_err(|e| self.append_permit.shared().context().format_validation(e))?;
-        let metered = record.metered_bytes();
         Ok(RecordSubmitTicket(
             self.append_permit.accept_record(record, metered)?,
         ))

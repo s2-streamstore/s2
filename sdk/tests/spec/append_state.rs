@@ -11,8 +11,8 @@ use s2_sdk::{
     error::{AppendSessionError, S2Error},
     producer::{ProducerConfig, RecordAck, RecordSubmitTicket},
     types::{
-        AppendAck, AppendInput, AppendRecord, AppendRecordBatch, AppendRetryPolicy, FencingToken,
-        S2Config, S2Endpoints, StreamPosition,
+        AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, FencingToken, S2Config,
+        S2Endpoints, StreamPosition,
     },
 };
 use serde::{Deserialize, Deserializer};
@@ -839,14 +839,13 @@ impl AppendStateRunner {
                 let build_batch = || -> Result<AppendInput, AppendSessionError> {
                     let mut recs = Vec::with_capacity(rec_specs.len());
                     for r in rec_specs {
-                        let mut rec = AppendRecord::new(vec![0u8; r.body_len])?;
+                        let mut rec = AppendRecord::new(vec![0u8; r.body_len]);
                         if let Some(ts) = r.timestamp {
                             rec = rec.with_timestamp(ts.0);
                         }
                         recs.push(rec);
                     }
-                    let batch = AppendRecordBatch::try_from_iter(recs)?;
-                    let mut input = AppendInput::new(batch);
+                    let mut input = AppendInput::new(recs);
                     if let Some(seq) = match_seq_num {
                         input = input.with_match_seq_num(seq.0);
                     }
@@ -868,22 +867,17 @@ impl AppendStateRunner {
             AppendHandle::Producer(_) => {
                 let len = body_len
                     .unwrap_or_else(|| panic!("{label}: producer submit requires body_len"));
-                let build_rec = || -> Result<AppendRecord, AppendSessionError> {
-                    let mut rec = AppendRecord::new(vec![0u8; len])?;
-                    if let Some(ts) = timestamp {
-                        rec = rec.with_timestamp(ts.0);
-                    }
-                    Ok(rec)
-                };
-                build_rec().map(|rec| {
-                    let handle = self.handle.clone();
-                    Box::pin(async move {
-                        let AppendHandle::Producer(prod) = &*handle else {
-                            unreachable!();
-                        };
-                        prod.submit(rec).await.map(Ticket::Record)
-                    }) as PendingSubmitFuture
-                })
+                let mut rec = AppendRecord::new(vec![0u8; len]);
+                if let Some(ts) = timestamp {
+                    rec = rec.with_timestamp(ts.0);
+                }
+                let handle = self.handle.clone();
+                Ok(Box::pin(async move {
+                    let AppendHandle::Producer(prod) = &*handle else {
+                        unreachable!();
+                    };
+                    prod.submit(rec).await.map(Ticket::Record)
+                }) as PendingSubmitFuture)
             }
         };
 
