@@ -193,7 +193,18 @@ impl ProducerConfig {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+    /// Validate this producer configuration.
+    ///
+    /// [`S2Stream::producer`](crate::S2Stream::producer) calls this automatically. Calling
+    /// `validate()` directly lets callers storing a [`ProducerConfig`] for lazy per-stream opening
+    /// fail fast at startup without duplicating SDK bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `max_unacked_bytes` is below 1 MiB or below
+    /// `2 × max_batch_bytes`, or if `max_batch_records`, `max_batch_bytes`, or `fencing_token` is
+    /// invalid.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         validate_max_unacked_bytes(self.max_unacked_bytes)?;
         self.batching.validate()?;
         let min_bytes = self.batching.max_batch_bytes().saturating_mul(2);

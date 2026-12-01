@@ -198,7 +198,17 @@ impl BatcherConfig {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+    /// Validate this batcher configuration.
+    ///
+    /// [`Batcher::new`], [`TryBatcher::new`], [`batch_iter`], and [`try_batch_iter`] call this
+    /// automatically. Calling `validate()` directly lets callers check parsed configuration
+    /// eagerly at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `max_batch_records` is outside `1..=1000`,
+    /// `max_batch_bytes` is outside `8..=1 MiB`, or `fencing_token` exceeds 36 bytes.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         validate_max_batch_records(self.max_batch_records)?;
         validate_max_batch_bytes(self.max_batch_bytes)?;
         if let Some(ref token) = self.fencing_token {
