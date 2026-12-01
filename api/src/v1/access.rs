@@ -459,7 +459,7 @@ pub struct ListAccessTokensRequest {
     /// It must not contain NUL bytes.
     #[cfg_attr(feature = "utoipa", param(value_type = String, default = "", required = false))]
     pub prefix: Option<AccessTokenIdPrefix>,
-    /// Filter to access tokens whose IDs lexicographically start after this string.
+    /// Filter to access tokens whose IDs lexicographically start after this string (in UTF-8 byte order).
     /// It must not contain NUL bytes.
     #[cfg_attr(feature = "utoipa", param(value_type = String, default = "", required = false))]
     pub start_after: Option<AccessTokenIdStartAfter>,
@@ -478,7 +478,7 @@ super::impl_list_request_conversions!(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ListAccessTokensResponse {
-    /// Matching access tokens.
+    /// Matching access tokens, ordered by ID in ascending UTF-8 byte order.
     #[cfg_attr(feature = "utoipa", schema(max_items = 1000))]
     pub access_tokens: Vec<AccessTokenInfo>,
     /// Indicates that there are more access tokens that match the criteria.

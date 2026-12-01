@@ -16,7 +16,7 @@ pub struct ListBasinsRequest {
     /// Filter to basins whose names begin with this prefix.
     #[cfg_attr(feature = "utoipa", param(value_type = String, max_length = 48, pattern = "^([a-z0-9][a-z0-9-]*)?$", default = "", required = false))]
     pub prefix: Option<BasinNamePrefix>,
-    /// Filter to basins whose names lexicographically start after this string.
+    /// Filter to basins whose names lexicographically start after this string (in UTF-8 byte order).
     #[cfg_attr(feature = "utoipa", param(value_type = String, max_length = 48, pattern = "^([a-z0-9][a-z0-9-]*)?$", default = "", required = false))]
     pub start_after: Option<BasinNameStartAfter>,
     /// Number of results, up to a maximum of 1000.
@@ -30,7 +30,7 @@ super::impl_list_request_conversions!(ListBasinsRequest, BasinNamePrefix, BasinN
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ListBasinsResponse {
-    /// Matching basins.
+    /// Matching basins, ordered by name in ascending UTF-8 byte order.
     #[cfg_attr(feature = "utoipa", schema(max_items = 1000))]
     pub basins: Vec<BasinInfo>,
     /// Indicates that there are more basins that match the criteria.

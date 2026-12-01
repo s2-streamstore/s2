@@ -187,7 +187,7 @@ pub struct ListNetworkPoliciesRequest {
     /// Filter to policies whose slugs begin with this prefix.
     #[cfg_attr(feature = "utoipa", param(value_type = String, default = "", required = false))]
     pub prefix: Option<NetworkPolicySlugPrefix>,
-    /// Filter to policies whose slugs lexicographically start after this string.
+    /// Filter to policies whose slugs lexicographically start after this string (in UTF-8 byte order).
     #[cfg_attr(feature = "utoipa", param(value_type = String, default = "", required = false))]
     pub start_after: Option<NetworkPolicySlugStartAfter>,
     /// Number of results, up to a maximum of 1000.
@@ -205,7 +205,7 @@ super::impl_list_request_conversions!(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ListNetworkPoliciesResponse {
-    /// Matching network policies.
+    /// Matching network policies, ordered by slug in ascending UTF-8 byte order.
     #[cfg_attr(feature = "utoipa", schema(max_items = 1000))]
     pub network_policies: Vec<NetworkPolicyInfo>,
     /// Indicates that there are more network policies that match the criteria.

@@ -65,7 +65,7 @@ pub struct ListStreamsRequest {
     /// It must not contain NUL bytes.
     #[cfg_attr(feature = "utoipa", param(value_type = String, default = "", required = false))]
     pub prefix: Option<StreamNamePrefix>,
-    /// Filter to streams whose names lexicographically start after this string.
+    /// Filter to streams whose names lexicographically start after this string (in UTF-8 byte order).
     /// It must not contain NUL bytes.
     #[cfg_attr(feature = "utoipa", param(value_type = String, default = "", required = false))]
     pub start_after: Option<StreamNameStartAfter>,
@@ -80,7 +80,7 @@ super::impl_list_request_conversions!(ListStreamsRequest, StreamNamePrefix, Stre
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ListStreamsResponse {
-    /// Matching streams.
+    /// Matching streams, ordered by name in ascending UTF-8 byte order.
     #[cfg_attr(feature = "utoipa", schema(max_items = 1000))]
     pub streams: Vec<StreamInfo>,
     /// Indicates that there are more results that match the criteria.
