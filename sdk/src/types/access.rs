@@ -245,6 +245,8 @@ pub enum ResourceSet<T> {
     /// Validated when passed to [`S2::issue_access_token`](crate::S2::issue_access_token).
     Prefix(String),
     /// A kind of pattern this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
@@ -282,7 +284,11 @@ impl<T> ResourceSet<T> {
             Self::None => None,
             Self::Exact(e) => Some(WireResourceSet::Exact(MaybeEmpty::NonEmpty(e)).into()),
             Self::Prefix(p) => Some(WireResourceSet::Prefix(P::try_from(p)?).into()),
-            Self::Unknown(name) => Some(MaybeKnown::Unknown(name)),
+            Self::Unknown(name) => {
+                return Err(ValidationError(format!(
+                    "unrecognized resource set variant {name:?} cannot be sent"
+                )));
+            }
         })
     }
 }

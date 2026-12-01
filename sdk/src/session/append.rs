@@ -279,9 +279,14 @@ impl AppendSessionConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `max_unacked_bytes` is below 1 MiB.
+    /// Returns [`ValidationError`] if `max_unacked_bytes` is below 1 MiB or `stream_config`
+    /// contains an unrecognized [`RetentionPolicy`](crate::types::RetentionPolicy) variant.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_max_unacked_bytes(self.max_unacked_bytes)
+        validate_max_unacked_bytes(self.max_unacked_bytes)?;
+        if let Some(stream_config) = &self.stream_config {
+            stream_config.validate()?;
+        }
+        Ok(())
     }
 }
 

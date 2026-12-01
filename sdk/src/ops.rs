@@ -15,8 +15,8 @@ use crate::{
     },
     client,
     error::{
-        AppendError, ClientClosedError, ErrorCode, ErrorContext, OpScope, ReadError, RequestError,
-        ValidationError,
+        AppendError, ClientClosedError, ErrorCode, ErrorContext, OpScope, ProtocolError, ReadError,
+        RequestError, ValidationError,
     },
     producer::{Producer, ProducerConfig},
     session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, StreamHeaders},
@@ -37,15 +37,17 @@ fn init_error(err: ValidationError, op: &'static str) -> ValidationError {
     ValidationError(format!("{op}: {}", err.0))
 }
 
-fn encode_stream_config(config: &StreamConfig) -> HeaderValue {
-    config.clone().into_api().to_header_value()
+fn encode_stream_config(config: &StreamConfig) -> Result<HeaderValue, ValidationError> {
+    Ok(config.clone().try_into_api()?.to_header_value())
 }
 
 fn paginate_list<Item, Cursor, Fetch, Fut, Keep>(
     mut cursor: Cursor,
+    context: ErrorContext,
     fetch: Fetch,
-    next_start_after: fn(&Page<Item>) -> Option<String>,
+    start_after: fn(&Cursor) -> &str,
     set_start_after: fn(&mut Cursor, String),
+    item_key: fn(&Item) -> &str,
     keep: Keep,
 ) -> ListStream<Item>
 where
@@ -58,8 +60,22 @@ where
     ListStream::new(async_stream::try_stream! {
         loop {
             let page = fetch(cursor.clone()).await?;
+            let last_key = page.values.last().map(item_key);
+            if let Some(last_key) = last_key {
+                let sent_start_after = start_after(&cursor);
+                if !sent_start_after.is_empty() && last_key <= sent_start_after {
+                    Err(RequestError::Protocol(ProtocolError::new_with_context(
+                        format!(
+                            "list page did not advance past start_after {sent_start_after:?} \
+                             (last key {last_key:?})"
+                        ),
+                        context.clone(),
+                    )))?;
+                }
+            }
+
             let continue_paging = if page.has_more
-                && let Some(next) = next_start_after(&page)
+                && let Some(next) = last_key.map(str::to_owned)
             {
                 set_start_after(&mut cursor, next);
                 true
@@ -246,12 +262,14 @@ impl S2 {
         let (initial, include_deleted) = input.into_parts();
         paginate_list(
             initial,
+            OpScope::account("list_all_basins", true).context(1),
             move |req| {
                 let s2 = s2.clone();
                 async move { s2.list_basins(req).await }
             },
-            Page::<BasinInfo>::next_start_after,
+            ListBasinsInput::start_after,
             ListBasinsInput::set_start_after,
+            |info| info.name.as_ref(),
             move |info| include_deleted || info.deleted_at.is_none(),
         )
     }
@@ -263,8 +281,10 @@ impl S2 {
         &self,
         input: impl Into<CreateBasinInput>,
     ) -> Result<BasinInfo, RequestError> {
-        let req = input.into().into_api();
-        let basin_name = req.basin.clone();
+        let input = input.into();
+        let basin_name = input.name().clone();
+        let scope = OpScope::basin("create_basin", basin_name.as_ref(), false);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let info: api::basin::BasinInfo = self
             .base
             .unary(
@@ -272,7 +292,7 @@ impl S2 {
                     .header(REQUEST_TOKEN_HEADER.clone(), request_token())
                     .json(&req)
                     .build(),
-                OpScope::basin("create_basin", basin_name.as_ref(), false),
+                scope,
             )
             .send_json()
             .await?;
@@ -296,7 +316,10 @@ impl S2 {
         &self,
         input: impl Into<EnsureBasinInput>,
     ) -> Result<EnsureOutput<BasinInfo>, RequestError> {
-        let (name, body) = input.into().into_parts();
+        let input = input.into();
+        let name = input.name().clone();
+        let scope = OpScope::basin("ensure_basin", name.as_ref(), false);
+        let (name, body) = input.try_into_parts().map_err(|e| scope.validation(e))?;
         let path = basin_path(&name);
         let req = match body {
             Some(body) => self.put(path).json(&body).build(),
@@ -304,7 +327,7 @@ impl S2 {
         };
         let result = self
             .base
-            .unary(req, OpScope::basin("ensure_basin", name.as_ref(), false))
+            .unary(req, scope)
             .send_ensure::<api::basin::BasinInfo>()
             .await?;
         Ok(result.map(BasinInfo::from_api))
@@ -342,13 +365,11 @@ impl S2 {
         name: BasinName,
         config: BasinReconfiguration,
     ) -> Result<BasinConfig, RequestError> {
-        let req = config.into_api();
+        let scope = OpScope::basin("reconfigure_basin", name.as_ref(), false);
+        let req = config.try_into_api().map_err(|e| scope.validation(e))?;
         let config: api::config::BasinConfig = self
             .base
-            .unary(
-                self.patch(basin_path(&name)).json(&req).build(),
-                OpScope::basin("reconfigure_basin", name.as_ref(), false),
-            )
+            .unary(self.patch(basin_path(&name)).json(&req).build(), scope)
             .send_json()
             .await?;
         Ok(BasinConfig::from_api(config))
@@ -384,12 +405,14 @@ impl S2 {
         let initial = input.into_list_input();
         paginate_list(
             initial,
+            OpScope::account("list_all_access_tokens", true).context(1),
             move |req| {
                 let s2 = s2.clone();
                 async move { s2.list_access_tokens(req).await }
             },
-            Page::<AccessTokenInfo>::next_start_after,
+            ListAccessTokensInput::start_after,
             ListAccessTokensInput::set_start_after,
+            |info| info.id.as_ref(),
             |_| true,
         )
     }
@@ -457,12 +480,14 @@ impl S2 {
         let initial = input.into_list_input();
         paginate_list(
             initial,
+            OpScope::account("list_all_network_policies", true).context(1),
             move |req| {
                 let s2 = s2.clone();
                 async move { s2.list_network_policies(req).await }
             },
-            Page::<NetworkPolicyInfo>::next_start_after,
+            ListNetworkPoliciesInput::start_after,
             ListNetworkPoliciesInput::set_start_after,
+            |info| info.id.slug().as_ref(),
             |_| true,
         )
     }
@@ -472,13 +497,11 @@ impl S2 {
         &self,
         input: CreateNetworkPolicyInput,
     ) -> Result<NetworkPolicyInfo, RequestError> {
-        let req = input.into_api();
+        let scope = OpScope::account("create_network_policy", false);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let response: api::network_policy::NetworkPolicyInfo = self
             .base
-            .unary(
-                self.post("/v1/network-policies").json(&req).build(),
-                OpScope::account("create_network_policy", false),
-            )
+            .unary(self.post("/v1/network-policies").json(&req).build(), scope)
             .definite_retries_only()
             .send_json()
             .await?;
@@ -706,12 +729,14 @@ impl S2Basin {
         let (initial, include_deleted) = input.into_parts();
         paginate_list(
             initial,
+            self.client.basin_scope("list_all_streams", true).context(1),
             move |req| {
                 let basin = basin.clone();
                 async move { basin.list_streams(req).await }
             },
-            Page::<StreamInfo>::next_start_after,
+            ListStreamsInput::start_after,
             ListStreamsInput::set_start_after,
+            |info| info.name.as_ref(),
             move |info| include_deleted || info.deleted_at.is_none(),
         )
     }
@@ -723,8 +748,12 @@ impl S2Basin {
         &self,
         input: impl Into<CreateStreamInput>,
     ) -> Result<StreamInfo, RequestError> {
-        let req = input.into().into_api();
-        let stream_name = req.stream.clone();
+        let input = input.into();
+        let stream_name = input.name().clone();
+        let scope = self
+            .client
+            .stream_scope("create_stream", &stream_name, false);
+        let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let info: api::stream::StreamInfo = self
             .client
             .unary(
@@ -733,8 +762,7 @@ impl S2Basin {
                     .header(REQUEST_TOKEN_HEADER.clone(), request_token())
                     .json(&req)
                     .build(),
-                self.client
-                    .stream_scope("create_stream", &stream_name, false),
+                scope,
             )
             .send_json()
             .await?;
@@ -758,7 +786,10 @@ impl S2Basin {
         &self,
         input: impl Into<EnsureStreamInput>,
     ) -> Result<EnsureOutput<StreamInfo>, RequestError> {
-        let (name, config) = input.into().into_parts();
+        let input = input.into();
+        let name = input.name().clone();
+        let scope = self.client.stream_scope("ensure_stream", &name, false);
+        let (name, config) = input.try_into_parts().map_err(|e| scope.validation(e))?;
         let path = stream_path(&name);
         let req = match config {
             Some(body) => self.client.put(path).json(&body).build(),
@@ -766,7 +797,7 @@ impl S2Basin {
         };
         let result = self
             .client
-            .unary(req, self.client.stream_scope("ensure_stream", &name, false))
+            .unary(req, scope)
             .send_ensure::<api::stream::StreamInfo>()
             .await?;
         Ok(result.map(StreamInfo::from_api))
@@ -804,12 +835,13 @@ impl S2Basin {
         name: StreamName,
         config: StreamReconfiguration,
     ) -> Result<StreamConfig, RequestError> {
-        let req = config.into_api();
+        let scope = self.client.stream_scope("reconfigure_stream", &name, false);
+        let req = config.try_into_api().map_err(|e| scope.validation(e))?;
         let config: api::config::StreamConfig = self
             .client
             .unary(
                 self.client.patch(stream_path(&name)).json(&req).build(),
-                self.client.stream_scope("reconfigure_stream", &name, false),
+                scope,
             )
             .send_json()
             .await?;
@@ -885,11 +917,14 @@ impl S2Stream {
         })
     }
 
-    fn headers(&self, stream_config: Option<&StreamConfig>) -> StreamHeaders {
-        StreamHeaders {
+    fn headers(
+        &self,
+        stream_config: Option<&StreamConfig>,
+    ) -> Result<StreamHeaders, ValidationError> {
+        Ok(StreamHeaders {
             encryption: self.encryption.clone(),
-            stream_config: stream_config.map(encode_stream_config),
-        }
+            stream_config: stream_config.map(encode_stream_config).transpose()?,
+        })
     }
 
     fn ensure_open(&self, op: &'static str) -> Result<(), ClientClosedError> {
@@ -953,15 +988,17 @@ impl S2Stream {
         use prost::Message as _;
 
         let scope = self.client.stream_scope("append", &self.name, false);
-        // Validate inputs before encoding or sending (`A2`, `C12`).
+        // Validate inputs before encoding or sending (`A2`, `F2`, `C12`).
         input
             .validate_for_write()
+            .map_err(|e| scope.validation(e))?;
+        let headers = self
+            .headers(stream_config)
             .map_err(|e| scope.validation(e))?;
         self.ensure_open("append")?;
         let expected_records = input.records().len() as u64;
         let expected_match_seq = input.match_seq_num();
         let proto_input = input.into_proto();
-        let headers = self.headers(stream_config);
         let req = self
             .client
             .base()
@@ -993,8 +1030,10 @@ impl S2Stream {
         let input = input.into();
         let retry_policy = input.retry_policy();
         let (start, end, stream_config) = input.into_api_parts();
-        let headers = self.headers(stream_config.as_ref());
         let scope = self.client.stream_scope("read", &self.name, true);
+        let headers = self
+            .headers(stream_config.as_ref())
+            .map_err(|e| scope.validation(e))?;
         let mut builder = self
             .client
             .base()
@@ -1041,11 +1080,14 @@ impl S2Stream {
             .client
             .stream_scope("append_session", &self.name, false);
         config.validate().map_err(|e| scope.validation(e))?;
+        let headers = self
+            .headers(config.stream_config())
+            .map_err(|e| scope.validation(e))?;
         self.ensure_open("append_session")?;
         Ok(AppendSession::new(
             self.client.clone(),
             self.name.clone(),
-            self.headers(config.stream_config()),
+            headers,
             config,
         ))
     }
@@ -1063,11 +1105,14 @@ impl S2Stream {
     pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendError> {
         let scope = self.client.stream_scope("producer", &self.name, false);
         config.validate().map_err(|e| scope.validation(e))?;
+        let headers = self
+            .headers(config.stream_config())
+            .map_err(|e| scope.validation(e))?;
         self.ensure_open("producer")?;
         Ok(Producer::new(
             self.client.clone(),
             self.name.clone(),
-            self.headers(config.stream_config()),
+            headers,
             config,
         ))
     }
@@ -1082,12 +1127,15 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has already
-    /// been called.
+    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)`,
+    /// `input.bytes() == Some(0)`, or `input.stream_config()` is invalid, or
+    /// [`ReadError::ClientClosed`] if [`S2::close`] has already been called.
     pub fn read_session(&self, input: impl Into<ReadInput>) -> Result<ReadSession, ReadError> {
         let input = input.into();
-        let headers = self.headers(input.stream_config());
+        let scope = self.client.stream_scope("read_session", &self.name, true);
+        let headers = self
+            .headers(input.stream_config())
+            .map_err(|e| scope.validation(e))?;
         ReadSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
 
@@ -1100,15 +1148,20 @@ impl S2Stream {
     ///
     /// # Errors
     ///
-    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
-    /// `input.bytes() == Some(0)`, or [`ReadError::ClientClosed`] if [`S2::close`] has already
-    /// been called.
+    /// Returns [`ReadError::Validation`] if `input.count() == Some(0)`,
+    /// `input.bytes() == Some(0)`, or `input.stream_config()` is invalid, or
+    /// [`ReadError::ClientClosed`] if [`S2::close`] has already been called.
     pub fn read_batch_session(
         &self,
         input: impl Into<ReadInput>,
     ) -> Result<ReadBatchSession, ReadError> {
         let input = input.into();
-        let headers = self.headers(input.stream_config());
+        let scope = self
+            .client
+            .stream_scope("read_batch_session", &self.name, true);
+        let headers = self
+            .headers(input.stream_config())
+            .map_err(|e| scope.validation(e))?;
         ReadBatchSession::open(self.client.clone(), self.name.clone(), headers, input)
     }
 }

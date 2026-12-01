@@ -9,10 +9,10 @@ use s2_sdk::{
     types::{
         AccessTokenId, AccessTokenScope, AppendRetryPolicy, BasinReconfiguration,
         CreateNetworkPolicyInput, DeleteOnEmptyReconfiguration, EnsureBasinInput, EnsureOutput,
-        EnsureStreamInput, IssueAccessTokenInput, ListAllBasinsInput, ListAllStreamsInput,
-        ListBasinsInput, ListStreamsInput, NetworkPolicy, Operation, OperationGroupPermissions,
-        PublicNetPolicy, Reconfigure, RetentionPolicy, StreamReconfiguration, TimestampingMode,
-        TimestampingReconfiguration,
+        EnsureStreamInput, IssueAccessTokenInput, ListAllAccessTokensInput, ListAllBasinsInput,
+        ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput, ListStreamsInput,
+        NetworkPolicy, Operation, OperationGroupPermissions, PublicNetPolicy, Reconfigure,
+        RetentionPolicy, StreamReconfiguration, TimestampingMode, TimestampingReconfiguration,
     },
 };
 
@@ -608,4 +608,283 @@ async fn spec_c12_m7_list_all_after_client_close() {
     assert!(matches!(err, RequestError::Aborted(_)), "{err:?}");
     assert!(!err.is_retryable());
     assert!(second.is_none(), "M7: stream terminates after aborted page");
+}
+
+// spec: r1 M7, M8
+#[tokio::test]
+async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
+    let (basin_name, _) = test_basin_and_stream();
+
+    // 1. Stuck page on page 2 (`last_key == sent_start_after`) with `has_more = true` fails with
+    //    `ProtocolError` before yielding any items from page 2, then terminates.
+    let basin_stuck = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [
+                    {"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"basin-0002","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [
+                    {"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"basin-0002","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = basin_stuck.client(no_retry_config());
+    let mut iter = s2.list_all_basins(ListAllBasinsInput::new());
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0001"
+    );
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0002"
+    );
+    let err = iter
+        .next()
+        .await
+        .expect("stuck page 2 must yield ProtocolError before yielding duplicates")
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_basins")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+    assert!(iter.next().await.is_none());
+    assert_eq!(basin_stuck.request_count(), 2);
+
+    // 2. Stuck final page (`has_more = false`) on `list_all_streams` fails before yielding, with
+    //    basin E7 context, and `has_no_side_effects() == true`.
+    let stream_stuck_final = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-a","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-a","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = stream_stuck_final.client(no_retry_config());
+    let mut iter = s2
+        .basin(basin_name.clone())
+        .list_all_streams(ListAllStreamsInput::new());
+    assert_eq!(iter.next().await.unwrap().unwrap().name.as_ref(), "s-a");
+    assert_eq!(iter.next().await.unwrap().unwrap().name.as_ref(), "s-b");
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RequestError::Protocol(ref e)
+                if e.to_string().contains("list_all_streams")
+                    && e.to_string().contains(basin_name.as_ref())
+        ),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+    assert!(iter.next().await.is_none());
+
+    // 3. Regressing page (`last_key < sent_start_after`) on `list_all_access_tokens` and
+    //    `list_all_network_policies` fails before yielding any item from the regressing page.
+    let token_regress = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "access_tokens": [
+                    {"id":"tok-b","auto_prefix_streams":false,"scope":{}}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "access_tokens": [
+                    {"id":"tok-a","auto_prefix_streams":false,"scope":{}}
+                ],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = token_regress.client(no_retry_config());
+    let mut iter = s2.list_all_access_tokens(ListAllAccessTokensInput::new());
+    assert_eq!(iter.next().await.unwrap().unwrap().id.as_ref(), "tok-b");
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_access_tokens")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(iter.next().await.is_none());
+
+    let policy_regress = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "network_policies": [
+                    {"id":"pol-b.11111111","slug":"pol-b","created_at":"2026-01-01T00:00:00Z","policy":{}}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "network_policies": [
+                    {"id":"pol-a.22222222","slug":"pol-a","created_at":"2026-01-01T00:00:00Z","policy":{}}
+                ],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = policy_regress.client(no_retry_config());
+    let mut iter = s2.list_all_network_policies(ListAllNetworkPoliciesInput::new());
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().id.slug().as_ref(),
+        "pol-b"
+    );
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_network_policies")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(iter.next().await.is_none());
+
+    // 4. Caller-supplied non-empty initial `start_after` is checked on page 1 (even with `has_more
+    //    = false`), while an empty page with `has_more = true` terminates cleanly.
+    let initial_cursor_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [
+                    {"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"basin-0002","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            }"#,
+        ),
+        CannedResponse::new(200, r#"{"streams":[],"has_more":true}"#),
+    ])
+    .await;
+    let s2 = initial_cursor_server.client(no_retry_config());
+    let mut iter = s2.list_all_basins(ListAllBasinsInput::new().with_start_after("basin-0002"));
+    let err = iter
+        .next()
+        .await
+        .expect("page 1 violating non-empty initial start_after must fail before yielding")
+        .unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(iter.next().await.is_none());
+
+    let mut empty_iter = s2
+        .basin(basin_name.clone())
+        .list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    assert!(empty_iter.next().await.is_none());
+
+    // 5. M8 interaction: the check uses the unfiltered server page's last key, so a non-advancing
+    //    page whose last item is deleting still fails before yielding earlier active items (and an
+    //    all-deleting stuck page fails rather than looping).
+    let m8_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-a","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z","deleted_at":"2026-01-02T00:00:00Z"}
+                ],
+                "has_more": false
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z","deleted_at":"2026-01-02T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+    ])
+    .await;
+    let basin = m8_server
+        .client(no_retry_config())
+        .basin(basin_name.clone());
+    let mut iter = basin.list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(iter.next().await.is_none());
+
+    let mut iter = basin.list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(iter.next().await.is_none());
+
+    // 6. UTF-8 byte (Unicode code-point) order: U+10000 > U+E000 (the reverse of UTF-16 code-unit
+    //    order). Advancing from U+E000 to U+10000 succeeds; regressing from U+10000 to U+E000
+    //    fails.
+    let utf8_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            serde_json::json!({
+                "streams": [
+                    {"name": "\u{10000}", "created_at": "2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        CannedResponse::new(
+            200,
+            serde_json::json!({
+                "streams": [
+                    {"name": "\u{E000}", "created_at": "2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+    ])
+    .await;
+    let basin = utf8_server.client(no_retry_config()).basin(basin_name);
+
+    let forward: Vec<String> = basin
+        .list_all_streams(ListAllStreamsInput::new().with_start_after("\u{E000}"))
+        .map(|r| r.unwrap().name.to_string())
+        .collect()
+        .await;
+    assert_eq!(forward, vec!["\u{10000}"]);
+
+    let mut backward =
+        basin.list_all_streams(ListAllStreamsInput::new().with_start_after("\u{10000}"));
+    let err = backward.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(backward.next().await.is_none());
 }
