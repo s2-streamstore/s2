@@ -1217,7 +1217,7 @@ async fn spec_d4_wall_clock_and_metrics_timestamps() {
     let file: DatesFile = read_json("sdk/vectors/dates.json");
     assert!(!file.cases.is_empty());
 
-    let scope = AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all());
+    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::read_write_all());
     let last_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let last_query_srv = last_query.clone();
     let server = MockH2Server::start(move |_conn_id, req, respond| {
@@ -1732,8 +1732,9 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         &ResourceSet::Unknown("tag".to_owned())
     );
 
-    // F3: Client-sent-only enums are closed (verified by exhaustive match with no wildcard and no
-    // Unknown variant).
+    // F3: Client-sent-only enums are closed (no Unknown variant). Compression and ReadStart are
+    // exhaustive; metric-set enums are `#[non_exhaustive]` for semver evolution while remaining
+    // closed (verified exhaustively in `sdk/src/types/tests.rs`).
     fn check_closed_request_enums(
         c: Compression,
         f: ReadStart,
@@ -1752,6 +1753,7 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
             | AccountMetricSet::AccountOps(_, _)
             | AccountMetricSet::EstimatedBillableUsage(_, _)
             | AccountMetricSet::TokenActivity(_) => {}
+            _ => {}
         }
         match bm {
             BasinMetricSet::Storage(_)
@@ -1760,10 +1762,9 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
             | BasinMetricSet::ReadThroughput(_, _)
             | BasinMetricSet::AppendThroughput(_, _)
             | BasinMetricSet::BasinOps(_, _) => {}
+            _ => {}
         }
-        match sm {
-            StreamMetricSet::Storage(_) => {}
-        }
+        if let StreamMetricSet::Storage(_) = sm {}
     }
     let range = Timestamp::from_second(0).unwrap()..Timestamp::from_second(60).unwrap();
     check_closed_request_enums(
@@ -1798,7 +1799,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_basin") && v.0.contains("max_bytes")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("create_basin") && v.message.contains("max_bytes")),
         "{err:?}"
     );
     assert!(err.has_no_side_effects());
@@ -1809,7 +1810,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("ensure_basin")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("ensure_basin")),
         "{err:?}"
     );
 
@@ -1823,7 +1824,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("reconfigure_basin")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("reconfigure_basin")),
         "{err:?}"
     );
 
@@ -1834,7 +1835,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_stream")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("create_stream")),
         "{err:?}"
     );
 
@@ -1845,7 +1846,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("ensure_stream")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("ensure_stream")),
         "{err:?}"
     );
 
@@ -1857,7 +1858,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("reconfigure_stream")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("reconfigure_stream")),
         "{err:?}"
     );
 
@@ -1907,7 +1908,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_network_policy") && v.0.contains("asn")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("create_network_policy") && v.message.contains("asn")),
         "{err:?}"
     );
 
@@ -1919,7 +1920,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         .await
         .unwrap_err();
     assert!(
-        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_network_policy") && v.0.contains("gcp")),
+        matches!(err, RequestError::Validation(ref v) if v.message.contains("create_network_policy") && v.message.contains("gcp")),
         "{err:?}"
     );
 
@@ -1937,7 +1938,7 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
             .await
             .unwrap_err();
         assert!(
-            matches!(err, RequestError::Validation(ref v) if v.0.contains("issue_access_token")),
+            matches!(err, RequestError::Validation(ref v) if v.message.contains("issue_access_token")),
             "{err:?}"
         );
     }

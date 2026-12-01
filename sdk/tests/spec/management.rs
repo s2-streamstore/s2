@@ -221,7 +221,7 @@ async fn spec_t2d_definite_only_retries_for_token_and_network_policy() {
     let token_input = || {
         IssueAccessTokenInput::new(
             "tok-1".parse::<AccessTokenId>().unwrap(),
-            AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all()),
+            AccessTokenScope::from_op_groups(OperationGroupPermissions::read_write_all()),
         )
     };
     let policy_input = || {

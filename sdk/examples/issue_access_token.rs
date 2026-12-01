@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input = IssueAccessTokenInput::new(
         "ro-token".parse()?,
-        AccessTokenScope::from_op_group_perms(
+        AccessTokenScope::from_op_groups(
             OperationGroupPermissions::new().with_account(ReadWritePermissions::read_only()),
         )
         .with_ops([Operation::CreateStream])

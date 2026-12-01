@@ -22,13 +22,13 @@ pub(crate) const RECORD_BATCH_MIN: BatchLimits = BatchLimits { count: 1, bytes: 
 
 pub(crate) fn validate_max_batch_bytes(max_batch_bytes: usize) -> Result<(), ValidationError> {
     if max_batch_bytes < RECORD_BATCH_MIN.bytes {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "max_batch_bytes ({max_batch_bytes}) must be at least {}",
             RECORD_BATCH_MIN.bytes
         )));
     }
     if max_batch_bytes > RECORD_BATCH_MAX.bytes {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "max_batch_bytes ({max_batch_bytes}) must not exceed {}",
             RECORD_BATCH_MAX.bytes
         )));
@@ -38,13 +38,13 @@ pub(crate) fn validate_max_batch_bytes(max_batch_bytes: usize) -> Result<(), Val
 
 pub(crate) fn validate_max_batch_records(max_batch_records: usize) -> Result<(), ValidationError> {
     if max_batch_records < RECORD_BATCH_MIN.count {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "max_batch_records ({max_batch_records}) must be at least {}",
             RECORD_BATCH_MIN.count
         )));
     }
     if max_batch_records > RECORD_BATCH_MAX.count {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "max_batch_records ({max_batch_records}) must not exceed {}",
             RECORD_BATCH_MAX.count
         )));
@@ -57,7 +57,7 @@ pub(crate) fn validate_record_size(
     max_batch_bytes: usize,
 ) -> Result<(), ValidationError> {
     if metered_bytes > max_batch_bytes {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "record size in metered bytes ({metered_bytes}) exceeds max_batch_bytes ({max_batch_bytes})",
         )));
     }
@@ -79,8 +79,8 @@ impl MatchSeqState {
             return Ok(None);
         };
         let Some(next) = n.checked_add(1) else {
-            return Err(ValidationError(
-                "match_seq_num overflow: batch end sequence number exceeds u64::MAX".into(),
+            return Err(ValidationError::new(
+                "match_seq_num overflow: batch end sequence number exceeds u64::MAX",
             ));
         };
         self.0 = Some(next);
@@ -285,7 +285,7 @@ where
 }
 
 fn batch_validation_error(op: &'static str, err: ValidationError) -> ValidationError {
-    ValidationError(format!("{op}: {err}"))
+    ValidationError::new(format!("{op}: {err}"))
 }
 
 fn try_batch_iter_with_op<R, E>(

@@ -14,6 +14,7 @@ use s2_common::{
     stream::{StreamName, StreamNamePrefix, StreamNameStartAfter},
 };
 
+use super::impl_open_string_enum_traits;
 use crate::error::{RequestError, ValidationError};
 
 /// A page of values.
@@ -184,7 +185,7 @@ impl<T> Reconfigure<T> {
 }
 
 /// Encryption algorithm.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum EncryptionAlgorithm {
     /// AEGIS-256
@@ -206,6 +207,14 @@ impl EncryptionAlgorithm {
         }
     }
 
+    fn from_known_str(s: &str) -> Option<Self> {
+        match s {
+            "aegis-256" => Some(Self::Aegis256),
+            "aes-256-gcm" => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_api(value: MaybeKnown<api::config::EncryptionAlgorithm>) -> Self {
         match value {
             MaybeKnown::Known(api::config::EncryptionAlgorithm::Aegis256) => Self::Aegis256,
@@ -223,17 +232,7 @@ impl EncryptionAlgorithm {
     }
 }
 
-impl AsRef<str> for EncryptionAlgorithm {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for EncryptionAlgorithm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(EncryptionAlgorithm);
 
 /// Retention policy for records in a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -256,7 +255,7 @@ impl RetentionPolicy {
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::Age(_) | Self::Infinite => Ok(()),
-            Self::Unknown(name) => Err(ValidationError(format!(
+            Self::Unknown(name) => Err(ValidationError::new(format!(
                 "unrecognized retention policy variant {name:?} cannot be sent"
             ))),
         }
@@ -282,7 +281,7 @@ impl RetentionPolicy {
                 api::config::RetentionPolicy::Infinite(api::config::InfiniteRetention {})
             }
             Self::Unknown(name) => {
-                return Err(ValidationError(format!(
+                return Err(ValidationError::new(format!(
                     "unrecognized retention policy variant {name:?} cannot be sent"
                 )));
             }
@@ -292,7 +291,7 @@ impl RetentionPolicy {
 }
 
 /// Timestamping mode for appends that influences how timestamps are handled.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub enum TimestampingMode {
     /// Prefer client-specified timestamp if present otherwise use arrival time.
@@ -315,6 +314,15 @@ impl TimestampingMode {
             Self::ClientRequire => "client-require",
             Self::Arrival => "arrival",
             Self::Unknown(name) => name,
+        }
+    }
+
+    fn from_known_str(s: &str) -> Option<Self> {
+        match s {
+            "client-prefer" => Some(Self::ClientPrefer),
+            "client-require" => Some(Self::ClientRequire),
+            "arrival" => Some(Self::Arrival),
+            _ => None,
         }
     }
 
@@ -341,17 +349,7 @@ impl TimestampingMode {
     }
 }
 
-impl AsRef<str> for TimestampingMode {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for TimestampingMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(TimestampingMode);
 
 /// Configuration for timestamping behavior.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]

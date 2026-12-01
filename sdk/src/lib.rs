@@ -167,7 +167,8 @@ store). Optional features:
 
   Plaintext `http://` endpoints do not require a TLS provider. When building with
   `default-features = false`, enable at least one root-store feature (`rustls-native-roots` or
-  `rustls-webpki-roots`) or pass a custom [`RootCertStore`](types::RootCertStore) via
+  `rustls-webpki-roots`) or pass a custom [`RootCertStore`](types::RootCertStore) (populated with
+  [`CertificateDer`](types::CertificateDer)) via
   [`TlsConfig::with_root_cert_store`](types::TlsConfig::with_root_cert_store) for HTTPS endpoints,
   plus a crypto provider (via feature,
   [`CryptoProvider::install_default`](types::CryptoProvider::install_default), or

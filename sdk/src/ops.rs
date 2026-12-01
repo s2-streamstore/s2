@@ -34,7 +34,7 @@ use crate::{
 };
 
 fn init_error(err: ValidationError, op: &'static str) -> ValidationError {
-    ValidationError(format!("{op}: {}", err.0))
+    ValidationError::new(format!("{op}: {}", err.message))
 }
 
 fn encode_stream_config(config: &StreamConfig) -> Result<HeaderValue, ValidationError> {

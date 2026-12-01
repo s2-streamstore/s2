@@ -220,7 +220,7 @@ impl PublicNetPolicy {
             Self::Cidrs(cidrs) => Ok(MaybeKnown::Known(
                 api::network_policy::PublicNetPolicy::Cidrs(cidrs),
             )),
-            Self::Unknown(name) => Err(ValidationError(format!(
+            Self::Unknown(name) => Err(ValidationError::new(format!(
                 "unrecognized public network policy variant {name:?} cannot be sent"
             ))),
         }
@@ -292,7 +292,7 @@ impl PrivateNetPolicy {
                     },
                 ),
             )),
-            Self::Unknown(name) => Err(ValidationError(format!(
+            Self::Unknown(name) => Err(ValidationError::new(format!(
                 "unrecognized private network policy variant {name:?} cannot be sent"
             ))),
         }

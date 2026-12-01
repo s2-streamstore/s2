@@ -40,8 +40,8 @@ fn validate_read_until(start: ReadStart, end: ReadEnd) -> Result<(), ServiceErro
     if let ReadFrom::Timestamp(ts) = start.from
         && end.until.deny(ts)
     {
-        return Err(ServiceError::Validation(ValidationError(
-            "start `timestamp` exceeds or equal to `until`".to_owned(),
+        return Err(ServiceError::Validation(ValidationError::new(
+            "start `timestamp` exceeds or equal to `until`",
         )));
     }
     Ok(())

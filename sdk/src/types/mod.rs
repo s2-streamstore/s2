@@ -18,6 +18,8 @@ pub use jiff::Timestamp;
 pub use rustls::RootCertStore;
 /// Rustls cryptographic provider for [`TlsConfig::with_crypto_provider`].
 pub use rustls::crypto::CryptoProvider;
+/// Rustls DER-encoded X.509 certificate for populating a [`RootCertStore`].
+pub use rustls::pki_types::CertificateDer;
 /// Access token ID.
 ///
 /// **Note:** It must be unique to the account and between 1 and 96 bytes in length, and must
@@ -77,9 +79,72 @@ pub const RECORD_BATCH_MAX: BatchLimits = BatchLimits {
 pub(crate) const ONE_MIB: usize = 1024 * 1024;
 pub(crate) const RFC3339_MIN: Timestamp = Timestamp::constant(-62_167_219_200, 0);
 
+macro_rules! impl_open_string_enum_traits {
+    ($ty:ty) => {
+        impl PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl Eq for $ty {}
+
+        impl PartialOrd for $ty {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $ty {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.as_str().cmp(other.as_str())
+            }
+        }
+
+        impl std::hash::Hash for $ty {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.as_str().hash(state);
+            }
+        }
+
+        impl AsRef<str> for $ty {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl From<&str> for $ty {
+            fn from(value: &str) -> Self {
+                Self::from_known_str(value).unwrap_or_else(|| Self::Unknown(value.to_owned()))
+            }
+        }
+
+        impl From<String> for $ty {
+            fn from(value: String) -> Self {
+                Self::from_known_str(&value).unwrap_or(Self::Unknown(value))
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = std::convert::Infallible;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Ok(Self::from(s))
+            }
+        }
+    };
+}
+pub(crate) use impl_open_string_enum_traits;
+
 pub(crate) fn validate_rfc3339_timestamp(ts: Timestamp) -> Result<Timestamp, ValidationError> {
     if ts < RFC3339_MIN {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "timestamp ({ts}) year must be between 0000 and 9999 for RFC 3339"
         )));
     }
@@ -95,7 +160,7 @@ pub(crate) fn validate_metrics_timestamp(
     field: &str,
 ) -> Result<u32, ValidationError> {
     let err = || {
-        ValidationError(format!(
+        ValidationError::new(format!(
             "{field} ({ts}) must be between 0 and {} Unix epoch seconds",
             u32::MAX
         ))

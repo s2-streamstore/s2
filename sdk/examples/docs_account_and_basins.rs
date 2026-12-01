@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .issue_access_token(
             IssueAccessTokenInput::new(
                 "user-1234-rw-token".parse()?,
-                AccessTokenScope::from_op_group_perms(
+                AccessTokenScope::from_op_groups(
                     OperationGroupPermissions::new()
                         .with_stream(ReadWritePermissions::read_write()),
                 )
@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client
         .issue_access_token(IssueAccessTokenInput::new(
             "restricted-token".parse()?,
-            AccessTokenScope::from_op_group_perms(
+            AccessTokenScope::from_op_groups(
                 OperationGroupPermissions::new().with_stream(ReadWritePermissions::read_only()),
             )
             .with_basins(ResourceSet::Exact("production".parse()?))

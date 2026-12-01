@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use s2_api::v1::{self as api, MaybeKnown};
@@ -9,7 +9,7 @@ use s2_common::{
     stream::{StreamName, StreamNamePrefix},
 };
 
-use super::{Page, validate_rfc3339_timestamp};
+use super::{Page, impl_open_string_enum_traits, validate_rfc3339_timestamp};
 use crate::error::ValidationError;
 
 /// Input for [`list_access_tokens`](crate::S2::list_access_tokens) operation.
@@ -152,7 +152,7 @@ impl ListAllAccessTokensInput {
 }
 
 /// Access token information.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AccessTokenInfo {
     /// Access token ID.
@@ -285,7 +285,7 @@ impl<T> ResourceSet<T> {
             Self::Exact(e) => Some(WireResourceSet::Exact(MaybeEmpty::NonEmpty(e)).into()),
             Self::Prefix(p) => Some(WireResourceSet::Prefix(P::try_from(p)?).into()),
             Self::Unknown(name) => {
-                return Err(ValidationError(format!(
+                return Err(ValidationError::new(format!(
                     "unrecognized resource set variant {name:?} cannot be sent"
                 )));
             }
@@ -370,7 +370,7 @@ impl ReadWritePermissions {
 
 /// Permissions at the operation group level.
 ///
-/// See [`AccessTokenScope::op_group_perms`].
+/// See [`AccessTokenScope::op_groups`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct OperationGroupPermissions {
@@ -474,7 +474,7 @@ impl OperationGroupPermissions {
 /// Individual operation that can be permitted.
 ///
 /// See [`AccessTokenScope::ops`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Operation {
     /// List basins.
@@ -549,6 +549,13 @@ macro_rules! map_operations {
                 }
             }
 
+            fn from_known_str(s: &str) -> Option<Self> {
+                match s {
+                    $($wire => Some(Self::$sdk),)*
+                    _ => None,
+                }
+            }
+
             pub(crate) fn from_api(value: MaybeKnown<api::access::Operation>) -> Self {
                 match value {
                     MaybeKnown::Known(op) => match op {
@@ -599,33 +606,23 @@ map_operations! {
     DeleteNetworkPolicy => (DeleteNetworkPolicy, "delete-network-policy"),
 }
 
-impl AsRef<str> for Operation {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for Operation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(Operation);
 
 /// Scope of an access token.
 ///
 /// **Note:** When issuing a token, the final set of permitted operations is the union of
-/// [`ops`](Self::ops) and the operations permitted by [`op_group_perms`](Self::op_group_perms),
+/// [`ops`](Self::ops) and the operations permitted by [`op_groups`](Self::op_groups),
 /// and must not be empty.
 ///
 /// See [`IssueAccessTokenInput::scope`] and [`AccessTokenInfo::scope`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct AccessTokenScope {
     basins: ResourceSet<BasinName>,
     streams: ResourceSet<StreamName>,
     access_tokens: ResourceSet<AccessTokenId>,
-    op_group_perms: Option<OperationGroupPermissions>,
-    ops: HashSet<Operation>,
+    op_groups: Option<OperationGroupPermissions>,
+    ops: BTreeSet<Operation>,
 }
 
 impl AccessTokenScope {
@@ -640,8 +637,8 @@ impl AccessTokenScope {
     }
 
     /// Create a new [`AccessTokenScope`] with the given operation group permissions.
-    pub fn from_op_group_perms(op_group_perms: OperationGroupPermissions) -> Self {
-        Self::new().with_op_group_perms(op_group_perms)
+    pub fn from_op_groups(op_groups: OperationGroupPermissions) -> Self {
+        Self::new().with_op_groups(op_groups)
     }
 
     /// Return the permitted basins resource set (defaults to [`ResourceSet::None`]).
@@ -664,13 +661,13 @@ impl AccessTokenScope {
 
     /// Return the operation group permissions, if any.
     #[must_use]
-    pub fn op_group_perms(&self) -> Option<OperationGroupPermissions> {
-        self.op_group_perms
+    pub fn op_groups(&self) -> Option<OperationGroupPermissions> {
+        self.op_groups
     }
 
     /// Return the individually permitted operations.
     #[must_use]
-    pub fn ops(&self) -> &HashSet<Operation> {
+    pub fn ops(&self) -> &BTreeSet<Operation> {
         &self.ops
     }
 
@@ -683,9 +680,9 @@ impl AccessTokenScope {
     }
 
     /// Set the access permissions at the operation group level.
-    pub fn with_op_group_perms(self, op_group_perms: OperationGroupPermissions) -> Self {
+    pub fn with_op_groups(self, op_groups: OperationGroupPermissions) -> Self {
         Self {
-            op_group_perms: Some(op_group_perms),
+            op_groups: Some(op_groups),
             ..self
         }
     }
@@ -722,7 +719,7 @@ impl AccessTokenScope {
                 .access_tokens
                 .map(ResourceSet::from_api)
                 .unwrap_or_default(),
-            op_group_perms: value.op_groups.map(OperationGroupPermissions::from_api),
+            op_groups: value.op_groups.map(OperationGroupPermissions::from_api),
             ops: value
                 .ops
                 .map(|ops| ops.into_iter().map(Operation::from_api).collect())
@@ -735,7 +732,7 @@ impl AccessTokenScope {
             basins: self.basins.try_into_api::<BasinNamePrefix>()?,
             streams: self.streams.try_into_api::<StreamNamePrefix>()?,
             access_tokens: self.access_tokens.try_into_api::<AccessTokenIdPrefix>()?,
-            op_groups: self.op_group_perms.map(OperationGroupPermissions::into_api),
+            op_groups: self.op_groups.map(OperationGroupPermissions::into_api),
             ops: if self.ops.is_empty() {
                 None
             } else {
@@ -746,7 +743,7 @@ impl AccessTokenScope {
 }
 
 /// Input for [`issue_access_token`](crate::S2::issue_access_token).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct IssueAccessTokenInput {
     id: AccessTokenId,

@@ -105,7 +105,7 @@ impl EncryptionKey {
     /// Returns [`ValidationError`] if `bytes` is empty.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ValidationError> {
         if bytes.is_empty() {
-            return Err(ValidationError("encryption key must not be empty".into()));
+            return Err(ValidationError::new("encryption key must not be empty"));
         }
         Ok(Self(SecretString::from(Base64::encode_string(bytes))))
     }
@@ -119,10 +119,10 @@ impl EncryptionKey {
     pub fn from_base64(encoded: impl AsRef<str>) -> Result<Self, ValidationError> {
         let trimmed = encoded.as_ref().trim();
         if trimmed.is_empty() {
-            return Err(ValidationError("encryption key must not be empty".into()));
+            return Err(ValidationError::new("encryption key must not be empty"));
         }
         let _decoded = SecretBox::from(Base64::decode_vec(trimmed).map_err(|_| {
-            ValidationError("encryption key must be valid standard padded base64".into())
+            ValidationError::new("encryption key must be valid standard padded base64")
         })?);
         Ok(Self(SecretString::from(trimmed.to_owned())))
     }
@@ -214,12 +214,12 @@ fn parse_endpoint_authority(authority: &str, kind: &str) -> Result<Authority, Va
         // A bare IPv6 address has several colons, which `Authority` cannot tell
         // apart from the port separator.
         if !authority.contains('[') && authority.matches(':').count() > 1 {
-            ValidationError(format!(
+            ValidationError::new(format!(
                 "invalid {kind} endpoint authority: {e}; IPv6 addresses must be enclosed in \
                  brackets, e.g. [::1]:8080"
             ))
         } else {
-            ValidationError(format!("invalid {kind} endpoint authority: {e}"))
+            ValidationError::new(format!("invalid {kind} endpoint authority: {e}"))
         }
     })?;
     if parsed.host().is_empty() {
@@ -246,7 +246,7 @@ fn validate_endpoint_host(host: &str, kind: &str) -> Result<(), ValidationError>
             .into());
         };
         inner.parse::<Ipv6Addr>().map_err(|_| {
-            ValidationError(format!(
+            ValidationError::new(format!(
                 "invalid {kind} endpoint host `{host}`: invalid IPv6 address"
             ))
         })?;
@@ -529,7 +529,7 @@ impl FromStr for Compression {
             "none" => Ok(Self::None),
             "gzip" => Ok(Self::Gzip),
             "zstd" => Ok(Self::Zstd),
-            _ => Err(ValidationError(format!(
+            _ => Err(ValidationError::new(format!(
                 "invalid compression `{s}`: expected `none`, `gzip`, or `zstd`"
             ))),
         }
@@ -583,7 +583,7 @@ impl FromStr for AppendRetryPolicy {
         match s {
             "all" => Ok(Self::All),
             "no_side_effects" => Ok(Self::NoSideEffects),
-            _ => Err(ValidationError(format!(
+            _ => Err(ValidationError::new(format!(
                 "invalid append retry policy `{s}`: expected `all` or `no_side_effects`"
             ))),
         }
@@ -642,7 +642,7 @@ impl FromStr for ReadRetryPolicy {
         match s {
             "budgeted" => Ok(Self::Budgeted),
             "unbounded" => Ok(Self::Unbounded),
-            _ => Err(ValidationError(format!(
+            _ => Err(ValidationError::new(format!(
                 "invalid read retry policy `{s}`: expected `budgeted` or `unbounded`"
             ))),
         }
@@ -1084,6 +1084,9 @@ impl TlsConfig {
 
     /// Use an explicit rustls [`RootCertStore`] for verifying server certificates.
     ///
+    /// Populate the store using the re-exported [`CertificateDer`](crate::types::CertificateDer)
+    /// type (`store.add(CertificateDer::from(der_bytes))`).
+    ///
     /// Replaces the default OS / `webpki-roots` trust store for this client, allowing verified TLS
     /// against private CAs (or custom combined root stores) without enabling
     /// [`with_insecure_skip_cert_verification`](Self::with_insecure_skip_cert_verification). Works
@@ -1266,6 +1269,7 @@ impl S2Config {
     }
 
     /// Return the TLS configuration for HTTPS connections.
+    #[must_use]
     pub fn tls(&self) -> &TlsConfig {
         &self.tls
     }
@@ -1304,9 +1308,8 @@ impl S2Config {
             .default_headers
             .contains_key(http::header::CONTENT_ENCODING)
         {
-            return Err(ValidationError(
-                "Content-Encoding cannot be set in default headers; use S2Config::with_compression instead"
-                    .into(),
+            return Err(ValidationError::new(
+                "Content-Encoding cannot be set in default headers; use S2Config::with_compression instead",
             ));
         }
         for name in [
@@ -1315,7 +1318,7 @@ impl S2Config {
             http::header::TRANSFER_ENCODING,
         ] {
             if self.default_headers.contains_key(&name) {
-                return Err(ValidationError(format!(
+                return Err(ValidationError::new(format!(
                     "{name} cannot be set in default headers; the SDK controls request format and body framing"
                 )));
             }
@@ -1323,7 +1326,7 @@ impl S2Config {
         let user_agent = match &self.user_agent {
             Cow::Borrowed(s) => HeaderValue::from_static(s),
             Cow::Owned(s) => HeaderValue::from_str(s)
-                .map_err(|e| ValidationError(format!("invalid user agent: {e}")))?,
+                .map_err(|e| ValidationError::new(format!("invalid user agent: {e}")))?,
         };
         self.retry.validate()?;
         self.http2.validate()?;
