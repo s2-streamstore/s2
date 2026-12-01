@@ -14,7 +14,9 @@ mod tests;
 pub use bytes::Bytes;
 /// Wall-clock UTC timestamp.
 pub use jiff::Timestamp;
-/// Rustls cryptographic provider for [`S2Config::with_rustls_crypto_provider`].
+/// Rustls root certificate store for [`TlsConfig::with_root_cert_store`].
+pub use rustls::RootCertStore;
+/// Rustls cryptographic provider for [`TlsConfig::with_crypto_provider`].
 pub use rustls::crypto::CryptoProvider;
 /// Access token ID.
 ///

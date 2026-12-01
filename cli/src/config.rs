@@ -421,7 +421,8 @@ pub fn sdk_config(
 
     if config.ssl_no_verify == Some(true) {
         tracing::warn!("SSL certificate verification is disabled.");
-        sdk_config = sdk_config.with_insecure_skip_cert_verification(true);
+        sdk_config = sdk_config
+            .with_tls(s2_sdk::types::TlsConfig::new().with_insecure_skip_cert_verification(true));
     }
 
     Ok(sdk_config)

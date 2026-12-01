@@ -2664,7 +2664,9 @@ async fn spec_c12_close_closes_live_and_handshaking_sockets() {
             .with_connection_timeout(Duration::from_secs(30))
             .with_retry(no_retry_config());
         if scheme == "https" {
-            cfg = cfg.with_insecure_skip_cert_verification(true);
+            cfg = cfg.with_tls(
+                s2_sdk::types::TlsConfig::new().with_insecure_skip_cert_verification(true),
+            );
         }
         let client = S2::new(cfg).unwrap();
         let (basin_name, stream_name) = test_basin_and_stream();

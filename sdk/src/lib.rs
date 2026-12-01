@@ -158,16 +158,20 @@ store). Optional features:
   `rustls-native-roots` and `rustls-webpki-roots` are enabled, the SDK tries native roots first and
   falls back to `webpki-roots` if no native roots are available.
 * Provider resolution order for HTTPS endpoints:
-  1. An explicit provider set on [`S2Config`] (`with_rustls_crypto_provider`,
-     `with_rustls_aws_lc_rs_crypto_provider`, or `with_rustls_ring_crypto_provider`).
+  1. An explicit provider set on [`TlsConfig`](types::TlsConfig) via [`S2Config::with_tls`]
+     ([`with_crypto_provider`](types::TlsConfig::with_crypto_provider),
+     `with_aws_lc_rs_crypto_provider`, or `with_ring_crypto_provider`).
   2. Rustls's process-global default installed via [`CryptoProvider::install_default`](types::CryptoProvider::install_default) (for
      example, a FIPS-validated provider).
   3. Compile-time feature fallback (`rustls-aws-lc-rs`, then `rustls-ring`).
 
   Plaintext `http://` endpoints do not require a TLS provider. When building with
   `default-features = false`, enable at least one root-store feature (`rustls-native-roots` or
-  `rustls-webpki-roots`) for HTTPS endpoints, plus a crypto provider (via feature,
-  [`CryptoProvider::install_default`](types::CryptoProvider::install_default), or [`S2Config::with_rustls_crypto_provider`]).
+  `rustls-webpki-roots`) or pass a custom [`RootCertStore`](types::RootCertStore) via
+  [`TlsConfig::with_root_cert_store`](types::TlsConfig::with_root_cert_store) for HTTPS endpoints,
+  plus a crypto provider (via feature,
+  [`CryptoProvider::install_default`](types::CryptoProvider::install_default), or
+  [`TlsConfig::with_crypto_provider`](types::TlsConfig::with_crypto_provider)).
 
 # Integration tests with s2-lite
 

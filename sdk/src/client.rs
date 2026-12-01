@@ -36,7 +36,7 @@ use tower_service::Service;
 
 use crate::{
     cancel::CancellationToken,
-    types::{Compression, Http2Config},
+    types::{Compression, Http2Config, RootCerts, TlsConfig},
 };
 
 const APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
@@ -874,8 +874,7 @@ pub(crate) fn default_http_connector(connect_timeout: Option<Duration>) -> HttpC
 
 pub(crate) fn default_connector(
     connect_timeout: Option<Duration>,
-    insecure_skip_cert_verification: bool,
-    rustls_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+    tls: &TlsConfig,
 ) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
@@ -883,9 +882,9 @@ pub(crate) fn default_connector(
     if let Some(timeout) = connect_timeout {
         connector.set_connect_timeout(Some(timeout));
     }
-    let rustls_crypto_provider = resolve_rustls_crypto_provider(rustls_crypto_provider)?;
+    let rustls_crypto_provider = resolve_rustls_crypto_provider(tls.crypto_provider.clone())?;
 
-    if insecure_skip_cert_verification {
+    if tls.insecure_skip_cert_verification {
         let builder = HttpsConnectorBuilder::new().with_tls_config(
             rustls::ClientConfig::builder_with_provider(rustls_crypto_provider.clone())
                 .with_safe_default_protocol_versions()
@@ -902,51 +901,80 @@ pub(crate) fn default_connector(
             .wrap_connector(connector));
     }
 
-    build_https_connector_with_roots(rustls_crypto_provider, connector)
+    build_https_connector_with_roots(rustls_crypto_provider, &tls.root_certs, connector)
 }
 
 fn build_https_connector_with_roots(
     rustls_crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+    root_certs: &RootCerts,
     connector: HttpConnector,
 ) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
-    #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
-    let builder = match HttpsConnectorBuilder::new()
-        .with_provider_and_native_roots(rustls_crypto_provider.clone())
-    {
-        Ok(builder) => builder,
-        Err(native_err) => {
-            tracing::debug!(
-                err = %native_err,
-                "native root certificates unavailable; falling back to webpki-roots"
-            );
-            HttpsConnectorBuilder::new()
-                .with_provider_and_webpki_roots(rustls_crypto_provider)
+    let builder = match root_certs {
+        RootCerts::Custom(store) => {
+            if store.is_empty() {
+                return Err(std::io::Error::other(
+                    "TLS root certificate store must not be empty",
+                ));
+            }
+            let tls_config = rustls::ClientConfig::builder_with_provider(rustls_crypto_provider)
+                .with_safe_default_protocol_versions()
                 .map_err(std::io::Error::other)?
+                .with_root_certificates(Arc::clone(store))
+                .with_no_client_auth();
+            HttpsConnectorBuilder::new().with_tls_config(tls_config)
+        }
+        #[cfg(feature = "rustls-native-roots")]
+        RootCerts::Native => {
+            HttpsConnectorBuilder::new().with_provider_and_native_roots(rustls_crypto_provider)?
+        }
+        #[cfg(feature = "rustls-webpki-roots")]
+        RootCerts::Webpki => HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(rustls_crypto_provider)
+            .map_err(std::io::Error::other)?,
+        RootCerts::Default => {
+            #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
+            {
+                match HttpsConnectorBuilder::new()
+                    .with_provider_and_native_roots(rustls_crypto_provider.clone())
+                {
+                    Ok(builder) => builder,
+                    Err(native_err) => {
+                        tracing::debug!(
+                            err = %native_err,
+                            "native root certificates unavailable; falling back to webpki-roots"
+                        );
+                        HttpsConnectorBuilder::new()
+                            .with_provider_and_webpki_roots(rustls_crypto_provider)
+                            .map_err(std::io::Error::other)?
+                    }
+                }
+            }
+            #[cfg(all(feature = "rustls-native-roots", not(feature = "rustls-webpki-roots")))]
+            {
+                HttpsConnectorBuilder::new()
+                    .with_provider_and_native_roots(rustls_crypto_provider)?
+            }
+            #[cfg(all(not(feature = "rustls-native-roots"), feature = "rustls-webpki-roots"))]
+            {
+                HttpsConnectorBuilder::new()
+                    .with_provider_and_webpki_roots(rustls_crypto_provider)
+                    .map_err(std::io::Error::other)?
+            }
+            #[cfg(all(
+                not(feature = "rustls-native-roots"),
+                not(feature = "rustls-webpki-roots")
+            ))]
+            {
+                let _ = (rustls_crypto_provider, connector);
+                return Err(std::io::Error::other(
+                    "no TLS root certificates configured; enable the `rustls-native-roots` or \
+                     `rustls-webpki-roots` feature on `s2-sdk`, or configure \
+                     `TlsConfig::with_root_cert_store(...)`",
+                ));
+            }
         }
     };
 
-    #[cfg(all(feature = "rustls-native-roots", not(feature = "rustls-webpki-roots")))]
-    let builder =
-        HttpsConnectorBuilder::new().with_provider_and_native_roots(rustls_crypto_provider)?;
-
-    #[cfg(all(not(feature = "rustls-native-roots"), feature = "rustls-webpki-roots"))]
-    let builder = HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls_crypto_provider)
-        .map_err(std::io::Error::other)?;
-
-    #[cfg(all(
-        not(feature = "rustls-native-roots"),
-        not(feature = "rustls-webpki-roots")
-    ))]
-    {
-        let _ = (rustls_crypto_provider, connector);
-        Err(std::io::Error::other(
-            "no TLS root certificates configured; enable the `rustls-native-roots` or \
-             `rustls-webpki-roots` feature on `s2-sdk`",
-        ))
-    }
-
-    #[cfg(any(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
     Ok(builder
         .https_only()
         .enable_http2()
@@ -979,7 +1007,7 @@ fn resolve_rustls_crypto_provider_with(
         .ok_or_else(|| {
             std::io::Error::other(
                 "no rustls crypto provider configured; configure \
-                 S2Config::with_rustls_crypto_provider(...) or install a \
+                 TlsConfig::with_crypto_provider(...) or install a \
                  process-global provider with \
                  rustls::crypto::CryptoProvider::install_default()",
             )
@@ -2693,18 +2721,251 @@ mod tests {
     #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     #[test]
     fn default_connector_accepts_explicit_crypto_provider_for_insecure_tls() {
-        let connector = default_connector(None, true, Some(test_rustls_crypto_provider()));
+        let tls = TlsConfig::new()
+            .with_insecure_skip_cert_verification(true)
+            .with_crypto_provider(test_rustls_crypto_provider());
+        let connector = default_connector(None, &tls);
         assert!(connector.is_ok());
+    }
+
+    // Self-signed test root CAs (valid 2020-01-01..2099-01-01) and a server leaf certificate
+    // (SAN: IP:127.0.0.1, EKU: serverAuth) signed by TEST_CA_A_CERT_DER.
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    const TEST_CA_A_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x3c, 0x30, 0x81, 0xe3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x10,
+        0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x14,
+        0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74,
+        0x2d, 0x63, 0x61, 0x5f, 0x61, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31,
+        0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10,
+        0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x63, 0x61, 0x5f,
+        0x61, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x5e, 0xf8,
+        0x85, 0x30, 0xca, 0xf4, 0x10, 0x9b, 0x0e, 0xb7, 0xd5, 0xf1, 0x44, 0x58, 0x0a, 0xbc, 0xa5,
+        0x6b, 0x37, 0xd9, 0x83, 0xed, 0xb0, 0xae, 0xdf, 0xc5, 0xee, 0xcd, 0x29, 0x7c, 0x9b, 0x20,
+        0x0c, 0x0d, 0xb3, 0x2a, 0x97, 0x7a, 0xe4, 0x86, 0xb6, 0x37, 0x8b, 0xaf, 0x95, 0xff, 0x7a,
+        0xae, 0x6e, 0x1e, 0x02, 0x6a, 0x92, 0x00, 0xd5, 0xf6, 0x33, 0x9e, 0xcf, 0xff, 0xc1, 0xf0,
+        0xb9, 0x8d, 0xa3, 0x23, 0x30, 0x21, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01,
+        0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x58, 0x4a,
+        0x11, 0x6e, 0xf2, 0x6e, 0x92, 0xd8, 0xf7, 0x7c, 0x45, 0x75, 0xcd, 0x2f, 0xde, 0xad, 0x6a,
+        0x7f, 0x4b, 0x33, 0xaf, 0x63, 0x02, 0x68, 0x3d, 0x24, 0x41, 0xab, 0xf8, 0x43, 0xe3, 0x84,
+        0x02, 0x21, 0x00, 0xe7, 0xf0, 0x02, 0x6e, 0x53, 0x73, 0x42, 0xbd, 0x20, 0x48, 0xf5, 0xb0,
+        0x75, 0x12, 0x68, 0xcc, 0x61, 0x07, 0x4c, 0x74, 0x71, 0x33, 0x1e, 0xf4, 0xe8, 0x34, 0x5e,
+        0xab, 0x4b, 0x42, 0xff, 0xc1,
+    ];
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    const TEST_CA_B_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x3c, 0x30, 0x81, 0xe3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x10,
+        0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x14,
+        0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74,
+        0x2d, 0x63, 0x61, 0x5f, 0x62, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31,
+        0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10,
+        0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x63, 0x61, 0x5f,
+        0x62, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xce, 0x14,
+        0x22, 0xd3, 0xc7, 0xc8, 0x91, 0x32, 0xde, 0x8c, 0x8a, 0xfb, 0xa3, 0xce, 0x2a, 0x3e, 0x56,
+        0x51, 0xf6, 0x8d, 0x5d, 0x86, 0xd8, 0x79, 0x78, 0x9d, 0x71, 0xd9, 0x7c, 0x8c, 0x3a, 0x6a,
+        0x76, 0x6a, 0xe5, 0xd6, 0x0f, 0x7c, 0x1e, 0x16, 0xff, 0x06, 0x95, 0x8f, 0xf0, 0x03, 0xb5,
+        0xbd, 0xd3, 0x19, 0xbb, 0xa4, 0x7a, 0xa4, 0xcb, 0x71, 0xe8, 0xa0, 0x2a, 0x94, 0x43, 0x2a,
+        0xb2, 0xc6, 0xa3, 0x23, 0x30, 0x21, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01,
+        0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
+        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x1d, 0xdc,
+        0x9d, 0x82, 0xf0, 0x64, 0xd3, 0xa3, 0x27, 0x5a, 0x17, 0x75, 0x46, 0xa6, 0x35, 0xdc, 0xbb,
+        0x2b, 0x40, 0xdd, 0x95, 0x95, 0x1d, 0x66, 0xb2, 0xa1, 0x61, 0xaf, 0x86, 0x95, 0x63, 0xf3,
+        0x02, 0x21, 0x00, 0xfd, 0xbe, 0xcd, 0xe9, 0x55, 0xe2, 0x94, 0xbd, 0x57, 0x8f, 0x8e, 0x82,
+        0x3b, 0xcd, 0x38, 0x2b, 0x29, 0xe8, 0x74, 0x1d, 0x92, 0x6f, 0x7b, 0x36, 0x62, 0x14, 0xbd,
+        0x35, 0x84, 0x62, 0xe7, 0x96,
+    ];
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    const TEST_SERVER_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x5f, 0x30, 0x82, 0x01, 0x06, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02,
+        0x10, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
+        0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73,
+        0x74, 0x2d, 0x63, 0x61, 0x5f, 0x61, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30,
+        0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30,
+        0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30,
+        0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30,
+        0x2e, 0x31, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xb5,
+        0x0b, 0x31, 0xcf, 0xe6, 0x0c, 0x38, 0xf5, 0x88, 0xcd, 0x37, 0x2b, 0xf2, 0x80, 0x6b, 0x4a,
+        0xa1, 0x36, 0xe1, 0x58, 0x59, 0x9b, 0xc3, 0xd7, 0xcf, 0x03, 0x24, 0xe7, 0x3b, 0x3e, 0xe8,
+        0x15, 0x4f, 0xf6, 0xe1, 0xa9, 0x6a, 0x4d, 0x6a, 0x48, 0xe2, 0xc9, 0x66, 0x75, 0x71, 0xa9,
+        0x79, 0x43, 0xc8, 0x06, 0x7d, 0x6c, 0xbe, 0xfe, 0x18, 0xb8, 0x19, 0x6c, 0x8e, 0x65, 0xd3,
+        0xa2, 0xd7, 0x27, 0xa3, 0x46, 0x30, 0x44, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01,
+        0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01,
+        0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04,
+        0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x0f,
+        0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x08, 0x30, 0x06, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01,
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x47, 0x00,
+        0x30, 0x44, 0x02, 0x20, 0x60, 0x48, 0x2d, 0x77, 0x9f, 0x3a, 0xf2, 0x32, 0xe9, 0x28, 0xcf,
+        0x31, 0xc8, 0x0e, 0x68, 0x13, 0x08, 0xe6, 0xae, 0xf4, 0x46, 0x81, 0x55, 0xa3, 0x32, 0xa3,
+        0x1b, 0x8c, 0x6b, 0xde, 0x4d, 0x8a, 0x02, 0x20, 0x3b, 0x8e, 0x57, 0xc8, 0xc9, 0x7e, 0x42,
+        0x2d, 0xeb, 0x16, 0x05, 0x2f, 0xcd, 0x74, 0x95, 0x71, 0x2f, 0xff, 0x49, 0x36, 0xb9, 0xd0,
+        0x67, 0xb2, 0xf5, 0x7d, 0x39, 0x86, 0x6f, 0x24, 0xfc, 0x49,
+    ];
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    const TEST_SERVER_KEY_PKCS8_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0xe7, 0x42, 0xd1, 0x46, 0x2e, 0x6c, 0xea, 0x80, 0xe1,
+        0x04, 0x3e, 0x66, 0xf0, 0xd0, 0xea, 0x23, 0x4d, 0x20, 0x0a, 0x38, 0x25, 0x15, 0x4a, 0x46,
+        0xba, 0x73, 0x66, 0x6b, 0x8c, 0x7e, 0xc8, 0x89, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xb5,
+        0x0b, 0x31, 0xcf, 0xe6, 0x0c, 0x38, 0xf5, 0x88, 0xcd, 0x37, 0x2b, 0xf2, 0x80, 0x6b, 0x4a,
+        0xa1, 0x36, 0xe1, 0x58, 0x59, 0x9b, 0xc3, 0xd7, 0xcf, 0x03, 0x24, 0xe7, 0x3b, 0x3e, 0xe8,
+        0x15, 0x4f, 0xf6, 0xe1, 0xa9, 0x6a, 0x4d, 0x6a, 0x48, 0xe2, 0xc9, 0x66, 0x75, 0x71, 0xa9,
+        0x79, 0x43, 0xc8, 0x06, 0x7d, 0x6c, 0xbe, 0xfe, 0x18, 0xb8, 0x19, 0x6c, 0x8e, 0x65, 0xd3,
+        0xa2, 0xd7, 0x27,
+    ];
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    fn spawn_test_tls_server(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let cert = rustls::pki_types::CertificateDer::from(TEST_SERVER_CERT_DER.to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(TEST_SERVER_KEY_PKCS8_DER.to_vec()),
+        );
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"h2".to_vec()];
+        let server_config = Arc::new(server_config);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut tcp, _)) = listener.accept() else {
+                return;
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = rustls::ServerConnection::new(server_config).unwrap();
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[tokio::test]
+    async fn default_connector_verifies_custom_root_cert_store_and_rejects_empty() {
+        let provider = test_rustls_crypto_provider();
+
+        let empty_tls = TlsConfig::new()
+            .with_crypto_provider(provider.clone())
+            .with_root_cert_store(rustls::RootCertStore::empty());
+        assert!(empty_tls.validate().is_err());
+        let err = default_connector(None, &empty_tls).err().unwrap();
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "unexpected error: {err}"
+        );
+
+        let mut matching_store = rustls::RootCertStore::empty();
+        matching_store
+            .add(rustls::pki_types::CertificateDer::from(
+                TEST_CA_A_CERT_DER.to_vec(),
+            ))
+            .unwrap();
+        let matching_tls = TlsConfig::new()
+            .with_crypto_provider(provider.clone())
+            .with_root_cert_store(matching_store);
+        assert!(matching_tls.validate().is_ok());
+        assert_eq!(matching_tls.root_cert_store().unwrap().len(), 1);
+
+        let (addr, server) = spawn_test_tls_server(provider.clone());
+        let uri: Uri = format!("https://{addr}").parse().unwrap();
+        let mut connector = default_connector(Some(Duration::from_secs(5)), &matching_tls).unwrap();
+        std::future::poll_fn(|cx| connector.poll_ready(cx))
+            .await
+            .unwrap();
+        let io = connector
+            .call(uri)
+            .await
+            .expect("matching custom root CA should verify server certificate");
+        drop(io);
+        server.join().unwrap();
+
+        let mut wrong_store = rustls::RootCertStore::empty();
+        wrong_store
+            .add(rustls::pki_types::CertificateDer::from(
+                TEST_CA_B_CERT_DER.to_vec(),
+            ))
+            .unwrap();
+        let wrong_tls = TlsConfig::new()
+            .with_crypto_provider(provider.clone())
+            .with_root_cert_store(wrong_store);
+        assert!(wrong_tls.validate().is_ok());
+
+        let (addr, server) = spawn_test_tls_server(provider);
+        let uri: Uri = format!("https://{addr}").parse().unwrap();
+        let mut connector = default_connector(Some(Duration::from_secs(5)), &wrong_tls).unwrap();
+        std::future::poll_fn(|cx| connector.poll_ready(cx))
+            .await
+            .unwrap();
+        let Err(err) = connector.call(uri).await else {
+            panic!("unrelated custom root CA must reject server certificate");
+        };
+        let chain = format_error_chain(err.as_ref());
+        assert!(
+            chain.contains("UnknownIssuer") || chain.contains("certificate"),
+            "expected certificate verification failure, got: {chain}"
+        );
+        server.join().unwrap();
     }
 
     #[cfg(all(
         any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
-        any(feature = "rustls-native-roots", feature = "rustls-webpki-roots"),
+        feature = "rustls-webpki-roots",
     ))]
     #[test]
-    fn default_connector_builds_verified_tls_connector() {
-        let connector = default_connector(None, false, Some(test_rustls_crypto_provider()));
-        assert!(connector.is_ok());
+    fn default_connector_builds_verified_tls_connector_with_webpki_roots() {
+        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
+        assert!(default_connector(None, &tls).is_ok());
+        assert!(default_connector(None, &tls.with_webpki_roots()).is_ok());
+    }
+
+    #[cfg(all(
+        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
+        feature = "rustls-native-roots",
+    ))]
+    #[test]
+    fn default_connector_builds_verified_tls_connector_with_native_roots() {
+        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
+        match default_connector(None, &tls.clone().with_native_roots()) {
+            Ok(_) => {
+                assert!(default_connector(None, &tls).is_ok());
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "unexpected native-roots error: {err}"
+                );
+                #[cfg(not(feature = "rustls-webpki-roots"))]
+                {
+                    let default_err = default_connector(None, &tls).err().unwrap();
+                    assert_eq!(
+                        default_err.kind(),
+                        std::io::ErrorKind::NotFound,
+                        "unexpected default native-roots error: {default_err}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(all(
@@ -2714,9 +2975,8 @@ mod tests {
     ))]
     #[test]
     fn default_connector_errors_without_any_root_store_feature() {
-        let err = default_connector(None, false, Some(test_rustls_crypto_provider()))
-            .err()
-            .unwrap();
+        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
+        let err = default_connector(None, &tls).err().unwrap();
         assert!(
             err.to_string()
                 .contains("no TLS root certificates configured"),
@@ -3178,7 +3438,8 @@ mod tests {
         );
         assert!(
             crate::types::S2Config::new("test-token")
-                .rustls_crypto_provider
+                .tls()
+                .crypto_provider()
                 .is_none()
         );
     }
@@ -3214,8 +3475,8 @@ mod tests {
         // S2Config::new leaves the explicit provider unset so process defaults are honored, while
         // still resolving cleanly via the compile-time feature fallback.
         let config = crate::types::S2Config::new("test-token");
-        assert!(config.rustls_crypto_provider.is_none());
-        assert!(resolve_rustls_crypto_provider(config.rustls_crypto_provider).is_ok());
+        assert!(config.tls().crypto_provider().is_none());
+        assert!(resolve_rustls_crypto_provider(config.tls().crypto_provider().cloned()).is_ok());
     }
 
     // spec: r1 C13d

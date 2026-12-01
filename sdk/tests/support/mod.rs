@@ -294,7 +294,9 @@ impl StallingTlsServer {
         let config = configure(
             S2Config::new("test-token")
                 .with_endpoints(endpoints)
-                .with_insecure_skip_cert_verification(true),
+                .with_tls(
+                    s2_sdk::types::TlsConfig::new().with_insecure_skip_cert_verification(true),
+                ),
         );
         S2::new(config).expect("valid S2 client")
     }
