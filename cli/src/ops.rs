@@ -828,7 +828,7 @@ where
                     match res {
                         Some(Ok(record)) => {
                             if let Err(err) = record.validate() {
-                                yield Err(CliError::RecordReaderInit(err.message));
+                                yield Err(CliError::op(OpKind::Append, err));
                                 return;
                             }
                             stashed_bytes = record.metered_bytes();

@@ -1236,7 +1236,7 @@ impl AppendSession {
     ) -> Result<BatchSubmitTicket, AppendError> {
         let input = input.into();
         input
-            .validate_for_write()
+            .validate()
             .map_err(|e| self.shared.context.format_validation(e))?;
         let bytes = input.metered_bytes();
         self.shared.submit_batch(input, bytes).await
@@ -1386,7 +1386,7 @@ impl BatchSubmitPermit {
     pub fn submit(self, input: impl Into<AppendInput>) -> Result<BatchSubmitTicket, AppendError> {
         let input = input.into();
         input
-            .validate_for_write()
+            .validate()
             .map_err(|e| self.append_permit.shared().context.format_validation(e))?;
         let metered = input.metered_bytes();
         self.append_permit.accept_batch(metered, input)
@@ -1507,12 +1507,13 @@ impl ProducerBatcher {
         linger: Duration,
     ) -> Self {
         Self {
-            acc: BatchAccumulator::new_validated_limits(
+            acc: BatchAccumulator::from_parts(
                 BatchLimits {
                     records: max_batch_records,
                     bytes: max_batch_bytes,
                 },
                 fencing_token,
+                None,
             ),
             permit: None,
             ack_txs: Vec::new(),

@@ -1037,9 +1037,7 @@ impl S2Stream {
 
         let scope = self.client.stream_scope("append", &self.name, false);
         // Validate inputs before encoding or sending (`A2`, `F2`, `C12`).
-        input
-            .validate_for_write()
-            .map_err(|e| scope.validation(e))?;
+        input.validate().map_err(|e| scope.validation(e))?;
         let headers = self
             .headers(stream_config)
             .map_err(|e| scope.validation(e))?;

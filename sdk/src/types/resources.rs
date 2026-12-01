@@ -913,8 +913,7 @@ impl ListBasinsInput {
     /// Validate `prefix` and `start_after` for this list request.
     ///
     /// Enforces the same filter checks as [`S2::list_basins`](crate::S2::list_basins). Calling
-    /// `validate()` directly lets callers reject invalid filters eagerly (for example, at
-    /// configuration parse time).
+    /// `validate()` directly lets callers reject invalid filters eagerly.
     ///
     /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
     /// the server.
@@ -1648,7 +1647,7 @@ impl ListStreamsInput {
     ///
     /// Enforces the same filter checks as
     /// [`S2Basin::list_streams`](crate::S2Basin::list_streams). Calling `validate()` directly
-    /// lets callers reject invalid filters eagerly (for example, at configuration parse time).
+    /// lets callers reject invalid filters eagerly.
     ///
     /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
     /// the server.

@@ -29,9 +29,10 @@ impl FencingToken {
     }
 
     pub(crate) fn validate_len(len: usize) -> Result<(), ValidationError> {
-        if len > MAX_FENCING_TOKEN_LENGTH {
+        if len > Self::MAX_LEN {
             return Err(ValidationError::new(format!(
-                "fencing token exceeds {MAX_FENCING_TOKEN_LENGTH} bytes in length",
+                "fencing token exceeds {} bytes in length",
+                Self::MAX_LEN,
             )));
         }
         Ok(())
@@ -538,10 +539,6 @@ impl AppendInput {
     /// command), has a fencing token exceeding `36` bytes, or would overflow `u64` when adding
     /// `records().len()` to `match_seq_num()`.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_for_write()
-    }
-
-    pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
         if self.records.is_empty() {
             return Err(ValidationError::new("batch is empty"));
         }

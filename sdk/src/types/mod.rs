@@ -188,10 +188,10 @@ where
     S: std::str::FromStr<Err = ValidationError>,
 {
     if !prefix.is_empty() {
-        let _ = prefix.parse::<P>()?;
+        prefix.parse::<P>()?;
     }
     if !start_after.is_empty() {
-        let _ = start_after.parse::<S>()?;
+        start_after.parse::<S>()?;
     }
     Ok(())
 }
