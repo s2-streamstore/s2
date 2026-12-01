@@ -64,17 +64,25 @@ use crate::error::ValidationError;
 /// Record count and metered byte limits for a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BatchLimits {
-    /// Number of records.
-    pub count: usize,
-    /// Metered bytes.
+    /// Maximum number of records.
+    pub records: usize,
+    /// Maximum metered bytes.
     pub bytes: usize,
 }
 
-/// Maximum record batch limits (`1000` records, `1 MiB` metered bytes).
-pub const RECORD_BATCH_MAX: BatchLimits = BatchLimits {
-    count: s2_common::caps::RECORD_BATCH_MAX.count,
-    bytes: s2_common::caps::RECORD_BATCH_MAX.bytes,
-};
+impl BatchLimits {
+    /// Maximum record batch limits (`1000` records, `1 MiB` metered bytes).
+    pub const MAX: Self = Self {
+        records: s2_common::caps::RECORD_BATCH_MAX.count,
+        bytes: s2_common::caps::RECORD_BATCH_MAX.bytes,
+    };
+
+    /// Minimum valid record batch limits (`1` record, `8` metered bytes).
+    pub const MIN: Self = Self {
+        records: 1,
+        bytes: 8,
+    };
+}
 
 pub(crate) const ONE_MIB: usize = 1024 * 1024;
 pub(crate) const RFC3339_MIN: Timestamp = Timestamp::constant(-62_167_219_200, 0);
@@ -169,6 +177,23 @@ pub(crate) fn validate_metrics_timestamp(
         return Err(err());
     }
     u32::try_from(ts.as_second()).map_err(|_| err())
+}
+
+pub(crate) fn validate_list_filters<P, S>(
+    prefix: &str,
+    start_after: &str,
+) -> Result<(), ValidationError>
+where
+    P: std::str::FromStr<Err = ValidationError>,
+    S: std::str::FromStr<Err = ValidationError>,
+{
+    if !prefix.is_empty() {
+        prefix.parse::<P>()?;
+    }
+    if !start_after.is_empty() {
+        start_after.parse::<S>()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn request_token() -> String {

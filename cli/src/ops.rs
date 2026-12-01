@@ -827,15 +827,11 @@ where
                 res = records.next(), if stashed_record.is_none() => {
                     match res {
                         Some(Ok(record)) => {
-                            let bytes = record.metered_bytes();
-                            if bytes > s2_sdk::types::RECORD_BATCH_MAX.bytes {
-                                yield Err(CliError::RecordReaderInit(format!(
-                                    "record size in metered bytes ({bytes}) exceeds {}",
-                                    s2_sdk::types::RECORD_BATCH_MAX.bytes
-                                )));
+                            if let Err(err) = record.validate() {
+                                yield Err(CliError::op(OpKind::Append, err));
                                 return;
                             }
-                            stashed_bytes = bytes;
+                            stashed_bytes = record.metered_bytes();
                             stashed_record = Some(record);
                         }
                         Some(Err(e)) => {

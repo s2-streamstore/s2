@@ -1,7 +1,8 @@
 //! Errors returned by the SDK.
 //!
 //! Client construction, retry overrides, standalone batchers, and validated value types
-//! (`S2::new`, `S2::from_env`, `with_retry`, `Batcher::new`, `TryBatcher::new`, `batch_iter`)
+//! (`S2::new`, `S2::from_env`, `with_retry`, `BatchAccumulator::from_config`, `BatchIter::new`,
+//! `TryBatchIter::new`, `Batcher::new`, `TryBatcher::new`)
 //! return [`ValidationError`]. Every client, basin, stream, and session operation (including
 //! synchronous session/producer openers `append_session`, `producer`, `read_session`, and
 //! `read_batch_session`) returns the narrowest error enum for its surface ([`RequestError`],

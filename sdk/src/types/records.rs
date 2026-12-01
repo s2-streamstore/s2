@@ -5,18 +5,21 @@ use rand::RngExt;
 use s2_api::v1 as api;
 use s2_common::record::MAX_FENCING_TOKEN_LENGTH;
 
-use super::{RECORD_BATCH_MAX, ReadRetryPolicy, StreamConfig};
+use super::{BatchLimits, ReadRetryPolicy, StreamConfig};
 use crate::error::{ProtocolError, ValidationError};
 
 /// Token for fencing appends to a stream.
 ///
-/// **Note:** It must not exceed 36 bytes in length.
+/// **Note:** It must not exceed [`FencingToken::MAX_LEN`] (`36`) bytes in length.
 ///
 /// See [`CommandRecord::fence`] and [`AppendInput::fencing_token`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FencingToken(String);
 
 impl FencingToken {
+    /// Maximum length of a fencing token in bytes (`36`).
+    pub const MAX_LEN: usize = MAX_FENCING_TOKEN_LENGTH;
+
     pub(crate) fn from_server(value: String) -> Self {
         Self(value)
     }
@@ -26,9 +29,10 @@ impl FencingToken {
     }
 
     pub(crate) fn validate_len(len: usize) -> Result<(), ValidationError> {
-        if len > MAX_FENCING_TOKEN_LENGTH {
+        if len > Self::MAX_LEN {
             return Err(ValidationError::new(format!(
-                "fencing token exceeds {MAX_FENCING_TOKEN_LENGTH} bytes in length",
+                "fencing token exceeds {} bytes in length",
+                Self::MAX_LEN,
             )));
         }
         Ok(())
@@ -254,20 +258,47 @@ impl AppendRecord {
         }
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
-        let metered_bytes = self.metered_bytes();
-        if metered_bytes > RECORD_BATCH_MAX.bytes {
-            return Err(ValidationError::new(format!(
-                "record size in metered bytes ({metered_bytes}) exceeds {}",
-                RECORD_BATCH_MAX.bytes
-            )));
-        }
+    /// Validate this record against the protocol record limits (`A2`).
+    ///
+    /// [`S2Stream::append`](crate::S2Stream::append),
+    /// [`AppendSession::submit`](crate::append_session::AppendSession::submit),
+    /// [`Producer::submit`](crate::producer::Producer::submit), and the standalone batchers in
+    /// [`batching`](crate::batching) call this automatically. Calling `validate()` directly lets
+    /// callers reject oversized records or invalid fence commands before doing pre-write work.
+    ///
+    /// Note that this checks the protocol `1 MiB` ceiling; a
+    /// [`Producer`](crate::producer::Producer), [`Batcher`](crate::batching::Batcher),
+    /// [`BatchIter`](crate::batching::BatchIter), or
+    /// [`BatchAccumulator`](crate::batching::BatchAccumulator) configured with a smaller
+    /// `max_batch_bytes` limit can still reject a smaller record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if the record's metered size exceeds `1 MiB` or if it is a
+    /// fence command record whose body exceeds `36` bytes.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_for_write().map(|_| ())
+    }
+
+    pub(crate) fn validate_fence_command(&self) -> Result<(), ValidationError> {
         if self.headers.len() == 1
             && self.headers[0].name.is_empty()
             && self.headers[0].value.as_ref() == CommandRecord::FENCE
         {
             FencingToken::validate_len(self.body.len())?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
+        let metered_bytes = self.metered_bytes();
+        if metered_bytes > BatchLimits::MAX.bytes {
+            return Err(ValidationError::new(format!(
+                "record size in metered bytes ({metered_bytes}) exceeds {}",
+                BatchLimits::MAX.bytes
+            )));
+        }
+        self.validate_fence_command()?;
         Ok(metered_bytes)
     }
 
@@ -404,10 +435,12 @@ impl From<CommandRecord> for AppendRecord {
 /// [`AppendSession::submit`](crate::append_session::AppendSession::submit).
 ///
 /// A valid batch contains between `1` and `1000` records with a total metered size not exceeding
-/// `1 MiB` (`A2`). Validation is performed when the input is passed to an append operation.
+/// `1 MiB` (`A2`). Validation is performed when the input is passed to an append operation (or
+/// eagerly via [`AppendInput::validate`]).
 ///
-/// See [`Batcher`](crate::batching::Batcher) for automatic batching of records that handles these
-/// constraints.
+/// See [`BatchAccumulator`](crate::batching::BatchAccumulator) for building suitably-sized
+/// batches imperatively, [`BatchIter`](crate::batching::BatchIter) for iterators, and
+/// [`Batcher`](crate::batching::Batcher) for async record streams.
 #[derive(Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct AppendInput {
@@ -440,10 +473,12 @@ impl AppendInput {
     /// Create a new [`AppendInput`] from an iterator of records (such as an array, [`Vec`], or
     /// iterator of [`AppendRecord`] or [`CommandRecord`]).
     ///
-    /// Consumes the entire iterator eagerly into memory; for large finite iterators use
-    /// [`batch_iter`](crate::batching::batch_iter), and for unbounded record streams use
-    /// [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If you
-    /// already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation directly.
+    /// Consumes the entire iterator eagerly into memory; to accumulate a single suitably-sized
+    /// batch use [`BatchAccumulator`](crate::batching::BatchAccumulator), for large finite
+    /// iterators use [`BatchIter`](crate::batching::BatchIter), and for unbounded record streams
+    /// use [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If
+    /// you already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation
+    /// directly.
     ///
     /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
     /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and
@@ -454,7 +489,7 @@ impl AppendInput {
         R: Into<AppendRecord>,
     {
         let iter = records.into_iter();
-        let cap = iter.size_hint().0.min(RECORD_BATCH_MAX.count);
+        let cap = iter.size_hint().0.min(BatchLimits::MAX.records);
         let mut records = Vec::with_capacity(cap);
         let mut metered_bytes = 0usize;
         for record in iter {
@@ -489,25 +524,45 @@ impl AppendInput {
         self.metered_bytes
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+    /// Validate this append input against protocol batch and record limits (`A2`).
+    ///
+    /// [`S2Stream::append`](crate::S2Stream::append),
+    /// [`S2Stream::append_with_stream_config`](crate::S2Stream::append_with_stream_config), and
+    /// [`AppendSession::submit`](crate::append_session::AppendSession::submit) call this
+    /// automatically. Calling `validate()` directly lets callers reject invalid batches before
+    /// doing pre-write work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if the batch is empty, contains more than `1000` records,
+    /// exceeds `1 MiB` in metered bytes, contains an invalid record (such as a `> 36`-byte fence
+    /// command), has a fencing token exceeding `36` bytes, or would overflow `u64` when adding
+    /// `records().len()` to `match_seq_num()`.
+    pub fn validate(&self) -> Result<(), ValidationError> {
         if self.records.is_empty() {
             return Err(ValidationError::new("batch is empty"));
         }
-        if self.records.len() > RECORD_BATCH_MAX.count {
+        if self.records.len() > BatchLimits::MAX.records {
             return Err(ValidationError::new(format!(
                 "number of records in the batch ({}) exceeds {}",
                 self.records.len(),
-                RECORD_BATCH_MAX.count
+                BatchLimits::MAX.records
+            )));
+        }
+        if self.metered_bytes > BatchLimits::MAX.bytes {
+            // Check individual records first so a single oversized record gets the specific
+            // per-record size error before reporting the aggregate batch size error.
+            for record in &self.records {
+                record.validate_for_write()?;
+            }
+            return Err(ValidationError::new(format!(
+                "batch size in metered bytes ({}) exceeds {}",
+                self.metered_bytes,
+                BatchLimits::MAX.bytes
             )));
         }
         for record in &self.records {
-            record.validate_for_write()?;
-        }
-        if self.metered_bytes > RECORD_BATCH_MAX.bytes {
-            return Err(ValidationError::new(format!(
-                "batch size in metered bytes ({}) exceeds {}",
-                self.metered_bytes, RECORD_BATCH_MAX.bytes
-            )));
+            record.validate_fence_command()?;
         }
         if let Some(match_seq_num) = self.match_seq_num
             && match_seq_num

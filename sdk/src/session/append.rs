@@ -20,7 +20,7 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     api::{BasinClient, SessionOpenError, Streaming},
-    batching::{BatchAccumulator, Linger, MatchSeqState, RECORD_BATCH_MIN},
+    batching::{BatchAccumulator, Linger, MatchSeqState},
     cancel::CancellationToken,
     client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
@@ -32,8 +32,8 @@ use crate::{
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     types::{
-        AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, FencingToken, ONE_MIB,
-        StreamConfig, StreamName,
+        AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, BatchLimits,
+        FencingToken, ONE_MIB, StreamConfig, StreamName,
     },
 };
 
@@ -49,10 +49,10 @@ pub(crate) fn validate_reserve_bytes(
     max_bytes: usize,
     context: &ErrorContext,
 ) -> Result<(), AppendError> {
-    if bytes < RECORD_BATCH_MIN.bytes {
+    if bytes < BatchLimits::MIN.bytes {
         return Err(AppendError::Validation(context.format_validation(format!(
             "reserved bytes ({bytes}) must be at least {}",
-            RECORD_BATCH_MIN.bytes
+            BatchLimits::MIN.bytes
         ))));
     }
     if bytes > max_bytes {
@@ -1363,7 +1363,7 @@ impl AppendSession {
     ) -> Result<BatchSubmitTicket, AppendError> {
         let input = input.into();
         input
-            .validate_for_write()
+            .validate()
             .map_err(|e| self.shared.context.format_validation(e))?;
         let bytes = input.metered_bytes();
         self.shared.submit_batch(input, bytes).await
@@ -1513,7 +1513,7 @@ impl BatchSubmitPermit {
     pub fn submit(self, input: impl Into<AppendInput>) -> Result<BatchSubmitTicket, AppendError> {
         let input = input.into();
         input
-            .validate_for_write()
+            .validate()
             .map_err(|e| self.append_permit.shared().context.format_validation(e))?;
         let metered = input.metered_bytes();
         self.append_permit.accept_batch(metered, input)
@@ -1682,11 +1682,13 @@ impl ProducerBatcher {
         linger: Duration,
     ) -> Self {
         Self {
-            acc: BatchAccumulator::with_capacity(
-                max_batch_records,
-                max_batch_bytes,
+            acc: BatchAccumulator::from_parts(
+                BatchLimits {
+                    records: max_batch_records,
+                    bytes: max_batch_bytes,
+                },
                 fencing_token,
-                0,
+                None,
             ),
             permit: None,
             settlement: None,
@@ -1705,11 +1707,12 @@ impl ProducerBatcher {
         compression: s2s::CompressionAlgorithm,
     ) {
         let record_bytes = sub.permit.reserved_bytes();
-        if !self.acc.is_empty() && self.acc.would_overflow(record_bytes) {
+        if !self.acc.is_empty() && !self.acc.can_fit_bytes(record_bytes) {
             self.cut(inflight, compression);
         }
         let was_empty = self.acc.is_empty();
-        self.acc.push(sub.record, record_bytes, sub.match_seq_num);
+        self.acc
+            .push_validated(sub.record, record_bytes, sub.match_seq_num);
         match &mut self.permit {
             Some(existing) => existing.merge(sub.permit),
             None => self.permit = Some(sub.permit),
@@ -1730,10 +1733,9 @@ impl ProducerBatcher {
         compression: s2s::CompressionAlgorithm,
     ) {
         self.linger.disarm();
-        if self.acc.is_empty() {
+        let Some(input) = self.acc.take() else {
             return;
-        }
-        let input = self.acc.take();
+        };
         let settlement = self
             .settlement
             .take()

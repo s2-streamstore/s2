@@ -78,6 +78,26 @@ impl ListAccessTokensInput {
         self.start_after = start_after;
     }
 
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2::list_access_tokens`](crate::S2::list_access_tokens). Calling `validate()` directly
+    /// lets callers reject invalid filters eagerly.
+    ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID
+    /// prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<AccessTokenIdPrefix, AccessTokenIdStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
+    }
+
     pub(crate) fn try_into_api(
         self,
     ) -> Result<api::access::ListAccessTokensRequest, ValidationError> {
@@ -142,6 +162,24 @@ impl ListAllAccessTokensInput {
             start_after: start_after.into(),
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2::list_all_access_tokens`](crate::S2::list_all_access_tokens), which validates lazily
+    /// on the first page fetch. Calling `validate()` directly lets callers reject invalid filters
+    /// eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID
+    /// prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<AccessTokenIdPrefix, AccessTokenIdStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn into_list_input(self) -> ListAccessTokensInput {

@@ -86,8 +86,9 @@ Choose the append surface that matches your workload:
   [`unacked_batches`](append_session::AppendSession::unacked_batches),
   [`acked_batches`](append_session::AppendSession::acked_batches),
   [`last_ack`](append_session::AppendSession::last_ack)). Standalone batching helpers
-  live in [`batching`] ([`Batcher`](batching::Batcher), [`TryBatcher`](batching::TryBatcher),
-  [`batch_iter`](batching::batch_iter), and [`try_batch_iter`](batching::try_batch_iter)).
+  live in [`batching`] ([`BatchAccumulator`](batching::BatchAccumulator),
+  [`BatchIter`](batching::BatchIter), [`TryBatchIter`](batching::TryBatchIter),
+  [`Batcher`](batching::Batcher), and [`TryBatcher`](batching::TryBatcher)).
 
 ## Reading Records
 
