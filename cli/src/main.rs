@@ -920,7 +920,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             );
 
             let mut stream_config = SdkStreamConfig::new()
-                .with_retention_policy(RetentionPolicy::Age(3600))
+                .with_retention_policy(RetentionPolicy::AgeSecs(3600))
                 .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(60))
                 .with_timestamping(
                     TimestampingConfig::new()

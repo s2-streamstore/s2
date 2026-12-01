@@ -9,7 +9,7 @@ use std::{
 
 use s2_sdk::{
     error::ReadError,
-    read_session::ReadSession,
+    session::ReadSession,
     types::{EncryptionKey, ReadInput, ReadRetryPolicy, ReadStart},
 };
 
@@ -1582,7 +1582,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0),
         ] {
             assert!(matches!(
-                stream.read_session(bad_input.clone()),
+                stream.read_session(bad_input),
                 Err(ReadError::Validation(_))
             ));
             assert!(matches!(
@@ -2187,4 +2187,55 @@ async fn spec_c12_r9d_client_close_aborts_established_read_session_never_connect
             "iter {iter}: C12/R9d expected ReadError::Aborted, got {err:?}"
         );
     }
+}
+
+// spec: r1 R7d, R8
+#[tokio::test]
+async fn spec_r7d_read_session_is_open_multi_record_batch_and_debug() {
+    let server = MockH2Server::start(|_conn_id, _req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        let batch = proto_read_batch_records(&[0, 1], Some(2));
+        s2s.send_regular(&batch, false, false);
+        s2s.send_eof();
+    })
+    .await;
+
+    let stream = server.stream(no_retry_config());
+    let mut rs = stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(2))
+        .unwrap();
+    assert!(rs.is_open());
+    assert!(format!("{rs:?}").contains("is_open: true"));
+
+    {
+        let mut cu = rs.until_caught_up();
+        assert!(cu.session().is_open());
+        let first = cu.next().await.unwrap().unwrap();
+        assert_eq!(first.seq_num, 0);
+        // Record 1 of the 2-record batch is still buffered; session stays open until it is
+        // delivered.
+        assert!(cu.session().is_open());
+        let second = cu.next().await.unwrap().unwrap();
+        assert_eq!(second.seq_num, 1);
+        assert!(!cu.session().is_open());
+        assert!(cu.next().await.is_none());
+    }
+
+    assert!(!rs.is_open());
+    assert!(format!("{rs:?}").contains("is_open: false"));
+    assert!(rs.next().await.is_none());
+    assert!(!rs.is_open());
+
+    let mut rbs = stream
+        .read_batch_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(2))
+        .unwrap();
+    assert!(rbs.is_open());
+    assert!(format!("{rbs:?}").contains("is_open: true"));
+    let batch = rbs.next().await.unwrap().unwrap();
+    assert_eq!(batch.records.len(), 2);
+    assert!(!rbs.is_open());
+    assert!(format!("{rbs:?}").contains("is_open: false"));
+    assert!(rbs.next().await.is_none());
 }

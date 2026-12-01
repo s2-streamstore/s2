@@ -15,7 +15,6 @@ use tracing::{Instrument, Span, debug, debug_span};
 use crate::{
     SyncCell,
     api::{BasinClient, SessionOpenError, Streaming},
-    batching::ReusableSleep,
     cancel::{CancellationToken, ShutdownWait},
     error::{
         AbortedError, ClientClosedError, ConnectionLostError, ErrorContext, ProtocolError,
@@ -24,6 +23,7 @@ use crate::{
     reconnect::AdvisedReconnects,
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
+    timer::ReusableSleep,
     types::{BasinName, ReadBatch, ReadInput, SequencedRecord, StreamName, StreamPosition},
 };
 
@@ -150,12 +150,18 @@ enum BatchPoll {
 struct ActiveTransport {
     client: BasinClient,
     phase: DriverPhase,
-    shutdown: CancellationToken,
     shutdown_wait: ShutdownWait,
 }
 
+/// Active lifecycle state separating lock-free atomic `shutdown` inspection (`R7d` `is_open`) from
+/// `&mut self`-only transport state (`SyncCell`).
+struct ActiveLifecycle {
+    shutdown: CancellationToken,
+    transport: SyncCell<ActiveTransport>,
+}
+
 enum StreamLifecycle {
-    Active(Box<SyncCell<ActiveTransport>>),
+    Active(Box<ActiveLifecycle>),
     /// Terminal item already returned (error or limit-exhausting final record/batch); next poll
     /// emits `None` and transitions to `Terminated`.
     PendingEof,
@@ -209,7 +215,7 @@ impl ReadSessionCore {
         let retry_backoff =
             RetryBackoff::for_read(&client.base().retry_config(), input.retry_policy());
         let refreshes_tokens = client.base().refreshes_tokens();
-        let (start, end, _) = input.into_api_parts();
+        let (start, end) = input.into_api_parts();
         debug_assert!(!read_limits_exhausted(&end));
         let baseline_wait = end.wait;
         let initial_next_seq_num = if start.clamp == Some(true) {
@@ -237,12 +243,14 @@ impl ReadSessionCore {
             advised_reconnects: AdvisedReconnects::default(),
             idle_since: None,
             cursor_timestamp: None,
-            lifecycle: StreamLifecycle::Active(Box::new(SyncCell::new(ActiveTransport {
-                client,
-                phase: DriverPhase::Idle,
+            lifecycle: StreamLifecycle::Active(Box::new(ActiveLifecycle {
                 shutdown,
-                shutdown_wait: ShutdownWait::default(),
-            }))),
+                transport: SyncCell::new(ActiveTransport {
+                    client,
+                    phase: DriverPhase::Idle,
+                    shutdown_wait: ShutdownWait::default(),
+                }),
+            })),
         })
     }
 
@@ -259,12 +267,28 @@ impl ReadSessionCore {
             || self.baseline_wait.is_some()
     }
 
-    fn active_mut(&mut self) -> &mut ActiveTransport {
-        match &mut self.lifecycle {
-            StreamLifecycle::Active(active) => active.get_mut(),
+    fn active_lifecycle(&self) -> &ActiveLifecycle {
+        match &self.lifecycle {
+            StreamLifecycle::Active(active) => active,
             StreamLifecycle::PendingEof | StreamLifecycle::Terminated => {
                 unreachable!("active read session transport accessed after end")
             }
+        }
+    }
+
+    fn active_mut(&mut self) -> &mut ActiveTransport {
+        match &mut self.lifecycle {
+            StreamLifecycle::Active(active) => active.transport.get_mut(),
+            StreamLifecycle::PendingEof | StreamLifecycle::Terminated => {
+                unreachable!("active read session transport accessed after end")
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match &self.lifecycle {
+            StreamLifecycle::Active(active) => !active.shutdown.is_cancelled(),
+            StreamLifecycle::PendingEof | StreamLifecycle::Terminated => false,
         }
     }
 
@@ -300,7 +324,7 @@ impl ReadSessionCore {
     /// Commit a terminal close, honoring any concurrent client shutdown (`R9d`), and release live
     /// client/transport resources (`C12`).
     fn finish_session(&mut self, close: TerminalClose) -> TerminalClose {
-        if self.active_mut().shutdown.is_cancelled() {
+        if self.active_lifecycle().shutdown.is_cancelled() {
             return self.abort_now();
         }
         self.release_with(close)
@@ -333,7 +357,7 @@ impl ReadSessionCore {
     }
 
     fn abort_if_shutdown(&mut self) -> Result<(), TerminalClose> {
-        if self.active_mut().shutdown.is_cancelled() {
+        if self.active_lifecycle().shutdown.is_cancelled() {
             return Err(self.abort_now());
         }
         Ok(())
@@ -349,8 +373,17 @@ impl ReadSessionCore {
     /// Register `cx` with the client shutdown token before returning `Poll::Pending`, or abort
     /// immediately if `S2::close()` already fired.
     fn pending_or_abort(&mut self, cx: &mut Context<'_>) -> Poll<BatchPoll> {
-        let active = self.active_mut();
-        if active.shutdown_wait.poll(&active.shutdown, cx) {
+        let cancelled = match &mut self.lifecycle {
+            StreamLifecycle::Active(active) => active
+                .transport
+                .get_mut()
+                .shutdown_wait
+                .poll(&active.shutdown, cx),
+            StreamLifecycle::PendingEof | StreamLifecycle::Terminated => {
+                unreachable!("active read session transport accessed after end")
+            }
+        };
+        if cancelled {
             return Poll::Ready(BatchPoll::Closed(self.abort_now()));
         }
         Poll::Pending
@@ -703,7 +736,7 @@ pub struct UntilCaughtUp<'a, S> {
 
 impl<S> UntilCaughtUp<'_, S> {
     /// Return a shared reference to the underlying session for inspecting progress
-    /// (`next_seq_num`, `last_observed_tail`, `is_caught_up`) while catching up.
+    /// (`next_seq_num`, `last_observed_tail`, `is_caught_up`, `is_open`) while catching up.
     #[must_use]
     pub fn session(&self) -> &S {
         self.session
@@ -819,6 +852,7 @@ impl fmt::Debug for ReadSession {
         f.debug_struct("ReadSession")
             .field("basin", &self.core.basin)
             .field("stream", &self.core.stream)
+            .field("is_open", &self.is_open())
             .field("next_seq_num", &self.core.state.next_seq_num)
             .field("last_observed_tail", &self.core.state.last_observed_tail)
             .field("is_caught_up", &self.core.state.is_caught_up())
@@ -898,6 +932,16 @@ impl ReadSession {
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         self.core.state.is_caught_up()
+    }
+
+    /// Return whether this read session is still open (`R7d`).
+    ///
+    /// Returns `false` once the session closes for any reason—a stop condition (including on
+    /// delivery of the final record of a `count`- or `bytes`-exhausting batch), a terminal error,
+    /// or [`S2::close`](crate::S2::close) aborting the session even while parked.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.core.is_open()
     }
 
     fn poll_next_inner(
@@ -983,6 +1027,7 @@ impl fmt::Debug for ReadBatchSession {
         f.debug_struct("ReadBatchSession")
             .field("basin", &self.core.basin)
             .field("stream", &self.core.stream)
+            .field("is_open", &self.is_open())
             .field("next_seq_num", &self.core.state.next_seq_num)
             .field("last_observed_tail", &self.core.state.last_observed_tail)
             .field("is_caught_up", &self.core.state.is_caught_up())
@@ -1061,6 +1106,16 @@ impl ReadBatchSession {
     #[must_use]
     pub fn is_caught_up(&self) -> bool {
         self.core.state.is_caught_up()
+    }
+
+    /// Return whether this read session is still open (`R7d`).
+    ///
+    /// Returns `false` once the session closes for any reason—a stop condition (including on
+    /// delivery of the final record of a `count`- or `bytes`-exhausting batch), a terminal error,
+    /// or [`S2::close`](crate::S2::close) aborting the session even while parked.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.core.is_open()
     }
 
     fn poll_next_inner(
@@ -1347,7 +1402,7 @@ mod tests {
 
     fn test_basin_client(retry: RetryConfig) -> BasinClient {
         let config = S2Config::new("test-token")
-            .with_endpoints(S2Endpoints::for_endpoint("http://127.0.0.1:1").unwrap())
+            .with_endpoints(S2Endpoints::single("http://127.0.0.1:1").unwrap())
             .with_retry(retry);
         let base = BaseClient::init(&config).unwrap();
         BasinClient::init("test-basin".parse().unwrap(), &config.endpoints, base)
@@ -1431,7 +1486,7 @@ mod tests {
         // 1. Clean end cannot mask an Aborted close when client shutdown is already cancelled.
         let (mut session, tx) =
             test_session_with_active_stream(ReadInput::new(ReadStart::SeqNum(0)).with_count(2));
-        session.core.active_mut().shutdown.cancel();
+        session.core.active_lifecycle().shutdown.cancel();
         drop(tx);
         assert!(matches!(
             session.next().await,
@@ -1448,7 +1503,7 @@ mod tests {
             ReadInput::new(crate::types::ReadStart::SeqNum(0)),
         )
         .unwrap();
-        let shutdown = session.core.active_mut().shutdown.clone();
+        let shutdown = session.core.active_lifecycle().shutdown.clone();
         let mut item = Some(Err(ReadError::ConnectionLost(
             ConnectionLostError::new_with_context(
                 "conn reset during close",
@@ -1481,7 +1536,7 @@ mod tests {
             ReadInput::new(crate::types::ReadStart::SeqNum(0)),
         )
         .unwrap();
-        let shutdown = session.core.active_mut().shutdown.clone();
+        let shutdown = session.core.active_lifecycle().shutdown.clone();
         session.core.active_mut().phase = DriverPhase::Active(ActiveAttempt::new(
             Streaming::from_stream_with_chunks_for_test(
                 futures_util::stream::poll_fn(move |_cx| {
@@ -1503,7 +1558,7 @@ mod tests {
         send(&tx, &[0, 1], Some(2), false);
         assert_eq!(session.next().await.unwrap().unwrap().seq_num, 0);
         assert_eq!(session.next_seq_num(), Some(1));
-        session.core.active_mut().shutdown.cancel();
+        session.core.active_lifecycle().shutdown.cancel();
         assert!(matches!(
             session.next().await,
             Some(Err(ReadError::Aborted(_)))
@@ -1533,7 +1588,7 @@ mod tests {
             session.core.active_mut().phase,
             DriverPhase::Backoff(_)
         ));
-        session.core.active_mut().shutdown.cancel();
+        session.core.active_lifecycle().shutdown.cancel();
         let err = session.next().await.unwrap().unwrap_err();
         assert!(matches!(err, ReadError::Aborted(_)), "{err:?}");
         assert!(
@@ -1644,7 +1699,7 @@ mod tests {
         }
         // R8a: pending client shutdown does not fire during until_caught_up() while already caught
         // up, but DOES fire on the next normal pull!
-        session.core.active_mut().shutdown.cancel();
+        session.core.active_lifecycle().shutdown.cancel();
         assert!(session.until_caught_up().next().await.is_none());
         assert!(session.core.is_active());
         assert!(matches!(
@@ -2075,7 +2130,7 @@ mod tests {
         ));
 
         // Closing the session drops the active transport (including backoff Sleep) immediately.
-        session.core.active_mut().shutdown.cancel();
+        session.core.active_lifecycle().shutdown.cancel();
         assert!(matches!(
             session.next().await,
             Some(Err(ReadError::Aborted(_)))
@@ -2105,7 +2160,7 @@ mod tests {
             max_session.core.active_mut().phase,
             DriverPhase::Backoff(_)
         ));
-        max_session.core.active_mut().shutdown.cancel();
+        max_session.core.active_lifecycle().shutdown.cancel();
         assert!(matches!(
             max_session.next().await,
             Some(Err(ReadError::Aborted(_)))
@@ -2146,7 +2201,7 @@ mod tests {
     #[test]
     fn opening_read_session_outside_tokio_runtime_does_not_panic() {
         let config = S2Config::new("test-token")
-            .with_endpoints(S2Endpoints::for_endpoint("http://127.0.0.1:1").unwrap());
+            .with_endpoints(S2Endpoints::single("http://127.0.0.1:1").unwrap());
         let s2 = crate::S2::new(config).unwrap();
         let stream = s2
             .basin("test-basin".parse().unwrap())

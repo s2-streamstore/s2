@@ -75,19 +75,19 @@ impl Page<StreamInfo> {
     }
 }
 
-type BoxedListStream<T> = Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>>>;
+type BoxedListing<T> = Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>>>;
 
 /// Paginated stream of values returned by `list_all_*` operations.
 ///
 /// Implements [`futures_core::Stream`] and provides an inherent [`next`](Self::next) method for
 /// iterating without importing `StreamExt`.
 #[must_use = "streams do nothing unless polled"]
-pub struct ListStream<T> {
-    inner: SyncCell<BoxedListStream<T>>,
+pub struct Listing<T> {
+    inner: SyncCell<BoxedListing<T>>,
     terminated: bool,
 }
 
-impl<T> ListStream<T> {
+impl<T> Listing<T> {
     pub(crate) fn new(
         stream: impl Stream<Item = Result<T, RequestError>> + Send + 'static,
     ) -> Self {
@@ -107,15 +107,15 @@ impl<T> ListStream<T> {
     }
 }
 
-impl<T> fmt::Debug for ListStream<T> {
+impl<T> fmt::Debug for Listing<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ListStream")
+        f.debug_struct("Listing")
             .field("terminated", &self.terminated)
             .finish_non_exhaustive()
     }
 }
 
-impl<T> Stream for ListStream<T> {
+impl<T> Stream for Listing<T> {
     type Item = Result<T, RequestError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -130,7 +130,7 @@ impl<T> Stream for ListStream<T> {
     }
 }
 
-impl<T> FusedStream for ListStream<T> {
+impl<T> FusedStream for Listing<T> {
     fn is_terminated(&self) -> bool {
         self.terminated
     }
@@ -247,7 +247,7 @@ pub enum RetentionPolicy {
     ///
     /// The server requires a value greater than `0`; validation of positivity is left to the
     /// server.
-    Age(u64),
+    AgeSecs(u64),
     /// Records are retained indefinitely unless explicitly trimmed.
     Infinite,
     /// A policy this version of the SDK does not recognize, by its wire name.
@@ -257,22 +257,13 @@ pub enum RetentionPolicy {
 }
 
 impl RetentionPolicy {
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
-        match self {
-            Self::Age(_) | Self::Infinite => Ok(()),
-            Self::Unknown(name) => Err(ValidationError::new(format!(
-                "unrecognized retention policy variant {name:?} cannot be sent"
-            ))),
-        }
-    }
-
     pub(crate) fn from_api(value: MaybeKnown<api::config::RetentionPolicy>) -> Self {
         let value = match value {
             MaybeKnown::Known(value) => value,
             MaybeKnown::Unknown(name) => return Self::Unknown(name),
         };
         match value {
-            api::config::RetentionPolicy::Age(secs) => Self::Age(secs),
+            api::config::RetentionPolicy::Age(secs) => Self::AgeSecs(secs),
             api::config::RetentionPolicy::Infinite(_) => Self::Infinite,
         }
     }
@@ -281,7 +272,7 @@ impl RetentionPolicy {
         self,
     ) -> Result<MaybeKnown<api::config::RetentionPolicy>, ValidationError> {
         let known = match self {
-            Self::Age(secs) => api::config::RetentionPolicy::Age(secs),
+            Self::AgeSecs(secs) => api::config::RetentionPolicy::Age(secs),
             Self::Infinite => {
                 api::config::RetentionPolicy::Infinite(api::config::InfiniteRetention {})
             }
@@ -533,13 +524,6 @@ impl StreamConfig {
             delete_on_empty: Some(delete_on_empty),
             ..self
         }
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
-        if let Some(retention_policy) = &self.retention_policy {
-            retention_policy.validate()?;
-        }
-        Ok(())
     }
 
     pub(crate) fn from_api(value: api::config::StreamConfig) -> Self {

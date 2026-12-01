@@ -7,9 +7,9 @@ use s2_api::v1::stream::proto::{
 };
 use s2_sdk::{
     S2,
-    append_session::{AppendSessionConfig, BatchSubmitTicket},
     error::{AppendError, S2Error},
-    producer::{ProducerConfig, RecordAck, RecordSubmitTicket},
+    producer::{ProducerConfig, RecordAck, RecordTicket},
+    session::{AppendSessionConfig, BatchTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, FencingToken, S2Config,
         S2Endpoints, StreamPosition,
@@ -326,8 +326,8 @@ impl ActiveAttempt {
 }
 
 enum Ticket {
-    Batch(BatchSubmitTicket),
-    Record(RecordSubmitTicket),
+    Batch(BatchTicket),
+    Record(RecordTicket),
 }
 
 enum TicketOutcome {
@@ -601,7 +601,7 @@ impl AppendStateRunner {
             });
         }
 
-        let endpoints = S2Endpoints::for_endpoint(endpoint_url).expect("valid endpoints");
+        let endpoints = S2Endpoints::single(endpoint_url).expect("valid endpoints");
         let client = S2::new(
             S2Config::new("test-token")
                 .with_endpoints(endpoints)

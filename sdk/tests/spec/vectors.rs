@@ -24,14 +24,13 @@ use s2_api::v1::{
 };
 use s2_sdk::{
     S2,
-    append_session::AppendSessionConfig,
     batching::{
         BatchAccumulator, BatchIter, BatchPush, Batcher, BatcherConfig, TryBatchError,
         TryBatchIter, TryBatcher,
     },
     error::{AppendError, ReadError, RequestError, S2Error, ValidationError},
     producer::ProducerConfig,
-    read_session::{ReadBatchSession, ReadSession},
+    session::{AppendSessionConfig, ReadBatchSession, ReadSession},
     types::{
         AccessTokenId, AccessTokenScope, AccountMetricSet, AppendInput, AppendRecord, BasinConfig,
         BasinMetricSet, BasinName, BasinReconfiguration, CommandRecord, Compression,
@@ -184,7 +183,7 @@ fn spec_vectors_endpoints() {
 
             assert_endpoint_expect(&label, &basin, result, &case.expect);
         } else if let Some(token) = &case.access_token {
-            let result = S2::new(S2Config::new(token.clone())).map(|_| S2Endpoints::for_cloud());
+            let result = S2::new(S2Config::new(token.clone())).map(|_| S2Endpoints::cloud());
             assert_endpoint_expect(&label, &basin, result, &case.expect);
         } else if let Some(endpoints) = &case.endpoints {
             let result: Result<S2Endpoints, ValidationError> =
@@ -198,7 +197,7 @@ fn spec_vectors_endpoints() {
                         "S2_BASIN_ENDPOINT" => Ok(basin_ep.clone()),
                         _ => Err(VarError::NotPresent),
                     }),
-                    (None, None) => Ok(S2Endpoints::for_cloud()),
+                    (None, None) => Ok(S2Endpoints::cloud()),
                 }
                 .and_then(|ep| {
                     S2::new(S2Config::new("token").with_endpoints(ep.clone()))?;
@@ -421,7 +420,7 @@ async fn spec_vectors_numbers() {
     assert!(!file.cases.is_empty());
 
     let dummy_record = AppendRecord::new("");
-    let http_endpoints = S2Endpoints::for_endpoint("http://localhost:8080").unwrap();
+    let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
     let (basin_name, stream_name) = test_basin_and_stream();
     let seen_query = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
     let unary_server = MockH2Server::start({
@@ -574,7 +573,7 @@ async fn spec_vectors_numbers() {
                     match raw.parse::<u64>() {
                         Ok(v) => {
                             let input = apply_limit(ReadInput::new(ReadStart::TAIL), v);
-                            let rs = stream.read_session(input.clone());
+                            let rs = stream.read_session(input);
                             let rbs = stream.read_batch_session(input);
                             assert_eq!(rs.is_ok(), expect_valid, "{label}");
                             assert_eq!(rbs.is_ok(), expect_valid, "{label}");
@@ -685,9 +684,9 @@ async fn spec_vectors_numbers() {
                         assert!(expect_valid, "{label}");
                         assert_eq!(
                             s2_sdk::types::StreamConfig::new()
-                                .with_retention_policy(RetentionPolicy::Age(secs))
+                                .with_retention_policy(RetentionPolicy::AgeSecs(secs))
                                 .retention_policy(),
-                            Some(&RetentionPolicy::Age(secs)),
+                            Some(&RetentionPolicy::AgeSecs(secs)),
                             "{label}"
                         );
                     }
@@ -1884,42 +1883,11 @@ async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent
         "{err:?}"
     );
 
-    let err = stream
-        .append_with_stream_config(sample_append_input(), unknown_stream_cfg.clone())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AppendError::Validation(_)), "{err:?}");
-
-    let err = stream
-        .read(ReadInput::new(ReadStart::SeqNum(0)).with_stream_config(unknown_stream_cfg.clone()))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, ReadError::Validation(_)), "{err:?}");
-
-    let bad_append_session_cfg =
-        AppendSessionConfig::new().with_stream_config(unknown_stream_cfg.clone());
-    assert!(bad_append_session_cfg.validate().is_err());
-    let err = stream.append_session(bad_append_session_cfg).unwrap_err();
-    assert!(matches!(err, AppendError::Validation(_)), "{err:?}");
-
-    let bad_producer_cfg = ProducerConfig::new().with_stream_config(unknown_stream_cfg.clone());
-    assert!(bad_producer_cfg.validate().is_err());
-    let err = stream.producer(bad_producer_cfg).unwrap_err();
-    assert!(matches!(err, AppendError::Validation(_)), "{err:?}");
-
-    let err = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_stream_config(unknown_stream_cfg.clone()),
-        )
-        .unwrap_err();
-    assert!(matches!(err, ReadError::Validation(_)), "{err:?}");
-
-    let err = stream
-        .read_batch_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_stream_config(unknown_stream_cfg),
-        )
-        .unwrap_err();
-    assert!(matches!(err, ReadError::Validation(_)), "{err:?}");
+    let err = stream.with_stream_config(unknown_stream_cfg).unwrap_err();
+    assert!(
+        err.message.contains("with_stream_config") && err.message.contains("max_bytes"),
+        "{err:?}"
+    );
 
     let slug: NetworkPolicySlug = "pol".parse().unwrap();
     let err = s2
@@ -2174,6 +2142,8 @@ struct ReadStateExpect {
     last_observed_tail: Option<ReadStatePos>,
     is_caught_up: bool,
     #[serde(default)]
+    is_open: Option<bool>,
+    #[serde(default)]
     iteration: Option<IterationExpect>,
 }
 
@@ -2327,6 +2297,13 @@ impl ReadStateSession {
         match self {
             Self::Records(s) => s.is_caught_up(),
             Self::Batches(s) => s.is_caught_up(),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match self {
+            Self::Records(s) => s.is_open(),
+            Self::Batches(s) => s.is_open(),
         }
     }
 
@@ -2630,6 +2607,9 @@ impl ReadStateHarness {
             expect.is_caught_up,
             "{label}: is_caught_up"
         );
+        if let Some(expected_open) = expect.is_open {
+            assert_eq!(session.is_open(), expected_open, "{label}: is_open");
+        }
     }
 
     async fn await_replacement_request(
@@ -2984,7 +2964,7 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
     h.assert_no_unexpected_requests(&case_label);
 }
 
-// spec: r1 D4, R1, R6, R6a, R7, R7a, R7b, R7c, R8, R8a, R8b, R8c, R9, R9a, R9b, R9c, R9d, R10a
+// spec: r1 D4, R1, R6, R6a, R7, R7a, R7b, R7c, R7d, R8, R8a, R8b, R8c, R9, R9a, R9b, R9c, R9d, R10a
 // spec: r1 R10b, R10c, T6a, T6b
 #[tokio::test]
 async fn spec_vectors_read_state() {
@@ -3338,7 +3318,7 @@ struct BatcherExpectSpec {
     end: String,
 }
 
-// spec: r1 A2, A5, A5b, D5
+// spec: r1 A2, A5, A5b, A5c, D5
 #[tokio::test]
 async fn spec_vectors_batcher() {
     let file: BatcherFile = read_json("sdk/vectors/batcher.json");
@@ -3564,7 +3544,7 @@ async fn spec_vectors_batcher() {
             assert_batches("Batcher", &actual);
             assert_eq!(end, expect.end, "{label} (Batcher): end");
 
-            let mut lazy_iter = BatchIter::new(built_records, cfg).unwrap();
+            let mut lazy_iter = BatchIter::new(built_records.clone(), cfg.clone()).unwrap();
             let mut actual = Vec::new();
             let mut end = "clean".to_owned();
             for item in &mut lazy_iter {
@@ -3586,6 +3566,62 @@ async fn spec_vectors_batcher() {
             );
             assert_batches("BatchIter", &actual);
             assert_eq!(end, expect.end, "{label} (BatchIter): end");
+
+            let mut acc = BatchAccumulator::from_config(cfg).unwrap();
+            let mut actual = Vec::new();
+            let mut end = "clean".to_owned();
+            for rec in built_records {
+                let pending = match acc.try_push(rec) {
+                    Ok(BatchPush::Pushed) => {
+                        if acc.is_full() {
+                            actual.push(acc.take().expect("full accumulator must yield a batch"));
+                        }
+                        None
+                    }
+                    Ok(BatchPush::Full(rec)) => {
+                        actual.push(acc.take().expect("Full implies non-empty accumulator"));
+                        Some(rec)
+                    }
+                    Err(err) => {
+                        assert!(
+                            err.to_string().starts_with("batch_accumulator: "),
+                            "{label} (BatchAccumulator): validation error missing E7 context: {err}"
+                        );
+                        end = "ValidationError".to_owned();
+                        break;
+                    }
+                };
+                if let Some(rec) = pending {
+                    match acc.try_push(rec) {
+                        Ok(BatchPush::Pushed) => {
+                            if acc.is_full() {
+                                actual
+                                    .push(acc.take().expect("full accumulator must yield a batch"));
+                            }
+                        }
+                        Ok(BatchPush::Full(_)) => {
+                            panic!(
+                                "{label} (BatchAccumulator): validated record must fit in empty accumulator"
+                            );
+                        }
+                        Err(err) => {
+                            assert!(
+                                err.to_string().starts_with("batch_accumulator: "),
+                                "{label} (BatchAccumulator): validation error missing E7 context: {err}"
+                            );
+                            end = "ValidationError".to_owned();
+                            break;
+                        }
+                    }
+                }
+            }
+            if end == "clean"
+                && let Some(batch) = acc.take()
+            {
+                actual.push(batch);
+            }
+            assert_batches("BatchAccumulator", &actual);
+            assert_eq!(end, expect.end, "{label} (BatchAccumulator): end");
         }
     }
 

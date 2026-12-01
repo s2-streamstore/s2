@@ -84,7 +84,6 @@ impl BatchLimits {
     };
 }
 
-pub(crate) const ONE_MIB: usize = 1024 * 1024;
 pub(crate) const RFC3339_MIN: Timestamp = Timestamp::constant(-62_167_219_200, 0);
 
 macro_rules! impl_open_string_enum_traits {

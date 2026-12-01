@@ -351,7 +351,7 @@ impl From<crate::types::ResolvedStreamConfig> for StreamConfigView {
         Self {
             storage_class,
             retention_policy: match retention_policy {
-                s2_sdk::types::RetentionPolicy::Age(secs) => {
+                s2_sdk::types::RetentionPolicy::AgeSecs(secs) => {
                     compact_duration(std::time::Duration::from_secs(secs))
                 }
                 s2_sdk::types::RetentionPolicy::Infinite => "infinite".to_owned(),
@@ -801,7 +801,7 @@ mod tests {
     #[test]
     fn stream_views_resolve_defaults_and_format_durations() {
         let config = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(172_800))
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(172_800))
             .with_delete_on_empty(
                 s2_sdk::types::DeleteOnEmptyConfig::new().with_min_age_secs(3600),
             );
@@ -844,7 +844,7 @@ mod tests {
     fn omitted_and_explicit_defaults_render_identically() {
         let omitted = s2_sdk::types::StreamConfig::new();
         let explicit = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(604_800))
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(604_800))
             .with_timestamping(
                 s2_sdk::types::TimestampingConfig::new()
                     .with_mode(s2_sdk::types::TimestampingMode::ClientPrefer)
@@ -886,10 +886,10 @@ mod tests {
     fn basin_defaults_view_matches_equivalent_stream_view() {
         let basin = s2_sdk::types::BasinConfig::new().with_default_stream_config(
             s2_sdk::types::StreamConfig::new()
-                .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(259_200)),
+                .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(259_200)),
         );
         let stream = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(259_200));
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(259_200));
 
         assert_eq!(
             basin_stream_defaults_view(basin).expect("defaults view renders"),
@@ -902,7 +902,7 @@ mod tests {
         let infinite = s2_sdk::types::StreamConfig::new()
             .with_retention_policy(s2_sdk::types::RetentionPolicy::Infinite);
         let finite = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(604_800));
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(604_800));
 
         let diffs = field_diffs(
             &stream_view(infinite).expect("infinite view renders"),

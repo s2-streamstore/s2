@@ -8,7 +8,6 @@
 use std::{
     convert::Infallible,
     fmt,
-    future::Future,
     iter::FusedIterator,
     pin::Pin,
     task::{Context, Poll},
@@ -17,57 +16,14 @@ use std::{
 
 use futures_core::{FusedStream, Stream};
 use pin_project_lite::pin_project;
-use tokio::time::{Instant, Sleep};
 
 pub use crate::types::BatchLimits;
 use crate::{
     error::ValidationError,
+    limits::{validate_max_batch_bytes, validate_max_batch_records, validate_record_size},
+    timer::Linger,
     types::{AppendInput, AppendRecord, FencingToken},
 };
-
-pub(crate) fn validate_max_batch_bytes(max_batch_bytes: usize) -> Result<(), ValidationError> {
-    if max_batch_bytes < BatchLimits::MIN.bytes {
-        return Err(ValidationError::new(format!(
-            "max_batch_bytes ({max_batch_bytes}) must be at least {}",
-            BatchLimits::MIN.bytes
-        )));
-    }
-    if max_batch_bytes > BatchLimits::MAX.bytes {
-        return Err(ValidationError::new(format!(
-            "max_batch_bytes ({max_batch_bytes}) must not exceed {}",
-            BatchLimits::MAX.bytes
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_max_batch_records(max_batch_records: usize) -> Result<(), ValidationError> {
-    if max_batch_records < BatchLimits::MIN.records {
-        return Err(ValidationError::new(format!(
-            "max_batch_records ({max_batch_records}) must be at least {}",
-            BatchLimits::MIN.records
-        )));
-    }
-    if max_batch_records > BatchLimits::MAX.records {
-        return Err(ValidationError::new(format!(
-            "max_batch_records ({max_batch_records}) must not exceed {}",
-            BatchLimits::MAX.records
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_record_size(
-    metered_bytes: usize,
-    max_batch_bytes: usize,
-) -> Result<(), ValidationError> {
-    if metered_bytes > max_batch_bytes {
-        return Err(ValidationError::new(format!(
-            "record size in metered bytes ({metered_bytes}) exceeds max_batch_bytes ({max_batch_bytes})",
-        )));
-    }
-    Ok(())
-}
 
 fn match_seq_overflow_error() -> ValidationError {
     ValidationError::new("match_seq_num overflow: batch end sequence number exceeds u64::MAX")
@@ -1037,7 +993,7 @@ impl<S> fmt::Debug for Batcher<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Batcher")
             .field("accumulator", &self.core.acc)
-            .field("linger", &self.core.linger.duration)
+            .field("linger", &self.core.linger.duration())
             .field("terminated", &self.core.terminated)
             .finish_non_exhaustive()
     }
@@ -1047,95 +1003,9 @@ impl<S> fmt::Debug for TryBatcher<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TryBatcher")
             .field("accumulator", &self.core.acc)
-            .field("linger", &self.core.linger.duration)
+            .field("linger", &self.core.linger.duration())
             .field("terminated", &self.core.terminated)
             .finish_non_exhaustive()
-    }
-}
-
-/// Lazily-boxed Tokio [`Sleep`] that rebinds cleanly if moved across Tokio runtimes.
-///
-/// Boxing keeps caller-owned `Send` streams (`Batcher`, `TryBatcher`, `ReadSession`) `Unpin`, and
-/// checking `Handle::current().id()` prevents resetting a timer bound to a dropped runtime's wheel.
-#[derive(Default)]
-pub(crate) struct ReusableSleep {
-    pub(crate) sleep: Option<(tokio::runtime::Id, Pin<Box<Sleep>>)>,
-}
-
-impl ReusableSleep {
-    pub(crate) fn poll_until(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
-        if Instant::now() >= deadline {
-            return Poll::Ready(());
-        }
-        let runtime_id = tokio::runtime::Handle::current().id();
-        if self.sleep.as_ref().is_some_and(|(id, _)| *id != runtime_id) {
-            self.sleep = None;
-        }
-        let (_, sleep) = self
-            .sleep
-            .get_or_insert_with(|| (runtime_id, Box::pin(tokio::time::sleep_until(deadline))));
-        if sleep.deadline() != deadline {
-            sleep.as_mut().reset(deadline);
-        }
-        sleep.as_mut().poll(cx)
-    }
-}
-
-/// Reusable linger timer shared by [`BatcherCore`] and [`Producer`](crate::producer::Producer).
-///
-/// Tracks the logical deadline separately from the Tokio timer wheel so records arriving before
-/// the deadline never reset a `Sleep` unnecessarily.
-pub(crate) struct Linger {
-    duration: Duration,
-    deadline: Option<Instant>,
-    sleep: ReusableSleep,
-}
-
-impl Linger {
-    pub(crate) fn new(duration: Duration) -> Self {
-        Self {
-            duration,
-            deadline: None,
-            sleep: ReusableSleep::default(),
-        }
-    }
-
-    pub(crate) fn is_zero(&self) -> bool {
-        self.duration.is_zero()
-    }
-
-    pub(crate) fn arm_now(&mut self) {
-        if !self.duration.is_zero() {
-            self.deadline = Instant::now().checked_add(self.duration);
-        }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.deadline = None;
-    }
-
-    pub(crate) fn elapsed(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
-    pub(crate) fn poll_sleep(&mut self, cx: &mut Context<'_>) -> bool {
-        self.deadline
-            .is_some_and(|dl| self.sleep.poll_until(dl, cx).is_ready())
-    }
-
-    pub(crate) fn is_armed(&self) -> bool {
-        self.deadline.is_some()
-    }
-
-    pub(crate) async fn wait(&mut self) {
-        std::future::poll_fn(|cx| {
-            if self.poll_sleep(cx) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
     }
 }
 

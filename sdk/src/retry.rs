@@ -9,7 +9,7 @@ use rand::{RngExt, rng};
 use tokio::time::Instant;
 
 use crate::{
-    batching::ReusableSleep,
+    timer::ReusableSleep,
     types::{ReadRetryPolicy, RetryConfig},
 };
 

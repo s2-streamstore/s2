@@ -219,7 +219,7 @@ pub fn resolve_stream_config(
     let defaults = s2_common::config::StreamConfig::default();
     let default_retention = match defaults.retention_policy {
         s2_common::config::RetentionPolicy::Age(duration) => {
-            sdk::types::RetentionPolicy::Age(duration.as_secs())
+            sdk::types::RetentionPolicy::AgeSecs(duration.as_secs())
         }
         s2_common::config::RetentionPolicy::Infinite() => sdk::types::RetentionPolicy::Infinite,
     };
@@ -477,7 +477,7 @@ impl From<sdk::types::TimestampingConfig> for TimestampingConfig {
 impl From<RetentionPolicy> for sdk::types::RetentionPolicy {
     fn from(policy: RetentionPolicy) -> Self {
         match policy {
-            RetentionPolicy::Age(d) => sdk::types::RetentionPolicy::Age(d.as_secs()),
+            RetentionPolicy::Age(d) => sdk::types::RetentionPolicy::AgeSecs(d.as_secs()),
             RetentionPolicy::Infinite => sdk::types::RetentionPolicy::Infinite,
             RetentionPolicy::Unknown(name) => sdk::types::RetentionPolicy::Unknown(name),
         }
@@ -487,7 +487,7 @@ impl From<RetentionPolicy> for sdk::types::RetentionPolicy {
 impl From<sdk::types::RetentionPolicy> for RetentionPolicy {
     fn from(policy: sdk::types::RetentionPolicy) -> Self {
         match policy {
-            sdk::types::RetentionPolicy::Age(secs) => {
+            sdk::types::RetentionPolicy::AgeSecs(secs) => {
                 RetentionPolicy::Age(Duration::from_secs(secs))
             }
             sdk::types::RetentionPolicy::Infinite => RetentionPolicy::Infinite,

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use s2_sdk::{
     S2,
-    append_session::AppendSessionConfig,
     producer::ProducerConfig,
+    session::AppendSessionConfig,
     types::{AppendRecord, BasinName, ReadInput, ReadStart, StreamName, Timestamp},
 };
 

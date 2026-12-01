@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .reconfigure_stream(
             stream_name,
             StreamReconfiguration::new()
-                .with_retention_policy(RetentionPolicy::Age(10 * 24 * 3600)),
+                .with_retention_policy(RetentionPolicy::AgeSecs(10 * 24 * 3600)),
         )
         .await?;
     println!("{config:#?}");
