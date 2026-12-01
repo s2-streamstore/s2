@@ -3263,3 +3263,142 @@ async fn spec_vectors_batcher() {
         "expected exactly 1 unrepresentable u64 timestamp skip in batcher.json"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T3: retry_after.json
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RetryAfterFile {
+    cases: Vec<RetryAfterCase>,
+}
+
+#[derive(Deserialize)]
+struct RetryAfterCase {
+    rule: String,
+    name: String,
+    values: Vec<String>,
+    expect: Option<u64>,
+}
+
+// spec: r1 T3
+#[tokio::test]
+async fn spec_vectors_retry_after() {
+    let file: RetryAfterFile = read_json("sdk/vectors/retry_after.json");
+    assert!(!file.cases.is_empty());
+
+    let mut header_sets: Vec<Vec<String>> = Vec::new();
+    for case in &file.cases {
+        assert_eq!(case.rule, "T3", "unexpected rule in retry_after.json");
+        let label = format!("[{}] {}", case.rule, case.name);
+        let values: Vec<&str> = case.values.iter().map(String::as_str).collect();
+        let expected = case.expect.map(Duration::from_millis);
+        assert_eq!(
+            s2_sdk::parse_retry_after_ms_values(&values),
+            expected,
+            "{label}: values={values:?}"
+        );
+        if case.values.len() > 1 {
+            header_sets.push(case.values.clone());
+        }
+    }
+    assert!(
+        !header_sets.is_empty(),
+        "expected repeated-header cases in retry_after.json"
+    );
+
+    // Exercise repeated retry-after-ms headers over real HTTP/2 responses on both unary and
+    // streaming session handshake paths (catching any `HeaderMap::get` regression).
+    // Include both the exact repeated-header cases from `retry_after.json` and 30 s variants under
+    // a 10 s timeout with zero base backoff so honoring any single header value would time out
+    // while leaving generous margin on slow CI runners.
+    header_sets.extend([
+        vec!["30000".to_owned(), "40000".to_owned()],
+        vec!["30000".to_owned(), "30000".to_owned()],
+        vec!["".to_owned(), "30000".to_owned()],
+    ]);
+
+    let zero_retry = RetryConfig::new()
+        .with_max_attempts((header_sets.len() + 1) as u32)
+        .with_min_base_delay(Duration::ZERO)
+        .with_max_base_delay(Duration::ZERO);
+
+    // 1. Unary HTTP/2 path (`list_basins`).
+    let mut unary_responses: Vec<CannedResponse> = header_sets
+        .iter()
+        .map(|vals| {
+            let mut resp = CannedResponse::new(
+                429,
+                r#"{"code":"rate_limited","message":"repeated retry-after-ms"}"#,
+            )
+            .with_header("content-type", "application/json");
+            for v in vals {
+                resp = resp.with_header("retry-after-ms", v.as_str());
+            }
+            resp
+        })
+        .collect();
+    unary_responses.push(
+        CannedResponse::new(200, r#"{"basins":[],"has_more":false}"#)
+            .with_header("content-type", "application/json"),
+    );
+    let unary_server = MockH2Server::from_responses(unary_responses).await;
+    let page = tokio::time::timeout(
+        Duration::from_secs(10),
+        unary_server
+            .client(zero_retry)
+            .list_basins(s2_sdk::types::ListBasinsInput::new()),
+    )
+    .await
+    .expect("T3: repeated retry-after-ms headers on unary 429 must be ignored, not slept")
+    .expect("unary list_basins must succeed after retries");
+    assert!(page.values.is_empty());
+    assert_eq!(unary_server.request_count(), header_sets.len() + 1);
+
+    // 2. Streaming session handshake HTTP/2 path (`read_session`).
+    let session_sets = Arc::new(header_sets);
+    let session_attempts = Arc::new(AtomicUsize::new(0));
+    let session_server = MockH2Server::start({
+        let session_sets = session_sets.clone();
+        let session_attempts = session_attempts.clone();
+        move |_conn_id, _req, mut respond| {
+            let session_sets = session_sets.clone();
+            let session_attempts = session_attempts.clone();
+            async move {
+                let idx = session_attempts.fetch_add(1, Ordering::SeqCst);
+                if let Some(vals) = session_sets.get(idx) {
+                    let mut builder = http::Response::builder()
+                        .status(429)
+                        .header("content-type", "application/json");
+                    for v in vals {
+                        builder = builder.header("retry-after-ms", v.as_str());
+                    }
+                    let resp = builder.body(()).unwrap();
+                    if let Ok(mut send) = respond.send_response(resp, false) {
+                        let _ = send.send_data(
+                            Bytes::from_static(
+                                br#"{"code":"rate_limited","message":"repeated retry-after-ms"}"#,
+                            ),
+                            true,
+                        );
+                    }
+                } else if let Some(mut s2s) = S2sResponder::open(respond) {
+                    s2s.send_regular(&proto_read_batch(0, 1), false, true);
+                }
+            }
+        }
+    })
+    .await;
+    let mut rs = session_server
+        .stream(zero_retry)
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
+        .unwrap();
+    let rec = tokio::time::timeout(Duration::from_secs(10), rs.next())
+        .await
+        .expect("T3: repeated retry-after-ms headers on session handshake 429 must be ignored")
+        .expect("expected record")
+        .expect("read_session must succeed after retries");
+    assert_eq!(rec.seq_num, 0);
+    assert!(rs.next().await.is_none());
+    assert_eq!(session_server.request_count(), session_sets.len() + 1);
+}

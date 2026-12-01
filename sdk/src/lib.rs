@@ -116,8 +116,9 @@ All of these convert into [`S2Error`]; [`S2Error`] and the three operation error
 [`is_retryable`](S2Error::is_retryable),
 [`has_no_side_effects`](S2Error::has_no_side_effects),
 [`server_error`](S2Error::server_error), [`known_code`](S2Error::known_code), and
-[`has_error_code`](S2Error::has_error_code), and wrapper-bearing enums also expose
-[`root_cause`](S2Error::root_cause) to unwrap nested [`IndefiniteAppend`](S2Error::IndefiniteAppend)
+[`has_error_code`](S2Error::has_error_code). [`S2Error`] and
+[`AppendError`](error::AppendError) also expose [`root_cause`](S2Error::root_cause) to unwrap nested
+[`IndefiniteAppend`](S2Error::IndefiniteAppend)
 and [`SessionClosed`](S2Error::SessionClosed) wrappers.
 
 ## Reconfiguration
@@ -228,4 +229,11 @@ pub mod append_session {
 /// [`ReadBatchSession`](read_session::ReadBatchSession).
 pub mod read_session {
     pub use crate::session::read::{ReadBatchSession, ReadSession, UntilCaughtUp};
+}
+
+/// Conformance test hook for `api/specs/sdk/vectors/retry_after.json` (`T3`).
+#[doc(hidden)]
+#[cfg(feature = "_hidden")]
+pub fn parse_retry_after_ms_values(values: &[&str]) -> Option<std::time::Duration> {
+    retry::parse_retry_after_ms_values(values)
 }

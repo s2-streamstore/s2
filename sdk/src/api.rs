@@ -35,7 +35,7 @@ use crate::{
         AbortedError, AppendError, ClientClosedError, ConnectionLostError, ErrorCode, ErrorContext,
         OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
-    retry::{MAX_RETRY_AFTER, RetryBackoff, RetrySleep, apply_retry_after},
+    retry::{RetryBackoff, RetrySleep, apply_retry_after, parse_retry_after_ms_values},
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -1153,30 +1153,31 @@ fn reserve_for_incomplete_s2s_frame(buffer: &mut BytesMut, peak_capacity: &mut u
 }
 
 fn parse_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(&RETRY_AFTER_MS_HEADER)?;
-    let raw = match value.to_str() {
+    let mut iter = headers.get_all(&RETRY_AFTER_MS_HEADER).iter();
+    let first = iter.next()?;
+    let first_str = match first.to_str() {
         Ok(s) => s,
         Err(err) => {
-            debug!(%err, "ignoring non-UTF-8 {RETRY_AFTER_MS_HEADER} header");
+            debug!(%err, "ignoring non-ASCII {RETRY_AFTER_MS_HEADER} header");
             return None;
         }
     };
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        debug!(
-            value = raw,
-            "ignoring malformed {RETRY_AFTER_MS_HEADER} header"
-        );
-        return None;
-    }
-    let delay = match raw.parse::<u64>() {
-        Ok(ms) => Duration::from_millis(ms).min(MAX_RETRY_AFTER),
-        Err(_) => {
-            // `raw` is verified non-empty ASCII digits, so parse failure is positive overflow;
-            // `T3` saturates oversized non-negative integers at `MAX_RETRY_AFTER` (60 s).
-            MAX_RETRY_AFTER
+    let pair;
+    let values: &[&str] = match iter.next() {
+        None => std::slice::from_ref(&first_str),
+        Some(second) => {
+            pair = [first_str, second.to_str().unwrap_or("")];
+            &pair
         }
     };
-    Some(delay)
+    let parsed = parse_retry_after_ms_values(values);
+    if parsed.is_none() {
+        debug!(
+            ?values,
+            "ignoring malformed or repeated {RETRY_AFTER_MS_HEADER} header"
+        );
+    }
+    parsed
 }
 
 fn ensure_output_from_parts<T>(
@@ -1676,40 +1677,48 @@ mod tests {
 
     // spec: r1 T3, L2
     #[test]
-    fn parse_retry_after_ms_accepts_only_unsigned_ascii_digits() {
+    fn parse_retry_after_ms_handles_header_map_edge_cases() {
         let headers = HeaderMap::new();
         assert_eq!(parse_retry_after_ms(&headers), None);
 
         for (raw, expected) in [
-            ("0", Some(Duration::ZERO)),
-            ("1500", Some(Duration::from_millis(1500))),
-            ("60000", Some(Duration::from_secs(60))),
-            ("60001", Some(Duration::from_secs(60))),
-            ("18446744073709551615", Some(Duration::from_secs(60))),
-            ("18446744073709551616", Some(Duration::from_secs(60))),
-            (
-                "99999999999999999999999999999999999",
-                Some(Duration::from_secs(60)),
-            ),
-            ("", None),
-            ("+100", None),
-            ("-1", None),
-            ("100 ", None),
-            (" 100", None),
-            ("1.5", None),
-            ("abc", None),
+            (" \t250\t ", Some(Duration::from_millis(250))),
+            ("100 ", Some(Duration::from_millis(100))),
+            (" 100", Some(Duration::from_millis(100))),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(&RETRY_AFTER_MS_HEADER, HeaderValue::from_str(raw).unwrap());
             assert_eq!(parse_retry_after_ms(&headers), expected, "raw={raw:?}");
         }
 
-        let mut non_utf8 = HeaderMap::new();
-        non_utf8.insert(
-            &RETRY_AFTER_MS_HEADER,
-            HeaderValue::from_bytes(b"\xff").unwrap(),
-        );
-        assert_eq!(parse_retry_after_ms(&non_utf8), None);
+        // Bytes rejected by `HeaderValue::to_str` (non-ASCII UTF-8 such as NBSP, and invalid
+        // UTF-8) are ignored.
+        for raw_bytes in [b"\xc2\xa0250".as_slice(), b"\xff".as_slice()] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                &RETRY_AFTER_MS_HEADER,
+                HeaderValue::from_bytes(raw_bytes).unwrap(),
+            );
+            assert_eq!(parse_retry_after_ms(&headers), None);
+        }
+
+        // Repeated headers are ignored even when paired with non-ASCII or invalid-UTF-8 bytes.
+        for pair in [
+            (b"100".as_slice(), b"200".as_slice()),
+            (b"\xff".as_slice(), b"100".as_slice()),
+            (b"100".as_slice(), b"\xff".as_slice()),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(
+                &RETRY_AFTER_MS_HEADER,
+                HeaderValue::from_bytes(pair.0).unwrap(),
+            );
+            headers.append(
+                &RETRY_AFTER_MS_HEADER,
+                HeaderValue::from_bytes(pair.1).unwrap(),
+            );
+            assert_eq!(parse_retry_after_ms(&headers), None, "pair={pair:?}");
+        }
     }
 
     // spec: r1 T3
@@ -1760,13 +1769,13 @@ mod tests {
         let account_uri: Uri = "http://example.test/v1/basins".parse().unwrap();
 
         // 1. retry-after-ms above 60 s (120 s) and overflowing u64 both saturate at exactly 60 s
-        //    (uncapped by max_base_delay = 10 ms).
+        //    (uncapped by max_base_delay = 10 ms), and surrounding ASCII spaces/tabs are trimmed.
         let cap_exec = Arc::new(RetryAfterExecutor {
-            headers: vec!["120000", "999999999999999999999999999999"],
+            headers: vec!["120000", "999999999999999999999999999999", " \t250\t "],
             attempt_times: Mutex::new(Vec::new()),
         });
         let cap_retry = RetryConfig::new()
-            .with_max_attempts(3)
+            .with_max_attempts(4)
             .with_min_base_delay(Duration::from_millis(5))
             .with_max_base_delay(Duration::from_millis(10));
         let base = base_with_executor(&config, cap_exec.clone(), cap_retry);
@@ -1779,7 +1788,7 @@ mod tests {
             .await
             .unwrap();
         let times = cap_exec.attempt_times.lock().unwrap().clone();
-        assert_eq!(times.len(), 3);
+        assert_eq!(times.len(), 4);
         assert_eq!(
             times[1].duration_since(times[0]),
             Duration::from_secs(60),
@@ -1789,6 +1798,11 @@ mod tests {
             times[2].duration_since(times[1]),
             Duration::from_secs(60),
             "T3: overflowing retry-after-ms must saturate at 60 s"
+        );
+        assert_eq!(
+            times[3].duration_since(times[2]),
+            Duration::from_millis(250),
+            "T3: surrounding ASCII spaces/tabs must be trimmed"
         );
 
         // 2. Capping retry-after-ms at 60 s must not cap configured backoff above 60 s.
