@@ -462,7 +462,7 @@ async fn spec_m4_delete_idempotency_and_error_discrimination() {
     ));
 }
 
-// spec: r1 C12, M7
+// spec: r1 C12, E7, M7
 #[tokio::test]
 async fn spec_c12_m7_list_all_after_client_close() {
     // 1. Lazy iterators created before or after `S2::close()` fail with `ClientClosedError` on
@@ -934,22 +934,4 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     assert!(!err.is_retryable());
     assert!(iter.next().await.is_none());
     assert_eq!(retry_then_stuck.request_count(), 3);
-}
-
-#[test]
-fn header_and_stream_position_allow_exhaustive_construction_and_destructuring() {
-    use s2_sdk::types::{Bytes, Header, StreamPosition};
-
-    let Header { name, value } = Header {
-        name: Bytes::from_static(b"k"),
-        value: Bytes::from_static(b"v"),
-    };
-    assert_eq!(name, Bytes::from_static(b"k"));
-    assert_eq!(value, Bytes::from_static(b"v"));
-
-    let StreamPosition { seq_num, timestamp } = StreamPosition {
-        seq_num: 1,
-        timestamp: 2,
-    };
-    assert_eq!((seq_num, timestamp), (1, 2));
 }

@@ -3701,3 +3701,22 @@ async fn spec_vectors_retry_after() {
     assert!(rs.next().await.is_none());
     assert_eq!(session_server.request_count(), session_sets.len() + 1);
 }
+
+// spec: r1 D1
+#[test]
+fn header_and_stream_position_allow_exhaustive_construction_and_destructuring() {
+    use s2_sdk::types::StreamPosition;
+
+    let Header { name, value } = Header {
+        name: Bytes::from_static(b"k"),
+        value: Bytes::from_static(b"v"),
+    };
+    assert_eq!(name, Bytes::from_static(b"k"));
+    assert_eq!(value, Bytes::from_static(b"v"));
+
+    let StreamPosition { seq_num, timestamp } = StreamPosition {
+        seq_num: 1,
+        timestamp: 2,
+    };
+    assert_eq!((seq_num, timestamp), (1, 2));
+}

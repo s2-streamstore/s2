@@ -261,8 +261,8 @@ impl<T> ResourceSet<T> {
 
     /// Match exactly this resource.
     #[must_use]
-    pub fn exact(exact: T) -> Self {
-        Self::Exact(exact)
+    pub fn exact(value: T) -> Self {
+        Self::Exact(value)
     }
 
     /// Match all resources with the given prefix.

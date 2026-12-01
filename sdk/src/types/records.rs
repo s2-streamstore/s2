@@ -115,8 +115,6 @@ pub struct StreamPosition {
 
 impl StreamPosition {
     /// Construct a stream position.
-    ///
-    /// This is intended for building fixtures in downstream tests.
     #[must_use]
     pub fn new(seq_num: u64, timestamp: u64) -> Self {
         Self { seq_num, timestamp }
@@ -379,7 +377,14 @@ impl From<CommandRecord> for AppendRecord {
     fn from(value: CommandRecord) -> Self {
         let (header_value, body) = match value.command {
             Command::Fence { fencing_token } => {
-                (CommandRecord::FENCE, Bytes::from(fencing_token.0))
+                // Only transfer ownership zero-copy when tightly sized; `Bytes::from(String)`
+                // would otherwise retain arbitrary spare capacity and allocate a `Shared` header.
+                let body = if fencing_token.0.len() == fencing_token.0.capacity() {
+                    Bytes::from(fencing_token.0)
+                } else {
+                    Bytes::copy_from_slice(fencing_token.as_bytes())
+                };
+                (CommandRecord::FENCE, body)
             }
             Command::Trim { trim_point } => (
                 CommandRecord::TRIM,

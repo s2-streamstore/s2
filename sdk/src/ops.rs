@@ -267,14 +267,15 @@ impl S2 {
     /// Excludes basins that are pending deletion unless
     /// [`ListAllBasinsInput::with_include_deleted`] is set to `true`.
     pub fn list_all_basins(&self, input: ListAllBasinsInput) -> ListStream<BasinInfo> {
+        const OP: &str = "list_all_basins";
         let s2 = self.clone();
         let (initial, include_deleted) = input.into_parts();
         paginate_list(
             initial,
-            OpScope::account("list_all_basins", true).context(1),
+            OpScope::account(OP, true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_basins_with_attempts(req, "list_all_basins").await }
+                async move { s2.list_basins_with_attempts(req, OP).await }
             },
             ListBasinsInput::start_after,
             ListBasinsInput::set_start_after,
@@ -423,17 +424,15 @@ impl S2 {
         &self,
         input: ListAllAccessTokensInput,
     ) -> ListStream<AccessTokenInfo> {
+        const OP: &str = "list_all_access_tokens";
         let s2 = self.clone();
         let initial = input.into_list_input();
         paginate_list(
             initial,
-            OpScope::account("list_all_access_tokens", true).context(1),
+            OpScope::account(OP, true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move {
-                    s2.list_access_tokens_with_attempts(req, "list_all_access_tokens")
-                        .await
-                }
+                async move { s2.list_access_tokens_with_attempts(req, OP).await }
             },
             ListAccessTokensInput::start_after,
             ListAccessTokensInput::set_start_after,
@@ -514,17 +513,15 @@ impl S2 {
         &self,
         input: ListAllNetworkPoliciesInput,
     ) -> ListStream<NetworkPolicyInfo> {
+        const OP: &str = "list_all_network_policies";
         let s2 = self.clone();
         let initial = input.into_list_input();
         paginate_list(
             initial,
-            OpScope::account("list_all_network_policies", true).context(1),
+            OpScope::account(OP, true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move {
-                    s2.list_network_policies_with_attempts(req, "list_all_network_policies")
-                        .await
-                }
+                async move { s2.list_network_policies_with_attempts(req, OP).await }
             },
             ListNetworkPoliciesInput::start_after,
             ListNetworkPoliciesInput::set_start_after,
@@ -775,18 +772,15 @@ impl S2Basin {
     /// Excludes streams that are pending deletion unless
     /// [`ListAllStreamsInput::with_include_deleted`] is set to `true`.
     pub fn list_all_streams(&self, input: ListAllStreamsInput) -> ListStream<StreamInfo> {
+        const OP: &str = "list_all_streams";
         let basin = self.clone();
         let (initial, include_deleted) = input.into_parts();
         paginate_list(
             initial,
-            self.client.basin_scope("list_all_streams", true).context(1),
+            self.client.basin_scope(OP, true).context(1),
             move |req| {
                 let basin = basin.clone();
-                async move {
-                    basin
-                        .list_streams_with_attempts(req, "list_all_streams")
-                        .await
-                }
+                async move { basin.list_streams_with_attempts(req, OP).await }
             },
             ListStreamsInput::start_after,
             ListStreamsInput::set_start_after,

@@ -1009,7 +1009,7 @@ fn resolve_rustls_crypto_provider_with(
                 "no rustls crypto provider configured; configure \
                  TlsConfig::with_crypto_provider(...) or install a \
                  process-global provider with \
-                 s2_sdk::types::CryptoProvider::install_default()",
+                 s2_sdk::types::CryptoProvider::install_default",
             )
         })
 }
