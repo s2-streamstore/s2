@@ -10,8 +10,7 @@ use s2_sdk::{
     producer::ProducerConfig,
     read_session::ReadSessionConfig,
     types::{
-        AppendRecord, AppendRecordBatch, BasinName, CreateStreamInput, ReadInput, ReadStart,
-        StreamName, Timestamp,
+        AppendRecord, BasinName, CreateStreamInput, ReadInput, ReadStart, StreamName, Timestamp,
     },
 };
 
@@ -35,10 +34,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream = basin.stream(stream_name.clone());
 
     let ack = stream
-        .append(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("first event")?,
-            AppendRecord::new("second event")?,
-        ])?)
+        .append([
+            AppendRecord::new("first event"),
+            AppendRecord::new("second event"),
+        ])
         .await?;
 
     // ack tells us where the records landed
@@ -63,11 +62,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session = stream.append_session(AppendSessionConfig::new())?;
 
     // Submit a batch - this enqueues it and returns a ticket
-    let records = AppendRecordBatch::try_from_iter([
-        AppendRecord::new("event-1")?,
-        AppendRecord::new("event-2")?,
-    ])?;
-    let ticket = session.submit(records).await?;
+    let ticket = session
+        .submit([AppendRecord::new("event-1"), AppendRecord::new("event-2")])
+        .await?;
 
     // Wait for durability
     let ack = ticket.await?;
@@ -80,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let producer = stream.producer(ProducerConfig::new().with_linger(Duration::from_millis(5)))?;
 
     // Submit individual records
-    let ticket = producer.submit(AppendRecord::new("my event")?).await?;
+    let ticket = producer.submit(AppendRecord::new("my event")).await?;
 
     // Force the partial batch and wait for durability without closing the producer
     producer.flush().await?;

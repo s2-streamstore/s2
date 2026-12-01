@@ -16,7 +16,7 @@ use s2_sdk::{
     append_session::AppendSessionConfig,
     error::{AppendError, AppendSessionError},
     producer::ProducerConfig,
-    types::{AppendRecord, AppendRetryPolicy, Http2Config, RetryConfig},
+    types::{AppendInput, AppendRecord, AppendRetryPolicy, Http2Config, RetryConfig},
 };
 
 use crate::support::*;
@@ -82,6 +82,27 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         assert!(sess.is_open());
         assert_eq!(sess.unacked_bytes(), 0);
 
+        // Empty batch and > 1 MiB record via BatchSubmitPermit::submit() reject with
+        // ValidationError (E7), release the reservation, and leave the session open.
+        for bad_input in [
+            AppendInput::new(std::iter::empty::<AppendRecord>()),
+            AppendInput::from(AppendRecord::new(vec![b'x'; ONE_MIB])),
+        ] {
+            let permit = sess.reserve(128).await.unwrap();
+            let err = permit.submit(bad_input).unwrap_err();
+            assert_eq!(err_kind(&err), "Validation");
+            assert!(err.has_no_side_effects());
+            let msg = err.to_string();
+            assert!(
+                msg.contains("append_session")
+                    && msg.contains("test-basin")
+                    && msg.contains("test-stream"),
+                "E7 context missing: {msg}"
+            );
+            assert!(sess.is_open());
+            assert_eq!(sess.unacked_bytes(), 0);
+        }
+
         // Over-reserved permit (700 KiB) blocks a second 700 KiB waiter on a 1 MiB budget;
         // submitting a tiny batch shrinks the reservation immediately and wakes the waiter BEFORE
         // the server acks the first batch!
@@ -124,7 +145,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .unwrap();
 
         let err = prod
-            .submit(AppendRecord::new(vec![b'a'; 100]).unwrap())
+            .submit(AppendRecord::new(vec![b'a'; 100]))
             .await
             .unwrap_err();
         assert_eq!(err_kind(&err), "Validation");
@@ -137,9 +158,23 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
 
         let r_permit = prod.reserve(16).await.unwrap();
         let err = r_permit
-            .submit(AppendRecord::new(vec![b'b'; 20]).unwrap())
+            .submit(AppendRecord::new(vec![b'b'; 20]))
             .unwrap_err();
         assert_eq!(err_kind(&err), "Validation");
+        assert_eq!(prod.unacked_bytes(), 0);
+
+        let r_permit_oversized = prod.reserve(16).await.unwrap();
+        let err = r_permit_oversized
+            .submit(AppendRecord::new(vec![b'b'; ONE_MIB]))
+            .unwrap_err();
+        assert_eq!(err_kind(&err), "Validation");
+        assert!(err.has_no_side_effects());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("producer") && msg.contains("test-basin") && msg.contains("test-stream"),
+            "E7 context missing: {msg}"
+        );
+        assert!(prod.is_open());
         assert_eq!(prod.unacked_bytes(), 0);
 
         // Reservation shrink on Producer::permit.submit().
@@ -155,7 +190,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         let big = prod_shrink.reserve(512 * 1024).await.unwrap();
         let mut waiting = Box::pin(prod_shrink.reserve(256 * 1024));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-        let t = big.submit(AppendRecord::new("tiny").unwrap()).unwrap();
+        let t = big.submit(AppendRecord::new("tiny")).unwrap();
         let p2 = tokio::time::timeout(Duration::from_secs(1), waiting)
             .await
             .expect("Producer permit.submit() shrink must wake blocked waiter immediately")
@@ -187,10 +222,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
                     .with_match_seq_num(u64::MAX - 1),
             )
             .unwrap();
-        let t0 = prod_ovf
-            .submit(AppendRecord::new("last").unwrap())
-            .await
-            .unwrap();
+        let t0 = prod_ovf.submit(AppendRecord::new("last")).await.unwrap();
         let mut attempt = srv.accept().await;
         let f0 = attempt.recv().await;
         assert_eq!(f0.match_seq_num, Some(u64::MAX - 1));
@@ -201,9 +233,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
         let p_ovf = prod_ovf.reserve(512 * 1024).await.unwrap();
         let mut waiter = Box::pin(prod_ovf.reserve(256 * 1024));
         assert!(futures_util::poll!(waiter.as_mut()).is_pending());
-        let err = p_ovf
-            .submit(AppendRecord::new("overflow").unwrap())
-            .unwrap_err();
+        let err = p_ovf.submit(AppendRecord::new("overflow")).unwrap_err();
         assert_eq!(err_kind(&err), "Validation");
         assert!(err.has_no_side_effects());
         let p_woken = tokio::time::timeout(Duration::from_secs(1), waiter)
@@ -265,7 +295,7 @@ async fn spec_a5a_producer_immediate_submit_and_coalescing() {
     {
         let mut srv = ScriptedServer::start().await;
         let prod = srv.stream(no_retry_config()).producer(cfg()).unwrap();
-        let rec = AppendRecord::new(vec![b'x'; 300 * 1024]).unwrap();
+        let rec = AppendRecord::new(vec![b'x'; 300 * 1024]);
         let t0 = prod.submit(rec.clone()).await.unwrap();
         let t1 = prod.submit(rec).await.unwrap();
 
@@ -305,7 +335,7 @@ async fn spec_a5a_producer_immediate_submit_and_coalescing() {
                 .unwrap(),
         );
         let t1 = prod
-            .submit(AppendRecord::new(vec![b'a'; 500 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'a'; 500 * 1024]))
             .await
             .unwrap();
         let flush1 = tokio::spawn({
@@ -316,7 +346,7 @@ async fn spec_a5a_producer_immediate_submit_and_coalescing() {
         assert_eq!(attempt.recv().await.records.len(), 1);
 
         let t2 = prod
-            .submit(AppendRecord::new(vec![b'b'; 200 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'b'; 200 * 1024]))
             .await
             .unwrap();
         let mut ry = Box::pin(prod.reserve(400 * 1024));
@@ -341,7 +371,7 @@ async fn spec_a5a_producer_immediate_submit_and_coalescing() {
             .expect("reserve must unblock after Batch 1 acks")
             .unwrap();
         let t3 = py
-            .submit(AppendRecord::new(vec![b'c'; 200 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'c'; 200 * 1024]))
             .unwrap();
         let flush2 = tokio::spawn({
             let prod = prod.clone();
@@ -395,9 +425,9 @@ async fn spec_a5_a5a_producer_positive_linger_expiry_and_coalescing() {
             .stream(no_retry_config())
             .producer(ProducerConfig::new().with_linger(Duration::from_millis(20)))
             .unwrap();
-        let t1 = prod.submit(AppendRecord::new("a").unwrap()).await.unwrap();
+        let t1 = prod.submit(AppendRecord::new("a")).await.unwrap();
         assert_eq!(t1.await.unwrap().seq_num, 0);
-        let t2 = prod.submit(AppendRecord::new("b").unwrap()).await.unwrap();
+        let t2 = prod.submit(AppendRecord::new("b")).await.unwrap();
         assert_eq!(t2.await.unwrap().seq_num, 1);
         prod.close().await.unwrap();
         assert_eq!(
@@ -414,8 +444,8 @@ async fn spec_a5_a5a_producer_positive_linger_expiry_and_coalescing() {
             .stream(no_retry_config())
             .producer(ProducerConfig::new().with_linger(Duration::from_millis(200)))
             .unwrap();
-        let t1 = prod.submit(AppendRecord::new("e").unwrap()).await.unwrap();
-        let t2 = prod.submit(AppendRecord::new("f").unwrap()).await.unwrap();
+        let t1 = prod.submit(AppendRecord::new("e")).await.unwrap();
+        let t2 = prod.submit(AppendRecord::new("f")).await.unwrap();
         assert_eq!(t1.await.unwrap().seq_num, 0);
         assert_eq!(t2.await.unwrap().seq_num, 1);
         prod.close().await.unwrap();
@@ -473,8 +503,8 @@ async fn spec_a6_e5_backoff_abort_coalesced_ack_412_and_wrapper_methods() {
                     .with_linger(Duration::from_secs(60)),
             )
             .unwrap();
-        let r0 = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
-        let r1 = prod.submit(AppendRecord::new("r1").unwrap()).await.unwrap();
+        let r0 = prod.submit(AppendRecord::new("r0")).await.unwrap();
+        let r1 = prod.submit(AppendRecord::new("r1")).await.unwrap();
 
         let mut attempt = srv.accept().await;
         let _ = attempt.recv().await;
@@ -598,14 +628,8 @@ async fn spec_a8_t8_close_idempotent_cancel_wait_and_drop_aborts() {
     let drop_prod = stream
         .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
         .unwrap();
-    let p1 = drop_prod
-        .submit(AppendRecord::new("buf-1").unwrap())
-        .await
-        .unwrap();
-    let p2 = drop_prod
-        .submit(AppendRecord::new("buf-2").unwrap())
-        .await
-        .unwrap();
+    let p1 = drop_prod.submit(AppendRecord::new("buf-1")).await.unwrap();
+    let p2 = drop_prod.submit(AppendRecord::new("buf-2")).await.unwrap();
     drop(drop_prod);
     for t in [p1, p2] {
         assert_eq!(err_kind(&t.await.unwrap_err()), "SessionClosed(Aborted)");
@@ -746,10 +770,7 @@ async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
         .stream(no_retry_config())
         .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
         .unwrap();
-    let rec_ticket = prod
-        .submit(AppendRecord::new("cut").unwrap())
-        .await
-        .unwrap();
+    let rec_ticket = prod.submit(AppendRecord::new("cut")).await.unwrap();
     {
         let mut canceled_flush = Box::pin(prod.flush());
         assert!(futures_util::poll!(canceled_flush.as_mut()).is_pending());
@@ -790,7 +811,7 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
         let prod = stream
             .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
             .unwrap();
-        let mut ticket = prod.submit(AppendRecord::new("hi").unwrap()).await.unwrap();
+        let mut ticket = prod.submit(AppendRecord::new("hi")).await.unwrap();
         assert!(!ticket.is_terminated() && ticket.try_ack().is_none());
 
         prod.abort();
@@ -861,7 +882,7 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
                 .unwrap(),
         );
         let t_inflight = prod
-            .submit(AppendRecord::new(vec![b'a'; 400 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'a'; 400 * 1024]))
             .await
             .unwrap();
         let flush_task = tokio::spawn({
@@ -872,7 +893,7 @@ async fn spec_a8c_ticket_try_ack_fused_and_h2_window_abort() {
         let _ = attempt.recv().await;
 
         let t_partial = prod
-            .submit(AppendRecord::new(vec![b'b'; 400 * 1024]).unwrap())
+            .submit(AppendRecord::new(vec![b'b'; 400 * 1024]))
             .await
             .unwrap();
         let mut waiting = Box::pin(prod.reserve(400 * 1024));
@@ -904,7 +925,7 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
         .producer(ProducerConfig::new().with_linger(Duration::ZERO))
         .unwrap();
     let held = prod.reserve(64).await.unwrap();
-    let t0 = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+    let t0 = prod.submit(AppendRecord::new("r0")).await.unwrap();
 
     let mut attempt = srv.accept().await;
     let _ = attempt.recv().await;
@@ -916,7 +937,7 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
         "{err0:?}"
     );
 
-    let permit_err = held.submit(AppendRecord::new("r1").unwrap()).unwrap_err();
+    let permit_err = held.submit(AppendRecord::new("r1")).unwrap_err();
     assert!(
         matches!(
             permit_err,
@@ -929,10 +950,7 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
     assert_eq!(prod.unacked_bytes(), 0);
     assert_eq!(prod.unacked_records(), 0);
 
-    let submit_err = prod
-        .submit(AppendRecord::new("r2").unwrap())
-        .await
-        .unwrap_err();
+    let submit_err = prod.submit(AppendRecord::new("r2")).await.unwrap_err();
     assert_eq!(err_kind(&submit_err), "SessionClosed(SeqNumMismatch)");
     assert!(matches!(
         prod.close().await,
@@ -1102,7 +1120,7 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
             .unwrap();
         let prod = stream.producer(ProducerConfig::new()).unwrap();
         let prod_ticket = prod
-            .submit(AppendRecord::new("queued").unwrap())
+            .submit(AppendRecord::new("queued"))
             .now_or_never()
             .expect("submit completes synchronously when capacity is free")
             .unwrap();
@@ -1155,7 +1173,7 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
                 .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
                 .unwrap();
             let linger_ticket = linger_prod
-                .submit(AppendRecord::new("lingering").unwrap())
+                .submit(AppendRecord::new("lingering"))
                 .now_or_never()
                 .unwrap()
                 .unwrap();
@@ -1804,7 +1822,7 @@ async fn spec_a8a_close_with_trailing_unsolicited_ack_succeeds() {
         let prod = stream
             .producer(ProducerConfig::new().with_linger(Duration::ZERO))
             .unwrap();
-        let ticket = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+        let ticket = prod.submit(AppendRecord::new("r0")).await.unwrap();
         let mut attempt = srv.accept().await;
         let _ = attempt.recv().await;
 
@@ -2240,7 +2258,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
             .producer(ProducerConfig::new().with_linger(Duration::ZERO))
             .unwrap();
         let held = prod.reserve(64).await.unwrap();
-        let mut ticket = prod.submit(AppendRecord::new("r0").unwrap()).await.unwrap();
+        let mut ticket = prod.submit(AppendRecord::new("r0")).await.unwrap();
         let mut attempt = srv.accept().await;
         let _ = attempt.recv().await;
         attempt.ack(0, 1);
@@ -2255,11 +2273,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
 
         prod.abort();
         assert_eq!(
-            err_kind(
-                &held
-                    .submit(AppendRecord::new("after").unwrap())
-                    .unwrap_err()
-            ),
+            err_kind(&held.submit(AppendRecord::new("after")).unwrap_err()),
             "SessionClosed(None)"
         );
         assert_eq!(prod.acked_records(), 1);
@@ -2474,7 +2488,7 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
                 }
             },
         });
-        let ticket = sess.submit(AppendRecord::new(body).unwrap()).await.unwrap();
+        let ticket = sess.submit(AppendRecord::new(body)).await.unwrap();
         assert!(dropped_ok.load(Ordering::SeqCst));
         assert_eq!(ticket.await.unwrap().end.seq_num, 1);
 
@@ -2493,7 +2507,7 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
                 }
             },
         });
-        let err = permit.submit(AppendRecord::new(body).unwrap()).unwrap_err();
+        let err = permit.submit(AppendRecord::new(body)).unwrap_err();
         assert_eq!(err_kind(&err), "SessionClosed(None)");
         assert!(dropped_err.load(Ordering::SeqCst));
     }
@@ -2523,7 +2537,7 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
                 }
             },
         });
-        let err = permit.submit(AppendRecord::new(body).unwrap()).unwrap_err();
+        let err = permit.submit(AppendRecord::new(body)).unwrap_err();
         assert_eq!(err_kind(&err), "Validation");
         assert!(dropped_ovf.load(Ordering::SeqCst));
 
@@ -2541,7 +2555,7 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
                 }
             },
         });
-        let err = permit.submit(AppendRecord::new(body).unwrap()).unwrap_err();
+        let err = permit.submit(AppendRecord::new(body)).unwrap_err();
         assert_eq!(err_kind(&err), "SessionClosed(None)");
         assert!(dropped_closed.load(Ordering::SeqCst));
     }

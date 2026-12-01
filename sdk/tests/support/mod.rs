@@ -31,8 +31,8 @@ use s2_sdk::{
     error::AppendSessionError,
     producer::{Producer, ProducerConfig, RecordSubmitPermit, RecordSubmitTicket},
     types::{
-        AppendAck, AppendInput, AppendRecord, AppendRecordBatch, BasinName, RetryConfig, S2Config,
-        S2Endpoints, StreamName,
+        AppendAck, AppendInput, AppendRecord, BasinName, RetryConfig, S2Config, S2Endpoints,
+        StreamName,
     },
 };
 use serde::Deserialize;
@@ -489,17 +489,11 @@ pub fn test_basin_and_stream() -> (BasinName, StreamName) {
 }
 
 pub fn sample_append_input() -> AppendInput {
-    AppendInput::new(
-        AppendRecordBatch::try_from_iter([AppendRecord::new("payload").expect("valid record")])
-            .expect("valid batch"),
-    )
+    AppendInput::from(AppendRecord::new("payload"))
 }
 
 pub fn sized_append_input(body_len: usize) -> AppendInput {
-    AppendInput::new(
-        AppendRecordBatch::try_from_iter([AppendRecord::new(vec![b'x'; body_len]).unwrap()])
-            .unwrap(),
-    )
+    AppendInput::from(AppendRecord::new(vec![b'x'; body_len]))
 }
 
 pub fn encode_s2s_terminal_frame(status: u16, body: &[u8]) -> Bytes {
@@ -1083,7 +1077,7 @@ impl AppendHandle {
                 .await
                 .map(AppendTicket::Batch),
             Self::Producer(p) => p
-                .submit(AppendRecord::new("payload").unwrap())
+                .submit(AppendRecord::new("payload"))
                 .await
                 .map(AppendTicket::Record),
         }
@@ -1096,7 +1090,7 @@ impl AppendHandle {
                 .await
                 .map(AppendTicket::Batch),
             Self::Producer(p) => p
-                .submit(AppendRecord::new(vec![b'x'; body_len]).unwrap())
+                .submit(AppendRecord::new(vec![b'x'; body_len]))
                 .await
                 .map(AppendTicket::Record),
         }
@@ -1164,7 +1158,7 @@ impl AppendPermitHandle {
         match self {
             Self::Batch(p) => p.submit(sample_append_input()).map(AppendTicket::Batch),
             Self::Record(p) => p
-                .submit(AppendRecord::new("payload").unwrap())
+                .submit(AppendRecord::new("payload"))
                 .map(AppendTicket::Record),
         }
     }
@@ -1223,18 +1217,27 @@ pub async fn assert_append_input_validation(
         assert_eq!(session_ack.end.seq_num, expected_end, "{label}");
         session.close().await.unwrap();
     } else {
+        let Err(s2_sdk::error::AppendError::Validation(unary_err)) = unary_res else {
+            panic!("{label}: unary expected ValidationError, got {unary_res:?}");
+        };
+        let unary_msg = unary_err.to_string();
         assert!(
-            matches!(unary_res, Err(s2_sdk::error::AppendError::Validation(_))),
-            "{label}: unary expected ValidationError, got {unary_res:?}"
+            unary_msg.contains("append")
+                && unary_msg.contains("test-basin")
+                && unary_msg.contains("test-stream"),
+            "{label}: unary validation error missing E7 context: {unary_msg}"
         );
         let session = stream.append_session(Default::default()).unwrap();
         let session_res = session.submit(input).await;
+        let Err(s2_sdk::error::AppendSessionError::Validation(session_err)) = session_res else {
+            panic!("{label}: session expected ValidationError, got {session_res:?}");
+        };
+        let session_msg = session_err.to_string();
         assert!(
-            matches!(
-                session_res,
-                Err(s2_sdk::error::AppendSessionError::Validation(_))
-            ),
-            "{label}: session expected ValidationError, got {session_res:?}"
+            session_msg.contains("append_session")
+                && session_msg.contains("test-basin")
+                && session_msg.contains("test-stream"),
+            "{label}: session validation error missing E7 context: {session_msg}"
         );
         assert_eq!(
             server.request_count(),

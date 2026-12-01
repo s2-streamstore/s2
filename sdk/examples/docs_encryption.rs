@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .stream(stream_name.clone())
         .with_encryption_key(std::env::var("S2_ENCRYPTION_KEY")?.parse()?);
 
-    stream.append(AppendRecord::new("top secret")?).await?;
+    stream.append(AppendRecord::new("top secret")).await?;
 
     let batch = stream
         .read(ReadInput::new(ReadStart::SeqNum(0)).with_count(10))

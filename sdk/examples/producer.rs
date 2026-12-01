@@ -18,8 +18,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let producer = stream.producer(ProducerConfig::new())?;
 
-    let ticket1 = producer.submit(AppendRecord::new("lorem")?).await?;
-    let ticket2 = producer.submit(AppendRecord::new("ipsum")?).await?;
+    let ticket1 = producer.submit(AppendRecord::new("lorem")).await?;
+    let ticket2 = producer.submit(AppendRecord::new("ipsum")).await?;
 
     producer.flush().await?;
 

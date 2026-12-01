@@ -15,9 +15,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::{
     error::ValidationError,
-    types::{
-        AppendInput, AppendRecord, AppendRecordBatch, BatchLimits, FencingToken, RECORD_BATCH_MAX,
-    },
+    types::{AppendInput, AppendRecord, BatchLimits, FencingToken, RECORD_BATCH_MAX},
 };
 
 pub(crate) const RECORD_BATCH_MIN: BatchLimits = BatchLimits { count: 1, bytes: 8 };
@@ -236,7 +234,7 @@ pub enum TryBatchError<E> {
 /// ```rust
 /// # use s2_sdk::batching::{BatcherConfig, batch_iter};
 /// # use s2_sdk::types::AppendRecord;
-/// let records = [AppendRecord::new("one")?, AppendRecord::new("two")?];
+/// let records = [AppendRecord::new("one"), AppendRecord::new("two")];
 /// let inputs = batch_iter(records, BatcherConfig::new())?;
 /// assert_eq!(inputs.len(), 1);
 /// # Ok::<(), s2_sdk::error::ValidationError>(())
@@ -555,7 +553,7 @@ impl BatchAccumulator {
         self.next_cap = self.records.len().min(self.max_batch_records);
         let records = std::mem::take(&mut self.records);
         let metered_bytes = std::mem::take(&mut self.metered_bytes);
-        let mut input = AppendInput::new(AppendRecordBatch::from_parts(records, metered_bytes));
+        let mut input = AppendInput::from_parts(records, metered_bytes);
         if let Some(seq) = self.batch_match_seq.take() {
             input = input.with_match_seq_num(seq);
         }
@@ -821,7 +819,7 @@ mod tests {
     async fn batches_flush_after_linger_when_stream_remains_open() -> Result<(), ValidationError> {
         let records: Vec<_> = (0..2)
             .map(|i| AppendRecord::new(format!("record{i}")))
-            .collect::<Result<_, _>>()?;
+            .collect();
         let records = futures_util::stream::iter(records).chain(futures_util::stream::pending());
         let config = BatcherConfig::new().with_linger(Duration::from_millis(5));
         let mut batcher = Batcher::new(records, config)?;
@@ -843,7 +841,7 @@ mod tests {
         let polls_clone = polls.clone();
         let source = futures_util::stream::iter(0..5).map(move |i| {
             polls_clone.fetch_add(1, Ordering::SeqCst);
-            AppendRecord::new(format!("r{i}")).unwrap()
+            AppendRecord::new(format!("r{i}"))
         });
 
         let config = BatcherConfig::new().with_max_batch_records(2);
@@ -881,7 +879,7 @@ mod tests {
     async fn batcher_emits_immediately_when_fewer_than_8_bytes_remain()
     -> Result<(), ValidationError> {
         // Fewer than 8 bytes remaining in max_batch_bytes -> full immediately without linger.
-        let r1 = AppendRecord::new("abcdef")?; // 14 metered bytes
+        let r1 = AppendRecord::new("abcdef"); // 14 metered bytes
         let stream = futures_util::stream::iter([r1]).chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
             stream,
@@ -903,8 +901,8 @@ mod tests {
     -> Result<(), ValidationError> {
         // Each record is 14 bytes; max_batch_bytes = 25 leaves 11 >= 8 bytes after one record
         // (not full on its own), while r2 (14 bytes) overflows r1 (14 + 14 = 28 > 25).
-        let r1 = AppendRecord::new("abcdef")?;
-        let r2 = AppendRecord::new("ghijkl")?;
+        let r1 = AppendRecord::new("abcdef");
+        let r2 = AppendRecord::new("ghijkl");
         let stream = futures_util::stream::iter([r1, r2]).chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
             stream,
@@ -938,7 +936,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let input = futures_util::stream::once(std::future::ready(AppendRecord::new("a").unwrap()))
+        let input = futures_util::stream::once(std::future::ready(AppendRecord::new("a")))
             .chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
             input,

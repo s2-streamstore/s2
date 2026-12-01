@@ -2,8 +2,8 @@ use s2_sdk::{
     S2,
     read_session::ReadSessionConfig,
     types::{
-        AppendRecord, AppendRecordBatch, BasinName, CreateBasinInput, CreateStreamInput, ReadStart,
-        StreamName, Timestamp,
+        AppendRecord, BasinName, CreateBasinInput, CreateStreamInput, ReadStart, StreamName,
+        Timestamp,
     },
 };
 
@@ -24,10 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream = basin.stream(stream_name.clone());
 
     stream
-        .append(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("first")?,
-            AppendRecord::new("second")?,
-        ])?)
+        .append([AppendRecord::new("first"), AppendRecord::new("second")])
         .await?;
 
     let mut session = stream.read_session(ReadStart::TailOffset(2), ReadSessionConfig::new())?;
@@ -40,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Caught up; next sequence number is {}", tail.seq_num);
     }
 
-    let ack = stream.append(AppendRecord::new("third")?).await?;
+    let ack = stream.append(AppendRecord::new("third")).await?;
     println!(
         "Appended another record at sequence number {}",
         ack.start.seq_num

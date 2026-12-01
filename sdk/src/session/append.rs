@@ -1110,9 +1110,8 @@ impl AppendSession {
 
     /// Submit a batch of records for appending.
     ///
-    /// Accepts an [`AppendInput`], [`AppendRecordBatch`](crate::types::AppendRecordBatch),
-    /// [`AppendRecord`](crate::types::AppendRecord), or
-    /// [`CommandRecord`](crate::types::CommandRecord).
+    /// Accepts an [`AppendInput`], [`AppendRecord`](crate::types::AppendRecord),
+    /// [`CommandRecord`](crate::types::CommandRecord), array, or [`Vec`] of records.
     ///
     /// Internally, it waits on [`reserve`](Self::reserve), then submits using the permit.
     /// This provides backpressure when unacknowledged limits are reached.

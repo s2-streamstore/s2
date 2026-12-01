@@ -931,9 +931,8 @@ impl S2Stream {
 
     /// Append records.
     ///
-    /// Accepts an [`AppendInput`], [`AppendRecordBatch`](crate::types::AppendRecordBatch),
-    /// [`AppendRecord`](crate::types::AppendRecord), or
-    /// [`CommandRecord`](crate::types::CommandRecord).
+    /// Accepts an [`AppendInput`], [`AppendRecord`](crate::types::AppendRecord),
+    /// [`CommandRecord`](crate::types::CommandRecord), array, or [`Vec`] of records.
     ///
     /// To supply a [`StreamConfig`] to apply if the stream is created on append, use
     /// [`append_with_stream_config`](Self::append_with_stream_config). (`stream_config` is kept

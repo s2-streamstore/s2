@@ -536,10 +536,12 @@ fn sequenced_record_command_roundtrip_and_metered_bytes() {
     let rec = AppendRecord::from(fence_cmd.clone());
     assert_eq!(fence_cmd.metered_bytes(), rec.metered_bytes());
 
-    let batch = AppendRecordBatch::try_from_iter([rec.clone()]).unwrap();
-    assert_eq!(batch.metered_bytes(), rec.metered_bytes());
-    let input = AppendInput::new(batch);
+    let input = AppendInput::new([rec.clone()]);
     assert_eq!(input.metered_bytes(), rec.metered_bytes());
+    assert_eq!(AppendInput::from(rec.clone()), input);
+    assert_eq!(AppendInput::from([rec.clone()]), input);
+    assert_eq!(AppendInput::from(vec![rec.clone()]), input);
+    assert_eq!([rec.clone()].into_iter().collect::<AppendInput>(), input);
 
     let seq = SequencedRecord::new(7, rec.body().clone(), rec.headers().to_vec(), 99);
     assert_eq!(seq.metered_bytes(), rec.metered_bytes());
@@ -764,7 +766,7 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     assert!(oversized.validate().is_err());
 
     // Batcher and Producer options reject oversized server tokens when opened (`A2c`).
-    let rec = AppendRecord::new("payload").unwrap();
+    let rec = AppendRecord::new("payload");
     let cfg = crate::batching::BatcherConfig::new().with_fencing_token(oversized.clone());
     assert!(crate::batching::batch_iter([rec], cfg.clone()).is_err());
     assert!(
@@ -802,11 +804,40 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     let fence_cmd = AppendRecord::from(CommandRecord::fence(oversized));
     assert!(fence_cmd.validate_for_write().is_err());
     assert!(
-        AppendInput::new(fence_cmd.clone())
+        AppendInput::from(fence_cmd.clone())
             .validate_for_write()
             .is_err()
     );
     assert!(
         crate::batching::batch_iter([fence_cmd], crate::batching::BatcherConfig::new()).is_err()
+    );
+}
+
+// spec: r1 A2a, A2b
+#[test]
+fn append_input_validate_for_write_enforces_batch_and_record_limits() {
+    assert!(
+        AppendInput::new(std::iter::empty::<AppendRecord>())
+            .validate_for_write()
+            .is_err()
+    );
+
+    let too_many = AppendInput::new((0..=RECORD_BATCH_MAX.count).map(|_| AppendRecord::new("")));
+    assert!(too_many.validate_for_write().is_err());
+
+    let oversized_record = AppendRecord::new(vec![0u8; RECORD_BATCH_MAX.bytes]);
+    assert!(oversized_record.validate_for_write().is_err());
+    assert!(
+        AppendInput::from(oversized_record)
+            .validate_for_write()
+            .is_err()
+    );
+
+    let half_plus = AppendRecord::new(vec![0u8; RECORD_BATCH_MAX.bytes / 2]);
+    assert!(half_plus.validate_for_write().is_ok());
+    assert!(
+        AppendInput::new([half_plus.clone(), half_plus])
+            .validate_for_write()
+            .is_err()
     );
 }

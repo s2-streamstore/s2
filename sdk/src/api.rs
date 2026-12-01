@@ -35,7 +35,7 @@ use crate::{
         AbortedError, AppendSessionError, ClientClosedError, ConnectionLostError, ErrorCode,
         ErrorContext, OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
-    retry::{RetryBackoff, RetrySleep, apply_retry_after},
+    retry::{MAX_RETRY_AFTER, RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
@@ -1156,17 +1156,15 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
         );
         return None;
     }
-    match raw.parse::<u64>() {
-        Ok(ms) => Some(Duration::from_millis(ms)),
-        Err(err) => {
-            debug!(
-                %err,
-                value = raw,
-                "ignoring out-of-range {RETRY_AFTER_MS_HEADER} header"
-            );
-            None
+    let delay = match raw.parse::<u64>() {
+        Ok(ms) => Duration::from_millis(ms).min(MAX_RETRY_AFTER),
+        Err(_) => {
+            // `raw` is verified non-empty ASCII digits, so parse failure is positive overflow;
+            // `T3` saturates oversized non-negative integers at `MAX_RETRY_AFTER` (60 s).
+            MAX_RETRY_AFTER
         }
-    }
+    };
+    Some(delay)
 }
 
 fn ensure_output_from_parts<T>(
@@ -1673,9 +1671,13 @@ mod tests {
         for (raw, expected) in [
             ("0", Some(Duration::ZERO)),
             ("1500", Some(Duration::from_millis(1500))),
+            ("60000", Some(Duration::from_secs(60))),
+            ("60001", Some(Duration::from_secs(60))),
+            ("18446744073709551615", Some(Duration::from_secs(60))),
+            ("18446744073709551616", Some(Duration::from_secs(60))),
             (
-                "18446744073709551615",
-                Some(Duration::from_millis(u64::MAX)),
+                "99999999999999999999999999999999999",
+                Some(Duration::from_secs(60)),
             ),
             ("", None),
             ("+100", None),
@@ -1684,7 +1686,6 @@ mod tests {
             (" 100", None),
             ("1.5", None),
             ("abc", None),
-            ("18446744073709551616", None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(&RETRY_AFTER_MS_HEADER, HeaderValue::from_str(raw).unwrap());

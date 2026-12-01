@@ -3829,7 +3829,7 @@ dependencies = [
 [[package]]
 name = "s2-verification"
 version = "0.4.0"
-source = "git+https://github.com/s2-streamstore/s2-verification?rev=3359717fd2efc09171c2165e833d6b4d08c7c18e#3359717fd2efc09171c2165e833d6b4d08c7c18e"
+source = "git+https://github.com/s2-streamstore/s2-verification?rev=40da722b569d263fe2724ac010ff1c6b18c4334f#40da722b569d263fe2724ac010ff1c6b18c4334f"
 dependencies = [
  "antithesis_sdk",
  "clap",

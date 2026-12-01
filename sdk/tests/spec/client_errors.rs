@@ -27,10 +27,10 @@ use s2_sdk::{
     producer::{Producer, ProducerConfig},
     read_session::{ReadBatchSession, ReadSession, ReadSessionConfig, UntilCaughtUp},
     types::{
-        AccessTokenScope, AppendInput, AppendRecord, AppendRecordBatch, AppendRetryPolicy,
-        Compression, CreateBasinInput, CreateStreamInput, EncryptionKey, Header, Http2Config,
-        IssueAccessTokenInput, ListBasinsInput, Operation, ReadInput, ReadStart, RetryConfig,
-        S2Config, S2Endpoints, Timestamp,
+        AccessTokenScope, AppendRecord, AppendRetryPolicy, Compression, CreateBasinInput,
+        CreateStreamInput, EncryptionKey, Header, Http2Config, IssueAccessTokenInput,
+        ListBasinsInput, Operation, ReadInput, ReadStart, RetryConfig, S2Config, S2Endpoints,
+        Timestamp,
     },
 };
 
@@ -616,7 +616,7 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .await
         .expect("submit batch");
     let producer_ticket = producer
-        .submit(AppendRecord::new("rec").unwrap())
+        .submit(AppendRecord::new("rec"))
         .await
         .expect("submit record");
 
@@ -756,10 +756,8 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .await,
         Err(RequestError::Validation(_))
     ));
-    let invalid_fence_record = AppendRecord::new(vec![b'x'; 37])
-        .unwrap()
-        .with_headers([Header::new("", "fence")])
-        .unwrap();
+    let invalid_fence_record =
+        AppendRecord::new(vec![b'x'; 37]).with_headers([Header::new("", "fence")]);
     assert!(matches!(
         stream.append(invalid_fence_record.clone()).await,
         Err(AppendError::Validation(_))
@@ -1356,14 +1354,11 @@ async fn spec_c5_c7_c10_c11_d1_a1_transport_user_agent_inputs_concurrency_and_bi
         ),
     ];
     let rec = AppendRecord::new(raw_body.clone())
-        .unwrap()
         .with_headers(headers.clone())
-        .unwrap()
         .with_timestamp(777);
     // Mutating caller's original Vec after constructing the record has no effect (C10).
     raw_body.fill(0x99);
-    let batch = AppendRecordBatch::try_from_iter([rec]).unwrap();
-    let ack = stream.append(AppendInput::new(batch)).await.unwrap();
+    let ack = stream.append(rec).await.unwrap();
     assert_eq!(ack.start.seq_num, 0);
     assert_eq!(ack.end.seq_num, 1);
     assert_eq!(ack.tail.seq_num, 1);
@@ -1975,13 +1970,8 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
     assert_eq!(issued, ISSUED_TOKEN);
 
     // Unary append failure + E4 predicates + L3 error message check.
-    let secret_record = AppendRecord::new(SECRET_BODY).unwrap();
-    let append_err = stream
-        .append(AppendInput::new(
-            AppendRecordBatch::try_from_iter([secret_record.clone()]).unwrap(),
-        ))
-        .await
-        .unwrap_err();
+    let secret_record = AppendRecord::new(SECRET_BODY);
+    let append_err = stream.append(secret_record.clone()).await.unwrap_err();
     assert!(append_err.is_retryable());
     assert!(!append_err.has_no_side_effects());
     let s2_err: S2Error = append_err.clone().into();
@@ -1990,12 +1980,7 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
 
     // E8: AppendSession ticket dropped unawaited, and ReadSession error delivered cleanly.
     let append_sess = stream.append_session(AppendSessionConfig::new()).unwrap();
-    let unawaited_ticket = append_sess
-        .submit(AppendInput::new(
-            AppendRecordBatch::try_from_iter([secret_record]).unwrap(),
-        ))
-        .await
-        .unwrap();
+    let unawaited_ticket = append_sess.submit(secret_record).await.unwrap();
     drop(unawaited_ticket);
     let close_err = append_sess.close().await.unwrap_err();
     assert!(close_err.is_retryable());
@@ -2136,7 +2121,7 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
             .producer(ProducerConfig::new().with_linger(Duration::ZERO))
             .expect("open producer");
         let ticket = producer
-            .submit(AppendRecord::new("r").unwrap())
+            .submit(AppendRecord::new("r"))
             .await
             .expect("submit record");
         s2.close();
@@ -2178,7 +2163,7 @@ async fn producer_client_close_during_cut_or_reserve_wait_reports_aborted() {
     // Fill almost all capacity with a single partial batch (not full, so owned session stays idle)
     // and reserve the remaining slack so the next reserve() blocks.
     let fill = producer
-        .submit(AppendRecord::new(vec![b'a'; 500 * 1024]).unwrap())
+        .submit(AppendRecord::new(vec![b'a'; 500 * 1024]))
         .await
         .expect("submit partial record");
     let hold_permit = producer
@@ -2554,24 +2539,13 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     let all_3 = no_side_effects_3.with_append_retry_policy(AppendRetryPolicy::All);
     // Call #0 -> 503 (body sent = indefinite): NoSideEffects must NOT retry.
     let nse_stream = base_stream.clone().with_retry(no_side_effects_3).unwrap();
-    assert!(
-        nse_stream
-            .append(AppendRecord::new("a").unwrap())
-            .await
-            .is_err()
-    );
+    assert!(nse_stream.append(AppendRecord::new("a")).await.is_err());
     assert_eq!(append_calls.load(Ordering::SeqCst), 1);
     // Call #1 succeeds? Wait: call #1 is success, call #2 -> 503 then call #3 succeeds.
     // Let's consume call #1 with base_stream, then verify all_3 retries call #2 -> #3.
-    base_stream
-        .append(AppendRecord::new("b").unwrap())
-        .await
-        .unwrap();
+    base_stream.append(AppendRecord::new("b")).await.unwrap();
     let all_stream = base_stream.clone().with_retry(all_3).unwrap();
-    all_stream
-        .append(AppendRecord::new("c").unwrap())
-        .await
-        .unwrap();
+    all_stream.append(AppendRecord::new("c")).await.unwrap();
     assert_eq!(append_calls.load(Ordering::SeqCst), 4);
 
     // 4. AppendSession & Producer inherit S2Basin::with_retry.
@@ -2580,7 +2554,7 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
         .stream(stream_name.clone())
         .append_session(AppendSessionConfig::new())
         .unwrap();
-    let st = sess.submit(AppendRecord::new("s").unwrap()).await.unwrap();
+    let st = sess.submit(AppendRecord::new("s")).await.unwrap();
     assert_eq!(st.await.unwrap().end.seq_num, 1);
     sess.close().await.unwrap();
 
@@ -2588,7 +2562,7 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
         .stream(stream_name.clone())
         .producer(ProducerConfig::new().with_linger(Duration::ZERO))
         .unwrap();
-    let pt = prod.submit(AppendRecord::new("p").unwrap()).await.unwrap();
+    let pt = prod.submit(AppendRecord::new("p")).await.unwrap();
     assert_eq!(pt.await.unwrap().seq_num, 0);
     prod.close().await.unwrap();
 
@@ -3005,7 +2979,7 @@ async fn spec_c11_c12_concurrent_checkout_and_h2_waker_close_never_deadlocks() {
 
 // spec: r1 T3
 #[tokio::test]
-async fn spec_t3_session_handshakes_honor_retry_after_ms_uncapped() {
+async fn spec_t3_session_handshakes_honor_retry_after_ms_above_max_base_delay() {
     use tokio::time::Instant;
 
     let retry_cfg = RetryConfig::new()
@@ -3139,4 +3113,117 @@ async fn spec_t3_session_handshakes_honor_retry_after_ms_uncapped() {
         gap >= Duration::from_millis(140),
         "T3: AppendSession handshake must honor retry-after-ms=160 uncapped by max_base_delay, got {gap:?}"
     );
+}
+
+// spec: r1 T3
+#[tokio::test]
+async fn spec_t3_retry_after_ms_caps_at_60s() {
+    let retry_cfg = RetryConfig::new()
+        .with_max_attempts(3)
+        .with_min_base_delay(Duration::from_millis(5))
+        .with_max_base_delay(Duration::from_millis(10));
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let server = MockH2Server::start({
+        let attempts = attempts.clone();
+        move |_conn_id, _req, mut respond| {
+            let attempts = attempts.clone();
+            let attempt_tx = attempt_tx.clone();
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                match attempt {
+                    1 | 2 => {
+                        // Attempt 1: > 60 s (120 s); Attempt 2: overflows u64. Both must
+                        // saturate at 60 s (`T3`).
+                        let header_val = if attempt == 1 {
+                            "120000"
+                        } else {
+                            "999999999999999999999999999999"
+                        };
+                        let resp = http::Response::builder()
+                            .status(429)
+                            .header("content-type", "application/json")
+                            .header("retry-after-ms", header_val)
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut send) = respond.send_response(resp, false) {
+                            let _ = send.send_data(
+                                Bytes::from_static(
+                                    br#"{"code":"rate_limited","message":"slow down"}"#,
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    _ => {
+                        send_tail_json(respond, 200, 0, 0);
+                    }
+                }
+                let _ = attempt_tx.send(attempt);
+            }
+        }
+    })
+    .await;
+
+    let stream = server.stream(retry_cfg);
+    let call = tokio::spawn(async move { stream.check_tail().await });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempt_rx.recv())
+            .await
+            .expect("attempt 1 must arrive"),
+        Some(1)
+    );
+    // Let the client parse the 429 response and arm the 60 s retry timer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "T3: retry must not fire after 10 ms max_base_delay"
+    );
+
+    // 58 s is below the 60 s cap: attempt 2 must not fire yet.
+    advance_virtual_time(Duration::from_secs(58)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "T3: 120000 ms retry-after-ms must wait the full 60 s cap"
+    );
+
+    // 3 more seconds crosses 60 s (well short of 120 s): attempt 2 must fire now.
+    advance_virtual_time(Duration::from_secs(3)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempt_rx.recv())
+            .await
+            .expect("T3: 120000 ms retry-after-ms must cap at 60 s"),
+        Some(2)
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // Overflowing u64 value must also saturate at 60 s.
+    advance_virtual_time(Duration::from_secs(58)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "T3: overflowing retry-after-ms must wait the full 60 s cap"
+    );
+
+    advance_virtual_time(Duration::from_secs(3)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempt_rx.recv())
+            .await
+            .expect("T3: overflowing retry-after-ms must cap at 60 s"),
+        Some(3)
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .expect("call must complete after attempt 3")
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
 }

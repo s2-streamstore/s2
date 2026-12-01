@@ -31,14 +31,13 @@ use s2_sdk::{
     read_session::{ReadBatchSession, ReadSession, ReadSessionConfig},
     types::{
         AccessTokenMatcher, AccessTokenScope, AccountEndpoint, AccountMetricSet, AppendInput,
-        AppendRecord, AppendRecordBatch, BasinEndpoint, BasinMatcher, BasinMetricSet, BasinName,
-        CommandRecord, Compression, DeleteOnEmptyConfig, DeleteOnEmptyReconfiguration,
-        EncryptionAlgorithm, EncryptionKey, FencingToken, Header, IssueAccessTokenInput,
-        ListAccessTokensInput, Metric, MetricUnit, NetworkPolicySlug, Operation,
-        OperationGroupPermissions, PrivateNet, PrivateNetPolicy, PublicNetPolicy, ReadInput,
-        ReadStart, RetentionPolicy, RetryConfig, S2Config, S2Endpoints, SequencedRecord,
-        StreamMatcher, StreamMetricSet, TimeRange, TimeRangeAndInterval, TimeseriesInterval,
-        Timestamp, TimestampingMode,
+        AppendRecord, BasinEndpoint, BasinMatcher, BasinMetricSet, BasinName, CommandRecord,
+        Compression, DeleteOnEmptyConfig, DeleteOnEmptyReconfiguration, EncryptionAlgorithm,
+        EncryptionKey, FencingToken, Header, IssueAccessTokenInput, ListAccessTokensInput, Metric,
+        MetricUnit, NetworkPolicySlug, Operation, OperationGroupPermissions, PrivateNet,
+        PrivateNetPolicy, PublicNetPolicy, ReadInput, ReadStart, RetentionPolicy, RetryConfig,
+        S2Config, S2Endpoints, SequencedRecord, StreamMatcher, StreamMetricSet, TimeRange,
+        TimeRangeAndInterval, TimeseriesInterval, Timestamp, TimestampingMode,
     },
 };
 use serde::Deserialize;
@@ -420,7 +419,7 @@ async fn spec_vectors_numbers() {
     let file: NumbersFile = read_json("sdk/vectors/numbers.json");
     assert!(!file.cases.is_empty());
 
-    let dummy_batch = AppendRecordBatch::try_from_iter([AppendRecord::new("").unwrap()]).unwrap();
+    let dummy_record = AppendRecord::new("");
     let http_endpoints = S2Endpoints::for_endpoint("http://localhost:8080").unwrap();
     let (basin_name, stream_name) = test_basin_and_stream();
     let seen_query = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
@@ -494,14 +493,14 @@ async fn spec_vectors_numbers() {
             match case.field.as_str() {
                 "record.timestamp" => check_u64(&|v| {
                     assert_eq!(
-                        AppendRecord::new("").unwrap().with_timestamp(v).timestamp(),
+                        AppendRecord::new("").with_timestamp(v).timestamp(),
                         Some(v),
                         "{label}"
                     );
                 }),
                 "append.match_seq_num" => match raw.parse::<u64>() {
                     Ok(v) => {
-                        let input = AppendInput::new(dummy_batch.clone()).with_match_seq_num(v);
+                        let input = AppendInput::from(dummy_record.clone()).with_match_seq_num(v);
                         assert_eq!(input.match_seq_num(), Some(v), "{label}");
                         assert_append_input_validation(
                             &unary_server,
@@ -860,21 +859,55 @@ async fn spec_vectors_records() {
                     })
                     .collect();
                 let expected = case["expect"]["metered_bytes"].as_u64().unwrap() as usize;
-                let append_rec = AppendRecord::new(body.clone())
-                    .unwrap()
-                    .with_headers(headers.clone())
-                    .unwrap();
+                let append_rec = AppendRecord::new(body.clone()).with_headers(headers.clone());
                 assert_eq!(append_rec.metered_bytes(), expected, "{label}");
                 let seq_rec = SequencedRecord::new(0, body, headers, 0);
                 assert_eq!(seq_rec.metered_bytes(), expected, "{label}");
             } else {
                 let body_len = rec["body_len"].as_u64().unwrap() as usize;
-                let res = AppendRecord::new(vec![0u8; body_len]);
-                match case["expect"].as_str().unwrap() {
-                    "valid" => assert!(res.is_ok(), "{label}"),
-                    "ValidationError" => assert!(res.is_err(), "{label}"),
+                let expect_valid = match case["expect"].as_str().unwrap() {
+                    "valid" => true,
+                    "ValidationError" => false,
                     other => panic!("{label}: unexpected expect {other:?}"),
+                };
+                let record = AppendRecord::new(vec![0u8; body_len]);
+                assert_append_input_validation(
+                    &server,
+                    &stream,
+                    &label,
+                    AppendInput::from(record.clone()),
+                    expect_valid,
+                )
+                .await;
+
+                // Also verify Producer::submit and batch_iter enforce A2a record size limits.
+                let reqs_before = server.request_count();
+                let prod = stream
+                    .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+                    .unwrap();
+                let prod_res = prod.submit(record.clone()).await;
+                let iter_res = batch_iter([record], BatcherConfig::new());
+                if expect_valid {
+                    let ticket = prod_res
+                        .unwrap_or_else(|e| panic!("{label}: producer expected valid, got {e:?}"));
+                    ticket.await.unwrap();
+                    assert!(iter_res.is_ok(), "{label}: batch_iter expected valid");
+                } else {
+                    assert!(
+                        matches!(prod_res, Err(AppendSessionError::Validation(_))),
+                        "{label}: producer expected ValidationError, got {prod_res:?}"
+                    );
+                    assert_eq!(
+                        server.request_count(),
+                        reqs_before,
+                        "{label}: invalid record must not send any HTTP request"
+                    );
+                    assert!(
+                        iter_res.is_err(),
+                        "{label}: batch_iter expected ValidationError"
+                    );
                 }
+                prod.close().await.unwrap();
             }
         } else if let Some(batch) = case.get("batch") {
             let count = batch["count"].as_u64().unwrap() as usize;
@@ -893,26 +926,19 @@ async fn spec_vectors_records() {
             } else {
                 case["expect"].as_str().unwrap()
             };
+            let expect_valid = match expect {
+                "valid" => true,
+                "ValidationError" => false,
+                other => panic!("{label}: unexpected expect {other:?}"),
+            };
             let records: Vec<AppendRecord> = (0..count)
-                .map(|_| AppendRecord::new(vec![0u8; body_len]).unwrap())
+                .map(|_| AppendRecord::new(vec![0u8; body_len]))
                 .collect();
-            let batch_res = AppendRecordBatch::try_from_iter(records);
+            let mut input = AppendInput::new(records);
             if let Some(seq) = match_seq {
-                let batch = batch_res.expect("batch with match_seq_num has valid size/count");
-                let input = AppendInput::new(batch).with_match_seq_num(seq);
-                let expect_valid = match expect {
-                    "valid" => true,
-                    "ValidationError" => false,
-                    other => panic!("{label}: unexpected expect {other:?}"),
-                };
-                assert_append_input_validation(&server, &stream, &label, input, expect_valid).await;
-            } else {
-                match expect {
-                    "valid" => assert!(batch_res.is_ok(), "{label}"),
-                    "ValidationError" => assert!(batch_res.is_err(), "{label}"),
-                    other => panic!("{label}: unexpected expect {other:?}"),
-                }
+                input = input.with_match_seq_num(seq);
             }
+            assert_append_input_validation(&server, &stream, &label, input, expect_valid).await;
         } else if let Some(ft) = case.get("fencing_token").and_then(|v| v.as_str()) {
             let res = ft.parse::<FencingToken>();
             match case["expect"].as_str().unwrap() {
@@ -2649,9 +2675,7 @@ async fn spec_vectors_acks() {
     assert!(!file.cases.is_empty());
 
     let batch_with_count = |count: usize, match_seq_num: Option<u64>| {
-        let records = (0..count).map(|_| AppendRecord::new("").unwrap());
-        let batch = AppendRecordBatch::try_from_iter(records).unwrap();
-        let mut input = AppendInput::new(batch);
+        let mut input = AppendInput::new((0..count).map(|_| AppendRecord::new("")));
         if let Some(seq) = match_seq_num {
             input = input.with_match_seq_num(seq);
         }
@@ -2945,8 +2969,7 @@ async fn spec_vectors_batcher() {
 
         let expect = case.expect.resolve(representable);
 
-        // Skip cases whose invalid record inputs Rust's type system or AppendRecord constructor
-        // already rejects statically (e.g. negative timestamp on u64, or > 1 MiB AppendRecord).
+        // Skip cases whose invalid record timestamp Rust's `u64` type already rejects statically.
         if case.records.iter().any(|r| {
             r.timestamp
                 .as_deref()
@@ -2956,12 +2979,6 @@ async fn spec_vectors_batcher() {
             skipped_rust_type_enforced += 1;
             eprintln!("batcher.json: skipped unrepresentable u64 timestamp case {label}");
             continue;
-        }
-
-        #[derive(Debug)]
-        enum BatchInputErr {
-            Upstream(String),
-            RecordValidation,
         }
 
         // Build BatcherConfig with 60s linger per vectors/README.md.
@@ -3031,45 +3048,39 @@ async fn spec_vectors_batcher() {
             BatcherInputEnd::Error { error } => Some(error.clone()),
         };
 
-        // Construct each record lazily as it is fed to TryBatcher / try_batch_iter so prior
-        // complete batches are emitted before a > 1 MiB record fails (`vectors/README.md`).
-        let lazy_items = || {
-            let records = case.records.iter().enumerate().map(|(idx, r)| {
-                let body = vec![(idx % 251) as u8; r.body_len];
-                match AppendRecord::new(body) {
-                    Ok(mut rec) => {
-                        if let Some(ts) = &r.timestamp {
-                            rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
-                        }
-                        Ok(rec)
-                    }
-                    Err(_) => Err(BatchInputErr::RecordValidation),
+        let built_records: Vec<AppendRecord> = case
+            .records
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let mut rec = AppendRecord::new(vec![(idx % 251) as u8; r.body_len]);
+                if let Some(ts) = &r.timestamp {
+                    rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
                 }
-            });
-            let tail = upstream_error
-                .clone()
-                .map(|e| Err(BatchInputErr::Upstream(e)))
-                .into_iter();
+                rec
+            })
+            .collect();
+
+        let try_items = || {
+            let records = built_records.iter().cloned().map(Ok);
+            let tail = upstream_error.clone().map(Err).into_iter();
             records.chain(tail)
         };
 
         // 1. Run TryBatcher on ALL cases (including > 1 MiB record validation and upstream errors).
         {
             let mut batcher =
-                TryBatcher::new(futures_util::stream::iter(lazy_items()), cfg.clone()).unwrap();
+                TryBatcher::new(futures_util::stream::iter(try_items()), cfg.clone()).unwrap();
             let mut actual = Vec::new();
             let mut end = "clean".to_owned();
             while let Some(item) = batcher.next().await {
                 match item {
                     Ok(batch) => actual.push(batch),
-                    Err(
-                        TryBatchError::Validation(_)
-                        | TryBatchError::Input(BatchInputErr::RecordValidation),
-                    ) => {
+                    Err(TryBatchError::Validation(_)) => {
                         end = "ValidationError".to_owned();
                         break;
                     }
-                    Err(TryBatchError::Input(BatchInputErr::Upstream(e))) => {
+                    Err(TryBatchError::Input(e)) => {
                         end = e;
                         break;
                     }
@@ -3085,7 +3096,7 @@ async fn spec_vectors_batcher() {
 
         // 2. Run try_batch_iter on ALL cases.
         {
-            let res = try_batch_iter(lazy_items(), cfg.clone());
+            let res = try_batch_iter(try_items(), cfg.clone());
             match expect.end.as_str() {
                 "clean" => {
                     let actual = res.unwrap_or_else(|e| {
@@ -3095,46 +3106,22 @@ async fn spec_vectors_batcher() {
                 }
                 "ValidationError" => {
                     assert!(
-                        matches!(
-                            res,
-                            Err(TryBatchError::Validation(_)
-                                | TryBatchError::Input(BatchInputErr::RecordValidation))
-                        ),
+                        matches!(res, Err(TryBatchError::Validation(_))),
                         "{label} (try_batch_iter): expected ValidationError, got {res:?}"
                     );
                 }
                 expected_upstream => {
                     assert!(
-                        matches!(
-                            &res,
-                            Err(TryBatchError::Input(BatchInputErr::Upstream(e)))
-                                if e == expected_upstream
-                        ),
+                        matches!(&res, Err(TryBatchError::Input(e)) if e == expected_upstream),
                         "{label} (try_batch_iter): expected Input({expected_upstream:?}), got {res:?}"
                     );
                 }
             }
         }
 
-        // 3. Run infallible Batcher + batch_iter when all records are constructible and input_end
-        //    is clean (per vectors/README.md).
-        let maybe_records: Result<Vec<AppendRecord>, _> = case
-            .records
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                let body = vec![(idx % 251) as u8; r.body_len];
-                AppendRecord::new(body).map(|mut rec| {
-                    if let Some(ts) = &r.timestamp {
-                        rec = rec.with_timestamp(ts.parse::<u64>().unwrap());
-                    }
-                    rec
-                })
-            })
-            .collect();
-        if upstream_error.is_none()
-            && let Ok(built_records) = maybe_records
-        {
+        // 3. Run infallible Batcher + batch_iter on all clean-input cases (including > 1 MiB
+        //    records).
+        if upstream_error.is_none() {
             let mut batcher = Batcher::new(
                 futures_util::stream::iter(built_records.clone()),
                 cfg.clone(),
