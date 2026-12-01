@@ -21,19 +21,11 @@ pub use rustls::crypto::CryptoProvider;
 /// **Note:** It must be unique to the account and between 1 and 96 bytes in length, and must
 /// not contain NUL bytes.
 pub use s2_common::access::AccessTokenId;
-/// Prefix filter for [`ListAccessTokensInput::with_prefix`]. Must not contain NUL bytes.
-pub use s2_common::access::AccessTokenIdPrefix;
-/// Cursor for [`ListAccessTokensInput::with_start_after`]. Must not contain NUL bytes.
-pub use s2_common::access::AccessTokenIdStartAfter;
 /// Basin name.
 ///
 /// **Note:** It must be globally unique and between 8 and 48 bytes in length. It can only
 /// comprise lowercase letters, numbers, and hyphens. It cannot begin or end with a hyphen.
 pub use s2_common::basin::BasinName;
-/// Prefix filter for [`ListBasinsInput::with_prefix`].
-pub use s2_common::basin::BasinNamePrefix;
-/// Cursor for [`ListBasinsInput::with_start_after`].
-pub use s2_common::basin::BasinNameStartAfter;
 /// Location name.
 ///
 /// **Note:** It must be between 1 and 64 characters in length and can only comprise ASCII
@@ -53,10 +45,6 @@ pub use s2_common::network_policy::NetworkPolicySelector;
 /// **Note:** It must be unique to the account and between 1 and 96 bytes in length, and can
 /// only comprise ASCII letters, numbers, hyphens, and underscores.
 pub use s2_common::network_policy::NetworkPolicySlug;
-/// Prefix filter for [`ListNetworkPoliciesInput::with_prefix`].
-pub use s2_common::network_policy::NetworkPolicySlugPrefix;
-/// Cursor for [`ListNetworkPoliciesInput::with_start_after`].
-pub use s2_common::network_policy::NetworkPolicySlugStartAfter;
 /// AWS VPC endpoint ID, e.g. `vpce-0a1b2c3d4e5f67890`.
 pub use s2_common::network_policy::VpcEndpointId;
 /// Stream name.
@@ -64,10 +52,6 @@ pub use s2_common::network_policy::VpcEndpointId;
 /// **Note:** It must be unique to the basin and between 1 and 253 bytes in length, and must
 /// not contain NUL bytes.
 pub use s2_common::stream::StreamName;
-/// Prefix filter for [`ListStreamsInput::with_prefix`]. Must not contain NUL bytes.
-pub use s2_common::stream::StreamNamePrefix;
-/// Cursor for [`ListStreamsInput::with_start_after`]. Must not contain NUL bytes.
-pub use s2_common::stream::StreamNameStartAfter;
 
 pub(crate) use self::config::AccessToken;
 pub use self::{access::*, config::*, metrics::*, network_policy::*, records::*, resources::*};

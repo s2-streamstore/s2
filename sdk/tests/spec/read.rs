@@ -9,7 +9,7 @@ use std::{
 
 use s2_sdk::{
     error::ReadError,
-    read_session::{ReadSession, ReadSessionConfig, ReadSessionRetryPolicy},
+    read_session::{ReadSession, ReadSessionInput, ReadSessionRetryPolicy},
     types::{EncryptionKey, ReadInput, ReadStart},
 };
 
@@ -206,10 +206,7 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
     let stream = server.stream(fast_retry);
 
     let mut session = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .expect("R5: sync open succeeds");
     // R5: opening sends NO request until iteration first pulls!
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -377,10 +374,7 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
 
     let mut batch_session = batch_server
         .stream(no_retry_config())
-        .read_batch_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(2),
-            ReadSessionConfig::default(),
-        )
+        .read_batch_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(2))
         .unwrap();
     // Initial heartbeat catches up at seq 0 under `until_caught_up()` while keeping session open!
     assert!(batch_session.until_caught_up().next().await.is_none());
@@ -427,10 +421,7 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
 
     let mut ra_session = readahead_server
         .stream(no_retry_config())
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
 
     // Before pulling anything: 0 requests sent and 0 batches decoded.
@@ -481,10 +472,7 @@ async fn spec_r5_r6_r7_r8_read_session_records_batches_readahead_state_and_caugh
     //    already-buffered batches via `now_or_never()`.
     let mut ra_batch_session = readahead_server
         .stream(no_retry_config())
-        .read_batch_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_batch_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     let b0 = ra_batch_session.next().await.unwrap().unwrap();
     assert_eq!(
@@ -541,10 +529,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
 
     // Without stop option -> retried (2 attempts) then fails with ConnectionLostError.
     let mut no_stop = stream
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .unwrap();
     let err = no_stop.next().await.unwrap().unwrap_err();
     assert!(
@@ -558,10 +543,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
 
     // With stop option -> ends cleanly (None).
     let mut with_stop = stream
-        .read_session(
-            ReadInput::new(ReadStart::TAIL).with_count(5),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL).with_count(5))
         .unwrap();
     assert!(with_stop.next().await.is_none());
 
@@ -578,10 +560,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
 
     let mut fail_sess = fail_server
         .stream(no_retry_config())
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     assert_eq!(fail_sess.next().await.unwrap().unwrap().seq_num, 0);
     assert_eq!(fail_sess.next().await.unwrap().unwrap().seq_num, 1);
@@ -619,10 +598,7 @@ async fn spec_r9_read_session_closing_buffered_delivery_and_abort() {
     let mut sess = s2_abort
         .basin(basin_name)
         .stream(stream_name)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
 
     // Start pulling so R5 opens the stream, wait until connected, then cancel the pending next()
@@ -684,10 +660,7 @@ async fn spec_t7d_read_session_heartbeat_timeout_and_backpressure_pause() {
 
     let mut session = server
         .stream(fast_retry_2)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
 
     // Pull record 0 (record 1 stays in current_batch).
@@ -796,7 +769,6 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
                 .with_clamp(true)
                 .with_count(5)
                 .with_wait_secs(10),
-            ReadSessionConfig::default(),
         )
         .unwrap();
 
@@ -893,10 +865,7 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         })
         .await;
 
-        let mut neg_sess = neg_server
-            .stream(fast_retry_2)
-            .read_session(input, ReadSessionConfig::default())
-            .unwrap();
+        let mut neg_sess = neg_server.stream(fast_retry_2).read_session(input).unwrap();
         assert_eq!(neg_sess.next().await.unwrap().unwrap().seq_num, 0);
         neg_break.notify_one();
         let err = neg_sess.next().await.unwrap().unwrap_err();
@@ -927,8 +896,9 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
     let mut unbounded_sess = unbounded_server
         .stream(fast_retry_2)
         .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::new().with_retry_policy(ReadSessionRetryPolicy::Unbounded),
+            ReadSessionInput::new(ReadStart::SeqNum(0))
+                .with_count(1)
+                .with_retry_policy(ReadSessionRetryPolicy::Unbounded),
         )
         .unwrap();
     assert_eq!(unbounded_sess.next().await.unwrap().unwrap().seq_num, 0);
@@ -973,10 +943,7 @@ async fn spec_t6a_read_session_reconnect_advice_cooldown() {
 
     let mut session = server
         .stream(no_retry_config())
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(4),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(4))
         .unwrap();
 
     // Pull records 0 and 1 via `until_caught_up()`; record 1 delivers the advised batch's tail
@@ -1080,7 +1047,6 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
             ReadInput::new(ReadStart::SeqNum(0))
                 .with_wait_secs(4)
                 .with_count(2),
-            ReadSessionConfig::default(),
         )
         .unwrap();
 
@@ -1161,7 +1127,6 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
             ReadInput::new(ReadStart::SeqNum(0))
                 .with_wait_secs(4)
                 .with_until(1000),
-            ReadSessionConfig::default(),
         )
         .unwrap();
     assert!(
@@ -1231,10 +1196,7 @@ async fn regression_read_session_resumed_tail_heartbeat_416_and_count_exhausted(
 
     let mut resume_sess = resume_server
         .stream(fast_retry_config(2))
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(10),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(10))
         .unwrap();
 
     assert_eq!(resume_sess.next().await.unwrap().unwrap().seq_num, 0);
@@ -1279,10 +1241,7 @@ async fn regression_read_session_resumed_tail_heartbeat_416_and_count_exhausted(
 
         let mut recreated_sess = recreated_server
             .stream(fast_retry_config(2))
-            .read_session(
-                ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(0),
-                ReadSessionConfig::default(),
-            )
+            .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(0))
             .unwrap();
         for expected in 0..5 {
             assert_eq!(
@@ -1331,10 +1290,7 @@ async fn regression_read_session_resumed_tail_heartbeat_416_and_count_exhausted(
 
     let mut count_sess = count_server
         .stream(fast_retry_config(3))
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
 
     assert_eq!(count_sess.next().await.unwrap().unwrap().seq_num, 0);
@@ -1373,7 +1329,7 @@ async fn spec_t9_416_after_retry_before_any_response_is_read_unwritten() {
 
         let mut session = server
             .stream(fast_retry_config(2))
-            .read_session(input, ReadSessionConfig::default())
+            .read_session(input)
             .unwrap();
 
         let err = session
@@ -1419,10 +1375,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
 
         let mut empty_sess = empty_server
             .stream(fast_retry_config(2))
-            .read_session(
-                ReadInput::new(ReadStart::SeqNum(0)),
-                ReadSessionConfig::default(),
-            )
+            .read_session(ReadInput::new(ReadStart::SeqNum(0)))
             .unwrap();
         let err = tokio::time::timeout(Duration::from_secs(2), empty_sess.next())
             .await
@@ -1449,11 +1402,11 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
             ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0),
         ] {
             assert!(matches!(
-                stream.read_session(bad_input.clone(), ReadSessionConfig::default()),
+                stream.read_session(bad_input.clone()),
                 Err(ReadError::Validation(_))
             ));
             assert!(matches!(
-                stream.read_batch_session(bad_input, ReadSessionConfig::default()),
+                stream.read_batch_session(bad_input),
                 Err(ReadError::Validation(_))
             ));
         }
@@ -1476,10 +1429,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
     let mut err_sess = err_client
         .basin(basin)
         .stream(stream)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     let next_err = err_sess
         .until_caught_up()
@@ -1509,10 +1459,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
     let mut eof_sess = eof_client
         .basin(basin)
         .stream(stream)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     assert!(eof_sess.until_caught_up().next().await.is_none());
     assert!(!eof_sess.is_caught_up());
@@ -1539,10 +1486,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
     let mut s1 = c1
         .basin(basin)
         .stream(stream)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(2),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(2))
         .unwrap();
     assert_eq!(s1.next().await.unwrap().unwrap().seq_num, 0);
     c1.close();
@@ -1565,10 +1509,7 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
     let mut s2 = c2
         .basin(basin)
         .stream(stream)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(2),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(2))
         .unwrap();
     assert_eq!(s2.next().await.unwrap().unwrap().seq_num, 0);
     assert_eq!(s2.next().await.unwrap().unwrap().seq_num, 1);
@@ -1621,10 +1562,7 @@ async fn regression_read_session_stops_on_exhausted_count_and_rejects_u64_max_se
     // the exhausted read session immediately resets its HTTP/2 stream (`T10`).
     let stream = server.stream(no_retry_config());
     let mut sess = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     let rec = sess.next().await.unwrap().unwrap();
     assert_eq!(rec.seq_num, 0);
@@ -1664,10 +1602,7 @@ async fn regression_read_session_stops_on_exhausted_count_and_rejects_u64_max_se
 
     let mut overflow_sess = overflow_server
         .stream(fast_retry_config(2))
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(u64::MAX)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(u64::MAX)))
         .unwrap();
     let err = overflow_sess
         .next()
@@ -1752,10 +1687,7 @@ async fn spec_c13d_parked_reader_with_explicit_windows_does_not_stall_sibling_ca
     });
 
     let mut parked_reader = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     assert_eq!(parked_reader.next().await.unwrap().unwrap().seq_num, 0);
     reader_parked.notify_one();
@@ -1808,10 +1740,7 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
             cfg.with_retry(no_retry_config())
                 .with_request_timeout(Duration::from_millis(200))
         })
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     {
         let mut pull = Box::pin(late_sess.next());
@@ -1866,10 +1795,7 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
             cfg.with_retry(no_retry_config())
                 .with_request_timeout(Duration::from_millis(500))
         })
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     {
         let mut pull = Box::pin(on_time_sess.next());
@@ -1925,10 +1851,7 @@ async fn spec_t7b_parked_opening_request_timeout_and_e7_abort_attempt_count() {
     let mut abort_sess = abort_client
         .basin(basin)
         .stream(stream)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     {
         let mut pull = Box::pin(abort_sess.next());
@@ -2009,10 +1932,7 @@ async fn spec_r6b_t8_partial_frame_survives_canceled_wait() {
 
     let mut session = server
         .stream(no_retry_config())
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
 
     let rec0 = session.next().await.unwrap().unwrap();
@@ -2068,10 +1988,7 @@ async fn spec_c12_r9d_client_close_aborts_established_read_session_never_connect
         let (basin_name, stream_name) = test_basin_and_stream();
         let stream = client.basin(basin_name).stream(stream_name);
         let mut rs = stream
-            .read_session(
-                ReadInput::new(ReadStart::SeqNum(0)),
-                ReadSessionConfig::default(),
-            )
+            .read_session(ReadInput::new(ReadStart::SeqNum(0)))
             .unwrap();
         assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
 

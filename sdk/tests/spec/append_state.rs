@@ -8,7 +8,7 @@ use s2_api::v1::stream::proto::{
 use s2_sdk::{
     S2,
     append_session::{AppendSessionConfig, BatchSubmitTicket},
-    error::{AppendSessionError, S2Error},
+    error::{AppendError, S2Error},
     producer::{ProducerConfig, RecordAck, RecordSubmitTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, FencingToken, S2Config,
@@ -331,12 +331,12 @@ enum Ticket {
 }
 
 enum TicketOutcome {
-    Batch(Result<AppendAck, AppendSessionError>),
-    Record(Result<RecordAck, AppendSessionError>),
+    Batch(Result<AppendAck, AppendError>),
+    Record(Result<RecordAck, AppendError>),
 }
 
-type PendingSubmitFuture = Pin<Box<dyn Future<Output = Result<Ticket, AppendSessionError>> + Send>>;
-type PendingOpFuture = Pin<Box<dyn Future<Output = Result<(), AppendSessionError>> + Send>>;
+type PendingSubmitFuture = Pin<Box<dyn Future<Output = Result<Ticket, AppendError>> + Send>>;
+type PendingOpFuture = Pin<Box<dyn Future<Output = Result<(), AppendError>> + Send>>;
 
 fn s2_error_type_name(err: &S2Error) -> &'static str {
     match err {
@@ -356,11 +356,11 @@ fn s2_error_type_name(err: &S2Error) -> &'static str {
     }
 }
 
-fn error_type_name(err: &AppendSessionError) -> &'static str {
+fn error_type_name(err: &AppendError) -> &'static str {
     s2_error_type_name(&S2Error::from(err.clone()))
 }
 
-fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
+fn assert_error(label: &str, err: &AppendError, exp: &ErrorExpect) {
     assert_eq!(
         error_type_name(err),
         exp.kind.as_str(),
@@ -405,7 +405,7 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
     }
 
     match err {
-        AppendSessionError::SeqNumMismatch(e) => {
+        AppendError::SeqNumMismatch(e) => {
             if let Some(seq) = exp.assignable_seq_num {
                 assert_eq!(
                     e.assignable_seq_num, seq.0,
@@ -413,7 +413,7 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
                 );
             }
         }
-        AppendSessionError::FencingTokenMismatch(e) => {
+        AppendError::FencingTokenMismatch(e) => {
             if let Some(tok) = &exp.current_fencing_token {
                 assert_eq!(
                     &*e.current_fencing_token, tok,
@@ -421,7 +421,7 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
                 );
             }
         }
-        AppendSessionError::IndefiniteAppend(w) => {
+        AppendError::IndefiniteAppend(w) => {
             if let Some(inner_exp) = &exp.final_attempt_error {
                 assert_error(
                     &format!("{label}.final_attempt_error"),
@@ -430,7 +430,7 @@ fn assert_error(label: &str, err: &AppendSessionError, exp: &ErrorExpect) {
                 );
             }
         }
-        AppendSessionError::SessionClosed(c) => match &exp.failure {
+        AppendError::SessionClosed(c) => match &exp.failure {
             Nullable::Omitted => {}
             Nullable::Null => assert!(
                 c.failure().is_none(),
@@ -532,7 +532,7 @@ fn build_error_body(
     serde_json::Value::Object(obj).to_string()
 }
 
-fn assert_op_result(label: &str, res: Result<(), AppendSessionError>, exp: &AwaitExpect) {
+fn assert_op_result(label: &str, res: Result<(), AppendError>, exp: &AwaitExpect) {
     match exp {
         AwaitExpect::Status(s) => {
             assert_eq!(s, "ok", "{label}: unexpected op status {s:?}");
@@ -832,11 +832,11 @@ impl AppendStateRunner {
         fencing_token: Option<&str>,
         expect: &SubmitExpect,
     ) {
-        let built: Result<PendingSubmitFuture, AppendSessionError> = match &*self.handle {
+        let built: Result<PendingSubmitFuture, AppendError> = match &*self.handle {
             AppendHandle::Session(_) => {
                 let rec_specs =
                     records.unwrap_or_else(|| panic!("{label}: session submit requires records"));
-                let build_batch = || -> Result<AppendInput, AppendSessionError> {
+                let build_batch = || -> Result<AppendInput, AppendError> {
                     let mut recs = Vec::with_capacity(rec_specs.len());
                     for r in rec_specs {
                         let mut rec = AppendRecord::new(vec![0u8; r.body_len]);

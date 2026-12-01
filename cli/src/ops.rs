@@ -1,11 +1,12 @@
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use futures::{Stream, StreamExt, TryStreamExt, stream::FuturesOrdered};
+use s2_common::stream::StreamNamePrefix;
 use s2_sdk::{
     self as sdk, S2, S2Stream,
     error::{ErrorCode, StatusCode},
     producer::{ProducerConfig, RecordAck},
-    read_session::{ReadBatchSession, ReadSessionConfig},
+    read_session::ReadBatchSession,
     types::{
         AccessTokenId, AccessTokenInfo, AccessTokenScope, AccountMetricSet, AppendAck, AppendInput,
         AppendRecord, AwsPrivateNetPolicy, BasinInfo, BasinMetricSet, BasinName,
@@ -15,8 +16,8 @@ use s2_sdk::{
         ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput,
         ListNetworkPoliciesInput, ListStreamsInput, LocationInfo, LocationName, Metric,
         NetworkPolicy, NetworkPolicyInfo, NetworkPolicySelector, PublicNetPolicy, ReadInput,
-        ReadStart, SequencedRecord, StreamInfo, StreamMetricSet, StreamNamePrefix, StreamPosition,
-        StreamReconfiguration, TimeRangeAndInterval, TimeseriesInterval, Timestamp,
+        ReadStart, ResourceSet, SequencedRecord, StreamInfo, StreamMetricSet, StreamPosition,
+        StreamReconfiguration, TimeseriesInterval, Timestamp,
     },
 };
 
@@ -207,7 +208,7 @@ pub async fn get_access_token(s2: &S2, id: AccessTokenId) -> Result<AccessTokenI
     let page = s2
         .list_access_tokens(
             ListAccessTokensInput::new()
-                .with_prefix(id.clone().into())
+                .with_prefix(id.to_string())
                 .with_limit(1),
         )
         .await
@@ -236,25 +237,25 @@ fn access_token_scope(args: &IssueAccessTokenArgs) -> Result<AccessTokenScope, C
 
     let mut scope = AccessTokenScope::from_ops(args.ops.iter().cloned().map(|op| op.into()));
     if let Some(v) = args.basins_exact.clone() {
-        scope = scope.with_basins(sdk::types::BasinMatcher::Exact(v));
+        scope = scope.with_basins(ResourceSet::Exact(v));
     } else if let Some(v) = args.basins_prefix.clone() {
-        scope = scope.with_basins(sdk::types::BasinMatcher::Prefix(v));
+        scope = scope.with_basins(ResourceSet::prefix(v));
     } else if all {
-        scope = scope.with_basins(sdk::types::BasinMatcher::all());
+        scope = scope.with_basins(ResourceSet::all());
     }
     if let Some(v) = args.streams_exact.clone() {
-        scope = scope.with_streams(sdk::types::StreamMatcher::Exact(v));
+        scope = scope.with_streams(ResourceSet::Exact(v));
     } else if let Some(v) = args.streams_prefix.clone() {
-        scope = scope.with_streams(sdk::types::StreamMatcher::Prefix(v));
+        scope = scope.with_streams(ResourceSet::prefix(v));
     } else if all {
-        scope = scope.with_streams(sdk::types::StreamMatcher::all());
+        scope = scope.with_streams(ResourceSet::all());
     }
     if let Some(v) = args.access_tokens_exact.clone() {
-        scope = scope.with_access_tokens(sdk::types::AccessTokenMatcher::Exact(v));
+        scope = scope.with_access_tokens(ResourceSet::Exact(v));
     } else if let Some(v) = args.access_tokens_prefix.clone() {
-        scope = scope.with_access_tokens(sdk::types::AccessTokenMatcher::Prefix(v));
+        scope = scope.with_access_tokens(ResourceSet::prefix(v));
     } else if all {
-        scope = scope.with_access_tokens(sdk::types::AccessTokenMatcher::all());
+        scope = scope.with_access_tokens(ResourceSet::all());
     }
     if let Some(op_group_perms) = op_group_perms {
         scope = scope.with_op_group_perms(op_group_perms.into());
@@ -412,7 +413,7 @@ fn is_discovery_unavailable(error: &s2_sdk::error::RequestError) -> bool {
 /// `s2-lite`), does not appear in the listing, or basin listing is unavailable for this token.
 pub async fn basin_location(s2: &S2, basin: &BasinName) -> Result<Option<LocationName>, CliError> {
     let input = ListBasinsInput::new()
-        .with_prefix(basin.clone().into())
+        .with_prefix(basin.to_string())
         .with_limit(1);
     match s2.list_basins(input).await {
         Ok(page) => Ok(page
@@ -462,8 +463,15 @@ pub async fn set_default_location(
         .map_err(|e| CliError::op(OpKind::SetDefaultLocation, e))
 }
 
+/// The time range and optional interval requested for a metrics query.
+#[derive(Debug, Clone)]
+pub struct MetricsRange {
+    pub range: Range<Timestamp>,
+    pub interval: Option<TimeseriesInterval>,
+}
+
 /// The time range and interval asked for, alongside the metrics, for a metric set that takes them.
-pub type MetricsInRange = (Option<TimeRangeAndInterval>, Vec<Metric>);
+pub type MetricsInRange = (Option<MetricsRange>, Vec<Metric>);
 
 pub async fn get_account_metrics(
     s2: &S2,
@@ -474,16 +482,20 @@ pub async fn get_account_metrics(
     let (range, set) = match args.metric {
         AccountMetricCommand::ActiveBasins(t) => {
             let range = resolve_time_range(&t, None::<Interval>);
-            let set = AccountMetricSet::ActiveBasins(range.range());
+            let set = AccountMetricSet::ActiveBasins(range.range.clone());
             (Some(range), set)
         }
         AccountMetricCommand::AccountOps(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            (Some(range.clone()), AccountMetricSet::AccountOps(range))
+            let set = AccountMetricSet::AccountOps(range.range.clone(), range.interval.clone());
+            (Some(range), set)
         }
         AccountMetricCommand::EstimatedBillableUsage(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            let set = AccountMetricSet::EstimatedBillableUsage(range.clone());
+            let set = AccountMetricSet::EstimatedBillableUsage(
+                range.range.clone(),
+                range.interval.clone(),
+            );
             (Some(range), set)
         }
         AccountMetricCommand::TokenActivity(t) => {
@@ -507,28 +519,33 @@ pub async fn get_basin_metrics(
     let (range, set) = match args.metric {
         BasinMetricCommand::Storage(t) => {
             let range = resolve_time_range(&t, None::<Interval>);
-            let set = BasinMetricSet::Storage(range.range());
+            let set = BasinMetricSet::Storage(range.range.clone());
             (range, set)
         }
         BasinMetricCommand::AppendOps(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::AppendOps(range))
+            let set = BasinMetricSet::AppendOps(range.range.clone(), range.interval.clone());
+            (range, set)
         }
         BasinMetricCommand::ReadOps(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::ReadOps(range))
+            let set = BasinMetricSet::ReadOps(range.range.clone(), range.interval.clone());
+            (range, set)
         }
         BasinMetricCommand::ReadThroughput(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::ReadThroughput(range))
+            let set = BasinMetricSet::ReadThroughput(range.range.clone(), range.interval.clone());
+            (range, set)
         }
         BasinMetricCommand::AppendThroughput(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::AppendThroughput(range))
+            let set = BasinMetricSet::AppendThroughput(range.range.clone(), range.interval.clone());
+            (range, set)
         }
         BasinMetricCommand::BasinOps(t) => {
             let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::BasinOps(range))
+            let set = BasinMetricSet::BasinOps(range.range.clone(), range.interval.clone());
+            (range, set)
         }
     };
 
@@ -548,7 +565,7 @@ pub async fn get_stream_metrics(
     let (range, set) = match args.metric {
         StreamMetricCommand::Storage(t) => {
             let range = resolve_time_range(&t, None::<Interval>);
-            let set = StreamMetricSet::Storage(range.range());
+            let set = StreamMetricSet::Storage(range.range.clone());
             (range, set)
         }
     };
@@ -735,7 +752,7 @@ pub fn read(
     }
 
     stream
-        .read_batch_session(input, ReadSessionConfig::default())
+        .read_batch_session(input)
         .map_err(|e| CliError::op(OpKind::Read, e))
 }
 
@@ -880,7 +897,7 @@ pub fn tail(
 
         Some(
             stream
-                .read_session(input, ReadSessionConfig::default())
+                .read_session(input)
                 .map_err(|e| CliError::op(OpKind::Tail, e))?,
         )
     };
@@ -957,7 +974,7 @@ fn resolve_time(timestamp: Option<u32>, ago: Option<humantime::Duration>, now: u
 fn resolve_time_range(
     args: &TimeRangeArgs,
     interval: Option<impl Into<TimeseriesInterval>>,
-) -> TimeRangeAndInterval {
+) -> MetricsRange {
     const DEFAULT_SPAN_SECS: u32 = 30 * 24 * 60 * 60;
     let now = u32::try_from(Timestamp::now().as_second().max(0)).unwrap_or(u32::MAX);
     let end = resolve_time(args.end_timestamp, args.end_ago, now).unwrap_or(now);
@@ -965,10 +982,9 @@ fn resolve_time_range(
         .unwrap_or_else(|| end.saturating_sub(DEFAULT_SPAN_SECS));
     let start = Timestamp::from_second(i64::from(start)).expect("u32 fits in Timestamp");
     let end = Timestamp::from_second(i64::from(end)).expect("u32 fits in Timestamp");
-    let range = TimeRangeAndInterval::new(start, end).expect("u32 seconds in range");
-    match interval {
-        Some(interval) => range.with_interval(interval.into()),
-        None => range,
+    MetricsRange {
+        range: start..end,
+        interval: interval.map(Into::into),
     }
 }
 

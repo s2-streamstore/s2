@@ -23,9 +23,9 @@ use s2_api::v1::{
 use s2_sdk::{
     S2, S2Basin, S2Stream,
     append_session::{AppendSession, AppendSessionConfig},
-    error::{AppendError, AppendSessionError, ReadError, RequestError, S2Error},
+    error::{AppendError, ReadError, RequestError, S2Error},
     producer::{Producer, ProducerConfig},
-    read_session::{ReadBatchSession, ReadSession, ReadSessionConfig, UntilCaughtUp},
+    read_session::{ReadBatchSession, ReadSession, UntilCaughtUp},
     types::{
         AccessTokenScope, AppendRecord, AppendRetryPolicy, Compression, CreateBasinInput,
         CreateStreamInput, EncryptionKey, Header, Http2Config, IssueAccessTokenInput,
@@ -469,8 +469,8 @@ async fn spec_e2_e6_s2s_terminal_frames_end_to_end() {
         .await
         .expect("initial submit accepted");
     let err = ticket.await.expect_err("terminal frame must fail ticket");
-    let AppendSessionError::SeqNumMismatch(e) = &err else {
-        panic!("expected AppendSessionError::SeqNumMismatch, got {err:?}");
+    let AppendError::SeqNumMismatch(e) = &err else {
+        panic!("expected AppendError::SeqNumMismatch, got {err:?}");
     };
     assert_eq!(e.assignable_seq_num, 12);
     assert_eq!(e.server_error().status.as_u16(), 412);
@@ -482,7 +482,7 @@ async fn spec_e2_e6_s2s_terminal_frames_end_to_end() {
         Err(e) => e,
         Ok(t) => t.await.expect_err("failed session must fail"),
     };
-    let AppendSessionError::SessionClosed(closed) = &closed_err else {
+    let AppendError::SessionClosed(closed) = &closed_err else {
         panic!("expected SessionClosedError on closed session, got {closed_err:?}");
     };
     assert!(closed_err.has_no_side_effects());
@@ -493,12 +493,12 @@ async fn spec_e2_e6_s2s_terminal_frames_end_to_end() {
     );
     assert!(matches!(
         closed.failure(),
-        Some(AppendSessionError::SeqNumMismatch(inner)) if inner.assignable_seq_num == 12
+        Some(AppendError::SeqNumMismatch(inner)) if inner.assignable_seq_num == 12
     ));
     assert!(
         matches!(
             closed_err.root_cause(),
-            AppendSessionError::SeqNumMismatch(inner) if inner.assignable_seq_num == 12
+            AppendError::SeqNumMismatch(inner) if inner.assignable_seq_num == 12
         ),
         "E5c: root_cause unwraps SessionClosed"
     );
@@ -506,8 +506,8 @@ async fn spec_e2_e6_s2s_terminal_frames_end_to_end() {
         .source()
         .expect("E5b: SessionClosedError sets source");
     assert!(
-        source.downcast_ref::<AppendSessionError>().is_some(),
-        "E5b: source must downcast directly to AppendSessionError"
+        source.downcast_ref::<AppendError>().is_some(),
+        "E5b: source must downcast directly to AppendError"
     );
     assert!(
         closed.to_string().contains("12"),
@@ -525,10 +525,7 @@ async fn spec_e2_e6_s2s_terminal_frames_end_to_end() {
 
     let mut sess = read_server
         .stream(no_retry_config())
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .expect("open read session");
     let read_err = sess
         .next()
@@ -605,10 +602,7 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .producer(ProducerConfig::new().with_linger(Duration::from_secs(60)))
         .expect("open producer");
     let mut read_session = stream
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .expect("open read session");
 
     let append_ticket = append_session
@@ -668,7 +662,7 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .expect("append session ticket must abort promptly")
         .expect_err("append session ticket must fail");
     assert!(
-        matches!(ticket_err, AppendSessionError::Aborted(_)),
+        matches!(ticket_err, AppendError::Aborted(_)),
         "sent append batch must resolve to AbortedError, got {ticket_err:?}"
     );
     let append_close_err = tokio::time::timeout(Duration::from_secs(1), append_session.close())
@@ -676,7 +670,7 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .expect("append session close must resolve promptly")
         .expect_err("append session close must report AbortedError");
     assert!(
-        matches!(append_close_err, AppendSessionError::Aborted(_)),
+        matches!(append_close_err, AppendError::Aborted(_)),
         "append session close must report AbortedError, got {append_close_err:?}"
     );
 
@@ -687,8 +681,8 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
     assert!(
         matches!(
             prod_err,
-            AppendSessionError::SessionClosed(ref e)
-                if matches!(e.failure(), Some(AppendSessionError::Aborted(_)))
+            AppendError::SessionClosed(ref e)
+                if matches!(e.failure(), Some(AppendError::Aborted(_)))
         ),
         "unsent producer record must resolve to SessionClosedError(Some(Aborted)), got {prod_err:?}"
     );
@@ -697,7 +691,7 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         .expect("producer close must resolve promptly")
         .expect_err("producer close must report AbortedError");
     assert!(
-        matches!(prod_close_err, AppendSessionError::Aborted(_)),
+        matches!(prod_close_err, AppendError::Aborted(_)),
         "producer close must report AbortedError, got {prod_close_err:?}"
     );
 
@@ -726,24 +720,18 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
     ));
     assert!(matches!(
         stream.append_session(AppendSessionConfig::new()),
-        Err(AppendSessionError::ClientClosed(_))
+        Err(AppendError::ClientClosed(_))
     ));
     assert!(matches!(
         stream.producer(ProducerConfig::new()),
-        Err(AppendSessionError::ClientClosed(_))
+        Err(AppendError::ClientClosed(_))
     ));
     assert!(matches!(
-        stream.read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default()
-        ),
+        stream.read_session(ReadInput::new(ReadStart::TAIL)),
         Err(ReadError::ClientClosed(_))
     ));
     assert!(matches!(
-        stream.read_batch_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default()
-        ),
+        stream.read_batch_session(ReadInput::new(ReadStart::TAIL)),
         Err(ReadError::ClientClosed(_))
     ));
     // C12: stateless input/option validation precedes `ClientClosedError` uniformly across all
@@ -774,26 +762,20 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         Err(AppendError::Validation(_))
     ));
     assert!(matches!(
-        stream.read_session(
-            ReadInput::new(ReadStart::TAIL).with_count(0),
-            ReadSessionConfig::default()
-        ),
+        stream.read_session(ReadInput::new(ReadStart::TAIL).with_count(0)),
         Err(ReadError::Validation(_))
     ));
     assert!(matches!(
-        stream.read_batch_session(
-            ReadInput::new(ReadStart::TAIL).with_bytes(0),
-            ReadSessionConfig::default()
-        ),
+        stream.read_batch_session(ReadInput::new(ReadStart::TAIL).with_bytes(0)),
         Err(ReadError::Validation(_))
     ));
     assert!(matches!(
         stream.append_session(AppendSessionConfig::new().with_max_unacked_bytes(0)),
-        Err(AppendSessionError::Validation(_))
+        Err(AppendError::Validation(_))
     ));
     assert!(matches!(
         stream.producer(ProducerConfig::new().with_max_batch_records(0)),
-        Err(AppendSessionError::Validation(_))
+        Err(AppendError::Validation(_))
     ));
     assert!(
         s2.clone()
@@ -1059,10 +1041,7 @@ async fn spec_t4_s2_attempt_header_unary_and_sessions() {
 
     let mut read_session = read_server
         .stream(fast_retry_3)
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .expect("open read session");
     let first = tokio::time::timeout(Duration::from_secs(3), read_session.next())
         .await
@@ -1200,10 +1179,7 @@ async fn spec_t6_connection_retirement_on_server_draining_and_hot_server() {
 
     let mut read_session = session_server
         .stream(fast_retry_2)
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .expect("open read session");
     let _ = read_session.next().await.unwrap().unwrap();
     let err = read_session
@@ -1799,10 +1775,7 @@ async fn spec_t2_t7_t7b_m1_retry_safety_request_tokens_and_timeouts() {
             cfg.with_request_timeout(Duration::from_millis(150))
                 .with_retry(no_retry_config())
         })
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .unwrap();
     let err = sess.next().await.unwrap().unwrap_err();
     assert!(matches!(err, ReadError::Timeout(_)), "{err:?}");
@@ -1986,10 +1959,7 @@ async fn spec_e4_e8_l1_l2_l3_logging_levels_secret_redaction_and_unobserved_erro
     assert!(close_err.is_retryable());
 
     let mut read_sess = stream
-        .read_session(
-            ReadInput::new(ReadStart::TAIL),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::TAIL))
         .unwrap();
     let read_err = read_sess.next().await.unwrap().unwrap_err();
     assert!(read_err.is_retryable());
@@ -2253,7 +2223,7 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
         fence_mismatch.server_error().status,
         StatusCode::PRECONDITION_FAILED
     );
-    let sess_fence: AppendSessionError = fence_mismatch.into();
+    let sess_fence: AppendError = fence_mismatch.into();
     assert!(!sess_fence.is_retryable() && sess_fence.has_no_side_effects());
     let s2_fence = S2Error::from(sess_fence);
     assert!(!s2_fence.is_retryable() && s2_fence.has_no_side_effects());
@@ -2283,13 +2253,13 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
 
     let timeout = TimeoutError::new("ack timeout");
     assert!(timeout.is_retryable() && !timeout.has_no_side_effects());
-    assert!(!AppendSessionError::from(timeout.clone()).has_no_side_effects());
+    assert!(!AppendError::from(timeout.clone()).has_no_side_effects());
     assert!(S2Error::from(ReadError::from(timeout)).has_no_side_effects());
 
     let proto_indef = ProtocolError::new("bad frame");
     assert!(!proto_indef.is_retryable() && !proto_indef.has_no_side_effects());
     assert!(S2Error::from(ReadError::from(proto_indef.clone())).has_no_side_effects());
-    assert!(!AppendSessionError::from(proto_indef).has_no_side_effects());
+    assert!(!AppendError::from(proto_indef).has_no_side_effects());
 
     let closed = ClientClosedError::new();
     let closed_default = ClientClosedError::default();
@@ -2320,21 +2290,20 @@ fn public_error_fixture_constructors_preserve_predicates_and_upcasts() {
     assert!(s2_indef.is_retryable() && !s2_indef.has_no_side_effects());
     assert!(s2_indef.server_error().is_none());
 
-    let clean_closed = SessionClosedError::<AppendSessionError>::new(None);
+    let clean_closed = SessionClosedError::<AppendError>::new(None);
     assert!(clean_closed.source().is_none());
-    let clean_closed_err = AppendSessionError::from(clean_closed);
+    let clean_closed_err = AppendError::from(clean_closed);
     assert!(!clean_closed_err.is_retryable() && clean_closed_err.has_no_side_effects());
 
-    let failed_closed = SessionClosedError::new(Some(AppendSessionError::Timeout(
-        TimeoutError::new("ack timeout"),
-    )));
+    let failed_closed =
+        SessionClosedError::new(Some(AppendError::Timeout(TimeoutError::new("ack timeout"))));
     assert!(
         failed_closed
             .source()
-            .and_then(|s| s.downcast_ref::<AppendSessionError>())
+            .and_then(|s| s.downcast_ref::<AppendError>())
             .is_some()
     );
-    let failed_closed_err = AppendSessionError::from(failed_closed);
+    let failed_closed_err = AppendError::from(failed_closed);
     assert!(!failed_closed_err.is_retryable() && failed_closed_err.has_no_side_effects());
     let s2_failed_closed: S2Error = failed_closed_err.into();
     assert!(!s2_failed_closed.is_retryable() && s2_failed_closed.has_no_side_effects());
@@ -2568,10 +2537,7 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
 
     // 5. ReadSession inherits S2Stream::with_retry.
     let mut rs = all_stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
     assert!(rs.next().await.is_none());
@@ -2589,10 +2555,7 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     //    an open, non-caught-up session fails both `until_caught_up()` and `next()` with
     //    `AbortedError`.
     let mut live_rs = all_stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(2), live_rs.until_caught_up().next())
@@ -2603,10 +2566,7 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     assert!(live_rs.is_caught_up());
 
     let mut pending_rs = all_stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
     assert!(!pending_rs.is_caught_up());
 
@@ -2647,10 +2607,7 @@ async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
     let client = peer.client();
     let stream = client.basin(basin_name).stream(stream_name);
     let mut rs = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
 
     // Pull record 0 so the HTTP/2 request opens and all 3 DATA frames arrive in h2's buffer.
@@ -2761,10 +2718,7 @@ async fn spec_s2s_non_200_2xx_handshake_fails_with_protocol_error() {
     // Bounded ReadSession (count=1) receiving 204 No Content must fail with ProtocolError,
     // NOT report a clean empty stop.
     let mut rs = stream
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     let err = rs
         .next()
@@ -2786,7 +2740,7 @@ async fn spec_s2s_non_200_2xx_handshake_fails_with_protocol_error() {
         .await
         .expect_err("204 handshake must fail AppendSession");
     assert!(
-        matches!(err, AppendSessionError::Protocol(_)),
+        matches!(err, AppendError::Protocol(_)),
         "expected ProtocolError on 204 append session handshake, got {err:?}"
     );
     assert!(ticket.await.is_err());
@@ -3046,10 +3000,7 @@ async fn spec_t3_session_handshakes_honor_retry_after_ms_above_max_base_delay() 
 
     let mut rs = read_server
         .stream(retry_cfg)
-        .read_session(
-            ReadInput::new(ReadStart::SeqNum(0)).with_count(1),
-            ReadSessionConfig::default(),
-        )
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
     assert!(rs.next().await.is_none());
@@ -3113,4 +3064,195 @@ async fn spec_t3_session_handshakes_honor_retry_after_ms_above_max_base_delay() 
         gap >= Duration::from_millis(140),
         "T3: AppendSession handshake must honor retry-after-ms=160 uncapped by max_base_delay, got {gap:?}"
     );
+}
+
+// spec: r1 E7, C12
+#[tokio::test]
+async fn plain_string_list_and_resource_set_validation_and_handle_ergonomics() {
+    use s2_sdk::{
+        read_session::{ReadSessionInput, ReadSessionRetryPolicy},
+        types::{
+            ListAccessTokensInput, ListAllAccessTokensInput, ListAllBasinsInput,
+            ListAllNetworkPoliciesInput, ListAllStreamsInput, ListNetworkPoliciesInput,
+            ListStreamsInput, ResourceSet,
+        },
+    };
+
+    let server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let path = req.uri().path();
+        if path.starts_with("/v1/basins") {
+            send_json(
+                respond,
+                201,
+                r#"{"name":"test-basin","created_at":"2026-01-01T00:00:00Z"}"#,
+            );
+        } else if path.starts_with("/v1/streams") {
+            send_json(
+                respond,
+                201,
+                r#"{"name":"test-stream","created_at":"2026-01-01T00:00:00Z"}"#,
+            );
+        } else {
+            send_json(respond, 200, "{}");
+        }
+    })
+    .await;
+    let client = server.client(no_retry_config());
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let basin = client.basin(basin_name.clone());
+    let stream = basin.stream(stream_name.clone());
+
+    // 1. Plain-string list prefix/start_after and ResourceSet::Prefix fail at call time with E7
+    //    context and zero HTTP requests.
+    let assert_val = |label: &str, err: RequestError, ctx: &str| {
+        assert!(
+            matches!(err, RequestError::Validation(_)),
+            "{label}: {err:?}"
+        );
+        assert!(err.has_no_side_effects(), "{label}");
+        assert!(!err.is_retryable(), "{label}");
+        assert!(
+            err.to_string().contains(ctx),
+            "{label}: missing `{ctx}` in `{err}`"
+        );
+    };
+    assert_val(
+        "list_basins prefix",
+        client
+            .list_basins(ListBasinsInput::new().with_prefix("INVALID"))
+            .await
+            .unwrap_err(),
+        "list_basins",
+    );
+    assert_val(
+        "list_all_basins lazy",
+        client
+            .list_all_basins(ListAllBasinsInput::new().with_start_after("INVALID"))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err(),
+        "list_basins",
+    );
+    assert_val(
+        "list_streams prefix",
+        basin
+            .list_streams(ListStreamsInput::new().with_prefix("bad\0stream"))
+            .await
+            .unwrap_err(),
+        "list_streams (basin=test-basin)",
+    );
+    assert_val(
+        "list_all_streams lazy",
+        basin
+            .list_all_streams(ListAllStreamsInput::new().with_start_after("bad\0"))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err(),
+        "list_streams (basin=test-basin)",
+    );
+    assert_val(
+        "list_access_tokens prefix",
+        client
+            .list_access_tokens(ListAccessTokensInput::new().with_prefix("bad\0tok"))
+            .await
+            .unwrap_err(),
+        "list_access_tokens",
+    );
+    assert_val(
+        "list_all_access_tokens lazy",
+        client
+            .list_all_access_tokens(ListAllAccessTokensInput::new().with_prefix("bad\0tok"))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err(),
+        "list_access_tokens",
+    );
+    assert_val(
+        "list_network_policies prefix",
+        client
+            .list_network_policies(ListNetworkPoliciesInput::new().with_prefix("bad slug!"))
+            .await
+            .unwrap_err(),
+        "list_network_policies",
+    );
+    assert_val(
+        "list_all_network_policies lazy",
+        client
+            .list_all_network_policies(ListAllNetworkPoliciesInput::new().with_start_after("bad!"))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err(),
+        "list_network_policies",
+    );
+    assert_val(
+        "issue_access_token ResourceSet::Prefix",
+        client
+            .issue_access_token(IssueAccessTokenInput::new(
+                "tok-1".parse().unwrap(),
+                AccessTokenScope::from_ops([Operation::Read])
+                    .with_basins(ResourceSet::prefix("INVALID")),
+            ))
+            .await
+            .unwrap_err(),
+        "issue_access_token",
+    );
+    assert_eq!(
+        server.request_count(),
+        0,
+        "validation failures must send zero HTTP requests"
+    );
+
+    // 2. From<BasinName> / From<StreamName> work directly on create_* and ensure_*.
+    assert_eq!(
+        client.create_basin(basin_name.clone()).await.unwrap().name,
+        basin_name
+    );
+    assert_eq!(
+        client
+            .ensure_basin(basin_name.clone())
+            .await
+            .unwrap()
+            .inner()
+            .name,
+        basin_name
+    );
+    assert_eq!(
+        basin.create_stream(stream_name.clone()).await.unwrap().name,
+        stream_name
+    );
+    assert_eq!(
+        basin
+            .ensure_stream(stream_name.clone())
+            .await
+            .unwrap()
+            .inner()
+            .name,
+        stream_name
+    );
+
+    // 3. `&self` on with_retry and with_encryption_key leaves parent handles usable.
+    let retry2 = RetryConfig::new().with_max_attempts(2);
+    let _client2 = client.with_retry(retry2).unwrap();
+    let _basin2 = basin.with_retry(retry2).unwrap();
+    let _stream2 = stream.with_retry(retry2).unwrap();
+    let key = EncryptionKey::from_bytes(&[7u8; 32]).unwrap();
+    let enc_stream = stream.with_encryption_key(key);
+    assert!(format!("{enc_stream:?}").contains("encrypted: true"));
+    assert!(format!("{stream:?}").contains("encrypted: false"));
+
+    // 4. ReadSessionInput builders & conversions.
+    let rs_input = ReadSessionInput::new(ReadStart::SeqNum(0))
+        .with_count(5)
+        .with_clamp(true)
+        .with_retry_policy(ReadSessionRetryPolicy::Unbounded);
+    assert_eq!(rs_input.start(), ReadStart::SeqNum(0));
+    assert_eq!(rs_input.count(), Some(5));
+    assert!(rs_input.clamp());
+    assert_eq!(rs_input.retry_policy(), ReadSessionRetryPolicy::Unbounded);
+    let _ = stream.read_session(rs_input).unwrap();
+    let _ = stream.read_batch_session(ReadStart::TAIL).unwrap();
 }

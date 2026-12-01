@@ -9,7 +9,7 @@ use std::{
 };
 
 use futures_core::{FusedStream, Stream};
-use s2_api::v1::stream::{ReadEnd, ReadStart, proto};
+use s2_api::v1::stream::{self as api_stream, proto};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span, debug, debug_span};
@@ -25,7 +25,10 @@ use crate::{
     reconnect::AdvisedReconnects,
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
-    types::{BasinName, ReadBatch, ReadInput, SequencedRecord, StreamName, StreamPosition},
+    types::{
+        BasinName, ReadBatch, ReadInput, ReadStart, SequencedRecord, StreamConfig, StreamName,
+        StreamPosition,
+    },
 };
 
 /// Retry policy for a continuous read session.
@@ -85,17 +88,83 @@ impl fmt::Display for ReadSessionRetryPolicy {
     }
 }
 
-/// Configuration for a continuous read session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+/// Input for [`S2Stream::read_session`](crate::S2Stream::read_session) and
+/// [`S2Stream::read_batch_session`](crate::S2Stream::read_batch_session).
+///
+/// Combines [`ReadInput`] options with a [`ReadSessionRetryPolicy`]. Construct from a
+/// [`ReadStart`] via [`ReadSessionInput::new`] (or [`From<ReadStart>`]), or wrap an existing
+/// [`ReadInput`] via [`From<ReadInput>`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
-pub struct ReadSessionConfig {
+pub struct ReadSessionInput {
+    read: ReadInput,
     retry_policy: ReadSessionRetryPolicy,
 }
 
-impl ReadSessionConfig {
-    /// Create a new [`ReadSessionConfig`] with default settings.
-    pub fn new() -> Self {
-        Self::default()
+impl From<ReadStart> for ReadSessionInput {
+    fn from(start: ReadStart) -> Self {
+        Self::new(start)
+    }
+}
+
+impl From<ReadInput> for ReadSessionInput {
+    fn from(read: ReadInput) -> Self {
+        Self {
+            read,
+            retry_policy: ReadSessionRetryPolicy::default(),
+        }
+    }
+}
+
+impl ReadSessionInput {
+    /// Create a new [`ReadSessionInput`] starting at `start` with default settings.
+    ///
+    /// Use `ReadStart::SeqNum(0)` to read from the beginning of the stream, or [`ReadStart::TAIL`]
+    /// (`ReadStart::TailOffset(0)`) to start at the tail.
+    pub fn new(start: ReadStart) -> Self {
+        Self::from(ReadInput::new(start))
+    }
+
+    /// Return the starting position.
+    #[must_use]
+    pub fn start(&self) -> ReadStart {
+        self.read.start()
+    }
+
+    /// Return whether to start from the tail if the requested starting position is beyond it.
+    #[must_use]
+    pub fn clamp(&self) -> bool {
+        self.read.clamp()
+    }
+
+    /// Return the limit on number of records, if set.
+    #[must_use]
+    pub fn count(&self) -> Option<u64> {
+        self.read.count()
+    }
+
+    /// Return the limit on total metered bytes of records, if set.
+    #[must_use]
+    pub fn bytes(&self) -> Option<u64> {
+        self.read.bytes()
+    }
+
+    /// Return the exclusive stop timestamp, if set.
+    #[must_use]
+    pub fn until(&self) -> Option<u64> {
+        self.read.until()
+    }
+
+    /// Return the number of seconds to wait for new records before stopping, if set.
+    #[must_use]
+    pub fn wait_secs(&self) -> Option<u32> {
+        self.read.wait_secs()
+    }
+
+    /// Return the stream configuration to apply if the stream is created on read, if set.
+    #[must_use]
+    pub fn stream_config(&self) -> Option<&StreamConfig> {
+        self.read.stream_config()
     }
 
     /// Return the configured retry policy.
@@ -104,13 +173,88 @@ impl ReadSessionConfig {
         self.retry_policy
     }
 
+    /// Set the starting position.
+    pub fn with_start(self, start: ReadStart) -> Self {
+        Self {
+            read: self.read.with_start(start),
+            ..self
+        }
+    }
+
+    /// Set whether to start from tail if the requested starting position is beyond it.
+    ///
+    /// Defaults to `false` (errors if position is beyond tail).
+    pub fn with_clamp(self, clamp: bool) -> Self {
+        Self {
+            read: self.read.with_clamp(clamp),
+            ..self
+        }
+    }
+
+    /// Set the limit on number of records.
+    ///
+    /// Must be at least `1` when set (`0` fails with [`ReadError::Validation`] when the session
+    /// is opened).
+    pub fn with_count(self, count: u64) -> Self {
+        Self {
+            read: self.read.with_count(count),
+            ..self
+        }
+    }
+
+    /// Set the limit on total metered bytes of records.
+    ///
+    /// Must be at least `1` when set (`0` fails with [`ReadError::Validation`] when the session
+    /// is opened).
+    pub fn with_bytes(self, bytes: u64) -> Self {
+        Self {
+            read: self.read.with_bytes(bytes),
+            ..self
+        }
+    }
+
+    /// Set the timestamp at which to stop (exclusive).
+    ///
+    /// Defaults to `None`.
+    pub fn with_until(self, until: u64) -> Self {
+        Self {
+            read: self.read.with_until(until),
+            ..self
+        }
+    }
+
+    /// Set the number of seconds to wait for new records before stopping.
+    ///
+    /// Defaults to `0` (no wait) if `count`, `bytes`, or `until` is specified, and infinite wait
+    /// otherwise.
+    pub fn with_wait_secs(self, wait_secs: u32) -> Self {
+        Self {
+            read: self.read.with_wait_secs(wait_secs),
+            ..self
+        }
+    }
+
+    /// Set the stream configuration to apply if the stream is created on read.
+    ///
+    /// Unset fields inherit the basin's default stream configuration. Ignored if the stream
+    /// already exists.
+    pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
+        Self {
+            read: self.read.with_stream_config(stream_config),
+            ..self
+        }
+    }
+
     /// Set the policy for retrying retryable failures.
     ///
     /// Clean stream ends and non-retryable failures always terminate the session.
     ///
     /// Defaults to [`ReadSessionRetryPolicy::Budgeted`].
     pub fn with_retry_policy(self, retry_policy: ReadSessionRetryPolicy) -> Self {
-        Self { retry_policy }
+        Self {
+            retry_policy,
+            ..self
+        }
     }
 }
 
@@ -270,8 +414,8 @@ struct ReadSessionCore {
     basin: BasinName,
     stream: StreamName,
     headers: StreamHeaders,
-    start: ReadStart,
-    end: ReadEnd,
+    start: api_stream::ReadStart,
+    end: api_stream::ReadEnd,
     baseline_wait: Option<u32>,
     retry_policy: ReadSessionRetryPolicy,
     refreshes_tokens: bool,
@@ -298,13 +442,13 @@ impl ReadSessionCore {
         client: BasinClient,
         name: StreamName,
         headers: StreamHeaders,
-        input: ReadInput,
-        config: ReadSessionConfig,
+        input: ReadSessionInput,
         op_name: &'static str,
     ) -> Result<Self, ReadError> {
         let basin = client.name.clone();
         let context = ErrorContext::stream(op_name, basin.as_ref(), name.as_ref(), true);
         input
+            .read
             .validate_for_session()
             .map_err(|e| context.format_validation(e))?;
         if client.is_closed() {
@@ -313,7 +457,8 @@ impl ReadSessionCore {
         let shutdown = client.shutdown_token();
         let retry_backoff = RetryBackoff::from_config(&client.base().retry_config());
         let refreshes_tokens = client.base().refreshes_tokens();
-        let (start, end, _) = input.into_api_parts();
+        let retry_policy = input.retry_policy;
+        let (start, end, _) = input.read.into_api_parts();
         debug_assert!(!read_limits_exhausted(&end));
         let baseline_wait = end.wait;
         let initial_next_seq_num = if start.clamp == Some(true) {
@@ -331,7 +476,7 @@ impl ReadSessionCore {
             start,
             end,
             baseline_wait,
-            retry_policy: config.retry_policy,
+            retry_policy,
             refreshes_tokens,
             op_name,
             span,
@@ -937,11 +1082,10 @@ impl ReadSession {
         client: BasinClient,
         name: StreamName,
         headers: StreamHeaders,
-        input: ReadInput,
-        config: ReadSessionConfig,
+        input: ReadSessionInput,
     ) -> Result<Self, ReadError> {
         Ok(Self {
-            core: ReadSessionCore::open(client, name, headers, input, config, "read_session")?,
+            core: ReadSessionCore::open(client, name, headers, input, "read_session")?,
             buffered: None,
         })
     }
@@ -1102,18 +1246,10 @@ impl ReadBatchSession {
         client: BasinClient,
         name: StreamName,
         headers: StreamHeaders,
-        input: ReadInput,
-        config: ReadSessionConfig,
+        input: ReadSessionInput,
     ) -> Result<Self, ReadError> {
         Ok(Self {
-            core: ReadSessionCore::open(
-                client,
-                name,
-                headers,
-                input,
-                config,
-                "read_batch_session",
-            )?,
+            core: ReadSessionCore::open(client, name, headers, input, "read_batch_session")?,
         })
     }
 
@@ -1324,8 +1460,8 @@ fn validate_read_batch(
 ///
 /// Once the first valid record batch or heartbeat resolves the start, subsequent attempts resume
 /// strictly by monotonic `seq_num` without re-evaluating `timestamp`, `tail_offset`, or `clamp`.
-fn set_resume_seq_num(start: &mut ReadStart, seq_num: u64) {
-    *start = ReadStart {
+fn set_resume_seq_num(start: &mut api_stream::ReadStart, seq_num: u64) {
+    *start = api_stream::ReadStart {
         seq_num: Some(seq_num),
         timestamp: None,
         tail_offset: None,
@@ -1334,7 +1470,7 @@ fn set_resume_seq_num(start: &mut ReadStart, seq_num: u64) {
 }
 
 /// Whether the read's `count` or `bytes` limit has been used up (`R10c`).
-fn read_limits_exhausted(end: &ReadEnd) -> bool {
+fn read_limits_exhausted(end: &api_stream::ReadEnd) -> bool {
     end.count == Some(0) || end.bytes == Some(0)
 }
 
@@ -1414,7 +1550,7 @@ mod tests {
     use super::*;
     use crate::{
         api::{BaseClient, S2sFrame},
-        types::{ReadStart, RetryConfig, S2Config, S2Endpoints},
+        types::{RetryConfig, S2Config, S2Endpoints},
     };
 
     fn position(seq_num: u64) -> StreamPosition {
@@ -1498,8 +1634,7 @@ mod tests {
             test_basin_client(retry),
             "test-stream".parse().unwrap(),
             StreamHeaders::default(),
-            input,
-            ReadSessionConfig::default(),
+            input.into(),
         )
         .unwrap();
         let (tx, chunks) = attach_test_stream(&mut session.core);
@@ -1517,8 +1652,7 @@ mod tests {
             test_basin_client(RetryConfig::new().with_max_attempts(1)),
             "test-stream".parse().unwrap(),
             StreamHeaders::default(),
-            input,
-            ReadSessionConfig::default(),
+            input.into(),
         )
         .unwrap();
         let (tx, _chunks) = attach_test_stream(&mut session.core);
@@ -1571,8 +1705,7 @@ mod tests {
             test_basin_client(RetryConfig::new().with_max_attempts(3)),
             "test-stream".parse().unwrap(),
             StreamHeaders::default(),
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
+            ReadSessionInput::new(ReadStart::SeqNum(0)),
         )
         .unwrap();
         let shutdown = session.core.active_mut().shutdown.clone();
@@ -1605,8 +1738,7 @@ mod tests {
             test_basin_client(RetryConfig::new().with_max_attempts(3)),
             "test-stream".parse().unwrap(),
             StreamHeaders::default(),
-            ReadInput::new(ReadStart::SeqNum(0)),
-            ReadSessionConfig::default(),
+            ReadSessionInput::new(ReadStart::SeqNum(0)),
         )
         .unwrap();
         let shutdown = session.core.active_mut().shutdown.clone();
@@ -2279,18 +2411,8 @@ mod tests {
         let stream = s2
             .basin("test-basin".parse().unwrap())
             .stream("test-stream".parse().unwrap());
-        let _rs = stream
-            .read_session(
-                ReadInput::new(ReadStart::TAIL),
-                ReadSessionConfig::default(),
-            )
-            .unwrap();
-        let _rbs = stream
-            .read_batch_session(
-                ReadInput::new(ReadStart::TAIL),
-                ReadSessionConfig::default(),
-            )
-            .unwrap();
+        let _rs = stream.read_session(ReadStart::TAIL).unwrap();
+        let _rbs = stream.read_batch_session(ReadStart::TAIL).unwrap();
     }
 
     // spec: r1 T10

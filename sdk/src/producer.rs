@@ -7,7 +7,7 @@ use std::{fmt, sync::Arc, time::Duration};
 use crate::{
     api::BasinClient,
     batching::{BatcherConfig, validate_record_size},
-    error::{AppendSessionError, ValidationError},
+    error::{AppendError, ValidationError},
     session::{
         AppendPermit, SessionKind, SessionShared, StreamHeaders, define_submit_ticket,
         validate_max_unacked_bytes, validate_reserve_bytes,
@@ -18,12 +18,8 @@ use crate::{
 define_submit_ticket! {
     /// A [`Future`] that resolves to a [`RecordAck`] once the record is appended.
     ///
-    /// Once resolved, re-polling returns the same outcome without panicking, and
-    /// [`try_ack`](Self::try_ack) returns `None`.
-    pub struct RecordSubmitTicket(
-        RecordAck,
-        "Poll the ticket without blocking, returning `Some` once the record outcome is ready."
-    );
+    /// Once resolved, re-polling returns the same outcome without panicking.
+    pub struct RecordSubmitTicket(RecordAck);
 }
 
 /// Acknowledgement for an appended record.
@@ -272,15 +268,16 @@ impl Producer {
     pub async fn submit(
         &self,
         record: impl Into<AppendRecord>,
-    ) -> Result<RecordSubmitTicket, AppendSessionError> {
+    ) -> Result<RecordSubmitTicket, AppendError> {
         let record = record.into();
         let bytes = record
             .validate_for_write()
             .map_err(|e| self.shared.context().format_validation(e))?;
         validate_record_size(bytes, self.max_batch_bytes)
             .map_err(|e| self.shared.context().format_validation(e))?;
-        let permit = self.shared.reserve(bytes).await?;
-        Ok(RecordSubmitTicket(permit.accept_record(record, bytes)?))
+        Ok(RecordSubmitTicket(
+            self.shared.submit_record(record, bytes).await?,
+        ))
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.
@@ -298,7 +295,7 @@ impl Producer {
     /// # Cancel safety
     ///
     /// This method is cancel safe. Dropping the future before completion accepts nothing.
-    pub async fn reserve(&self, bytes: usize) -> Result<RecordSubmitPermit, AppendSessionError> {
+    pub async fn reserve(&self, bytes: usize) -> Result<RecordSubmitPermit, AppendError> {
         validate_reserve_bytes(bytes, self.max_batch_bytes, self.shared.context())?;
         let append_permit = self.shared.reserve(bytes).await?;
         Ok(RecordSubmitPermit { append_permit })
@@ -363,7 +360,7 @@ impl Producer {
     ///
     /// Dropping a `flush()` future cancels only the wait; the flush request remains submitted and
     /// accepted records continue draining in the background.
-    pub async fn flush(&self) -> Result<(), AppendSessionError> {
+    pub async fn flush(&self) -> Result<(), AppendError> {
         self.shared.flush().await
     }
 
@@ -376,7 +373,7 @@ impl Producer {
     ///
     /// Dropping a `close()` future cancels only the wait; the producer continues closing in the
     /// background. Dropping the [`Producer`] itself aborts it and its owned append session.
-    pub async fn close(&self) -> Result<(), AppendSessionError> {
+    pub async fn close(&self) -> Result<(), AppendError> {
         self.shared.close().await
     }
 
@@ -433,7 +430,7 @@ impl RecordSubmitPermit {
     pub fn submit(
         self,
         record: impl Into<AppendRecord>,
-    ) -> Result<RecordSubmitTicket, AppendSessionError> {
+    ) -> Result<RecordSubmitTicket, AppendError> {
         let record = record.into();
         let metered = record
             .validate_for_write()

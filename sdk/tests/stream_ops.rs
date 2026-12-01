@@ -4,10 +4,7 @@ use std::time::Duration;
 
 use assert_matches::assert_matches;
 use common::{S2Stream, SharedS2Basin, s2, s2_config, unique_basin_name, unique_stream_name};
-use s2_sdk::{
-    append_session::AppendSessionConfig, error::*, producer::ProducerConfig,
-    read_session::ReadSessionConfig, types::*,
-};
+use s2_sdk::{append_session::AppendSessionConfig, error::*, producer::ProducerConfig, types::*};
 use test_context::test_context;
 
 fn now_millis() -> u64 {
@@ -105,7 +102,7 @@ async fn append_match_seq_num(stream: &S2Stream) -> Result<(), Box<dyn std::erro
         }))
     );
 
-    // S2S session mismatch -> AppendSessionError::SeqNumMismatch(3).
+    // S2S session mismatch -> AppendError::SeqNumMismatch(3).
     let session = stream.append_session(AppendSessionConfig::new())?;
     let session_err = session
         .submit(AppendInput::from(AppendRecord::new("stale-s2s")).with_match_seq_num(0))
@@ -113,7 +110,7 @@ async fn append_match_seq_num(stream: &S2Stream) -> Result<(), Box<dyn std::erro
         .await;
     assert_matches!(
         session_err,
-        Err(AppendSessionError::SeqNumMismatch(SeqNumMismatchError {
+        Err(AppendError::SeqNumMismatch(SeqNumMismatchError {
             assignable_seq_num: 3,
             ..
         }))
@@ -152,7 +149,7 @@ async fn append_fencing_token(stream: &S2Stream) -> Result<(), Box<dyn std::erro
         }
     );
 
-    // S2S session mismatched token fails with AppendSessionError::FencingTokenMismatch.
+    // S2S session mismatched token fails with AppendError::FencingTokenMismatch.
     let session = stream.append_session(AppendSessionConfig::new())?;
     let session_err = session
         .submit(AppendInput::from(AppendRecord::new("wrong-s2s")).with_fencing_token(token_2))
@@ -160,7 +157,7 @@ async fn append_fencing_token(stream: &S2Stream) -> Result<(), Box<dyn std::erro
         .await;
     assert_matches!(
         session_err,
-        Err(AppendSessionError::FencingTokenMismatch(FencingTokenMismatchError {
+        Err(AppendError::FencingTokenMismatch(FencingTokenMismatchError {
             current_fencing_token,
             ..
         })) => {
@@ -581,10 +578,7 @@ async fn read_session_beyond_tail_and_clamp(
     assert_eq!(ack.end.seq_num, 1);
 
     // Without clamp -> ReadUnwritten(1).
-    let mut unclamped = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(10)),
-        ReadSessionConfig::default(),
-    )?;
+    let mut unclamped = stream.read_session(ReadStart::SeqNum(10))?;
     let err = unclamped
         .next()
         .await
@@ -599,10 +593,8 @@ async fn read_session_beyond_tail_and_clamp(
     );
 
     // With clamp -> clamps to tail and stays open waiting for new records.
-    let mut clamped = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(10)).with_clamp(true),
-        ReadSessionConfig::default(),
-    )?;
+    let mut clamped =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(10)).with_clamp(true))?;
     assert_eq!(clamped.next_seq_num(), None);
     let result = tokio::time::timeout(Duration::from_secs(1), clamped.next()).await;
     assert_matches!(result, Err(tokio::time::error::Elapsed { .. }));
@@ -619,10 +611,7 @@ async fn read_session_reports_caught_up_after_tail_delivery(
     let ack = stream
         .append([AppendRecord::new("first"), AppendRecord::new("second")])
         .await?;
-    let mut session = stream.read_session(
-        ReadInput::new(ReadStart::TailOffset(2)),
-        ReadSessionConfig::default(),
-    )?;
+    let mut session = stream.read_session(ReadStart::TailOffset(2))?;
     let mut seq_nums = Vec::new();
 
     assert!(!session.is_caught_up());
@@ -666,20 +655,18 @@ async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
         ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0),
     ] {
         assert_matches!(
-            stream.read_session(bad_input.clone(), ReadSessionConfig::default()),
+            stream.read_session(bad_input.clone()),
             Err(ReadError::Validation(_))
         );
         assert_matches!(
-            stream.read_batch_session(bad_input, ReadSessionConfig::default()),
+            stream.read_batch_session(bad_input),
             Err(ReadError::Validation(_))
         );
     }
 
     // Empty stream: bounded read session starting at seq_num = 0 ends cleanly caught up at tail 0.
-    let mut empty_sess = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(0)).with_count(10),
-        ReadSessionConfig::default(),
-    )?;
+    let mut empty_sess =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(10))?;
     assert!(empty_sess.next().await.is_none());
     assert!(empty_sess.is_caught_up());
     assert_eq!(empty_sess.next_seq_num(), Some(0));
@@ -688,10 +675,8 @@ async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
 
     // Non-empty stream: wait = 0 starting at tail ends cleanly caught up at current tail.
     let ack = stream.append(AppendRecord::new("only")).await?;
-    let mut tail_sess = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(ack.tail.seq_num)).with_wait_secs(0),
-        ReadSessionConfig::default(),
-    )?;
+    let mut tail_sess = stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(ack.tail.seq_num)).with_wait_secs(0))?;
     assert!(tail_sess.next().await.is_none());
     assert!(tail_sess.is_caught_up());
     assert_eq!(tail_sess.next_seq_num(), Some(ack.tail.seq_num));
@@ -733,13 +718,13 @@ async fn nonexistent_stream_errors(
         Err(e) => Err(e),
     };
     match session_res {
-        Err(AppendSessionError::Server(err)) => {
+        Err(AppendError::Server(err)) => {
             assert_eq!(err.code.as_deref(), Some("stream_not_found"));
         }
-        Err(AppendSessionError::SessionClosed(closed)) => {
+        Err(AppendError::SessionClosed(closed)) => {
             assert_matches!(
                 closed.failure(),
-                Some(AppendSessionError::Server(err)) => {
+                Some(AppendError::Server(err)) => {
                     assert_eq!(err.code.as_deref(), Some("stream_not_found"));
                 }
             );
@@ -830,10 +815,7 @@ async fn compression_roundtrip(basin: &SharedS2Basin) -> Result<(), Box<dyn std:
         let ack = ticket.await?;
         assert_eq!((ack.start.seq_num, ack.end.seq_num), (2, 3));
 
-        let mut records = stream.read_session(
-            ReadInput::new(ReadStart::SeqNum(2)),
-            ReadSessionConfig::default(),
-        )?;
+        let mut records = stream.read_session(ReadStart::SeqNum(2))?;
         let record = records.next().await.expect("should have record")?;
         assert_eq!(record.body.len(), 20480);
 
@@ -921,10 +903,9 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
 
     // 5. read_session with_stream_config applies override when auto-creating a stream.
     let read_stream = unique_stream_name();
-    let mut session = basin.stream(read_stream.clone()).read_session(
-        ReadInput::new(ReadStart::TAIL).with_stream_config(override_config),
-        ReadSessionConfig::default(),
-    )?;
+    let mut session = basin
+        .stream(read_stream.clone())
+        .read_session(ReadInput::new(ReadStart::TAIL).with_stream_config(override_config))?;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut catching_up = session.until_caught_up();
         while let Some(item) = catching_up.next().await {

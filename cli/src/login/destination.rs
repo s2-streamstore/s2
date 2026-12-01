@@ -1,5 +1,5 @@
 use reqwest::Url;
-use s2_sdk::types::{AccountEndpoint, BasinEndpoint, S2Endpoints};
+use s2_sdk::types::S2Endpoints;
 
 use super::{DEFAULT_OAUTH_ISSUER, LoginError, is_loopback_host};
 use crate::config::{CliConfig, DEFAULT_ACCOUNT_ENDPOINT, DEFAULT_BASIN_ENDPOINT};
@@ -20,12 +20,10 @@ struct ParsedEndpoints {
 }
 
 fn parse_endpoints(account: &str, basin: &str) -> Option<ParsedEndpoints> {
-    let account = AccountEndpoint::new(account).ok()?;
-    let basin = BasinEndpoint::new(basin).ok()?;
-    let _ = S2Endpoints::new(account.clone(), basin.clone()).ok()?;
+    let endpoints = S2Endpoints::new(account, basin).ok()?;
 
-    let account_str = account.to_string();
-    let basin_str = basin.to_string();
+    let account_str = endpoints.account_origin();
+    let basin_str = endpoints.basin_endpoint();
     let (basin_has_placeholder, basin_raw) = match basin_str.split_once("://{basin}.") {
         Some((scheme, rest)) => (true, format!("{scheme}://{rest}")),
         None => (false, basin_str),

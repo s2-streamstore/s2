@@ -32,8 +32,8 @@ use crate::{
     cancel::CancellationToken,
     client::{self, StreamingResponse, UnaryResponse},
     error::{
-        AbortedError, AppendSessionError, ClientClosedError, ConnectionLostError, ErrorCode,
-        ErrorContext, OpScope, ProtocolError, ReadError, TransportError, ValidationError,
+        AbortedError, AppendError, ClientClosedError, ConnectionLostError, ErrorCode, ErrorContext,
+        OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
     retry::{MAX_RETRY_AFTER, RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
@@ -301,14 +301,17 @@ impl BaseClient {
     }
 
     pub(crate) fn with_retry(
-        self,
+        &self,
         retry: RetryConfig,
         scope: OpScope<'_>,
     ) -> Result<Self, ValidationError> {
         retry
             .validate()
             .map_err(|err| scope.context(1).format_validation(err))?;
-        Ok(Self { retry, ..self })
+        Ok(Self {
+            inner: self.inner.clone(),
+            retry,
+        })
     }
 
     pub(crate) fn close(&self) {
@@ -788,7 +791,7 @@ impl BasinClient {
     }
 
     pub(crate) fn with_retry(
-        self,
+        &self,
         retry: RetryConfig,
         op: &'static str,
         stream: Option<&StreamName>,
@@ -798,7 +801,12 @@ impl BasinClient {
             None => OpScope::basin(op, self.name.as_ref(), true),
         };
         let base = self.base.with_retry(retry, scope)?;
-        Ok(Self { base, ..self })
+        Ok(Self {
+            name: self.name.clone(),
+            base,
+            base_url: self.base_url.clone(),
+            basin_header: self.basin_header.clone(),
+        })
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -1034,11 +1042,8 @@ impl BasinClient {
         headers: &StreamHeaders,
         attempt: u32,
     ) -> Result<
-        (
-            Streaming<AppendAck, AppendSessionError>,
-            client::H2SendStream,
-        ),
-        SessionOpenError<AppendSessionError>,
+        (Streaming<AppendAck, AppendError>, client::H2SendStream),
+        SessionOpenError<AppendError>,
     > {
         // Keep attempts at 1 here; the session task owns retry accounting across budget resets
         // (`T5a`) and attaches the real attempt count when settling an error (`E7`).
@@ -1047,7 +1052,7 @@ impl BasinClient {
             .post(stream_records_path(name))
             .body(client::Body::bidi());
         let (response, access_token) = self
-            .init_s2s_response::<AppendSessionError>(builder, headers, attempt, ctx.clone())
+            .init_s2s_response::<AppendError>(builder, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, send_stream, retire_handle) = response.into_bidi_stream();
         let streaming = self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx);

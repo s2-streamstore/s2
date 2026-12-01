@@ -5,7 +5,7 @@ pub(crate) use append::{
     AppendPermit, AppendSession, AppendSessionConfig, SessionKind, SessionShared, SubmitTicket,
     define_submit_ticket, validate_max_unacked_bytes, validate_reserve_bytes,
 };
-pub(crate) use read::{ReadBatchSession, ReadSession, ReadSessionConfig};
+pub(crate) use read::{ReadBatchSession, ReadSession, ReadSessionInput};
 
 /// Pre-encoded per-stream options sent as request headers on unary stream calls and every
 /// (re)connect of a session.

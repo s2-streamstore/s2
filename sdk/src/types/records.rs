@@ -179,21 +179,6 @@ impl Header {
     }
 }
 
-/// Metered byte size calculation.
-///
-/// Formula for a record:
-/// ```text
-/// 8 + 2 * len(headers) + sum(len(h.name) + len(h.value) for h in headers) + len(body)
-/// ```
-///
-/// Every record, batch, and input type also exposes an inherent `metered_bytes(&self) -> usize`
-/// method so callers do not need to import this trait for concrete types.
-pub trait MeteredBytes {
-    /// Returns the metered byte size.
-    #[must_use]
-    fn metered_bytes(&self) -> usize;
-}
-
 fn record_metered_bytes(headers: &[Header], body: &[u8]) -> usize {
     let mut total = 8usize.saturating_add(headers.len().saturating_mul(2));
     for h in headers {
@@ -294,12 +279,6 @@ impl AppendRecord {
     }
 }
 
-impl MeteredBytes for AppendRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
 /// Command to signal an operation on a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -390,12 +369,6 @@ impl CommandRecord {
 impl From<Command> for CommandRecord {
     fn from(command: Command) -> Self {
         Self::new(command)
-    }
-}
-
-impl MeteredBytes for CommandRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -571,12 +544,6 @@ impl AppendInput {
             match_seq_num: self.match_seq_num,
             fencing_token: self.fencing_token.map(|t| t.0),
         }
-    }
-}
-
-impl MeteredBytes for AppendInput {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -1065,12 +1032,6 @@ impl SequencedRecord {
     }
 }
 
-impl MeteredBytes for SequencedRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
 /// Batch of records returned by [`read`](crate::S2Stream::read) or streamed by
 /// [`read_batch_session`](crate::S2Stream::read_batch_session).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
@@ -1114,11 +1075,5 @@ impl ReadBatch {
                 .collect(),
             tail: batch.tail.map(StreamPosition::from_proto),
         }
-    }
-}
-
-impl MeteredBytes for ReadBatch {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }

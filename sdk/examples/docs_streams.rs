@@ -8,7 +8,6 @@ use s2_sdk::{
     S2,
     append_session::AppendSessionConfig,
     producer::ProducerConfig,
-    read_session::ReadSessionConfig,
     types::{
         AppendRecord, BasinName, CreateStreamInput, ReadInput, ReadStart, StreamName, Timestamp,
     },
@@ -105,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ANCHOR: read-session
-    let mut session = stream.read_session(ReadStart::SeqNum(0), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::SeqNum(0))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -115,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ANCHOR: read-session-tail-offset
     // Start reading from 10 records before the current tail
-    let mut session = stream.read_session(ReadStart::TailOffset(10), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::TailOffset(10))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -128,8 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let one_hour_ago = (Timestamp::now() - Duration::from_secs(3600))
         .as_millisecond()
         .max(0) as u64;
-    let mut session =
-        stream.read_session(ReadStart::Timestamp(one_hour_ago), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::Timestamp(one_hour_ago))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -142,10 +140,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let one_hour_ago = (Timestamp::now() - Duration::from_secs(3600))
         .as_millisecond()
         .max(0) as u64;
-    let mut session = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(0)).with_until(one_hour_ago),
-        ReadSessionConfig::new(),
-    )?;
+    let mut session =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_until(one_hour_ago))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -156,10 +152,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR: read-session-wait
     // Read all available records, and once reaching the current tail, wait an additional 30 seconds
     // for new ones
-    let mut session = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(30),
-        ReadSessionConfig::new(),
-    )?;
+    let mut session =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(30))?;
 
     while let Some(record) = session.next().await {
         let record = record?;

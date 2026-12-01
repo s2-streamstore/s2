@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, ops::Range};
 
 use jiff::Timestamp;
 use s2_api::v1::{self as api, MaybeKnown};
@@ -68,141 +68,38 @@ impl fmt::Display for TimeseriesInterval {
     }
 }
 
-/// Time range for metrics queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[must_use]
-pub struct TimeRange {
-    start_secs: u32,
-    end_secs: u32,
-}
-
-impl TimeRange {
-    /// Create a new [`TimeRange`] with the given start (inclusive) and end (exclusive) timestamps.
-    ///
-    /// Sub-second precision is floored to whole Unix seconds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if either timestamp is outside the `0..=u32::MAX` Unix epoch
-    /// second range.
-    pub fn new(start: Timestamp, end: Timestamp) -> Result<Self, ValidationError> {
-        let start_secs = validate_metrics_timestamp(start, "start")?;
-        let end_secs = validate_metrics_timestamp(end, "end")?;
-        Ok(Self {
-            start_secs,
-            end_secs,
-        })
-    }
-
-    /// Start timestamp (inclusive), floored to whole Unix seconds.
-    #[must_use]
-    pub fn start(&self) -> Timestamp {
-        timestamp_from_epoch_secs(self.start_secs)
-    }
-
-    /// End timestamp (exclusive), floored to whole Unix seconds.
-    #[must_use]
-    pub fn end(&self) -> Timestamp {
-        timestamp_from_epoch_secs(self.end_secs)
-    }
-
-    /// Attach an accumulation interval to this time range.
-    pub fn with_interval(self, interval: TimeseriesInterval) -> TimeRangeAndInterval {
-        TimeRangeAndInterval {
-            range: self,
-            interval: Some(interval),
-        }
-    }
-}
-
-/// Time range and accumulation interval for metrics queries.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[must_use]
-pub struct TimeRangeAndInterval {
-    range: TimeRange,
-    interval: Option<TimeseriesInterval>,
-}
-
-impl TimeRangeAndInterval {
-    /// Create a new [`TimeRangeAndInterval`] with the given start (inclusive) and end (exclusive)
-    /// timestamps.
-    ///
-    /// Sub-second precision is floored to whole Unix seconds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if either timestamp is outside the `0..=u32::MAX` Unix epoch
-    /// second range.
-    pub fn new(start: Timestamp, end: Timestamp) -> Result<Self, ValidationError> {
-        Ok(Self {
-            range: TimeRange::new(start, end)?,
-            interval: None,
-        })
-    }
-
-    /// Return the underlying time range.
-    pub fn range(&self) -> TimeRange {
-        self.range
-    }
-
-    /// Start timestamp (inclusive), floored to whole Unix seconds.
-    #[must_use]
-    pub fn start(&self) -> Timestamp {
-        self.range.start()
-    }
-
-    /// End timestamp (exclusive), floored to whole Unix seconds.
-    #[must_use]
-    pub fn end(&self) -> Timestamp {
-        self.range.end()
-    }
-
-    /// Return the interval to accumulate over, if explicitly configured.
-    #[must_use]
-    pub fn interval(&self) -> Option<&TimeseriesInterval> {
-        self.interval.as_ref()
-    }
-
-    /// Set the interval to accumulate over for timeseries metric sets.
-    pub fn with_interval(self, interval: TimeseriesInterval) -> Self {
-        Self {
-            interval: Some(interval),
-            ..self
-        }
-    }
-}
-
-impl From<TimeRange> for TimeRangeAndInterval {
-    fn from(range: TimeRange) -> Self {
-        Self {
-            range,
-            interval: None,
-        }
-    }
+fn validate_time_range(range: Range<Timestamp>) -> Result<(u32, u32), ValidationError> {
+    let start = validate_metrics_timestamp(range.start, "start")?;
+    let end = validate_metrics_timestamp(range.end, "end")?;
+    Ok((start, end))
 }
 
 /// Account metric set to return.
+///
+/// Time ranges (`start..end`) are inclusive of `start` and exclusive of `end`; sub-second
+/// precision is floored to whole Unix seconds and timestamps outside `0..=u32::MAX` fail with
+/// [`ValidationError`] in [`S2::get_account_metrics`](crate::S2::get_account_metrics).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AccountMetricSet {
     /// Returns a [`LabelMetric`] representing all basins which had at least one stream within the
     /// specified time range.
-    ActiveBasins(TimeRange),
+    ActiveBasins(Range<Timestamp>),
     /// Returns [`AccumulationMetric`]s, one per account operation type.
     ///
     /// Each metric represents a timeseries of the number of operations, with one accumulated value
     /// per interval over the requested time range.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to [`hour`](TimeseriesInterval::Hour).
-    AccountOps(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Hour`] when `None`.
+    AccountOps(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns [`AccumulationMetric`]s of estimated billable usage in US dollars, one per billing
     /// dimension with usage in the requested time range, and one named `total`.
     ///
     /// Only hours whose usage has been finalized are counted, so the most recent values lag and a
     /// daily value may cover part of a day.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to [`hour`](TimeseriesInterval::Hour),
-    /// and may otherwise only be [`day`](TimeseriesInterval::Day).
-    EstimatedBillableUsage(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Hour`] when `None`, and may otherwise only
+    /// be [`TimeseriesInterval::Day`].
+    EstimatedBillableUsage(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns one [`RecordMetric`] per given access token, outcome and source address, describing
     /// the most recent such use. Covers up to 10 most recently used addresses per token and
     /// outcome. Tokens with no recorded use are omitted. May lag by a couple of minutes.
@@ -212,29 +109,40 @@ pub enum AccountMetricSet {
 }
 
 impl AccountMetricSet {
-    pub(crate) fn into_api(self) -> api::metrics::AccountMetricSetRequest {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::metrics::AccountMetricSetRequest, ValidationError> {
         let (set, start, end, interval, token_ids) = match self {
-            Self::ActiveBasins(range) => (
-                api::metrics::AccountMetricSet::ActiveBasins,
-                Some(range.start_secs),
-                Some(range.end_secs),
-                None,
-                Vec::new(),
-            ),
-            Self::AccountOps(args) => (
-                api::metrics::AccountMetricSet::AccountOps,
-                Some(args.range.start_secs),
-                Some(args.range.end_secs),
-                args.interval,
-                Vec::new(),
-            ),
-            Self::EstimatedBillableUsage(args) => (
-                api::metrics::AccountMetricSet::EstimatedBillableUsage,
-                Some(args.range.start_secs),
-                Some(args.range.end_secs),
-                args.interval,
-                Vec::new(),
-            ),
+            Self::ActiveBasins(range) => {
+                let (start, end) = validate_time_range(range)?;
+                (
+                    api::metrics::AccountMetricSet::ActiveBasins,
+                    Some(start),
+                    Some(end),
+                    None,
+                    Vec::new(),
+                )
+            }
+            Self::AccountOps(range, interval) => {
+                let (start, end) = validate_time_range(range)?;
+                (
+                    api::metrics::AccountMetricSet::AccountOps,
+                    Some(start),
+                    Some(end),
+                    interval,
+                    Vec::new(),
+                )
+            }
+            Self::EstimatedBillableUsage(range, interval) => {
+                let (start, end) = validate_time_range(range)?;
+                (
+                    api::metrics::AccountMetricSet::EstimatedBillableUsage,
+                    Some(start),
+                    Some(end),
+                    interval,
+                    Vec::new(),
+                )
+            }
             Self::TokenActivity(token_ids) => (
                 api::metrics::AccountMetricSet::TokenActivity,
                 None,
@@ -243,117 +151,123 @@ impl AccountMetricSet {
                 token_ids,
             ),
         };
-        api::metrics::AccountMetricSetRequest {
+        Ok(api::metrics::AccountMetricSetRequest {
             set,
             start,
             end,
             interval: interval.map(TimeseriesInterval::into_api),
             token_ids,
-        }
+        })
     }
 }
 
 /// Basin metric set to return.
+///
+/// Time ranges (`start..end`) are inclusive of `start` and exclusive of `end`; sub-second
+/// precision is floored to whole Unix seconds and timestamps outside `0..=u32::MAX` fail with
+/// [`ValidationError`] in [`S2::get_basin_metrics`](crate::S2::get_basin_metrics).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BasinMetricSet {
     /// Returns a [`GaugeMetric`] representing a timeseries of total stored bytes across all streams
     /// in the basin, with one observed value for each hour over the requested time range.
-    Storage(TimeRange),
+    Storage(Range<Timestamp>),
     /// Returns [`AccumulationMetric`]s, one per storage class.
     ///
     /// Each metric represents a timeseries of the number of append operations across all streams
     /// in the basin, with one accumulated value per interval over the requested time range.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to
-    /// [`minute`](TimeseriesInterval::Minute).
-    AppendOps(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
+    AppendOps(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns [`AccumulationMetric`]s, one per read type (unary, streaming).
     ///
     /// Each metric represents a timeseries of the number of read operations across all streams
     /// in the basin, with one accumulated value per interval over the requested time range.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to
-    /// [`minute`](TimeseriesInterval::Minute).
-    ReadOps(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
+    ReadOps(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns an [`AccumulationMetric`] representing a timeseries of total read bytes
     /// across all streams in the basin, with one accumulated value per interval
     /// over the requested time range.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to
-    /// [`minute`](TimeseriesInterval::Minute).
-    ReadThroughput(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
+    ReadThroughput(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns an [`AccumulationMetric`] representing a timeseries of total appended bytes
     /// across all streams in the basin, with one accumulated value per interval
     /// over the requested time range.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to
-    /// [`minute`](TimeseriesInterval::Minute).
-    AppendThroughput(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
+    AppendThroughput(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns [`AccumulationMetric`]s, one per basin operation type.
     ///
     /// Each metric represents a timeseries of the number of operations, with one accumulated value
     /// per interval over the requested time range.
     ///
-    /// [`interval`](TimeRangeAndInterval::interval) defaults to [`hour`](TimeseriesInterval::Hour).
-    BasinOps(TimeRangeAndInterval),
+    /// The interval defaults to [`TimeseriesInterval::Hour`] when `None`.
+    BasinOps(Range<Timestamp>, Option<TimeseriesInterval>),
 }
 
 impl BasinMetricSet {
-    pub(crate) fn into_api(self) -> api::metrics::BasinMetricSetRequest {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::metrics::BasinMetricSetRequest, ValidationError> {
         let (set, range, interval) = match self {
             Self::Storage(range) => (api::metrics::BasinMetricSet::Storage, range, None),
-            Self::AppendOps(args) => (
-                api::metrics::BasinMetricSet::AppendOps,
-                args.range,
-                args.interval,
-            ),
-            Self::ReadOps(args) => (
-                api::metrics::BasinMetricSet::ReadOps,
-                args.range,
-                args.interval,
-            ),
-            Self::ReadThroughput(args) => (
+            Self::AppendOps(range, interval) => {
+                (api::metrics::BasinMetricSet::AppendOps, range, interval)
+            }
+            Self::ReadOps(range, interval) => {
+                (api::metrics::BasinMetricSet::ReadOps, range, interval)
+            }
+            Self::ReadThroughput(range, interval) => (
                 api::metrics::BasinMetricSet::ReadThroughput,
-                args.range,
-                args.interval,
+                range,
+                interval,
             ),
-            Self::AppendThroughput(args) => (
+            Self::AppendThroughput(range, interval) => (
                 api::metrics::BasinMetricSet::AppendThroughput,
-                args.range,
-                args.interval,
+                range,
+                interval,
             ),
-            Self::BasinOps(args) => (
-                api::metrics::BasinMetricSet::BasinOps,
-                args.range,
-                args.interval,
-            ),
+            Self::BasinOps(range, interval) => {
+                (api::metrics::BasinMetricSet::BasinOps, range, interval)
+            }
         };
-        api::metrics::BasinMetricSetRequest {
+        let (start, end) = validate_time_range(range)?;
+        Ok(api::metrics::BasinMetricSetRequest {
             set,
-            start: Some(range.start_secs),
-            end: Some(range.end_secs),
+            start: Some(start),
+            end: Some(end),
             interval: interval.map(TimeseriesInterval::into_api),
-        }
+        })
     }
 }
 
 /// Stream metric set to return.
+///
+/// Time ranges (`start..end`) are inclusive of `start` and exclusive of `end`; sub-second
+/// precision is floored to whole Unix seconds and timestamps outside `0..=u32::MAX` fail with
+/// [`ValidationError`] in [`S2::get_stream_metrics`](crate::S2::get_stream_metrics).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StreamMetricSet {
     /// Returns a [`GaugeMetric`] representing a timeseries of total stored bytes for the stream,
     /// with one observed value for each minute over the requested time range.
-    Storage(TimeRange),
+    Storage(Range<Timestamp>),
 }
 
 impl StreamMetricSet {
-    pub(crate) fn into_api(self) -> api::metrics::StreamMetricSetRequest {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::metrics::StreamMetricSetRequest, ValidationError> {
         match self {
-            Self::Storage(range) => api::metrics::StreamMetricSetRequest {
-                set: api::metrics::StreamMetricSet::Storage,
-                start: Some(range.start_secs),
-                end: Some(range.end_secs),
-                interval: None,
-            },
+            Self::Storage(range) => {
+                let (start, end) = validate_time_range(range)?;
+                Ok(api::metrics::StreamMetricSetRequest {
+                    set: api::metrics::StreamMetricSet::Storage,
+                    start: Some(start),
+                    end: Some(end),
+                    interval: None,
+                })
+            }
         }
     }
 }
