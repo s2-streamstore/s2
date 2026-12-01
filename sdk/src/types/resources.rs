@@ -163,6 +163,17 @@ impl<T> Reconfigure<T> {
         }
     }
 
+    pub(crate) fn try_map<U, E>(
+        self,
+        f: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<Reconfigure<U>, E> {
+        match self {
+            Self::Unchanged => Ok(Reconfigure::Unchanged),
+            Self::Set(v) => Ok(Reconfigure::Set(f(v)?)),
+            Self::Reset => Ok(Reconfigure::Reset),
+        }
+    }
+
     pub(crate) fn into_maybe(self) -> Maybe<Option<T>> {
         match self {
             Self::Unchanged => Maybe::Unspecified,
@@ -236,10 +247,21 @@ pub enum RetentionPolicy {
     /// Records are retained indefinitely unless explicitly trimmed.
     Infinite,
     /// A policy this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
 impl RetentionPolicy {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Age(_) | Self::Infinite => Ok(()),
+            Self::Unknown(name) => Err(ValidationError(format!(
+                "unrecognized retention policy variant {name:?} cannot be sent"
+            ))),
+        }
+    }
+
     pub(crate) fn from_api(value: MaybeKnown<api::config::RetentionPolicy>) -> Self {
         let value = match value {
             MaybeKnown::Known(value) => value,
@@ -251,15 +273,21 @@ impl RetentionPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> MaybeKnown<api::config::RetentionPolicy> {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<MaybeKnown<api::config::RetentionPolicy>, ValidationError> {
         let known = match self {
             Self::Age(secs) => api::config::RetentionPolicy::Age(secs),
             Self::Infinite => {
                 api::config::RetentionPolicy::Infinite(api::config::InfiniteRetention {})
             }
-            Self::Unknown(name) => return MaybeKnown::Unknown(name),
+            Self::Unknown(name) => {
+                return Err(ValidationError(format!(
+                    "unrecognized retention policy variant {name:?} cannot be sent"
+                )));
+            }
         };
-        MaybeKnown::Known(known)
+        Ok(MaybeKnown::Known(known))
     }
 }
 
@@ -504,6 +532,13 @@ impl StreamConfig {
         }
     }
 
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(retention_policy) = &self.retention_policy {
+            retention_policy.validate()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_api(value: api::config::StreamConfig) -> Self {
         Self {
             storage_class: value.storage_class,
@@ -513,13 +548,16 @@ impl StreamConfig {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::StreamConfig {
-        api::config::StreamConfig {
+    pub(crate) fn try_into_api(self) -> Result<api::config::StreamConfig, ValidationError> {
+        Ok(api::config::StreamConfig {
             storage_class: self.storage_class,
-            retention_policy: self.retention_policy.map(RetentionPolicy::into_api),
+            retention_policy: self
+                .retention_policy
+                .map(RetentionPolicy::try_into_api)
+                .transpose()?,
             timestamping: self.timestamping.map(TimestampingConfig::into_api),
             delete_on_empty: self.delete_on_empty.map(DeleteOnEmptyConfig::into_api),
-        }
+        })
     }
 }
 
@@ -609,13 +647,16 @@ impl BasinConfig {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::BasinConfig {
-        api::config::BasinConfig {
-            default_stream_config: self.default_stream_config.map(StreamConfig::into_api),
+    pub(crate) fn try_into_api(self) -> Result<api::config::BasinConfig, ValidationError> {
+        Ok(api::config::BasinConfig {
+            default_stream_config: self
+                .default_stream_config
+                .map(StreamConfig::try_into_api)
+                .transpose()?,
             stream_cipher: self.stream_cipher.map(EncryptionAlgorithm::into_api),
             create_stream_on_append: self.create_stream_on_append,
             create_stream_on_read: self.create_stream_on_read,
-        }
+        })
     }
 }
 
@@ -672,12 +713,12 @@ impl CreateBasinInput {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::basin::CreateBasinRequest {
-        api::basin::CreateBasinRequest {
+    pub(crate) fn try_into_api(self) -> Result<api::basin::CreateBasinRequest, ValidationError> {
+        Ok(api::basin::CreateBasinRequest {
             basin: self.name,
-            config: self.config.map(BasinConfig::into_api),
+            config: self.config.map(BasinConfig::try_into_api).transpose()?,
             location: self.location,
-        }
+        })
     }
 }
 
@@ -740,16 +781,18 @@ impl EnsureBasinInput {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (BasinName, Option<api::basin::EnsureBasinRequest>) {
+    pub(crate) fn try_into_parts(
+        self,
+    ) -> Result<(BasinName, Option<api::basin::EnsureBasinRequest>), ValidationError> {
         let request = if self.config.is_some() || self.location.is_some() {
             Some(api::basin::EnsureBasinRequest {
-                config: self.config.map(BasinConfig::into_api),
+                config: self.config.map(BasinConfig::try_into_api).transpose()?,
                 location: self.location,
             })
         } else {
             None
         };
-        (self.name, request)
+        Ok((self.name, request))
     }
 }
 
@@ -1215,12 +1258,14 @@ impl StreamReconfiguration {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::StreamReconfiguration {
-        api::config::StreamReconfiguration {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::config::StreamReconfiguration, ValidationError> {
+        Ok(api::config::StreamReconfiguration {
             storage_class: self.storage_class.into_maybe(),
             retention_policy: self
                 .retention_policy
-                .map(RetentionPolicy::into_api)
+                .try_map(RetentionPolicy::try_into_api)?
                 .into_maybe(),
             timestamping: self
                 .timestamping
@@ -1230,7 +1275,7 @@ impl StreamReconfiguration {
                 .delete_on_empty
                 .map(DeleteOnEmptyReconfiguration::into_api)
                 .into_maybe(),
-        }
+        })
     }
 }
 
@@ -1345,11 +1390,11 @@ impl BasinReconfiguration {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::BasinReconfiguration {
-        api::config::BasinReconfiguration {
+    pub(crate) fn try_into_api(self) -> Result<api::config::BasinReconfiguration, ValidationError> {
+        Ok(api::config::BasinReconfiguration {
             default_stream_config: self
                 .default_stream_config
-                .map(StreamReconfiguration::into_api)
+                .try_map(StreamReconfiguration::try_into_api)?
                 .into_maybe(),
             stream_cipher: self
                 .stream_cipher
@@ -1357,7 +1402,7 @@ impl BasinReconfiguration {
                 .into_maybe(),
             create_stream_on_append: self.create_stream_on_append.into_maybe(),
             create_stream_on_read: self.create_stream_on_read.into_maybe(),
-        }
+        })
     }
 }
 
@@ -1734,11 +1779,11 @@ impl CreateStreamInput {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::stream::CreateStreamRequest {
-        api::stream::CreateStreamRequest {
+    pub(crate) fn try_into_api(self) -> Result<api::stream::CreateStreamRequest, ValidationError> {
+        Ok(api::stream::CreateStreamRequest {
             stream: self.name,
-            config: self.config.map(StreamConfig::into_api),
-        }
+            config: self.config.map(StreamConfig::try_into_api).transpose()?,
+        })
     }
 }
 
@@ -1782,8 +1827,13 @@ impl EnsureStreamInput {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (StreamName, Option<api::config::StreamConfig>) {
-        (self.name, self.config.map(StreamConfig::into_api))
+    pub(crate) fn try_into_parts(
+        self,
+    ) -> Result<(StreamName, Option<api::config::StreamConfig>), ValidationError> {
+        Ok((
+            self.name,
+            self.config.map(StreamConfig::try_into_api).transpose()?,
+        ))
     }
 }
 

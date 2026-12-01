@@ -33,13 +33,12 @@ fn network_policy_kinds_from_newer_service_are_kept_by_name() {
         Some(&PrivateNetPolicy::Unknown("gcp".to_owned()))
     );
 
-    // A service must not accept either back.
+    // F2: sending an unrecognized tagged-union variant back as input fails validation.
     for policy in [
         NetworkPolicy::new().with_public_net(policy.public_net().unwrap().clone()),
         NetworkPolicy::new().with_private_net(policy.private_net().unwrap().clone()),
     ] {
-        let request = policy.into_api();
-        assert!(s2_common::network_policy::NetworkPolicy::try_from(request).is_err());
+        assert!(policy.try_into_api().is_err());
     }
 }
 

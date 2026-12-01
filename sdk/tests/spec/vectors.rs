@@ -30,13 +30,16 @@ use s2_sdk::{
     producer::ProducerConfig,
     read_session::{ReadBatchSession, ReadSession},
     types::{
-        AccessTokenScope, AccountMetricSet, AppendInput, AppendRecord, BasinMetricSet, BasinName,
-        CommandRecord, Compression, DeleteOnEmptyConfig, DeleteOnEmptyReconfiguration,
-        EncryptionAlgorithm, EncryptionKey, FencingToken, Header, IssueAccessTokenInput,
-        ListAccessTokensInput, Metric, MetricUnit, NetworkPolicySlug, Operation,
-        OperationGroupPermissions, PrivateNet, PrivateNetPolicy, PublicNetPolicy, ReadInput,
-        ReadStart, ResourceSet, RetentionPolicy, RetryConfig, S2Config, S2Endpoints,
-        SequencedRecord, StreamMetricSet, TimeseriesInterval, Timestamp, TimestampingMode,
+        AccessTokenId, AccessTokenScope, AccountMetricSet, AppendInput, AppendRecord, BasinConfig,
+        BasinMetricSet, BasinName, BasinReconfiguration, CommandRecord, Compression,
+        CreateBasinInput, CreateNetworkPolicyInput, CreateStreamInput, DeleteOnEmptyConfig,
+        DeleteOnEmptyReconfiguration, EncryptionAlgorithm, EncryptionKey, EnsureBasinInput,
+        EnsureStreamInput, FencingToken, Header, IssueAccessTokenInput, ListAccessTokensInput,
+        Metric, MetricUnit, NetworkPolicy, NetworkPolicySlug, Operation, OperationGroupPermissions,
+        PrivateNet, PrivateNetPolicy, PublicNetPolicy, ReadInput, ReadStart, ResourceSet,
+        RetentionPolicy, RetryConfig, S2Config, S2Endpoints, SequencedRecord, StreamConfig,
+        StreamMetricSet, StreamReconfiguration, TimeseriesInterval, Timestamp, TimestampingConfig,
+        TimestampingMode,
     },
 };
 use serde::Deserialize;
@@ -1769,6 +1772,301 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         AccountMetricSet::ActiveBasins(range.clone()),
         BasinMetricSet::Storage(range.clone()),
         StreamMetricSet::Storage(range),
+    );
+}
+
+// spec: r1 F2
+#[tokio::test]
+async fn spec_f2_unknown_tagged_union_inputs_rejected_and_open_string_enums_sent() {
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let unused_server = MockH2Server::from_responses([]).await;
+    let s2 = unused_server.client(no_retry_config());
+    let basin = s2.basin(basin_name.clone());
+    let stream = basin.stream(stream_name.clone());
+
+    let unknown_rp = RetentionPolicy::Unknown("max_bytes".to_owned());
+    let unknown_stream_cfg = StreamConfig::new().with_retention_policy(unknown_rp.clone());
+    let unknown_basin_cfg =
+        BasinConfig::new().with_default_stream_config(unknown_stream_cfg.clone());
+
+    // F2: Every input carrying an unrecognized externally-tagged union variant fails with
+    // ValidationError when snapshotted (C10), before any HTTP request is sent.
+    let err = s2
+        .create_basin(
+            CreateBasinInput::new(basin_name.clone()).with_config(unknown_basin_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_basin") && v.0.contains("max_bytes")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+
+    let err = s2
+        .ensure_basin(EnsureBasinInput::new(basin_name.clone()).with_config(unknown_basin_cfg))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("ensure_basin")),
+        "{err:?}"
+    );
+
+    let err = s2
+        .reconfigure_basin(
+            basin_name.clone(),
+            BasinReconfiguration::new().with_default_stream_config(
+                StreamReconfiguration::new().with_retention_policy(unknown_rp.clone()),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("reconfigure_basin")),
+        "{err:?}"
+    );
+
+    let err = basin
+        .create_stream(
+            CreateStreamInput::new(stream_name.clone()).with_config(unknown_stream_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_stream")),
+        "{err:?}"
+    );
+
+    let err = basin
+        .ensure_stream(
+            EnsureStreamInput::new(stream_name.clone()).with_config(unknown_stream_cfg.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("ensure_stream")),
+        "{err:?}"
+    );
+
+    let err = basin
+        .reconfigure_stream(
+            stream_name.clone(),
+            StreamReconfiguration::new().with_retention_policy(unknown_rp),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("reconfigure_stream")),
+        "{err:?}"
+    );
+
+    let err = stream
+        .append_with_stream_config(sample_append_input(), unknown_stream_cfg.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppendError::Validation(_)), "{err:?}");
+
+    let err = stream
+        .read(ReadInput::new(ReadStart::SeqNum(0)).with_stream_config(unknown_stream_cfg.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ReadError::Validation(_)), "{err:?}");
+
+    let bad_append_session_cfg =
+        AppendSessionConfig::new().with_stream_config(unknown_stream_cfg.clone());
+    assert!(bad_append_session_cfg.validate().is_err());
+    let err = stream.append_session(bad_append_session_cfg).unwrap_err();
+    assert!(matches!(err, AppendError::Validation(_)), "{err:?}");
+
+    let bad_producer_cfg = ProducerConfig::new().with_stream_config(unknown_stream_cfg.clone());
+    assert!(bad_producer_cfg.validate().is_err());
+    let err = stream.producer(bad_producer_cfg).unwrap_err();
+    assert!(matches!(err, AppendError::Validation(_)), "{err:?}");
+
+    let err = stream
+        .read_session(
+            ReadInput::new(ReadStart::SeqNum(0)).with_stream_config(unknown_stream_cfg.clone()),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ReadError::Validation(_)), "{err:?}");
+
+    let err = stream
+        .read_batch_session(
+            ReadInput::new(ReadStart::SeqNum(0)).with_stream_config(unknown_stream_cfg),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ReadError::Validation(_)), "{err:?}");
+
+    let slug: NetworkPolicySlug = "pol".parse().unwrap();
+    let err = s2
+        .create_network_policy(CreateNetworkPolicyInput::new(
+            slug.clone(),
+            NetworkPolicy::new().with_public_net(PublicNetPolicy::Unknown("asn".to_owned())),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_network_policy") && v.0.contains("asn")),
+        "{err:?}"
+    );
+
+    let err = s2
+        .create_network_policy(CreateNetworkPolicyInput::new(
+            slug,
+            NetworkPolicy::new().with_private_net(PrivateNetPolicy::Unknown("gcp".to_owned())),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Validation(ref v) if v.0.contains("create_network_policy") && v.0.contains("gcp")),
+        "{err:?}"
+    );
+
+    let tok_id: AccessTokenId = "tok-f2".parse().unwrap();
+    for bad_scope in [
+        AccessTokenScope::from_ops([Operation::Read])
+            .with_basins(ResourceSet::Unknown("glob".to_owned())),
+        AccessTokenScope::from_ops([Operation::Read])
+            .with_streams(ResourceSet::Unknown("regex".to_owned())),
+        AccessTokenScope::from_ops([Operation::Read])
+            .with_access_tokens(ResourceSet::Unknown("tag".to_owned())),
+    ] {
+        let err = s2
+            .issue_access_token(IssueAccessTokenInput::new(tok_id.clone(), bad_scope))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RequestError::Validation(ref v) if v.0.contains("issue_access_token")),
+            "{err:?}"
+        );
+    }
+
+    assert_eq!(
+        unused_server.request_count(),
+        0,
+        "F2: unrecognized tagged-union inputs must fail before any request is sent"
+    );
+
+    // F2: Unrecognized open string-enum values ARE sent by their wire name, and reconfiguring
+    // while leaving a tagged-union field unchanged or resetting it succeeds.
+    let captured = Arc::new(Mutex::new(Vec::<(String, String, Bytes)>::new()));
+    let wire_server = MockH2Server::start({
+        let captured = captured.clone();
+        move |_conn_id, req, respond| {
+            let captured = captured.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                let query = req.uri().query().unwrap_or("").to_owned();
+                let body = drain_body(&mut req.into_body()).await;
+                captured.lock().unwrap().push((path.clone(), query, body));
+                let payload = if path == "/v1/basins" {
+                    r#"{"name":"test-basin","created_at":"2026-01-01T00:00:00Z"}"#
+                } else if path.starts_with("/v1/basins/") {
+                    r#"{"stream_cipher":"xchacha20"}"#
+                } else if path.starts_with("/v1/streams/") {
+                    r#"{}"#
+                } else if path == "/v1/access-tokens" {
+                    r#"{"access_token":"s2_tok_secret"}"#
+                } else {
+                    r#"{"values":[]}"#
+                };
+                send_json(respond, 200, payload);
+            }
+        }
+    })
+    .await;
+    let s2 = wire_server.client(no_retry_config());
+    let basin = s2.basin(basin_name.clone());
+
+    s2.create_basin(
+        CreateBasinInput::new(basin_name.clone()).with_config(
+            BasinConfig::new()
+                .with_stream_cipher(EncryptionAlgorithm::Unknown("chacha20-poly1305".to_owned()))
+                .with_default_stream_config(
+                    StreamConfig::new()
+                        .with_storage_class("cold")
+                        .with_timestamping(
+                            TimestampingConfig::new()
+                                .with_mode(TimestampingMode::Unknown("hybrid".to_owned())),
+                        ),
+                ),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Reconfigure leaving retention_policy unchanged while sending an unknown cipher string.
+    s2.reconfigure_basin(
+        basin_name.clone(),
+        BasinReconfiguration::new()
+            .with_stream_cipher(EncryptionAlgorithm::Unknown("xchacha20".to_owned()))
+            .with_default_stream_config(StreamReconfiguration::new().with_storage_class("cold")),
+    )
+    .await
+    .unwrap();
+
+    // Reconfigure resetting retention_policy to server default.
+    basin
+        .reconfigure_stream(
+            stream_name,
+            StreamReconfiguration::new().reset_retention_policy(),
+        )
+        .await
+        .unwrap();
+
+    // Issue access token with an unknown Operation wire name.
+    s2.issue_access_token(IssueAccessTokenInput::new(
+        tok_id,
+        AccessTokenScope::from_ops([Operation::Unknown("future-op".to_owned())]),
+    ))
+    .await
+    .unwrap();
+
+    // Request metrics with an unknown TimeseriesInterval wire name.
+    let range = Timestamp::from_second(0).unwrap()..Timestamp::from_second(60).unwrap();
+    s2.get_account_metrics(AccountMetricSet::AccountOps(
+        range,
+        Some(TimeseriesInterval::Unknown("week".to_owned())),
+    ))
+    .await
+    .unwrap();
+
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+
+    let create_body: serde_json::Value = serde_json::from_slice(&calls[0].2).unwrap();
+    assert_eq!(create_body["config"]["stream_cipher"], "chacha20-poly1305");
+    assert_eq!(
+        create_body["config"]["default_stream_config"]["storage_class"],
+        "cold"
+    );
+    assert_eq!(
+        create_body["config"]["default_stream_config"]["timestamping"]["mode"],
+        "hybrid"
+    );
+
+    let reconf_basin_body: serde_json::Value = serde_json::from_slice(&calls[1].2).unwrap();
+    assert_eq!(reconf_basin_body["stream_cipher"], "xchacha20");
+    assert!(
+        reconf_basin_body["default_stream_config"]
+            .get("retention_policy")
+            .is_none()
+    );
+
+    let reconf_stream_body: serde_json::Value = serde_json::from_slice(&calls[2].2).unwrap();
+    assert_eq!(
+        reconf_stream_body.get("retention_policy"),
+        Some(&serde_json::Value::Null)
+    );
+
+    let token_body: serde_json::Value = serde_json::from_slice(&calls[3].2).unwrap();
+    assert_eq!(token_body["scope"]["ops"], serde_json::json!(["future-op"]));
+
+    assert!(
+        calls[4].1.contains("interval=week"),
+        "expected interval=week in query {:?}",
+        calls[4].1
     );
 }
 

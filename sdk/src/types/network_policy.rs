@@ -175,11 +175,13 @@ impl CreateNetworkPolicyInput {
         &self.policy
     }
 
-    pub(crate) fn into_api(self) -> api::network_policy::CreateNetworkPolicyRequest {
-        api::network_policy::CreateNetworkPolicyRequest {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::network_policy::CreateNetworkPolicyRequest, ValidationError> {
+        Ok(api::network_policy::CreateNetworkPolicyRequest {
             slug: self.slug,
-            policy: self.policy.into_api(),
-        }
+            policy: self.policy.try_into_api()?,
+        })
     }
 }
 
@@ -190,6 +192,8 @@ pub enum PublicNetPolicy {
     /// Source addresses, between 1 and 32.
     Cidrs(Vec<Cidr>),
     /// A policy this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
@@ -209,12 +213,16 @@ impl PublicNetPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> MaybeKnown<api::network_policy::PublicNetPolicy> {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<MaybeKnown<api::network_policy::PublicNetPolicy>, ValidationError> {
         match self {
-            Self::Cidrs(cidrs) => {
-                MaybeKnown::Known(api::network_policy::PublicNetPolicy::Cidrs(cidrs))
-            }
-            Self::Unknown(name) => MaybeKnown::Unknown(name),
+            Self::Cidrs(cidrs) => Ok(MaybeKnown::Known(
+                api::network_policy::PublicNetPolicy::Cidrs(cidrs),
+            )),
+            Self::Unknown(name) => Err(ValidationError(format!(
+                "unrecognized public network policy variant {name:?} cannot be sent"
+            ))),
         }
     }
 }
@@ -250,6 +258,8 @@ pub enum PrivateNetPolicy {
     /// AWS PrivateLink.
     Aws(AwsPrivateNetPolicy),
     /// A policy this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
@@ -271,14 +281,20 @@ impl PrivateNetPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> MaybeKnown<api::network_policy::PrivateNetPolicy> {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<MaybeKnown<api::network_policy::PrivateNetPolicy>, ValidationError> {
         match self {
-            Self::Aws(aws) => MaybeKnown::Known(api::network_policy::PrivateNetPolicy::Aws(
-                api::network_policy::AwsPrivateNetPolicy {
-                    vpce_ids: aws.vpce_ids,
-                },
+            Self::Aws(aws) => Ok(MaybeKnown::Known(
+                api::network_policy::PrivateNetPolicy::Aws(
+                    api::network_policy::AwsPrivateNetPolicy {
+                        vpce_ids: aws.vpce_ids,
+                    },
+                ),
             )),
-            Self::Unknown(name) => MaybeKnown::Unknown(name),
+            Self::Unknown(name) => Err(ValidationError(format!(
+                "unrecognized private network policy variant {name:?} cannot be sent"
+            ))),
         }
     }
 }
@@ -334,11 +350,19 @@ impl NetworkPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::network_policy::NetworkPolicy {
-        api::network_policy::NetworkPolicy {
-            public_net: self.public_net.map(PublicNetPolicy::into_api),
-            private_net: self.private_net.map(PrivateNetPolicy::into_api),
-        }
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::network_policy::NetworkPolicy, ValidationError> {
+        Ok(api::network_policy::NetworkPolicy {
+            public_net: self
+                .public_net
+                .map(PublicNetPolicy::try_into_api)
+                .transpose()?,
+            private_net: self
+                .private_net
+                .map(PrivateNetPolicy::try_into_api)
+                .transpose()?,
+        })
     }
 }
 
