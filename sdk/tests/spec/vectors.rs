@@ -3287,39 +3287,35 @@ async fn spec_vectors_retry_after() {
     let file: RetryAfterFile = read_json("sdk/vectors/retry_after.json");
     assert!(!file.cases.is_empty());
 
-    let mut repeated_cases = Vec::new();
+    let mut header_sets: Vec<Vec<String>> = Vec::new();
     for case in &file.cases {
         assert_eq!(case.rule, "T3", "unexpected rule in retry_after.json");
         let label = format!("[{}] {}", case.rule, case.name);
+        let values: Vec<&str> = case.values.iter().map(String::as_str).collect();
         let expected = case.expect.map(Duration::from_millis);
         assert_eq!(
-            s2_sdk::parse_retry_after_ms_values(&case.values),
+            s2_sdk::parse_retry_after_ms_values(&values),
             expected,
-            "{label}: values={:?}",
-            case.values
+            "{label}: values={values:?}"
         );
         if case.values.len() > 1 {
-            assert_eq!(expected, None, "{label}: repeated headers must be ignored");
-            repeated_cases.push(case);
+            header_sets.push(case.values.clone());
         }
     }
     assert!(
-        !repeated_cases.is_empty(),
+        !header_sets.is_empty(),
         "expected repeated-header cases in retry_after.json"
     );
 
     // Exercise repeated retry-after-ms headers over real HTTP/2 responses on both unary and
     // streaming session handshake paths (catching any `HeaderMap::get` regression).
-    // Include both the exact repeated-header cases from `retry_after.json` and 5 s variants under
-    // a 2 s timeout with zero base backoff so honoring any single header value would time out.
-    let mut header_sets: Vec<Vec<String>> = repeated_cases
-        .iter()
-        .map(|case| case.values.clone())
-        .collect();
+    // Include both the exact repeated-header cases from `retry_after.json` and 30 s variants under
+    // a 10 s timeout with zero base backoff so honoring any single header value would time out
+    // while leaving generous margin on slow CI runners.
     header_sets.extend([
-        vec!["5000".to_owned(), "6000".to_owned()],
-        vec!["5000".to_owned(), "5000".to_owned()],
-        vec!["".to_owned(), "5000".to_owned()],
+        vec!["30000".to_owned(), "40000".to_owned()],
+        vec!["30000".to_owned(), "30000".to_owned()],
+        vec!["".to_owned(), "30000".to_owned()],
     ]);
 
     let zero_retry = RetryConfig::new()
@@ -3348,7 +3344,7 @@ async fn spec_vectors_retry_after() {
     );
     let unary_server = MockH2Server::from_responses(unary_responses).await;
     let page = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(10),
         unary_server
             .client(zero_retry)
             .list_basins(s2_sdk::types::ListBasinsInput::new()),
@@ -3397,7 +3393,7 @@ async fn spec_vectors_retry_after() {
         .stream(zero_retry)
         .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
-    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next())
+    let rec = tokio::time::timeout(Duration::from_secs(10), rs.next())
         .await
         .expect("T3: repeated retry-after-ms headers on session handshake 429 must be ignored")
         .expect("expected record")

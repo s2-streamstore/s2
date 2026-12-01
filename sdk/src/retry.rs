@@ -19,9 +19,9 @@ pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Parse a single `retry-after-ms` header value (`T3`).
 ///
 /// After trimming leading and trailing ASCII spaces and tabs, the value must be one or more ASCII
-/// digits. Integers above `60 s` saturate at `60 s` regardless of digit count; any other value
-/// returns `None`.
-pub(crate) fn parse_retry_after_ms_value(raw: &str) -> Option<Duration> {
+/// digits. Integers above `60 s` saturate at `60 s` regardless of digit count; values not matching
+/// this grammar return `None`.
+fn parse_retry_after_ms_value(raw: &str) -> Option<Duration> {
     let trimmed = raw.trim_matches([' ', '\t']);
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -40,12 +40,11 @@ pub(crate) fn parse_retry_after_ms_value(raw: &str) -> Option<Duration> {
 /// Parse all `retry-after-ms` header values on a response (`T3`).
 ///
 /// Returns `None` when absent, repeated (`values.len() != 1`), or malformed.
-#[cfg(feature = "_hidden")]
-pub(crate) fn parse_retry_after_ms_values<S: AsRef<str>>(values: &[S]) -> Option<Duration> {
+pub(crate) fn parse_retry_after_ms_values(values: &[&str]) -> Option<Duration> {
     let [raw] = values else {
         return None;
     };
-    parse_retry_after_ms_value(raw.as_ref())
+    parse_retry_after_ms_value(raw)
 }
 
 /// Apply an optional `retry-after-ms` floor to a computed backoff delay (`T3`: raises the delay
