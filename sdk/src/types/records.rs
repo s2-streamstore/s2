@@ -268,7 +268,7 @@ impl AppendRecord {
         }
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
         let metered_bytes = self.metered_bytes();
         if metered_bytes > RECORD_BATCH_MAX.bytes {
             return Err(ValidationError(format!(
@@ -282,7 +282,7 @@ impl AppendRecord {
         {
             FencingToken::validate_len(self.body.len())?;
         }
-        Ok(())
+        Ok(metered_bytes)
     }
 
     pub(crate) fn into_proto(self) -> api::stream::proto::AppendRecord {
@@ -462,7 +462,8 @@ impl AppendInput {
     ///
     /// Consumes the entire iterator eagerly into memory; for large finite iterators use
     /// [`batch_iter`](crate::batching::batch_iter), and for unbounded record streams use
-    /// [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer).
+    /// [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If you
+    /// already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation directly.
     ///
     /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
     /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and

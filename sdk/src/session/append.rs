@@ -1275,8 +1275,10 @@ impl BatchSubmitPermit {
     /// immediately so waiting callers can proceed.
     ///
     /// Fails with [`ValidationError`] (releasing the reservation and leaving the session open) if
-    /// the batch's metered size exceeds the reserved bytes. Fails with [`SessionClosedError`] if
-    /// the session closed or began closing after the permit was reserved.
+    /// the batch violates `A2` limits (empty, `> 1000` records, `> 1 MiB` metered bytes,
+    /// `match_seq_num` overflow, or invalid fencing token / fence command) or if its metered size
+    /// exceeds the reserved bytes. Fails with [`SessionClosedError`] if the session closed or
+    /// began closing after the permit was reserved.
     pub fn submit(
         self,
         input: impl Into<AppendInput>,

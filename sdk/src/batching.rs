@@ -302,10 +302,9 @@ where
 
     for item in iter {
         let record = item.map_err(TryBatchError::Input)?.into();
-        record
+        let record_bytes = record
             .validate_for_write()
             .map_err(|e| batch_validation_error(op, e))?;
-        let record_bytes = record.metered_bytes();
         validate_record_size(record_bytes, config.max_batch_bytes)
             .map_err(|e| batch_validation_error(op, e))?;
 
@@ -788,10 +787,10 @@ impl BatcherCore {
 
             match poll_input(cx) {
                 Poll::Ready(Some(Ok(record))) => {
-                    if let Err(err) = record.validate_for_write() {
-                        return self.fail_validation(err);
-                    }
-                    let record_bytes = record.metered_bytes();
+                    let record_bytes = match record.validate_for_write() {
+                        Ok(bytes) => bytes,
+                        Err(err) => return self.fail_validation(err),
+                    };
                     if let Err(err) =
                         validate_record_size(record_bytes, self.config.max_batch_bytes)
                     {

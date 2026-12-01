@@ -908,10 +908,11 @@ async fn spec_vectors_records() {
                         reqs_before,
                         "{label}: invalid record must not send any HTTP request"
                     );
-                    let iter_err =
-                        iter_res.expect_err("{label}: batch_iter expected ValidationError");
+                    let Err(iter_err) = iter_res else {
+                        panic!("{label}: batch_iter expected ValidationError, got Ok");
+                    };
                     assert!(
-                        iter_err.to_string().contains("batch_iter"),
+                        iter_err.to_string().starts_with("batch_iter: "),
                         "{label}: batch_iter validation error missing E7 context: {iter_err}"
                     );
                 }
@@ -3086,7 +3087,7 @@ async fn spec_vectors_batcher() {
                     Ok(batch) => actual.push(batch),
                     Err(TryBatchError::Validation(err)) => {
                         assert!(
-                            err.to_string().contains("try_batcher"),
+                            err.to_string().starts_with("try_batcher: "),
                             "{label} (TryBatcher): validation error missing E7 context: {err}"
                         );
                         end = "ValidationError".to_owned();
@@ -3121,7 +3122,7 @@ async fn spec_vectors_batcher() {
                         panic!("{label} (try_batch_iter): expected ValidationError, got {res:?}");
                     };
                     assert!(
-                        err.to_string().contains("try_batch_iter"),
+                        err.to_string().starts_with("try_batch_iter: "),
                         "{label} (try_batch_iter): validation error missing E7 context: {err}"
                     );
                 }
@@ -3149,7 +3150,7 @@ async fn spec_vectors_batcher() {
                     Ok(batch) => actual.push(batch),
                     Err(err) => {
                         assert!(
-                            err.to_string().contains("batcher"),
+                            err.to_string().starts_with("batcher: "),
                             "{label} (Batcher): validation error missing E7 context: {err}"
                         );
                         end = "ValidationError".to_owned();
@@ -3168,9 +3169,11 @@ async fn spec_vectors_batcher() {
             match expect.end.as_str() {
                 "clean" => assert_batches("batch_iter", &iter_res.unwrap()),
                 "ValidationError" => {
-                    let err = iter_res.expect_err("{label} (batch_iter): expected ValidationError");
+                    let Err(err) = iter_res else {
+                        panic!("{label} (batch_iter): expected ValidationError, got Ok");
+                    };
                     assert!(
-                        err.to_string().contains("batch_iter"),
+                        err.to_string().starts_with("batch_iter: "),
                         "{label} (batch_iter): validation error missing E7 context: {err}"
                     );
                 }
