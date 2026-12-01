@@ -887,4 +887,49 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     let err = backward.next().await.unwrap().unwrap_err();
     assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
     assert!(backward.next().await.is_none());
+
+    // 7. E7: If a page fetch retries (e.g., after 503) and then receives a non-advancing 200, the
+    //    surfaced ProtocolError includes the actual attempt count (`after 2 attempts`).
+    let retry_then_stuck = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [{"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"}],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"retry me"}"#),
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [{"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"}],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let retry_cfg = s2_sdk::types::RetryConfig::new()
+        .with_max_attempts(3)
+        .with_min_base_delay(Duration::ZERO)
+        .with_max_base_delay(Duration::ZERO);
+    let s2 = retry_then_stuck.client(retry_cfg);
+    let mut iter = s2.list_all_basins(ListAllBasinsInput::new());
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0001"
+    );
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RequestError::Protocol(ref e)
+                if e.to_string().contains("list_all_basins")
+                    && e.to_string().contains("after 2 attempts")
+        ),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+    assert!(iter.next().await.is_none());
+    assert_eq!(retry_then_stuck.request_count(), 3);
 }

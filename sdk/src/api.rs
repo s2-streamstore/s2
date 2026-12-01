@@ -691,6 +691,17 @@ impl<'a> UnaryCall<'a> {
         self.send_json_as().await
     }
 
+    pub(crate) async fn send_json_with_attempts<T: DeserializeOwned>(
+        self,
+    ) -> Result<(T, u32), crate::error::RequestError> {
+        let scope = self.scope;
+        let (response, attempts) = self.send_raw::<crate::error::RequestError>().await?;
+        let decoded = response
+            .json::<T>()
+            .map_err(|e| crate::error::RequestError::from_http(e, scope.context(attempts)))?;
+        Ok((decoded, attempts))
+    }
+
     pub(crate) async fn send_json_as<T: DeserializeOwned, E: TransportError>(self) -> Result<T, E> {
         let scope = self.scope;
         let (response, attempts) = self.send_raw::<E>().await?;

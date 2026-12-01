@@ -54,12 +54,12 @@ where
     Item: Send + 'static,
     Cursor: Clone + Send + 'static,
     Fetch: Fn(Cursor) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<Page<Item>, RequestError>> + Send + 'static,
+    Fut: Future<Output = Result<(Page<Item>, u32), RequestError>> + Send + 'static,
     Keep: Fn(&Item) -> bool + Send + 'static,
 {
     ListStream::new(async_stream::try_stream! {
         loop {
-            let page = fetch(cursor.clone()).await?;
+            let (page, attempts) = fetch(cursor.clone()).await?;
             let last_key = page.values.last().map(item_key);
             if let Some(last_key) = last_key {
                 let sent_start_after = start_after(&cursor);
@@ -69,7 +69,7 @@ where
                             "list page did not advance past start_after {sent_start_after:?} \
                              (last key {last_key:?})"
                         ),
-                        context.clone(),
+                        context.clone().with_attempts(attempts),
                     )))?;
                 }
             }
@@ -239,17 +239,25 @@ impl S2 {
         &self,
         input: ListBasinsInput,
     ) -> Result<Page<BasinInfo>, RequestError> {
+        self.list_basins_with_attempts(input)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    async fn list_basins_with_attempts(
+        &self,
+        input: ListBasinsInput,
+    ) -> Result<(Page<BasinInfo>, u32), RequestError> {
         let scope = OpScope::account("list_basins", true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
-        let response: api::basin::ListBasinsResponse = self
+        let (response, attempts): (api::basin::ListBasinsResponse, u32) = self
             .base
             .unary(self.get("/v1/basins").query(&req).build(), scope)
-            .send_json()
+            .send_json_with_attempts()
             .await?;
-        Ok(Page::from_api(
-            response.basins,
-            response.has_more,
-            BasinInfo::from_api,
+        Ok((
+            Page::from_api(response.basins, response.has_more, BasinInfo::from_api),
+            attempts,
         ))
     }
 
@@ -265,7 +273,7 @@ impl S2 {
             OpScope::account("list_all_basins", true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_basins(req).await }
+                async move { s2.list_basins_with_attempts(req).await }
             },
             ListBasinsInput::start_after,
             ListBasinsInput::set_start_after,
@@ -382,17 +390,29 @@ impl S2 {
         &self,
         input: ListAccessTokensInput,
     ) -> Result<Page<AccessTokenInfo>, RequestError> {
+        self.list_access_tokens_with_attempts(input)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    async fn list_access_tokens_with_attempts(
+        &self,
+        input: ListAccessTokensInput,
+    ) -> Result<(Page<AccessTokenInfo>, u32), RequestError> {
         let scope = OpScope::account("list_access_tokens", true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
-        let response: api::access::ListAccessTokensResponse = self
+        let (response, attempts): (api::access::ListAccessTokensResponse, u32) = self
             .base
             .unary(self.get("/v1/access-tokens").query(&req).build(), scope)
-            .send_json()
+            .send_json_with_attempts()
             .await?;
-        Ok(Page::from_api(
-            response.access_tokens,
-            response.has_more,
-            AccessTokenInfo::from_api,
+        Ok((
+            Page::from_api(
+                response.access_tokens,
+                response.has_more,
+                AccessTokenInfo::from_api,
+            ),
+            attempts,
         ))
     }
 
@@ -408,7 +428,7 @@ impl S2 {
             OpScope::account("list_all_access_tokens", true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_access_tokens(req).await }
+                async move { s2.list_access_tokens_with_attempts(req).await }
             },
             ListAccessTokensInput::start_after,
             ListAccessTokensInput::set_start_after,
@@ -457,17 +477,29 @@ impl S2 {
         &self,
         input: ListNetworkPoliciesInput,
     ) -> Result<Page<NetworkPolicyInfo>, RequestError> {
+        self.list_network_policies_with_attempts(input)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    async fn list_network_policies_with_attempts(
+        &self,
+        input: ListNetworkPoliciesInput,
+    ) -> Result<(Page<NetworkPolicyInfo>, u32), RequestError> {
         let scope = OpScope::account("list_network_policies", true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
-        let response: api::network_policy::ListNetworkPoliciesResponse = self
+        let (response, attempts): (api::network_policy::ListNetworkPoliciesResponse, u32) = self
             .base
             .unary(self.get("/v1/network-policies").query(&req).build(), scope)
-            .send_json()
+            .send_json_with_attempts()
             .await?;
-        Ok(Page::from_api(
-            response.network_policies,
-            response.has_more,
-            NetworkPolicyInfo::from_api,
+        Ok((
+            Page::from_api(
+                response.network_policies,
+                response.has_more,
+                NetworkPolicyInfo::from_api,
+            ),
+            attempts,
         ))
     }
 
@@ -483,7 +515,7 @@ impl S2 {
             OpScope::account("list_all_network_policies", true).context(1),
             move |req| {
                 let s2 = s2.clone();
-                async move { s2.list_network_policies(req).await }
+                async move { s2.list_network_policies_with_attempts(req).await }
             },
             ListNetworkPoliciesInput::start_after,
             ListNetworkPoliciesInput::set_start_after,
@@ -706,17 +738,25 @@ impl S2Basin {
         &self,
         input: ListStreamsInput,
     ) -> Result<Page<StreamInfo>, RequestError> {
+        self.list_streams_with_attempts(input)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    async fn list_streams_with_attempts(
+        &self,
+        input: ListStreamsInput,
+    ) -> Result<(Page<StreamInfo>, u32), RequestError> {
         let scope = self.client.basin_scope("list_streams", true);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
-        let response: api::stream::ListStreamsResponse = self
+        let (response, attempts): (api::stream::ListStreamsResponse, u32) = self
             .client
             .unary(self.client.get("/v1/streams").query(&req).build(), scope)
-            .send_json()
+            .send_json_with_attempts()
             .await?;
-        Ok(Page::from_api(
-            response.streams,
-            response.has_more,
-            StreamInfo::from_api,
+        Ok((
+            Page::from_api(response.streams, response.has_more, StreamInfo::from_api),
+            attempts,
         ))
     }
 
@@ -732,7 +772,7 @@ impl S2Basin {
             self.client.basin_scope("list_all_streams", true).context(1),
             move |req| {
                 let basin = basin.clone();
-                async move { basin.list_streams(req).await }
+                async move { basin.list_streams_with_attempts(req).await }
             },
             ListStreamsInput::start_after,
             ListStreamsInput::set_start_after,
