@@ -208,6 +208,12 @@ fn parse_endpoint_authority(
     if authority.contains('@') {
         return Err(format!("invalid {kind} endpoint authority: user info is not allowed").into());
     }
+    if authority.contains(['/', '?', '#']) {
+        return Err(format!(
+            "invalid {kind} endpoint authority: path, query, and fragment are not allowed"
+        )
+        .into());
+    }
 
     let (host, port_str) = if authority.starts_with('[') {
         let Some(end) = authority.find(']') else {
@@ -265,8 +271,9 @@ fn parse_endpoint_authority(
         .into());
     };
 
+    let host = host.to_ascii_lowercase();
     let canonical = match port_str {
-        None => host.to_owned(),
+        None => host,
         Some("") => {
             return Err(format!("invalid {kind} endpoint authority: port cannot be empty").into());
         }

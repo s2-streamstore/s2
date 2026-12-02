@@ -553,13 +553,10 @@ impl ReadSessionCore {
             debug!("read session ended cleanly on stop condition");
             return Err(self.finish_session(TerminalClose::Clean));
         }
-        let err = ReadError::from(
-            ConnectionLostError::new_with_context(
-                "read stream ended cleanly without a stop condition",
-                self.context.clone(),
-            )
-            .with_no_side_effects(true),
-        );
+        let err = ReadError::from(ConnectionLostError::new_with_context(
+            "read stream ended cleanly without a stop condition",
+            self.context.clone(),
+        ));
         self.schedule_retry_or_fail(err, None)
     }
 

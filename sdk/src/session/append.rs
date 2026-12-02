@@ -232,8 +232,8 @@ impl AppendSessionConfig {
 /// Deferred notifications and worker lifecycle transitions collected while mutating
 /// [`SessionShared::state`].
 ///
-/// Enforces one uniform lock discipline across the entire session layer: caller wakers,
-/// `tokio::spawn`, and dropped client handles NEVER execute while any SDK mutex is held.
+/// Enforces one uniform lock discipline across the entire session layer: caller wakers and
+/// `tokio::spawn` NEVER execute while any SDK mutex is held.
 #[must_use]
 #[derive(Default)]
 struct PostLock {

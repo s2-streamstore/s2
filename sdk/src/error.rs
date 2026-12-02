@@ -639,7 +639,9 @@ macro_rules! define_message_error {
             }
 
             $(
-                /// Mark whether the failure occurred on a read-only operation with no side effects.
+                /// Mark whether the failed attempt certainly had no side effects (for example, on
+                /// a read-only operation, an unsent request, or a stream refused before
+                /// processing).
                 ///
                 /// Intended for building fixtures in downstream tests.
                 #[must_use]

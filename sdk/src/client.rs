@@ -1281,7 +1281,7 @@ fn decompress_body(
     Ok(bytes)
 }
 
-/// Lock-free tracker of the most recent inbound connection read or idle-to-active transition on a
+/// Lock-free tracker of connection establishment or the most recent inbound connection read on a
 /// pooled connection for `C13b` keep-alive PING scheduling.
 struct ReadActivity {
     base: Instant,
@@ -1464,7 +1464,6 @@ impl PooledConnection {
             was_idle
         };
         if became_active {
-            self.shared.activity.touch();
             self.shared.active_notify.notify_one();
         }
         Some(RequestPermit(self.shared.clone()))
@@ -3828,5 +3827,179 @@ mod tests {
             matches!(err, HttpError::Transport(_)),
             "expected Transport error after keep-alive timeout, got {err:?}"
         );
+    }
+
+    // spec: r1 C13b
+    #[tokio::test(start_paused = true)]
+    async fn idle_to_active_reuse_does_not_postpone_keep_alive_ping() {
+        #[derive(Clone)]
+        struct FreezableH2Connector {
+            dials: Arc<AtomicUsize>,
+            freeze: Arc<Notify>,
+            frozen: Arc<Notify>,
+            shutdown: CancellationToken,
+        }
+
+        impl Service<Uri> for FreezableH2Connector {
+            type Response = TokioIo<DuplexStream>;
+            type Error = std::io::Error;
+            type Future =
+                Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _dst: Uri) -> Self::Future {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                let freeze = self.freeze.clone();
+                let frozen = self.frozen.clone();
+                let shutdown = self.shutdown.clone();
+                Box::pin(async move {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        let Ok(mut conn) = h2::server::handshake(server_io).await else {
+                            return;
+                        };
+                        let freeze_notified = freeze.notified();
+                        tokio::pin!(freeze_notified);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.cancelled() => break,
+                                _ = &mut freeze_notified => {
+                                    // Hold `conn` (and its `DuplexStream`) open without polling
+                                    // so the peer acts as a silent blackhole (no EOF, no PONG).
+                                    frozen.notify_one();
+                                    shutdown.cancelled().await;
+                                    break;
+                                }
+                                next = conn.accept() => {
+                                    let Some(Ok((_req, mut respond))) = next else {
+                                        break;
+                                    };
+                                    let _ = respond.send_response(
+                                        http::Response::builder().status(200).body(()).unwrap(),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    Ok(TokioIo::new(client_io))
+                })
+            }
+        }
+
+        // Test both idle-to-active cases:
+        // 1. Reused after 15 s idle (< 20 s): PING fires 5 s later (20 s after last read), timing
+        //    out 10 s after that (15 s after reuse).
+        // 2. Reused after 30 s idle (> 20 s, connection in `ConnTimer::Idle`): PING fires
+        //    immediately on reuse, timing out 10 s after reuse.
+        for (idle_before_reuse, expected_ping_delay_after_reuse) in [
+            (Duration::from_secs(15), Duration::from_secs(5)),
+            (Duration::from_secs(30), Duration::ZERO),
+        ] {
+            let dials = Arc::new(AtomicUsize::new(0));
+            let freeze = Arc::new(Notify::new());
+            let frozen = Arc::new(Notify::new());
+            let server_shutdown = CancellationToken::new();
+            let connector = FreezableH2Connector {
+                dials: dials.clone(),
+                freeze: freeze.clone(),
+                frozen: frozen.clone(),
+                shutdown: server_shutdown.clone(),
+            };
+            let pool = Arc::new(Pool::new(
+                connector,
+                Duration::from_secs(5),
+                Http2Config::new(),
+                CancellationToken::new(),
+            ));
+
+            let req1 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                pool.execute_unary(req1).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+            freeze.notify_one();
+            frozen.notified().await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            if idle_before_reuse > KEEP_ALIVE_INTERVAL {
+                // Step past 20 s first so `drive_connection` transitions into `ConnTimer::Idle`.
+                tokio::time::advance(KEEP_ALIVE_INTERVAL + Duration::from_secs(1)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(
+                    idle_before_reuse - KEEP_ALIVE_INTERVAL - Duration::from_secs(1),
+                )
+                .await;
+            } else {
+                tokio::time::advance(idle_before_reuse).await;
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            let req2 = RequestBuilder::get(format!("{TEST_ORIGIN}/stall").parse().unwrap())
+                .build()
+                .unwrap();
+            let req2_task = tokio::spawn({
+                let pool = pool.clone();
+                async move { pool.execute_unary(req2).await }
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                dials.load(Ordering::SeqCst),
+                1,
+                "C13b: second request must reuse the idle pooled connection"
+            );
+
+            if !expected_ping_delay_after_reuse.is_zero() {
+                tokio::time::advance(expected_ping_delay_after_reuse).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::time::advance(Duration::from_secs(9)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !req2_task.is_finished(),
+                "C13b: PONG timeout must not fire before 10 s after PING (idle={idle_before_reuse:?})"
+            );
+
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                req2_task.is_finished(),
+                "C13b: idle-to-active reuse must not postpone keep-alive PING (idle={idle_before_reuse:?})"
+            );
+            let err = req2_task
+                .await
+                .unwrap()
+                .err()
+                .expect("C13b: blackholed reused connection must fail after PING timeout");
+            assert!(
+                matches!(err, HttpError::Transport(_)),
+                "expected Transport error after keep-alive timeout, got {err:?}"
+            );
+
+            pool.close();
+            server_shutdown.cancel();
+        }
     }
 }
