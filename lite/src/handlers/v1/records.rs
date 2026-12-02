@@ -1131,11 +1131,21 @@ mod tests {
         while let Some(frame) = decoder.decode(&mut buf).expect("frame decode") {
             frames.push(frame);
         }
+        let terminal = frames
+            .iter()
+            .find_map(|frame| match frame {
+                SessionMessage::Terminal(terminal) => Some(terminal),
+                _ => None,
+            })
+            .expect("the session must report the undecodable frame");
+        let info: serde_json::Value =
+            serde_json::from_slice(terminal.body.as_ref()).expect("terminal error body is JSON");
+        assert_eq!(info["code"], "bad_frame");
         assert!(
             frames
                 .iter()
-                .any(|frame| matches!(frame, SessionMessage::Terminal(_))),
-            "the session must report the undecodable frame, got {frames:?}"
+                .all(|frame| !matches!(frame, SessionMessage::Regular(_))),
+            "no input was acknowledged, got {frames:?}"
         );
         assert_no_streams(&backend, &basin).await;
     }
