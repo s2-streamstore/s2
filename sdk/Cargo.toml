@@ -21,7 +21,7 @@ features = [
 
 [features]
 default = ["rustls-aws-lc-rs", "rustls-native-roots"]
-_hidden = []
+_hidden = ["dep:async-trait"]
 rustls-aws-lc-rs = ["hyper-rustls/aws-lc-rs", "rustls/aws-lc-rs"]
 rustls-native-roots = ["hyper-rustls/native-tokio"]
 rustls-ring = ["hyper-rustls/ring", "rustls/ring"]
@@ -29,7 +29,7 @@ rustls-webpki-roots = ["hyper-rustls/webpki-tokio"]
 
 [dependencies]
 async-stream = { workspace = true }
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 flate2.workspace = true
