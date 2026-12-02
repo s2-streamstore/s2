@@ -818,7 +818,7 @@ pub struct ReadInput {
     clamp: bool,
     count: Option<u64>,
     bytes: Option<u64>,
-    until: Option<u64>,
+    until_timestamp: Option<u64>,
     wait_secs: Option<u32>,
     retry_policy: ReadRetryPolicy,
 }
@@ -840,7 +840,7 @@ impl ReadInput {
             clamp: false,
             count: None,
             bytes: None,
-            until: None,
+            until_timestamp: None,
             wait_secs: None,
             retry_policy: ReadRetryPolicy::default(),
         }
@@ -872,8 +872,8 @@ impl ReadInput {
 
     /// Return the exclusive stop timestamp, if set.
     #[must_use]
-    pub fn until(&self) -> Option<u64> {
-        self.until
+    pub fn until_timestamp(&self) -> Option<u64> {
+        self.until_timestamp
     }
 
     /// Return the number of seconds to wait for new records before stopping, if set.
@@ -935,9 +935,9 @@ impl ReadInput {
     /// Set the timestamp at which to stop (exclusive).
     ///
     /// Defaults to `None`.
-    pub fn with_until(self, until: u64) -> Self {
+    pub fn with_until_timestamp(self, until_timestamp: u64) -> Self {
         Self {
-            until: Some(until),
+            until_timestamp: Some(until_timestamp),
             ..self
         }
     }
@@ -952,10 +952,10 @@ impl ReadInput {
     /// - `0` (no wait) for [`read`](crate::S2Stream::read).
     /// - `0` (no wait) for [`read_session`](crate::S2Stream::read_session) and
     ///   [`read_batch_session`](crate::S2Stream::read_batch_session) if `count`, `bytes`, or
-    ///   `until` is specified.
+    ///   `until_timestamp` is specified.
     /// - Infinite wait for [`read_session`](crate::S2Stream::read_session) and
     ///   [`read_batch_session`](crate::S2Stream::read_batch_session) if none of `count`, `bytes`,
-    ///   or `until` is specified.
+    ///   or `until_timestamp` is specified.
     pub fn with_wait_secs(self, wait_secs: u32) -> Self {
         Self {
             wait_secs: Some(wait_secs),
@@ -1010,7 +1010,7 @@ impl ReadInput {
         let end = api::stream::ReadEnd {
             count: self.count,
             bytes: self.bytes,
-            until: self.until,
+            until: self.until_timestamp,
             wait: self.wait_secs,
         };
         (start, end)

@@ -744,7 +744,7 @@ pub fn read(
         input = input.with_bytes(bytes);
     }
     if let Some(until) = args.until {
-        input = input.with_until(until);
+        input = input.with_until_timestamp(until);
     }
     if !args.stream_config.is_empty() {
         stream = stream

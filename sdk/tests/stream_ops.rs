@@ -486,9 +486,9 @@ async fn read_timestamp_bounds(stream: &S2Stream) -> Result<(), Box<dyn std::err
     assert_eq!(by_bytes.records.len(), 1);
     assert_eq!(by_bytes.records[0].seq_num, 1);
 
-    // Exclusive `until` upper bound.
+    // Exclusive `until_timestamp` upper bound.
     let until = stream
-        .read(ReadInput::new(ReadStart::SeqNum(0)).with_until(base + 2))
+        .read(ReadInput::new(ReadStart::SeqNum(0)).with_until_timestamp(base + 2))
         .await?;
     assert_eq!(until.records.len(), 2);
     assert_eq!(until.records[0].timestamp, base);
@@ -503,9 +503,9 @@ async fn read_timestamp_bounds(stream: &S2Stream) -> Result<(), Box<dyn std::err
         assert_eq!(tail.timestamp, base + 3);
     });
 
-    // start timestamp >= until returns server invalid error.
+    // start timestamp >= until_timestamp returns server invalid error.
     let bad_bounds = stream
-        .read(ReadInput::new(ReadStart::Timestamp(base + 2)).with_until(base + 2))
+        .read(ReadInput::new(ReadStart::Timestamp(base + 2)).with_until_timestamp(base + 2))
         .await;
     assert_matches!(
         bad_bounds,

@@ -541,7 +541,7 @@ impl ReadSessionCore {
             // (restarting the idle clock), and ended cleanly while caught up (`is_caught_up`),
             // continue with the refreshed wait rather than stopping prematurely when the server's
             // shorter timer expires. Requiring `is_caught_up` avoids an unnecessary follow-up
-            // request on pre-tail `until` or partial-`bytes` cutoffs.
+            // request on pre-tail `until_timestamp` or partial-`bytes` cutoffs.
             if fetched_record
                 && self.state.is_caught_up()
                 && let (Some(base_w), Some(sent_w)) = (self.baseline_wait, self.end.wait)

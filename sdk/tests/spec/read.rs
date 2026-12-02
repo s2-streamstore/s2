@@ -90,13 +90,14 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
     assert!(empty_batch.records.is_empty());
     assert_eq!(empty_batch.tail.unwrap().seq_num, 42);
 
-    // R2 + R3: explicit count/bytes/until/wait=0 serialized; 416 surfaces as ReadUnwrittenError.
+    // R2 + R3: explicit count/bytes/until_timestamp/wait=0 serialized (mapping until_timestamp to
+    // wire `until`); 416 surfaces as ReadUnwrittenError.
     let err = stream
         .read(
             ReadInput::new(ReadStart::TAIL)
                 .with_count(10)
                 .with_bytes(1024)
-                .with_until(9999)
+                .with_until_timestamp(9999)
                 .with_wait_secs(0),
         )
         .await
@@ -1262,8 +1263,9 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
     );
 
     // 2. R10d: if the reduced-wait attempt fetched a record WITHOUT catching up (for example, a
-    //    pre-tail `until` or partial-`bytes` cutoff with `is_caught_up == false`) and ended
-    //    cleanly, the session finishes immediately without opening an unnecessary 3rd attempt.
+    //    pre-tail `until_timestamp` or partial-`bytes` cutoff with `is_caught_up == false`) and
+    //    ended cleanly, the session finishes immediately without opening an unnecessary 3rd
+    //    attempt.
     let pretail_waits = Arc::new(Mutex::new(Vec::<Option<u32>>::new()));
     let pretail_attempt = Arc::new(AtomicUsize::new(0));
     let pretail_reset = Arc::new(tokio::sync::Notify::new());
@@ -1292,7 +1294,7 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
                     }
                     _ => {
                         // Record 0 with tail 5 (`is_caught_up == false`) followed by clean EOF
-                        // (e.g. `until` cutoff before tail).
+                        // (e.g. `until_timestamp` cutoff before tail).
                         s2s.send_regular(&proto_read_batch(0, 5), false, true);
                     }
                 }
@@ -1306,7 +1308,7 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
         .read_session(
             ReadInput::new(ReadStart::SeqNum(0))
                 .with_wait_secs(4)
-                .with_until(1000),
+                .with_until_timestamp(1000),
         )
         .unwrap();
     assert!(

@@ -136,8 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let one_hour_ago = (Timestamp::now() - Duration::from_secs(3600))
         .as_millisecond()
         .max(0) as u64;
-    let mut session =
-        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_until(one_hour_ago))?;
+    let mut session = stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_until_timestamp(one_hour_ago))?;
 
     while let Some(record) = session.next().await {
         let record = record?;

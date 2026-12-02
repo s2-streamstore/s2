@@ -585,9 +585,11 @@ async fn spec_vectors_numbers() {
                         Err(_) => skip_unrepresentable(),
                     }
                 }
-                "read.stop.until" => check_u64(&|v| {
+                "read.stop.until_timestamp" => check_u64(&|v| {
                     assert_eq!(
-                        ReadInput::new(ReadStart::TAIL).with_until(v).until(),
+                        ReadInput::new(ReadStart::TAIL)
+                            .with_until_timestamp(v)
+                            .until_timestamp(),
                         Some(v),
                         "{label}"
                     );
@@ -2110,7 +2112,7 @@ struct ReadStateStart {
 struct ReadStateStop {
     count: Option<String>,
     bytes: Option<String>,
-    until: Option<String>,
+    until_timestamp: Option<String>,
     wait: Option<String>,
 }
 
@@ -2440,7 +2442,7 @@ fn case_is_representable(case: &ReadStateCase) -> bool {
     if let Some(stop) = &case.stop
         && (!opt_u64(&stop.count)
             || !opt_u64(&stop.bytes)
-            || !opt_u64(&stop.until)
+            || !opt_u64(&stop.until_timestamp)
             || stop
                 .wait
                 .as_deref()
@@ -2809,8 +2811,8 @@ async fn run_read_state_case(case: &ReadStateCase, batch_view: bool) {
         if let Some(b) = &stop.bytes {
             input = input.with_bytes(b.parse().unwrap());
         }
-        if let Some(u) = &stop.until {
-            input = input.with_until(u.parse().unwrap());
+        if let Some(u) = &stop.until_timestamp {
+            input = input.with_until_timestamp(u.parse().unwrap());
         }
         if let Some(w) = &stop.wait {
             input = input.with_wait_secs(w.parse().unwrap());
