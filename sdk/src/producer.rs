@@ -251,6 +251,10 @@ impl Producer {
     ///
     /// This method is cancel safe while waiting for capacity. Dropping the future before it
     /// resolves accepts nothing and releases any partially acquired reservation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the producer was neither constructed nor first used within a Tokio runtime.
     pub async fn submit(
         &self,
         record: impl Into<AppendRecord>,
@@ -279,6 +283,10 @@ impl Producer {
     /// # Cancel safety
     ///
     /// This method is cancel safe. Dropping the future before completion accepts nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the producer was neither constructed nor first used within a Tokio runtime.
     pub async fn reserve(&self, bytes: usize) -> Result<RecordPermit, AppendError> {
         validate_reserve_bytes(bytes, self.max_batch_bytes, self.shared.context())?;
         let append_permit = self.shared.reserve(bytes).await?;

@@ -2066,6 +2066,8 @@ pub(crate) struct Pool<C> {
     hosts: Arc<StdRwLock<PoolHosts<C>>>,
     connector: C,
     shutdown: CancellationToken,
+    #[cfg(test)]
+    inject_reused_send_error: Mutex<Option<h2::Error>>,
 }
 
 impl<C> Drop for Pool<C> {
@@ -2097,6 +2099,8 @@ where
             hosts,
             connector,
             shutdown,
+            #[cfg(test)]
+            inject_reused_send_error: Mutex::new(None),
         }
     }
 
@@ -2232,7 +2236,21 @@ where
             } else {
                 http_request.take().expect("request head still available")
             };
-            let (resp_fut, send_stream) = match sender.send_request(req, end_of_stream) {
+            let send_res = {
+                #[cfg(test)]
+                let injected = if reused {
+                    self.inject_reused_send_error.lock().unwrap().take()
+                } else {
+                    None
+                };
+                #[cfg(not(test))]
+                let injected: Option<h2::Error> = None;
+                match injected {
+                    Some(err) => Err(err),
+                    None => sender.send_request(req, end_of_stream),
+                }
+            };
+            let (resp_fut, send_stream) = match send_res {
                 Ok(pair) => pair,
                 Err(err) => {
                     let dead = is_dead_connection_h2_error(&err);
@@ -4181,6 +4199,8 @@ mod tests {
         #[derive(Clone)]
         struct SlowSilentConnector {
             dial_delay: Duration,
+            dial_started: Arc<Notify>,
+            dial_finished: Arc<Notify>,
             _held_server_ios: Arc<Mutex<Vec<DuplexStream>>>,
         }
 
@@ -4196,20 +4216,28 @@ mod tests {
 
             fn call(&mut self, _dst: Uri) -> Self::Future {
                 let dial_delay = self.dial_delay;
+                let dial_started = self.dial_started.clone();
+                let dial_finished = self.dial_finished.clone();
                 let held = self._held_server_ios.clone();
                 Box::pin(async move {
+                    dial_started.notify_one();
                     tokio::time::sleep(dial_delay).await;
                     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
                     // Hold `server_io` open without sending any bytes (silent blackhole peer).
                     held.lock().unwrap().push(server_io);
+                    dial_finished.notify_one();
                     Ok(TokioIo::new(client_io))
                 })
             }
         }
 
         let dial_delay = KEEP_ALIVE_INTERVAL + Duration::from_secs(5);
+        let dial_started = Arc::new(Notify::new());
+        let dial_finished = Arc::new(Notify::new());
         let connector = SlowSilentConnector {
             dial_delay,
+            dial_started: dial_started.clone(),
+            dial_finished: dial_finished.clone(),
             _held_server_ios: Arc::new(Mutex::new(Vec::new())),
         };
         let pool = Pool::new(
@@ -4223,22 +4251,51 @@ mod tests {
             .unwrap();
         let req_task = tokio::spawn(async move { pool.execute_unary(req).await });
 
-        // Wait for the slow 25 s dial + handshake to complete.
-        tokio::time::advance(dial_delay + Duration::from_millis(10)).await;
-        tokio::task::yield_now().await;
+        // Synchronize on dial start BEFORE advancing paused time so the 25 s sleep starts at t=0.
+        dial_started.notified().await;
+        tokio::time::advance(dial_delay).await;
+        dial_finished.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
 
-        // 15 s after handshake (40 s after dial start), the connection must still be alive:
-        // keep-alive PING waits a full `KEEP_ALIVE_INTERVAL` (20 s) from handshake completion,
-        // plus `KEEP_ALIVE_TIMEOUT` (10 s) for PONG.
+        // 15 s after handshake (40 s after dial start), the connection must still be alive.
+        // Without anchoring keep-alive at handshake completion, the 25 s dial already exhausted the
+        // 20 s interval so PING fires at t=25 s and PONG times out at t=35 s.
         tokio::time::advance(Duration::from_secs(15)).await;
-        tokio::task::yield_now().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert!(
             !req_task.is_finished(),
             "C13b: dial time must not be charged against the first keep-alive PING window"
         );
 
-        // Once 20 s + 10 s elapse after handshake completion, the silent peer times out.
-        tokio::time::advance(Duration::from_secs(16)).await;
+        // At 20 s after handshake, the PING fires and arms the 10 s PONG timeout; at 29 s it must
+        // still be waiting for PONG.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !req_task.is_finished(),
+            "C13b: keep-alive PONG timeout must not fire before 10 s after PING"
+        );
+
+        // Advancing 2 s more crosses the 10 s PONG deadline -> silent peer times out immediately
+        // without requiring any further virtual-time auto-advance.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            req_task.is_finished(),
+            "C13b: silent peer must time out within 30 s after handshake completion"
+        );
         let err = req_task
             .await
             .unwrap()
@@ -4251,7 +4308,7 @@ mod tests {
     }
 
     // spec: r1 C13
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn clone_request_head_and_reused_send_request_redials_without_unsent() {
         let mut original = http::Request::builder()
             .method(http::Method::POST)
@@ -4272,14 +4329,24 @@ mod tests {
         assert_eq!(cloned.version(), original.version());
         assert_eq!(cloned.headers(), original.headers());
 
-        // Under concurrent server teardown of warm pooled connections, reused checkouts that lose
-        // the `poll_ready` -> `send_request` race must transparently evict and redial rather than
-        // surfacing `HttpError::Unsent`.
+        // Construct a real `h2` BrokenPipe error matching a connection dying between `poll_ready`
+        // and `send_request`.
+        let (dead_client_io, _dead_server_io) = tokio::io::duplex(64);
+        let (mut dead_sender, dead_conn) = h2::client::handshake(dead_client_io).await.unwrap();
+        drop(dead_conn);
+        let dead_err = dead_sender
+            .send_request(http::Request::new(()), true)
+            .unwrap_err();
+        assert!(is_dead_connection_h2_error(&dead_err));
+
+        // Warm a pooled connection, then inject the dead-connection error on the reused
+        // `send_request` (after `poll_ready` succeeds on the live warm connection). The pool must
+        // evict the failed connection, redial a replacement, and return `200 OK`.
         let connector = DuplexH2Connector::new();
-        let pool = Arc::new(test_pool_with(
+        let pool = test_pool_with(
             connector.clone(),
             Http2Config::new().with_max_concurrent_requests(8),
-        ));
+        );
         let warm = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
             .build()
             .unwrap();
@@ -4287,28 +4354,23 @@ mod tests {
             pool.execute_unary(warm).await.unwrap().status(),
             StatusCode::OK
         );
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
 
-        for _ in 0..8 {
-            connector.abort_servers();
-            let mut tasks = Vec::new();
-            for _ in 0..8 {
-                let pool = pool.clone();
-                tasks.push(tokio::spawn(async move {
-                    let req = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
-                        .header("x-retry-check", HeaderValue::from_static("1"))
-                        .build()
-                        .unwrap();
-                    pool.execute_unary(req).await
-                }));
-            }
-            for task in tasks {
-                if let Err(err) = task.await.unwrap() {
-                    assert!(
-                        !matches!(err, HttpError::Unsent(_)),
-                        "C13: stale reused connection must redial instead of returning Unsent: {err:?}"
-                    );
-                }
-            }
-        }
+        *pool.inject_reused_send_error.lock().unwrap() = Some(dead_err);
+        let req = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+            .header("x-retry-check", HeaderValue::from_static("1"))
+            .build()
+            .unwrap();
+        let resp = pool
+            .execute_unary(req)
+            .await
+            .expect("C13: dead reused connection on send_request must transparently redial");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            connector.dials.load(Ordering::SeqCst),
+            2,
+            "C13: must redial a fresh connection after send_request failure on reused conn"
+        );
+        assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
     }
 }

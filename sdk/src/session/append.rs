@@ -737,6 +737,10 @@ struct PendingWorker {
     headers: StreamHeaders,
     batcher: Option<ProducerBatcher>,
     shared: Weak<SessionShared>,
+    /// Runtime captured at session construction when opened inside Tokio, so a session built
+    /// on a live runtime keeps spawning onto that runtime even if the first `reserve()`/`submit()`
+    /// comes from a plain thread or short-lived runtime (`A3`).
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl PendingWorker {
@@ -744,6 +748,9 @@ impl PendingWorker {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        let handle = self
+            .runtime
+            .expect("PendingWorker::runtime resolved before spawning");
         let op = shared.op();
         let span = debug_span!(
             "append_session",
@@ -760,7 +767,7 @@ impl PendingWorker {
             batcher: self.batcher,
             attempt: None,
         };
-        tokio::spawn(task.run().instrument(span));
+        handle.spawn(task.run().instrument(span));
     }
 }
 
@@ -777,8 +784,16 @@ struct SessionMutexState {
 }
 
 impl SessionMutexState {
-    fn ensure_worker_spawned(&mut self, post: &mut PostLock) {
-        if let Some(worker) = self.pending_worker.take() {
+    fn ensure_worker_spawned(
+        &mut self,
+        fallback_runtime: Option<tokio::runtime::Handle>,
+        post: &mut PostLock,
+    ) {
+        if let Some(mut worker) = self.pending_worker.take() {
+            if worker.runtime.is_none() {
+                worker.runtime = fallback_runtime;
+            }
+            debug_assert!(worker.runtime.is_some());
             debug_assert!(post.spawn_worker.is_none());
             post.spawn_worker = Some(worker);
         }
@@ -797,14 +812,20 @@ impl SessionMutexState {
         self.discard_pending_worker(post);
     }
 
-    /// Seal on abort or client close (`A8c`, `C12`). Waiters and the worker task are woken via
-    /// `abort_token`, so no per-waiter `Notify` wakeup is required. Every live waiter holds its own
-    /// `Arc<Notify>` clone (dropped strictly after its `Notified`), so clearing `waiters` never
-    /// drops a registered `Waker` under the mutex.
-    fn seal_aborted(&mut self, err: impl FnOnce() -> AppendError) {
+    /// Seal on abort or client close (`A8c`, `C12`). When `post` is provided (explicit `abort()`),
+    /// blocked permit waiters are also queued onto `post.permit_waiters` so `FinishGuard` still
+    /// wakes every independent waiter even if an earlier waiter's custom `Waker` panics inside
+    /// `abort_token.cancel()`. When called from `lock()` folding a parent `S2::close()`, every
+    /// live waiter holds its own `Arc<Notify>` clone (dropped strictly after its `Notified`), so
+    /// clearing `waiters` never drops a registered `Waker` under the mutex.
+    fn seal_aborted(&mut self, err: impl FnOnce() -> AppendError, post: Option<&mut PostLock>) {
         self.phase = Phase::Sealed;
         self.terminal_err = (self.accepted_count > self.acked_count).then(err);
-        self.permits.waiters.clear();
+        if let Some(post) = post {
+            self.permits.reject_waiters(post);
+        } else {
+            self.permits.waiters.clear();
+        }
     }
 }
 
@@ -860,6 +881,7 @@ impl SessionShared {
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref());
         let (progress, _) = watch::channel(SessionProgress::default());
         let abort_token = client.shutdown_token().child_token();
+        let runtime = tokio::runtime::Handle::try_current().ok();
         Arc::new_cyclic(|weak| Self {
             basin,
             stream,
@@ -880,6 +902,7 @@ impl SessionShared {
                     headers,
                     batcher,
                     shared: weak.clone(),
+                    runtime,
                 }),
             }),
             task_notify: Notify::new(),
@@ -910,9 +933,25 @@ impl SessionShared {
     fn lock(&self) -> MutexGuard<'_, SessionMutexState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
-            state.seal_aborted(|| self.aborted_err("client closed"));
+            state.seal_aborted(|| self.aborted_err("client closed"), None);
         }
         state
+    }
+
+    /// Read `state` under the mutex, releasing any unspawned `PendingWorker` strictly outside the
+    /// lock if a parent `S2::close()` folded into `Phase::Sealed` (`C12`).
+    fn with_state_read<R>(&self, f: impl FnOnce(&SessionMutexState) -> R) -> R {
+        let (res, dropped_worker) = {
+            let mut state = self.lock();
+            let dropped = state
+                .phase
+                .is_sealed()
+                .then(|| state.pending_worker.take())
+                .flatten();
+            (f(&state), dropped)
+        };
+        drop(dropped_worker);
+        res
     }
 
     /// Execute `f` under the state mutex and dispatch all deferred notifications strictly outside.
@@ -920,6 +959,9 @@ impl SessionShared {
         let mut post = PostLock::default();
         let res = {
             let mut state = self.lock();
+            if state.phase.is_sealed() {
+                state.discard_pending_worker(&mut post);
+            }
             f(&mut state, &mut post)
         };
         post.finish(self);
@@ -946,37 +988,39 @@ impl SessionShared {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.lock().phase.is_open()
+        self.with_state_read(|state| state.phase.is_open())
     }
 
     pub(crate) fn unacked_bytes(&self) -> usize {
-        let state = self.lock();
-        if state.phase.is_sealed() {
-            0
-        } else {
-            state.permits.in_flight_bytes()
-        }
+        self.with_state_read(|state| {
+            if state.phase.is_sealed() {
+                0
+            } else {
+                state.permits.in_flight_bytes()
+            }
+        })
     }
 
     pub(crate) fn unacked_count(&self) -> usize {
-        let state = self.lock();
-        if state.phase.is_sealed() {
-            0
-        } else {
-            (state.accepted_count - state.acked_count) as usize
-        }
+        self.with_state_read(|state| {
+            if state.phase.is_sealed() {
+                0
+            } else {
+                (state.accepted_count - state.acked_count) as usize
+            }
+        })
     }
 
     pub(crate) fn acked_count(&self) -> u64 {
-        self.lock().acked_count
+        self.with_state_read(|state| state.acked_count)
     }
 
     pub(crate) fn last_ack(&self) -> Option<AppendAck> {
-        self.lock().last_ack.clone()
+        self.with_state_read(|state| state.last_ack.clone())
     }
 
     fn phase(&self) -> Phase {
-        self.lock().phase
+        self.with_state_read(|state| state.phase)
     }
 
     /// Enqueue a validated batch while `SessionShared::state` is already locked.
@@ -1057,14 +1101,31 @@ impl SessionShared {
         enum FastOutcome<T> {
             Granted(T),
             Contended(u64, Arc<Notify>),
+            NoRuntime,
+        }
+
+        enum GrantOutcome<T> {
+            Done(Result<T, AppendError>),
+            NoRuntime,
         }
 
         fn grant_locked<T>(
             state: &mut SessionMutexState,
             post: &mut PostLock,
             bytes: usize,
+            caller_runtime: &mut Option<tokio::runtime::Handle>,
             on_grant: &mut impl FnMut(&mut SessionMutexState, &mut PostLock) -> Result<T, AppendError>,
-        ) -> Result<T, AppendError> {
+        ) -> GrantOutcome<T> {
+            // Resolve a Tokio runtime BEFORE committing capacity or accepting the command so a
+            // session constructed outside Tokio and first driven off-runtime panics cleanly
+            // outside `SessionShared::state` without mutating or aborting the session (`A3`).
+            let fallback_runtime = match state.pending_worker.as_ref() {
+                Some(worker) if worker.runtime.is_none() => match caller_runtime.take() {
+                    Some(handle) => Some(handle),
+                    None => return GrantOutcome::NoRuntime,
+                },
+                _ => None,
+            };
             let avail_before = state.permits.available_bytes;
             let res = on_grant(state, post);
             debug_assert_eq!(
@@ -1077,20 +1138,26 @@ impl SessionShared {
                 "acquire_capacity on_grant must debit exactly `bytes` on Ok and 0 on Err"
             );
             if res.is_ok() {
-                state.ensure_worker_spawned(post);
+                state.ensure_worker_spawned(fallback_runtime, post);
+            } else if let Some(handle) = fallback_runtime {
+                *caller_runtime = Some(handle);
             }
-            res
+            GrantOutcome::Done(res)
         }
+
+        let mut caller_runtime = tokio::runtime::Handle::try_current().ok();
 
         // Fast path: 1 mutex acquisition, zero `Notify` allocation; if contended, enqueue under
         // the same lock to establish FIFO position immediately.
         let fast = self.with_state(|state, post| {
             if !state.phase.is_open() {
-                state.discard_pending_worker(post);
                 return Err(self.closed_err_locked(state));
             }
             if state.permits.can_satisfy_new(bytes) {
-                return grant_locked(state, post, bytes, &mut on_grant).map(FastOutcome::Granted);
+                return match grant_locked(state, post, bytes, &mut caller_runtime, &mut on_grant) {
+                    GrantOutcome::Done(res) => res.map(FastOutcome::Granted),
+                    GrantOutcome::NoRuntime => Ok(FastOutcome::NoRuntime),
+                };
             }
             let notify = Arc::new(Notify::new());
             let id = state.permits.enqueue_waiter(bytes, notify.clone());
@@ -1100,6 +1167,11 @@ impl SessionShared {
         let (waiter_id, notify) = match fast {
             FastOutcome::Granted(val) => return Ok(val),
             FastOutcome::Contended(id, notify) => (id, notify),
+            FastOutcome::NoRuntime => {
+                panic!(
+                    "append session requires a Tokio runtime when neither constructed nor submitted inside one"
+                );
+            }
         };
 
         struct ReserveGuard<'a> {
@@ -1129,22 +1201,31 @@ impl SessionShared {
                 _ = notify.notified() => {}
             }
 
+            if caller_runtime.is_none() {
+                caller_runtime = tokio::runtime::Handle::try_current().ok();
+            }
+
             let outcome = self.with_state(|state, post| {
                 if !state.phase.is_open() {
                     guard.waiter_id = None;
-                    state.discard_pending_worker(post);
-                    return Some(Err(self.closed_err_locked(state)));
+                    return Some(GrantOutcome::Done(Err(self.closed_err_locked(state))));
                 }
                 if state.permits.pop_eligible_waiter(waiter_id) {
                     guard.waiter_id = None;
-                    let res = grant_locked(state, post, bytes, &mut on_grant);
+                    let res = grant_locked(state, post, bytes, &mut caller_runtime, &mut on_grant);
                     state.permits.notify_head_if_eligible(post);
                     return Some(res);
                 }
                 None
             });
-            if let Some(res) = outcome {
-                return res;
+            match outcome {
+                Some(GrantOutcome::Done(res)) => return res,
+                Some(GrantOutcome::NoRuntime) => {
+                    panic!(
+                        "append session requires a Tokio runtime when neither constructed nor submitted inside one"
+                    );
+                }
+                None => {}
             }
         }
     }
@@ -1294,7 +1375,7 @@ impl SessionShared {
     pub(crate) fn abort(&self, reason: &'static str) {
         let finish_unused = self.with_state(|state, post| {
             if !state.phase.is_sealed() {
-                state.seal_aborted(|| self.aborted_err(reason));
+                state.seal_aborted(|| self.aborted_err(reason), Some(post));
                 post.cancel_abort = true;
             }
             state.discard_pending_worker(post);
@@ -1416,6 +1497,10 @@ impl AppendSession {
     ///
     /// This method is cancel safe while waiting for capacity. Dropping the future before it
     /// resolves accepts nothing and releases any partially acquired reservation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session was neither constructed nor first used within a Tokio runtime.
     pub async fn submit(&self, input: impl Into<AppendInput>) -> Result<BatchTicket, AppendError> {
         let input = input.into();
         input
@@ -1437,6 +1522,10 @@ impl AppendSession {
     ///
     /// This method is cancel safe. Dropping the future before completion accepts nothing and
     /// releases any partially acquired reservation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session was neither constructed nor first used within a Tokio runtime.
     pub async fn reserve(&self, bytes: usize) -> Result<BatchPermit, AppendError> {
         validate_reserve_bytes(bytes, BatchLimits::MAX.bytes, &self.shared.context)?;
         let append_permit = self.shared.reserve(bytes).await?;
@@ -3747,6 +3836,35 @@ mod tests {
         assert_eq!(shared.progress.borrow().acked_count, 11);
         assert_eq!(count_task.0.load(Ordering::SeqCst), 1);
         assert_eq!(count_ticket.0.load(Ordering::SeqCst), 1);
+
+        // 4. `abort()` wakes a second blocked reservation even when the first waiter's custom waker
+        //    panics inside `abort_token.cancel()`.
+        let shared = test_shared(100);
+        let held = shared.reserve(100).now_or_never().unwrap().unwrap();
+        let mut r1 = Box::pin(shared.reserve(50));
+        let mut r2 = Box::pin(shared.reserve(50));
+        let count_r2 = Arc::new(CountWake(AtomicUsize::new(0)));
+        assert!(
+            r1.as_mut()
+                .poll(&mut Context::from_waker(&panic_waker))
+                .is_pending()
+        );
+        assert!(
+            r2.as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(count_r2.clone())))
+                .is_pending()
+        );
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.abort("aborted");
+        }));
+        assert!(res.is_err(), "panicking reservation waker must propagate");
+        assert!(
+            count_r2.0.load(Ordering::SeqCst) >= 1,
+            "second blocked reservation must still be woken on abort"
+        );
+        let err = r2.now_or_never().expect("r2 ready").unwrap_err();
+        assert!(matches!(err, AppendError::SessionClosed(e) if e.failure().is_none()));
+        drop(held);
     }
 
     // spec: r1 A3, A8, C12
@@ -3795,10 +3913,52 @@ mod tests {
         assert!(!aborted.is_open());
         assert!(aborted.close().now_or_never().unwrap().is_ok());
 
-        // Parent `S2::close()` seals an unused session cleanly without spawning a worker.
+        // First submit/reserve outside Tokio on a session constructed outside Tokio panics cleanly
+        // BEFORE mutating capacity or aborting the session.
+        let no_rt_session = stream.append_session(AppendSessionConfig::new()).unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = no_rt_session
+                .submit(AppendRecord::new("hello"))
+                .now_or_never();
+        }));
+        assert!(panic_res.is_err());
+        assert!(no_rt_session.is_open());
+        assert_eq!(no_rt_session.unacked_bytes(), 0);
+        assert_eq!(no_rt_session.unacked_batches(), 0);
+        assert!(no_rt_session.close().now_or_never().unwrap().is_ok());
+
+        // A session constructed INSIDE a Tokio runtime captures its Handle so the first
+        // `reserve()`/`submit()` can run from a plain non-Tokio thread without panicking.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt_session =
+            rt.block_on(async { stream.append_session(AppendSessionConfig::new()).unwrap() });
+        let permit = rt_session
+            .reserve(64)
+            .now_or_never()
+            .expect("uncontested reserve ready")
+            .expect("captured runtime spawns worker off-runtime");
+        drop(permit);
+        rt.block_on(async { rt_session.close().await.unwrap() });
+        drop(rt);
+
+        // Parent `S2::close()` seals an unused session cleanly and releases `pending_worker` as
+        // soon as `is_open()` observes cancellation.
         let unused_after_client_close = stream.append_session(AppendSessionConfig::new()).unwrap();
         s2.close();
         assert!(!unused_after_client_close.is_open());
+        assert!(
+            unused_after_client_close
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .pending_worker
+                .is_none(),
+            "C12: observing parent S2::close() via is_open() must detach pending_worker"
+        );
         let err = unused_after_client_close
             .submit(AppendRecord::new("hello"))
             .now_or_never()

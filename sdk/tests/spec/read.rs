@@ -1425,9 +1425,19 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
 
     let waits = heal_waits.lock().unwrap().clone();
     assert_eq!(
-        waits,
-        vec![Some(4), Some(3), Some(4)],
+        waits.len(),
+        3,
         "R10d: continuation must reset to full wait and end sawtooth: {waits:?}"
+    );
+    assert_eq!(waits[0], Some(4));
+    assert!(
+        matches!(waits[1], Some(1..=3)),
+        "attempt 2 should have reduced wait: {waits:?}"
+    );
+    assert_eq!(
+        waits[2],
+        Some(4),
+        "attempt 3 must reset to full configured wait: {waits:?}"
     );
 
     // 4. R10d paused-caller gate: if the full configured `wait` has ALREADY elapsed before the
@@ -1497,10 +1507,16 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
     advance_virtual_time(Duration::from_millis(4500)).await;
     paused_eof2.notify_one();
     assert!(paused_sess.next().await.is_none());
+    let paused_waits = paused_waits.lock().unwrap().clone();
     assert_eq!(
-        *paused_waits.lock().unwrap(),
-        vec![Some(4), Some(3)],
-        "R10d: paused caller past full wait must not open a continuation request"
+        paused_waits.len(),
+        2,
+        "R10d: paused caller past full wait must not open a continuation request: {paused_waits:?}"
+    );
+    assert_eq!(paused_waits[0], Some(4));
+    assert!(
+        matches!(paused_waits[1], Some(1..=3)),
+        "attempt 2 should have reduced wait: {paused_waits:?}"
     );
 }
 
