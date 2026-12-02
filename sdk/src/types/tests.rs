@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use http::uri::{Authority, Scheme};
+use http::uri::Scheme;
 #[cfg(feature = "_hidden")]
 use http::{HeaderMap, HeaderValue};
 use s2_api::v1 as api;
@@ -181,10 +181,12 @@ fn endpoint_validation_edge_cases() {
 
     // S2Endpoints::single convenience constructor.
     let ep = S2Endpoints::single("localhost:8080").unwrap();
-    let authority: Authority = "localhost:8080".parse().unwrap();
     assert_eq!(ep.scheme, Scheme::HTTPS);
-    assert_eq!(ep.account_authority, authority);
-    assert_eq!(ep.basin_authority, BasinAuthority::Direct(authority));
+    assert_eq!(ep.account_authority, "localhost:8080");
+    assert_eq!(
+        ep.basin_authority,
+        BasinAuthority::Direct("localhost:8080".to_owned())
+    );
     assert_eq!(ep.account_endpoint(), "https://localhost:8080");
     assert_eq!(ep.basin_endpoint(), "https://localhost:8080");
     assert_eq!(
@@ -1438,4 +1440,42 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
         )
         .is_err()
     );
+
+    // Host casing is normalized to ASCII lowercase so `S2Endpoints` `Eq`/`Hash` match
+    // RFC 3986 / `http::uri::Authority` semantics.
+    let hash_of = |ep: &S2Endpoints| {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ep.hash(&mut h);
+        h.finish()
+    };
+    let upper_single = S2Endpoints::single("HTTPS://EXAMPLE.COM:8443/").unwrap();
+    let lower_single = S2Endpoints::single("https://example.com:8443").unwrap();
+    assert_eq!(upper_single, lower_single);
+    assert_eq!(hash_of(&upper_single), hash_of(&lower_single));
+    assert_eq!(upper_single.account_endpoint(), "https://example.com:8443");
+
+    let upper_ipv6 = S2Endpoints::single("https://[2001:DB8::1]:8443").unwrap();
+    let lower_ipv6 = S2Endpoints::single("https://[2001:db8::1]:8443").unwrap();
+    assert_eq!(upper_ipv6, lower_ipv6);
+    assert_eq!(hash_of(&upper_ipv6), hash_of(&lower_ipv6));
+
+    let upper_cloud = S2Endpoints::new("A.S2.DEV", "{basin}.B.S2.DEV").unwrap();
+    assert_eq!(upper_cloud, S2Endpoints::cloud());
+    assert_eq!(hash_of(&upper_cloud), hash_of(&S2Endpoints::cloud()));
+
+    // Paths, queries, and fragments after a port report a clean authority error rather than a
+    // port-range error.
+    for with_suffix in [
+        "https://example.com:80/path",
+        "https://example.com:80?q=1",
+        "https://example.com:80#frag",
+    ] {
+        let err = S2Endpoints::single(with_suffix).unwrap_err();
+        assert!(
+            err.message
+                .contains("path, query, and fragment are not allowed"),
+            "unexpected error for `{with_suffix}`: {err}"
+        );
+    }
 }

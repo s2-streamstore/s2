@@ -555,7 +555,6 @@ impl ReadSessionCore {
         }
         let err = ReadError::from(ConnectionLostError::new_with_context(
             "read stream ended cleanly without a stop condition",
-            true,
             self.context.clone(),
         ));
         self.schedule_retry_or_fail(err, None)
@@ -1507,13 +1506,9 @@ mod tests {
         )
         .unwrap();
         let shutdown = session.core.active_lifecycle().shutdown.clone();
-        let mut item = Some(Err(ReadError::ConnectionLost(
-            ConnectionLostError::new_with_context(
-                "conn reset during close",
-                true,
-                ErrorContext::default(),
-            ),
-        )));
+        let mut item = Some(Err(ReadError::from(ConnectionLostError::new(
+            "conn reset during close",
+        ))));
         session.core.active_mut().phase = DriverPhase::Active(ActiveAttempt::new(
             Streaming::from_stream_with_chunks_for_test(
                 futures_util::stream::poll_fn(move |_cx| {
@@ -1578,10 +1573,8 @@ mod tests {
                 .with_min_base_delay(Duration::from_secs(60))
                 .with_max_base_delay(Duration::from_secs(60)),
         );
-        tx.send(Err(ReadError::ConnectionLost(
-            ConnectionLostError::new_with_context("transient", true, ErrorContext::default()),
-        )))
-        .unwrap();
+        tx.send(Err(ReadError::from(ConnectionLostError::new("transient"))))
+            .unwrap();
         assert!(poll!(std::pin::pin!(session.next())).is_pending());
         assert!(matches!(
             session.core.active_mut().phase,
@@ -2142,9 +2135,7 @@ mod tests {
                 .with_max_base_delay(Duration::MAX),
         );
         max_tx
-            .send(Err(ReadError::ConnectionLost(
-                ConnectionLostError::new_with_context("transient", true, ErrorContext::default()),
-            )))
+            .send(Err(ReadError::from(ConnectionLostError::new("transient"))))
             .unwrap();
         assert!(poll!(std::pin::pin!(max_session.next())).is_pending());
         assert!(matches!(
