@@ -1,10 +1,6 @@
 use s2_sdk::{
     S2,
-    read_session::ReadSessionConfig,
-    types::{
-        AppendRecord, AppendRecordBatch, BasinName, CreateBasinInput, CreateStreamInput, ReadStart,
-        StreamName, Timestamp,
-    },
+    types::{AppendRecord, BasinName, ReadStart, StreamName, Timestamp},
 };
 
 #[tokio::main]
@@ -16,37 +12,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stream_name: StreamName = "example".parse()?;
     let basin = s2.basin(basin_name.clone());
 
-    s2.create_basin(CreateBasinInput::new(basin_name.clone()))
-        .await?;
-    basin
-        .create_stream(CreateStreamInput::new(stream_name.clone()))
-        .await?;
+    s2.create_basin(basin_name.clone()).await?;
+    basin.create_stream(stream_name.clone()).await?;
     let stream = basin.stream(stream_name.clone());
 
     stream
-        .append(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("first")?,
-            AppendRecord::new("second")?,
-        ])?)
+        .append([AppendRecord::new("first"), AppendRecord::new("second")])
         .await?;
 
-    let mut session = stream.read_session(ReadStart::TailOffset(2), ReadSessionConfig::new())?;
-    let mut caught_up = session.caught_up();
-
-    loop {
-        tokio::select! {
-            tail = &mut caught_up => {
-                println!("Caught up through sequence number {}", tail?.seq_num);
-                break;
-            }
-            Some(record) = session.next() => {
-                let record = record?;
-                println!("Read before catching up: {}", record.seq_num);
-            }
-        }
+    let mut session = stream.read_session(ReadStart::TailOffset(2))?;
+    let mut catching_up = session.until_caught_up();
+    while let Some(record) = catching_up.next().await {
+        let record = record?;
+        println!("Read before catching up: {}", record.seq_num);
+    }
+    if let Some(tail) = session.last_observed_tail() {
+        println!("Caught up; next sequence number is {}", tail.seq_num);
     }
 
-    let ack = stream.append(AppendRecord::new("third")?).await?;
+    let ack = stream.append(AppendRecord::new("third")).await?;
     println!(
         "Appended another record at sequence number {}",
         ack.start.seq_num

@@ -6,7 +6,7 @@ use s2_sdk::{
     S2,
     types::{
         AppendRecord, BasinConfig, BasinName, BasinReconfiguration, CreateBasinInput,
-        CreateStreamInput, EncryptionAlgorithm, ReadInput, ReadStart, StreamName, Timestamp,
+        EncryptionAlgorithm, ReadInput, ReadStart, StreamName, Timestamp,
     },
 };
 
@@ -37,16 +37,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR_END: basin-cipher
 
     let basin = client.basin(basin_name.clone());
-    basin
-        .create_stream(CreateStreamInput::new(stream_name.clone()))
-        .await?;
+    basin.create_stream(stream_name.clone()).await?;
 
     // ANCHOR: append-read
     let stream = basin
         .stream(stream_name.clone())
         .with_encryption_key(std::env::var("S2_ENCRYPTION_KEY")?.parse()?);
 
-    stream.append(AppendRecord::new("top secret")?).await?;
+    stream.append(AppendRecord::new("top secret")).await?;
 
     let batch = stream
         .read(ReadInput::new(ReadStart::SeqNum(0)).with_count(10))

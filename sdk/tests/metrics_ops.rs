@@ -1,6 +1,6 @@
 mod common;
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, ops::Range, time::Duration};
 
 use assert_matches::assert_matches;
 use common::{S2Stream, s2};
@@ -20,27 +20,10 @@ fn ts(secs: u32) -> Timestamp {
     Timestamp::from_second(i64::from(secs)).expect("u32 fits in Timestamp")
 }
 
-fn epoch_range(hours_ago: u32) -> (Timestamp, Timestamp) {
+fn time_range(hours_ago: u32) -> Range<Timestamp> {
     let end = Timestamp::now();
     let start = end - Duration::from_secs(u64::from(hours_ago) * 3600);
-    (start, end)
-}
-
-fn time_range(hours_ago: u32) -> TimeRange {
-    let (start, end) = epoch_range(hours_ago);
-    TimeRange::new(start, end).expect("valid time range")
-}
-
-fn time_range_and_interval(
-    hours_ago: u32,
-    interval: Option<TimeseriesInterval>,
-) -> TimeRangeAndInterval {
-    let (start, end) = epoch_range(hours_ago);
-    let range = TimeRangeAndInterval::new(start, end).expect("valid time range");
-    match interval {
-        Some(interval) => range.with_interval(interval),
-        None => range,
-    }
+    start..end
 }
 
 fn invalid_time_ranges(now: Timestamp) -> [(Timestamp, Timestamp); 3] {
@@ -55,7 +38,7 @@ fn invalid_time_ranges(now: Timestamp) -> [(Timestamp, Timestamp); 3] {
 }
 
 async fn append_sample(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
-    stream.append(AppendRecord::new("metrics")?).await?;
+    stream.append(AppendRecord::new("metrics")).await?;
     Ok(())
 }
 
@@ -199,9 +182,7 @@ async fn account_metrics(stream: &S2Stream) -> Result<(), Box<dyn std::error::Er
     }
 
     let default_ops = poll_fast_metrics("account", || {
-        client.get_account_metrics(AccountMetricSet::AccountOps(time_range_and_interval(
-            1, None,
-        )))
+        client.get_account_metrics(AccountMetricSet::AccountOps(time_range(1), None))
     })
     .await?;
     assert!(default_ops.iter().all(|m| {
@@ -218,10 +199,10 @@ async fn account_metrics(stream: &S2Stream) -> Result<(), Box<dyn std::error::Er
         (24 * 7, TimeseriesInterval::Day),
     ] {
         let metrics = poll_fast_metrics("account", || {
-            client.get_account_metrics(AccountMetricSet::AccountOps(time_range_and_interval(
-                hours,
+            client.get_account_metrics(AccountMetricSet::AccountOps(
+                time_range(hours),
                 Some(interval.clone()),
-            )))
+            ))
         })
         .await?;
         assert!(
@@ -234,7 +215,8 @@ async fn account_metrics(stream: &S2Stream) -> Result<(), Box<dyn std::error::Er
     let _ = fetch_with_timeout(
         "account",
         client.get_account_metrics(AccountMetricSet::EstimatedBillableUsage(
-            time_range_and_interval(1, None),
+            time_range(1),
+            None,
         )),
     )
     .await?;
@@ -266,7 +248,7 @@ async fn basin_metrics(stream: &S2Stream) -> Result<(), Box<dyn std::error::Erro
         assert!(metrics_have_data(&storage));
     }
 
-    type MakeBasinSet = fn(TimeRangeAndInterval) -> BasinMetricSet;
+    type MakeBasinSet = fn(Range<Timestamp>, Option<TimeseriesInterval>) -> BasinMetricSet;
     let sets: [(MakeBasinSet, MetricUnit); 5] = [
         (BasinMetricSet::AppendOps, MetricUnit::Operations),
         (BasinMetricSet::ReadOps, MetricUnit::Operations),
@@ -276,7 +258,7 @@ async fn basin_metrics(stream: &S2Stream) -> Result<(), Box<dyn std::error::Erro
     ];
     for (make_set, expected_unit) in sets {
         let metrics = poll_fast_metrics("basin", || {
-            client.get_basin_metrics(basin.clone(), make_set(time_range_and_interval(1, None)))
+            client.get_basin_metrics(basin.clone(), make_set(time_range(1), None))
         })
         .await?;
         assert!(
@@ -330,18 +312,18 @@ async fn metrics_empty_and_invalid_time_ranges(
     let client = s2();
     let basin = stream.basin_name();
     let stream_name = stream.stream_name();
-    let empty_range = TimeRange::new(ts(0), ts(3600))?;
+    let empty_range = ts(0)..ts(3600);
 
     let acct_empty = fetch_with_timeout(
         "account",
-        client.get_account_metrics(AccountMetricSet::ActiveBasins(empty_range)),
+        client.get_account_metrics(AccountMetricSet::ActiveBasins(empty_range.clone())),
     )
     .await?;
     assert!(acct_empty.iter().all(|m| matches!(m, Metric::Label(_))));
 
     let basin_empty = fetch_with_timeout(
         "basin",
-        client.get_basin_metrics(basin.clone(), BasinMetricSet::Storage(empty_range)),
+        client.get_basin_metrics(basin.clone(), BasinMetricSet::Storage(empty_range.clone())),
     )
     .await?;
     assert!(basin_empty.iter().all(|m| matches!(m, Metric::Gauge(_))));
@@ -359,15 +341,15 @@ async fn metrics_empty_and_invalid_time_ranges(
 
     let now = Timestamp::now();
     for (start, end) in invalid_time_ranges(now) {
-        let range = TimeRange::new(start, end)?;
+        let range = start..end;
         let acct_res = fetch_with_timeout(
             "account",
-            client.get_account_metrics(AccountMetricSet::ActiveBasins(range)),
+            client.get_account_metrics(AccountMetricSet::ActiveBasins(range.clone())),
         )
         .await;
         let basin_res = fetch_with_timeout(
             "basin",
-            client.get_basin_metrics(basin.clone(), BasinMetricSet::Storage(range)),
+            client.get_basin_metrics(basin.clone(), BasinMetricSet::Storage(range.clone())),
         )
         .await;
         let stream_res = fetch_with_timeout(

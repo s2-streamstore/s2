@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // ANCHOR: custom-endpoints
         let client = S2::new(
             S2Config::new("local-token")
-                .with_endpoints(S2Endpoints::for_endpoint("http://localhost:8080")?),
+                .with_endpoints(S2Endpoints::single("http://localhost:8080")?),
         )?;
         // ANCHOR_END: custom-endpoints
         println!("Created client with custom endpoints: {:?}", client);

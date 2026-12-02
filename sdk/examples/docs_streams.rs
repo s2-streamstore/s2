@@ -6,13 +6,9 @@ use std::time::Duration;
 
 use s2_sdk::{
     S2,
-    append_session::AppendSessionConfig,
     producer::ProducerConfig,
-    read_session::ReadSessionConfig,
-    types::{
-        AppendRecord, AppendRecordBatch, BasinName, CreateStreamInput, ReadInput, ReadStart,
-        StreamName, Timestamp,
-    },
+    session::AppendSessionConfig,
+    types::{AppendRecord, BasinName, ReadInput, ReadStart, StreamName, Timestamp},
 };
 
 #[tokio::main]
@@ -27,18 +23,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create a temporary stream for examples
     let stream_name: StreamName =
         format!("docs-streams-{}", Timestamp::now().as_millisecond()).parse()?;
-    basin
-        .create_stream(CreateStreamInput::new(stream_name.clone()))
-        .await?;
+    basin.create_stream(stream_name.clone()).await?;
 
     // ANCHOR: simple-append
     let stream = basin.stream(stream_name.clone());
 
     let ack = stream
-        .append(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("first event")?,
-            AppendRecord::new("second event")?,
-        ])?)
+        .append([
+            AppendRecord::new("first event"),
+            AppendRecord::new("second event"),
+        ])
         .await?;
 
     // ack tells us where the records landed
@@ -63,11 +57,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session = stream.append_session(AppendSessionConfig::new())?;
 
     // Submit a batch - this enqueues it and returns a ticket
-    let records = AppendRecordBatch::try_from_iter([
-        AppendRecord::new("event-1")?,
-        AppendRecord::new("event-2")?,
-    ])?;
-    let ticket = session.submit(records).await?;
+    let ticket = session
+        .submit([AppendRecord::new("event-1"), AppendRecord::new("event-2")])
+        .await?;
 
     // Wait for durability
     let ack = ticket.await?;
@@ -80,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let producer = stream.producer(ProducerConfig::new().with_linger(Duration::from_millis(5)))?;
 
     // Submit individual records
-    let ticket = producer.submit(AppendRecord::new("my event")?).await?;
+    let ticket = producer.submit(AppendRecord::new("my event")).await?;
 
     // Force the partial batch and wait for durability without closing the producer
     producer.flush().await?;
@@ -108,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ANCHOR: read-session
-    let mut session = stream.read_session(ReadStart::SeqNum(0), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::SeqNum(0))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -118,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ANCHOR: read-session-tail-offset
     // Start reading from 10 records before the current tail
-    let mut session = stream.read_session(ReadStart::TailOffset(10), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::TailOffset(10))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -131,8 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let one_hour_ago = (Timestamp::now() - Duration::from_secs(3600))
         .as_millisecond()
         .max(0) as u64;
-    let mut session =
-        stream.read_session(ReadStart::Timestamp(one_hour_ago), ReadSessionConfig::new())?;
+    let mut session = stream.read_session(ReadStart::Timestamp(one_hour_ago))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -145,10 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let one_hour_ago = (Timestamp::now() - Duration::from_secs(3600))
         .as_millisecond()
         .max(0) as u64;
-    let mut session = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(0)).with_until(one_hour_ago),
-        ReadSessionConfig::new(),
-    )?;
+    let mut session =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_until(one_hour_ago))?;
 
     while let Some(record) = session.next().await {
         let record = record?;
@@ -159,10 +148,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR: read-session-wait
     // Read all available records, and once reaching the current tail, wait an additional 30 seconds
     // for new ones
-    let mut session = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(30),
-        ReadSessionConfig::new(),
-    )?;
+    let mut session =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(30))?;
 
     while let Some(record) = session.next().await {
         let record = record?;

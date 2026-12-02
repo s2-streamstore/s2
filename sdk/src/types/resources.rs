@@ -14,7 +14,11 @@ use s2_common::{
     stream::{StreamName, StreamNamePrefix, StreamNameStartAfter},
 };
 
-use crate::error::RequestError;
+use super::impl_open_string_enum_traits;
+use crate::{
+    SyncCell,
+    error::{RequestError, ValidationError},
+};
 
 /// A page of values.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
@@ -50,9 +54,9 @@ impl Page<BasinInfo> {
     /// pagination still advances past pages consisting entirely of deleting basins. Returns `None`
     /// when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is empty.
     #[must_use]
-    pub fn next_start_after(&self) -> Option<BasinNameStartAfter> {
+    pub fn next_start_after(&self) -> Option<String> {
         self.has_more
-            .then(|| self.values.last().map(|info| info.name.clone().into()))
+            .then(|| self.values.last().map(|info| info.name.to_string()))
             .flatten()
     }
 }
@@ -64,29 +68,31 @@ impl Page<StreamInfo> {
     /// pagination still advances past pages consisting entirely of deleting streams. Returns `None`
     /// when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is empty.
     #[must_use]
-    pub fn next_start_after(&self) -> Option<StreamNameStartAfter> {
+    pub fn next_start_after(&self) -> Option<String> {
         self.has_more
-            .then(|| self.values.last().map(|info| info.name.clone().into()))
+            .then(|| self.values.last().map(|info| info.name.to_string()))
             .flatten()
     }
 }
+
+type BoxedListing<T> = Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>>>;
 
 /// Paginated stream of values returned by `list_all_*` operations.
 ///
 /// Implements [`futures_core::Stream`] and provides an inherent [`next`](Self::next) method for
 /// iterating without importing `StreamExt`.
 #[must_use = "streams do nothing unless polled"]
-pub struct ListStream<T> {
-    inner: Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>>>,
+pub struct Listing<T> {
+    inner: SyncCell<BoxedListing<T>>,
     terminated: bool,
 }
 
-impl<T> ListStream<T> {
+impl<T> Listing<T> {
     pub(crate) fn new(
         stream: impl Stream<Item = Result<T, RequestError>> + Send + 'static,
     ) -> Self {
         Self {
-            inner: Box::pin(stream),
+            inner: SyncCell::new(Box::pin(stream)),
             terminated: false,
         }
     }
@@ -101,22 +107,22 @@ impl<T> ListStream<T> {
     }
 }
 
-impl<T> fmt::Debug for ListStream<T> {
+impl<T> fmt::Debug for Listing<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ListStream")
+        f.debug_struct("Listing")
             .field("terminated", &self.terminated)
             .finish_non_exhaustive()
     }
 }
 
-impl<T> Stream for ListStream<T> {
+impl<T> Stream for Listing<T> {
     type Item = Result<T, RequestError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.terminated {
             return Poll::Ready(None);
         }
-        let poll = self.inner.as_mut().poll_next(cx);
+        let poll = self.inner.get_mut().as_mut().poll_next(cx);
         if matches!(poll, Poll::Ready(None)) {
             self.terminated = true;
         }
@@ -124,7 +130,7 @@ impl<T> Stream for ListStream<T> {
     }
 }
 
-impl<T> FusedStream for ListStream<T> {
+impl<T> FusedStream for Listing<T> {
     fn is_terminated(&self) -> bool {
         self.terminated
     }
@@ -163,6 +169,17 @@ impl<T> Reconfigure<T> {
         }
     }
 
+    pub(crate) fn try_map<U, E>(
+        self,
+        f: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<Reconfigure<U>, E> {
+        match self {
+            Self::Unchanged => Ok(Reconfigure::Unchanged),
+            Self::Set(v) => Ok(Reconfigure::Set(f(v)?)),
+            Self::Reset => Ok(Reconfigure::Reset),
+        }
+    }
+
     pub(crate) fn into_maybe(self) -> Maybe<Option<T>> {
         match self {
             Self::Unchanged => Maybe::Unspecified,
@@ -173,7 +190,7 @@ impl<T> Reconfigure<T> {
 }
 
 /// Encryption algorithm.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum EncryptionAlgorithm {
     /// AEGIS-256
@@ -195,6 +212,14 @@ impl EncryptionAlgorithm {
         }
     }
 
+    fn from_known_str(s: &str) -> Option<Self> {
+        match s {
+            "aegis-256" => Some(Self::Aegis256),
+            "aes-256-gcm" => Some(Self::Aes256Gcm),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_api(value: MaybeKnown<api::config::EncryptionAlgorithm>) -> Self {
         match value {
             MaybeKnown::Known(api::config::EncryptionAlgorithm::Aegis256) => Self::Aegis256,
@@ -212,17 +237,7 @@ impl EncryptionAlgorithm {
     }
 }
 
-impl AsRef<str> for EncryptionAlgorithm {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for EncryptionAlgorithm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(EncryptionAlgorithm);
 
 /// Retention policy for records in a stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -232,10 +247,12 @@ pub enum RetentionPolicy {
     ///
     /// The server requires a value greater than `0`; validation of positivity is left to the
     /// server.
-    Age(u64),
+    AgeSecs(u64),
     /// Records are retained indefinitely unless explicitly trimmed.
     Infinite,
     /// A policy this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
@@ -246,25 +263,31 @@ impl RetentionPolicy {
             MaybeKnown::Unknown(name) => return Self::Unknown(name),
         };
         match value {
-            api::config::RetentionPolicy::Age(secs) => Self::Age(secs),
+            api::config::RetentionPolicy::Age(secs) => Self::AgeSecs(secs),
             api::config::RetentionPolicy::Infinite(_) => Self::Infinite,
         }
     }
 
-    pub(crate) fn into_api(self) -> MaybeKnown<api::config::RetentionPolicy> {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<MaybeKnown<api::config::RetentionPolicy>, ValidationError> {
         let known = match self {
-            Self::Age(secs) => api::config::RetentionPolicy::Age(secs),
+            Self::AgeSecs(secs) => api::config::RetentionPolicy::Age(secs),
             Self::Infinite => {
                 api::config::RetentionPolicy::Infinite(api::config::InfiniteRetention {})
             }
-            Self::Unknown(name) => return MaybeKnown::Unknown(name),
+            Self::Unknown(name) => {
+                return Err(ValidationError::new(format!(
+                    "unrecognized retention policy variant {name:?} cannot be sent"
+                )));
+            }
         };
-        MaybeKnown::Known(known)
+        Ok(MaybeKnown::Known(known))
     }
 }
 
 /// Timestamping mode for appends that influences how timestamps are handled.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub enum TimestampingMode {
     /// Prefer client-specified timestamp if present otherwise use arrival time.
@@ -287,6 +310,15 @@ impl TimestampingMode {
             Self::ClientRequire => "client-require",
             Self::Arrival => "arrival",
             Self::Unknown(name) => name,
+        }
+    }
+
+    fn from_known_str(s: &str) -> Option<Self> {
+        match s {
+            "client-prefer" => Some(Self::ClientPrefer),
+            "client-require" => Some(Self::ClientRequire),
+            "arrival" => Some(Self::Arrival),
+            _ => None,
         }
     }
 
@@ -313,17 +345,7 @@ impl TimestampingMode {
     }
 }
 
-impl AsRef<str> for TimestampingMode {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for TimestampingMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_open_string_enum_traits!(TimestampingMode);
 
 /// Configuration for timestamping behavior.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -513,13 +535,16 @@ impl StreamConfig {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::StreamConfig {
-        api::config::StreamConfig {
+    pub(crate) fn try_into_api(self) -> Result<api::config::StreamConfig, ValidationError> {
+        Ok(api::config::StreamConfig {
             storage_class: self.storage_class,
-            retention_policy: self.retention_policy.map(RetentionPolicy::into_api),
+            retention_policy: self
+                .retention_policy
+                .map(RetentionPolicy::try_into_api)
+                .transpose()?,
             timestamping: self.timestamping.map(TimestampingConfig::into_api),
             delete_on_empty: self.delete_on_empty.map(DeleteOnEmptyConfig::into_api),
-        }
+        })
     }
 }
 
@@ -609,13 +634,16 @@ impl BasinConfig {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::BasinConfig {
-        api::config::BasinConfig {
-            default_stream_config: self.default_stream_config.map(StreamConfig::into_api),
+    pub(crate) fn try_into_api(self) -> Result<api::config::BasinConfig, ValidationError> {
+        Ok(api::config::BasinConfig {
+            default_stream_config: self
+                .default_stream_config
+                .map(StreamConfig::try_into_api)
+                .transpose()?,
             stream_cipher: self.stream_cipher.map(EncryptionAlgorithm::into_api),
             create_stream_on_append: self.create_stream_on_append,
             create_stream_on_read: self.create_stream_on_read,
-        }
+        })
     }
 }
 
@@ -672,12 +700,18 @@ impl CreateBasinInput {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::basin::CreateBasinRequest {
-        api::basin::CreateBasinRequest {
+    pub(crate) fn try_into_api(self) -> Result<api::basin::CreateBasinRequest, ValidationError> {
+        Ok(api::basin::CreateBasinRequest {
             basin: self.name,
-            config: self.config.map(BasinConfig::into_api),
+            config: self.config.map(BasinConfig::try_into_api).transpose()?,
             location: self.location,
-        }
+        })
+    }
+}
+
+impl From<BasinName> for CreateBasinInput {
+    fn from(name: BasinName) -> Self {
+        Self::new(name)
     }
 }
 
@@ -734,16 +768,24 @@ impl EnsureBasinInput {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (BasinName, Option<api::basin::EnsureBasinRequest>) {
+    pub(crate) fn try_into_parts(
+        self,
+    ) -> Result<(BasinName, Option<api::basin::EnsureBasinRequest>), ValidationError> {
         let request = if self.config.is_some() || self.location.is_some() {
             Some(api::basin::EnsureBasinRequest {
-                config: self.config.map(BasinConfig::into_api),
+                config: self.config.map(BasinConfig::try_into_api).transpose()?,
                 location: self.location,
             })
         } else {
             None
         };
-        (self.name, request)
+        Ok((self.name, request))
+    }
+}
+
+impl From<BasinName> for EnsureBasinInput {
+    fn from(name: BasinName) -> Self {
+        Self::new(name)
     }
 }
 
@@ -790,8 +832,8 @@ impl<T> EnsureOutput<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListBasinsInput {
-    prefix: BasinNamePrefix,
-    start_after: BasinNameStartAfter,
+    prefix: String,
+    start_after: String,
     limit: Option<usize>,
 }
 
@@ -803,13 +845,13 @@ impl ListBasinsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &BasinNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &BasinNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -820,15 +862,22 @@ impl ListBasinsInput {
     }
 
     /// Set the prefix used to filter basins whose names begin with this value.
-    pub fn with_prefix(self, prefix: BasinNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated when passed to [`S2::list_basins`](crate::S2::list_basins).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter basins whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: BasinNameStartAfter) -> Self {
+    ///
+    /// Validated when passed to [`S2::list_basins`](crate::S2::list_basins).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -841,16 +890,41 @@ impl ListBasinsInput {
         }
     }
 
-    pub(crate) fn set_start_after(&mut self, start_after: BasinNameStartAfter) {
+    pub(crate) fn set_start_after(&mut self, start_after: String) {
         self.start_after = start_after;
     }
 
-    pub(crate) fn into_api(self) -> api::basin::ListBasinsRequest {
-        api::basin::ListBasinsRequest {
-            prefix: (!self.prefix.is_empty()).then_some(self.prefix),
-            start_after: (!self.start_after.is_empty()).then_some(self.start_after),
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as [`S2::list_basins`](crate::S2::list_basins). Calling
+    /// `validate()` directly lets callers reject invalid filters eagerly.
+    ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid basin name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<BasinNamePrefix, BasinNameStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
+    }
+
+    pub(crate) fn try_into_api(self) -> Result<api::basin::ListBasinsRequest, ValidationError> {
+        let prefix = (!self.prefix.is_empty())
+            .then(|| BasinNamePrefix::try_from(self.prefix))
+            .transpose()?;
+        let start_after = (!self.start_after.is_empty())
+            .then(|| BasinNameStartAfter::try_from(self.start_after))
+            .transpose()?;
+        Ok(api::basin::ListBasinsRequest {
+            prefix,
+            start_after,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -858,8 +932,8 @@ impl ListBasinsInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAllBasinsInput {
-    prefix: BasinNamePrefix,
-    start_after: BasinNameStartAfter,
+    prefix: String,
+    start_after: String,
     include_deleted: bool,
 }
 
@@ -871,13 +945,13 @@ impl ListAllBasinsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &BasinNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &BasinNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -888,15 +962,24 @@ impl ListAllBasinsInput {
     }
 
     /// Set the prefix used to filter basins whose names begin with this value.
-    pub fn with_prefix(self, prefix: BasinNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_basins`](crate::S2::list_all_basins).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter basins whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: BasinNameStartAfter) -> Self {
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_basins`](crate::S2::list_all_basins).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -907,6 +990,23 @@ impl ListAllBasinsInput {
             include_deleted,
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as [`S2::list_all_basins`](crate::S2::list_all_basins),
+    /// which validates lazily on the first page fetch. Calling `validate()` directly lets callers
+    /// reject invalid filters eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid basin name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<BasinNamePrefix, BasinNameStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn into_parts(self) -> (ListBasinsInput, bool) {
@@ -1181,12 +1281,14 @@ impl StreamReconfiguration {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::StreamReconfiguration {
-        api::config::StreamReconfiguration {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::config::StreamReconfiguration, ValidationError> {
+        Ok(api::config::StreamReconfiguration {
             storage_class: self.storage_class.into_maybe(),
             retention_policy: self
                 .retention_policy
-                .map(RetentionPolicy::into_api)
+                .try_map(RetentionPolicy::try_into_api)?
                 .into_maybe(),
             timestamping: self
                 .timestamping
@@ -1196,7 +1298,7 @@ impl StreamReconfiguration {
                 .delete_on_empty
                 .map(DeleteOnEmptyReconfiguration::into_api)
                 .into_maybe(),
-        }
+        })
     }
 }
 
@@ -1311,11 +1413,11 @@ impl BasinReconfiguration {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::config::BasinReconfiguration {
-        api::config::BasinReconfiguration {
+    pub(crate) fn try_into_api(self) -> Result<api::config::BasinReconfiguration, ValidationError> {
+        Ok(api::config::BasinReconfiguration {
             default_stream_config: self
                 .default_stream_config
-                .map(StreamReconfiguration::into_api)
+                .try_map(StreamReconfiguration::try_into_api)?
                 .into_maybe(),
             stream_cipher: self
                 .stream_cipher
@@ -1323,7 +1425,7 @@ impl BasinReconfiguration {
                 .into_maybe(),
             create_stream_on_append: self.create_stream_on_append.into_maybe(),
             create_stream_on_read: self.create_stream_on_read.into_maybe(),
-        }
+        })
     }
 }
 
@@ -1463,8 +1565,8 @@ impl LocationInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListStreamsInput {
-    prefix: StreamNamePrefix,
-    start_after: StreamNameStartAfter,
+    prefix: String,
+    start_after: String,
     limit: Option<usize>,
 }
 
@@ -1476,13 +1578,13 @@ impl ListStreamsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &StreamNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &StreamNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -1493,15 +1595,22 @@ impl ListStreamsInput {
     }
 
     /// Set the prefix used to filter streams whose names begin with this value.
-    pub fn with_prefix(self, prefix: StreamNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated when passed to [`S2Basin::list_streams`](crate::S2Basin::list_streams).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter streams whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: StreamNameStartAfter) -> Self {
+    ///
+    /// Validated when passed to [`S2Basin::list_streams`](crate::S2Basin::list_streams).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -1514,16 +1623,42 @@ impl ListStreamsInput {
         }
     }
 
-    pub(crate) fn set_start_after(&mut self, start_after: StreamNameStartAfter) {
+    pub(crate) fn set_start_after(&mut self, start_after: String) {
         self.start_after = start_after;
     }
 
-    pub(crate) fn into_api(self) -> api::stream::ListStreamsRequest {
-        api::stream::ListStreamsRequest {
-            prefix: (!self.prefix.is_empty()).then_some(self.prefix),
-            start_after: (!self.start_after.is_empty()).then_some(self.start_after),
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2Basin::list_streams`](crate::S2Basin::list_streams). Calling `validate()` directly
+    /// lets callers reject invalid filters eagerly.
+    ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid stream name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<StreamNamePrefix, StreamNameStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
+    }
+
+    pub(crate) fn try_into_api(self) -> Result<api::stream::ListStreamsRequest, ValidationError> {
+        let prefix = (!self.prefix.is_empty())
+            .then(|| StreamNamePrefix::try_from(self.prefix))
+            .transpose()?;
+        let start_after = (!self.start_after.is_empty())
+            .then(|| StreamNameStartAfter::try_from(self.start_after))
+            .transpose()?;
+        Ok(api::stream::ListStreamsRequest {
+            prefix,
+            start_after,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -1531,8 +1666,8 @@ impl ListStreamsInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAllStreamsInput {
-    prefix: StreamNamePrefix,
-    start_after: StreamNameStartAfter,
+    prefix: String,
+    start_after: String,
     include_deleted: bool,
 }
 
@@ -1544,13 +1679,13 @@ impl ListAllStreamsInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &StreamNamePrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &StreamNameStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -1561,15 +1696,24 @@ impl ListAllStreamsInput {
     }
 
     /// Set the prefix used to filter streams whose names begin with this value.
-    pub fn with_prefix(self, prefix: StreamNamePrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2Basin::list_all_streams`](crate::S2Basin::list_all_streams).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter streams whose names are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: StreamNameStartAfter) -> Self {
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2Basin::list_all_streams`](crate::S2Basin::list_all_streams).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -1580,6 +1724,24 @@ impl ListAllStreamsInput {
             include_deleted,
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2Basin::list_all_streams`](crate::S2Basin::list_all_streams), which validates lazily on
+    /// the first page fetch. Calling `validate()` directly lets callers reject invalid filters
+    /// eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid stream name prefix
+    /// or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<StreamNamePrefix, StreamNameStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn into_parts(self) -> (ListStreamsInput, bool) {
@@ -1678,11 +1840,17 @@ impl CreateStreamInput {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::stream::CreateStreamRequest {
-        api::stream::CreateStreamRequest {
+    pub(crate) fn try_into_api(self) -> Result<api::stream::CreateStreamRequest, ValidationError> {
+        Ok(api::stream::CreateStreamRequest {
             stream: self.name,
-            config: self.config.map(StreamConfig::into_api),
-        }
+            config: self.config.map(StreamConfig::try_into_api).transpose()?,
+        })
+    }
+}
+
+impl From<StreamName> for CreateStreamInput {
+    fn from(name: StreamName) -> Self {
+        Self::new(name)
     }
 }
 
@@ -1720,7 +1888,18 @@ impl EnsureStreamInput {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (StreamName, Option<api::config::StreamConfig>) {
-        (self.name, self.config.map(StreamConfig::into_api))
+    pub(crate) fn try_into_parts(
+        self,
+    ) -> Result<(StreamName, Option<api::config::StreamConfig>), ValidationError> {
+        Ok((
+            self.name,
+            self.config.map(StreamConfig::try_into_api).transpose()?,
+        ))
+    }
+}
+
+impl From<StreamName> for EnsureStreamInput {
+    fn from(name: StreamName) -> Self {
+        Self::new(name)
     }
 }

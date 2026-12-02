@@ -1,27 +1,25 @@
-use std::{
-    fmt,
-    hash::{Hash, Hasher},
-    ops::Deref,
-    str::FromStr,
-};
+use std::{fmt, hash::Hash, ops::Deref, str::FromStr};
 
 use bytes::Bytes;
 use rand::RngExt;
 use s2_api::v1 as api;
 use s2_common::record::MAX_FENCING_TOKEN_LENGTH;
 
-use super::{RECORD_BATCH_MAX, StreamConfig};
+use super::{BatchLimits, ReadRetryPolicy};
 use crate::error::{ProtocolError, ValidationError};
 
 /// Token for fencing appends to a stream.
 ///
-/// **Note:** It must not exceed 36 bytes in length.
+/// **Note:** It must not exceed [`FencingToken::MAX_LEN`] (`36`) bytes in length.
 ///
 /// See [`CommandRecord::fence`] and [`AppendInput::fencing_token`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FencingToken(String);
 
 impl FencingToken {
+    /// Maximum length of a fencing token in bytes (`36`).
+    pub const MAX_LEN: usize = MAX_FENCING_TOKEN_LENGTH;
+
     pub(crate) fn from_server(value: String) -> Self {
         Self(value)
     }
@@ -31,9 +29,10 @@ impl FencingToken {
     }
 
     pub(crate) fn validate_len(len: usize) -> Result<(), ValidationError> {
-        if len > MAX_FENCING_TOKEN_LENGTH {
-            return Err(ValidationError(format!(
-                "fencing token exceeds {MAX_FENCING_TOKEN_LENGTH} bytes in length",
+        if len > Self::MAX_LEN {
+            return Err(ValidationError::new(format!(
+                "fencing token exceeds {} bytes in length",
+                Self::MAX_LEN,
             )));
         }
         Ok(())
@@ -110,7 +109,6 @@ impl Deref for FencingToken {
 
 /// A position in a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub struct StreamPosition {
     /// Sequence number assigned by the service.
     pub seq_num: u64,
@@ -121,8 +119,6 @@ pub struct StreamPosition {
 
 impl StreamPosition {
     /// Construct a stream position.
-    ///
-    /// This is intended for building fixtures in downstream tests.
     #[must_use]
     pub fn new(seq_num: u64, timestamp: u64) -> Self {
         Self { seq_num, timestamp }
@@ -151,7 +147,6 @@ impl fmt::Display for StreamPosition {
 
 /// A name-value pair.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 #[must_use]
 pub struct Header {
     /// Name.
@@ -184,21 +179,6 @@ impl Header {
     }
 }
 
-/// Metered byte size calculation.
-///
-/// Formula for a record:
-/// ```text
-/// 8 + 2 * len(headers) + sum(len(h.name) + len(h.value) for h in headers) + len(body)
-/// ```
-///
-/// Every record, batch, and input type also exposes an inherent `metered_bytes(&self) -> usize`
-/// method so callers do not need to import this trait for concrete types.
-pub trait MeteredBytes {
-    /// Returns the metered byte size.
-    #[must_use]
-    fn metered_bytes(&self) -> usize;
-}
-
 fn record_metered_bytes(headers: &[Header], body: &[u8]) -> usize {
     let mut total = 8usize.saturating_add(headers.len().saturating_mul(2));
     for h in headers {
@@ -219,30 +199,16 @@ pub struct AppendRecord {
 }
 
 impl AppendRecord {
-    fn validate(self) -> Result<Self, ValidationError> {
-        if self.metered_bytes() > RECORD_BATCH_MAX.bytes {
-            Err(ValidationError(format!(
-                "metered_bytes: {} exceeds {}",
-                self.metered_bytes(),
-                RECORD_BATCH_MAX.bytes
-            )))
-        } else {
-            Ok(self)
-        }
-    }
-
     /// Create a new [`AppendRecord`] with the given record body.
     ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the record's metered size exceeds `1 MiB`.
-    pub fn new(body: impl Into<Bytes>) -> Result<Self, ValidationError> {
-        let record = Self {
+    /// Size and command constraints (`1 MiB` metered limit, `36`-byte fencing token limit) are
+    /// validated when the record is appended or submitted (`A2`).
+    pub fn new(body: impl Into<Bytes>) -> Self {
+        Self {
             body: body.into(),
             headers: Vec::default(),
             timestamp: None,
-        };
-        record.validate()
+        }
     }
 
     /// Return the body of this record.
@@ -264,30 +230,27 @@ impl AppendRecord {
     }
 
     /// Return the metered byte size of this record.
+    ///
+    /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
+    /// Use this size when reserving capacity on an
+    /// [`AppendSession`](crate::session::AppendSession) or
+    /// [`Producer`](crate::producer::Producer).
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
         record_metered_bytes(&self.headers, &self.body)
     }
 
     /// Set the headers for this record.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the resulting record's metered size exceeds `1 MiB`.
-    pub fn with_headers(
-        self,
-        headers: impl IntoIterator<Item = Header>,
-    ) -> Result<Self, ValidationError> {
-        let record = Self {
+    pub fn with_headers(self, headers: impl IntoIterator<Item = Header>) -> Self {
+        Self {
             headers: headers.into_iter().collect(),
             ..self
-        };
-        record.validate()
+        }
     }
 
     /// Set the timestamp for this record.
     ///
-    /// Precise semantics depend on [`StreamConfig::timestamping`].
+    /// Precise semantics depend on [`StreamConfig::timestamping`](super::StreamConfig::timestamping).
     pub fn with_timestamp(self, timestamp: u64) -> Self {
         Self {
             timestamp: Some(timestamp),
@@ -295,7 +258,29 @@ impl AppendRecord {
         }
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+    /// Validate this record against the protocol record limits (`A2`).
+    ///
+    /// [`S2Stream::append`](crate::S2Stream::append),
+    /// [`AppendSession::submit`](crate::session::AppendSession::submit),
+    /// [`Producer::submit`](crate::producer::Producer::submit), and the standalone batchers in
+    /// [`batching`](crate::batching) call this automatically. Calling `validate()` directly lets
+    /// callers reject oversized records or invalid fence commands before doing pre-write work.
+    ///
+    /// Note that this checks the protocol `1 MiB` ceiling; a
+    /// [`Producer`](crate::producer::Producer), [`Batcher`](crate::batching::Batcher),
+    /// [`BatchIter`](crate::batching::BatchIter), or
+    /// [`BatchAccumulator`](crate::batching::BatchAccumulator) configured with a smaller
+    /// `max_batch_bytes` limit can still reject a smaller record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if the record's metered size exceeds `1 MiB` or if it is a
+    /// fence command record whose body exceeds `36` bytes.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_for_write().map(|_| ())
+    }
+
+    pub(crate) fn validate_fence_command(&self) -> Result<(), ValidationError> {
         if self.headers.len() == 1
             && self.headers[0].name.is_empty()
             && self.headers[0].value.as_ref() == CommandRecord::FENCE
@@ -305,163 +290,24 @@ impl AppendRecord {
         Ok(())
     }
 
+    pub(crate) fn validate_for_write(&self) -> Result<usize, ValidationError> {
+        let metered_bytes = self.metered_bytes();
+        if metered_bytes > BatchLimits::MAX.bytes {
+            return Err(ValidationError::new(format!(
+                "record size in metered bytes ({metered_bytes}) exceeds {}",
+                BatchLimits::MAX.bytes
+            )));
+        }
+        self.validate_fence_command()?;
+        Ok(metered_bytes)
+    }
+
     pub(crate) fn into_proto(self) -> api::stream::proto::AppendRecord {
         api::stream::proto::AppendRecord {
             timestamp: self.timestamp,
             headers: self.headers.into_iter().map(Header::into_proto).collect(),
             body: self.body,
         }
-    }
-}
-
-impl MeteredBytes for AppendRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
-/// A batch of records to append atomically.
-///
-/// Must contain at least `1` record and no more than `1000`, with a total metered size not
-/// exceeding `1 MiB`.
-///
-/// See [`Batcher`](crate::batching::Batcher) for automatic batching of records that handles these
-/// constraints.
-#[derive(Clone)]
-#[must_use]
-pub struct AppendRecordBatch {
-    records: Vec<AppendRecord>,
-    metered_bytes: usize,
-}
-
-impl fmt::Debug for AppendRecordBatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AppendRecordBatch")
-            .field(&self.records)
-            .finish()
-    }
-}
-
-impl PartialEq for AppendRecordBatch {
-    fn eq(&self, other: &Self) -> bool {
-        self.records == other.records
-    }
-}
-
-impl Eq for AppendRecordBatch {}
-
-impl Hash for AppendRecordBatch {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.records.hash(state);
-    }
-}
-
-impl From<AppendRecord> for AppendRecordBatch {
-    fn from(record: AppendRecord) -> Self {
-        let metered_bytes = record.metered_bytes();
-        Self {
-            records: vec![record],
-            metered_bytes,
-        }
-    }
-}
-
-impl From<CommandRecord> for AppendRecordBatch {
-    fn from(record: CommandRecord) -> Self {
-        Self::from(AppendRecord::from(record))
-    }
-}
-
-impl AppendRecordBatch {
-    pub(crate) fn from_parts(records: Vec<AppendRecord>, metered_bytes: usize) -> Self {
-        debug_assert!(!records.is_empty());
-        debug_assert!(records.len() <= RECORD_BATCH_MAX.count);
-        debug_assert!(metered_bytes <= RECORD_BATCH_MAX.bytes);
-        Self {
-            records,
-            metered_bytes,
-        }
-    }
-
-    /// Try to create an [`AppendRecordBatch`] from an iterator of records.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if the iterator is empty, contains more than `1000` records,
-    /// or exceeds `1 MiB` in total metered bytes.
-    pub fn try_from_iter<I, R>(iter: I) -> Result<Self, ValidationError>
-    where
-        I: IntoIterator<Item = R>,
-        R: Into<AppendRecord>,
-    {
-        let iter = iter.into_iter();
-        let cap = iter.size_hint().0.min(RECORD_BATCH_MAX.count);
-        let mut records = Vec::with_capacity(cap);
-        let mut metered_bytes = 0usize;
-
-        for record in iter {
-            let record = record.into();
-            metered_bytes = metered_bytes.saturating_add(record.metered_bytes());
-            records.push(record);
-
-            if metered_bytes > RECORD_BATCH_MAX.bytes {
-                return Err(ValidationError(format!(
-                    "batch size in metered bytes ({metered_bytes}) exceeds {}",
-                    RECORD_BATCH_MAX.bytes
-                )));
-            }
-
-            if records.len() > RECORD_BATCH_MAX.count {
-                return Err(ValidationError(format!(
-                    "number of records in the batch exceeds {}",
-                    RECORD_BATCH_MAX.count
-                )));
-            }
-        }
-
-        if records.is_empty() {
-            return Err(ValidationError("batch is empty".into()));
-        }
-
-        Ok(Self::from_parts(records, metered_bytes))
-    }
-
-    /// Return the total metered byte size of this batch.
-    #[must_use]
-    pub fn metered_bytes(&self) -> usize {
-        self.metered_bytes
-    }
-}
-
-impl Deref for AppendRecordBatch {
-    type Target = [AppendRecord];
-
-    fn deref(&self) -> &Self::Target {
-        &self.records
-    }
-}
-
-impl MeteredBytes for AppendRecordBatch {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
-impl IntoIterator for AppendRecordBatch {
-    type Item = AppendRecord;
-    type IntoIter = std::vec::IntoIter<AppendRecord>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.records.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a AppendRecordBatch {
-    type Item = &'a AppendRecord;
-    type IntoIter = std::slice::Iter<'a, AppendRecord>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.records.iter()
     }
 }
 
@@ -558,19 +404,19 @@ impl From<Command> for CommandRecord {
     }
 }
 
-impl MeteredBytes for CommandRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
 impl From<CommandRecord> for AppendRecord {
     fn from(value: CommandRecord) -> Self {
         let (header_value, body) = match value.command {
-            Command::Fence { fencing_token } => (
-                CommandRecord::FENCE,
-                Bytes::copy_from_slice(fencing_token.as_bytes()),
-            ),
+            Command::Fence { fencing_token } => {
+                // Only transfer ownership zero-copy when tightly sized; `Bytes::from(String)`
+                // would otherwise retain arbitrary spare capacity and allocate a `Shared` header.
+                let body = if fencing_token.0.len() == fencing_token.0.capacity() {
+                    Bytes::from(fencing_token.0)
+                } else {
+                    Bytes::copy_from_slice(fencing_token.as_bytes())
+                };
+                (CommandRecord::FENCE, body)
+            }
             Command::Trim { trim_point } => (
                 CommandRecord::TRIM,
                 Bytes::copy_from_slice(&trim_point.to_be_bytes()),
@@ -584,32 +430,78 @@ impl From<CommandRecord> for AppendRecord {
     }
 }
 
-/// Input for [`append`](crate::S2Stream::append),
-/// [`append_with_stream_config`](crate::S2Stream::append_with_stream_config), and
-/// [`AppendSession::submit`](crate::append_session::AppendSession::submit).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Input for [`append`](crate::S2Stream::append) and
+/// [`AppendSession::submit`](crate::session::AppendSession::submit).
+///
+/// A valid batch contains between `1` and `1000` records with a total metered size not exceeding
+/// `1 MiB` (`A2`). Validation is performed when the input is passed to an append operation (or
+/// eagerly via [`AppendInput::validate`]).
+///
+/// See [`BatchAccumulator`](crate::batching::BatchAccumulator) for building suitably-sized
+/// batches imperatively, [`BatchIter`](crate::batching::BatchIter) for iterators, and
+/// [`Batcher`](crate::batching::Batcher) for async record streams.
+#[derive(Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct AppendInput {
-    records: AppendRecordBatch,
+    records: Vec<AppendRecord>,
+    metered_bytes: usize,
     match_seq_num: Option<u64>,
     fencing_token: Option<FencingToken>,
 }
 
+impl fmt::Debug for AppendInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppendInput")
+            .field("records", &self.records)
+            .field("match_seq_num", &self.match_seq_num)
+            .field("fencing_token", &self.fencing_token)
+            .finish()
+    }
+}
+
 impl AppendInput {
-    /// Create a new [`AppendInput`] with the given batch or record.
-    ///
-    /// Accepts an [`AppendRecordBatch`], [`AppendRecord`], or [`CommandRecord`].
-    pub fn new(records: impl Into<AppendRecordBatch>) -> Self {
+    pub(crate) fn from_parts(records: Vec<AppendRecord>, metered_bytes: usize) -> Self {
         Self {
-            records: records.into(),
+            records,
+            metered_bytes,
             match_seq_num: None,
             fencing_token: None,
         }
     }
 
-    /// Return the batch of records to append atomically.
+    /// Create a new [`AppendInput`] from an iterator of records (such as an array, [`Vec`], or
+    /// iterator of [`AppendRecord`] or [`CommandRecord`]).
+    ///
+    /// Consumes the entire iterator eagerly into memory; to accumulate a single suitably-sized
+    /// batch use [`BatchAccumulator`](crate::batching::BatchAccumulator), for large finite
+    /// iterators use [`BatchIter`](crate::batching::BatchIter), and for unbounded record streams
+    /// use [`Batcher`](crate::batching::Batcher) or [`Producer`](crate::producer::Producer). If
+    /// you already have a `Vec<AppendRecord>`, [`AppendInput::from`] reuses its allocation
+    /// directly.
+    ///
+    /// For a single record, you can also use [`AppendInput::from`] or pass an [`AppendRecord`] or
+    /// [`CommandRecord`] directly to [`S2Stream::append`](crate::S2Stream::append) and
+    /// [`AppendSession::submit`](crate::session::AppendSession::submit).
+    pub fn new<I, R>(records: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<AppendRecord>,
+    {
+        let iter = records.into_iter();
+        let cap = iter.size_hint().0.min(BatchLimits::MAX.records);
+        let mut records = Vec::with_capacity(cap);
+        let mut metered_bytes = 0usize;
+        for record in iter {
+            let record = record.into();
+            metered_bytes = metered_bytes.saturating_add(record.metered_bytes());
+            records.push(record);
+        }
+        Self::from_parts(records, metered_bytes)
+    }
+
+    /// Return the records to append atomically.
     #[must_use]
-    pub fn records(&self) -> &AppendRecordBatch {
+    pub fn records(&self) -> &[AppendRecord] {
         &self.records
     }
 
@@ -628,15 +520,60 @@ impl AppendInput {
     /// Return the total metered byte size of the records in this input.
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
-        self.records.metered_bytes()
+        self.metered_bytes
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<(), ValidationError> {
+    /// Validate this append input against protocol batch and record limits (`A2`).
+    ///
+    /// [`S2Stream::append`](crate::S2Stream::append) and
+    /// [`AppendSession::submit`](crate::session::AppendSession::submit) call this
+    /// automatically. Calling `validate()` directly lets callers reject invalid batches before
+    /// doing pre-write work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if the batch is empty, contains more than `1000` records,
+    /// exceeds `1 MiB` in metered bytes, contains an invalid record (such as a `> 36`-byte fence
+    /// command), has a fencing token exceeding `36` bytes, or would overflow `u64` when adding
+    /// `records().len()` to `match_seq_num()`.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.records.is_empty() {
+            return Err(ValidationError::new("batch is empty"));
+        }
+        if self.records.len() > BatchLimits::MAX.records {
+            return Err(ValidationError::new(format!(
+                "number of records in the batch ({}) exceeds {}",
+                self.records.len(),
+                BatchLimits::MAX.records
+            )));
+        }
+        if self.metered_bytes > BatchLimits::MAX.bytes {
+            // Check individual records first so a single oversized record gets the specific
+            // per-record size error before reporting the aggregate batch size error.
+            for record in &self.records {
+                record.validate_for_write()?;
+            }
+            return Err(ValidationError::new(format!(
+                "batch size in metered bytes ({}) exceeds {}",
+                self.metered_bytes,
+                BatchLimits::MAX.bytes
+            )));
+        }
+        for record in &self.records {
+            record.validate_fence_command()?;
+        }
+        if let Some(match_seq_num) = self.match_seq_num
+            && match_seq_num
+                .checked_add(self.records.len() as u64)
+                .is_none()
+        {
+            return Err(ValidationError::new(format!(
+                "match_seq_num ({match_seq_num}) + record count ({}) exceeds u64::MAX",
+                self.records.len()
+            )));
+        }
         if let Some(token) = &self.fencing_token {
             token.validate()?;
-        }
-        for record in &self.records.records {
-            record.validate_for_write()?;
         }
         Ok(())
     }
@@ -670,27 +607,49 @@ impl AppendInput {
     }
 }
 
-impl MeteredBytes for AppendInput {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
-    }
-}
-
-impl From<AppendRecordBatch> for AppendInput {
-    fn from(records: AppendRecordBatch) -> Self {
-        Self::new(records)
+impl<R: Into<AppendRecord>> FromIterator<R> for AppendInput {
+    fn from_iter<T: IntoIterator<Item = R>>(iter: T) -> Self {
+        Self::new(iter)
     }
 }
 
 impl From<AppendRecord> for AppendInput {
     fn from(record: AppendRecord) -> Self {
-        Self::new(record)
+        let metered_bytes = record.metered_bytes();
+        Self::from_parts(vec![record], metered_bytes)
     }
 }
 
 impl From<CommandRecord> for AppendInput {
     fn from(record: CommandRecord) -> Self {
-        Self::new(record)
+        Self::from(AppendRecord::from(record))
+    }
+}
+
+impl<const N: usize> From<[AppendRecord; N]> for AppendInput {
+    fn from(records: [AppendRecord; N]) -> Self {
+        Self::new(records)
+    }
+}
+
+impl<const N: usize> From<[CommandRecord; N]> for AppendInput {
+    fn from(records: [CommandRecord; N]) -> Self {
+        Self::new(records)
+    }
+}
+
+impl From<Vec<AppendRecord>> for AppendInput {
+    fn from(records: Vec<AppendRecord>) -> Self {
+        let metered_bytes = records
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.metered_bytes()));
+        Self::from_parts(records, metered_bytes)
+    }
+}
+
+impl From<Vec<CommandRecord>> for AppendInput {
+    fn from(records: Vec<CommandRecord>) -> Self {
+        Self::new(records)
     }
 }
 
@@ -725,6 +684,7 @@ impl AppendAck {
     pub(crate) fn try_from_proto(
         value: api::stream::proto::AppendAck,
         expected_records: u64,
+        match_seq_num: Option<u64>,
     ) -> Result<Self, ProtocolError> {
         let start = StreamPosition::from_proto(
             value
@@ -742,19 +702,91 @@ impl AppendAck {
                 .ok_or_else(|| ProtocolError::new("append ack missing tail position"))?,
         );
         let ack = Self { start, end, tail };
-        ack.validate_record_count(expected_records)?;
+        ack.validate(expected_records, match_seq_num)?;
         Ok(ack)
     }
 
-    pub(crate) fn validate_record_count(&self, expected_records: u64) -> Result<(), ProtocolError> {
-        let Some(num_acked_records) = self.end.seq_num.checked_sub(self.start.seq_num) else {
-            return Err(ProtocolError::new(
-                "ack end seq_num should be greater than or equal to start seq_num",
-            ));
-        };
-        if num_acked_records != expected_records {
+    pub(crate) fn validate(
+        &self,
+        expected_records: u64,
+        match_seq_num: Option<u64>,
+    ) -> Result<(), ProtocolError> {
+        let Some(expected_end_seq) = self.start.seq_num.checked_add(expected_records) else {
             return Err(ProtocolError::new(format!(
-                "acked record count {num_acked_records} does not match submitted batch size {expected_records}"
+                "append ack start.seq_num ({}) + record count ({expected_records}) overflows u64",
+                self.start.seq_num
+            )));
+        };
+        if self.end.seq_num != expected_end_seq {
+            return Err(ProtocolError::new(format!(
+                "append ack end.seq_num ({}) does not equal start.seq_num ({}) + record count ({expected_records})",
+                self.end.seq_num, self.start.seq_num
+            )));
+        }
+        if let Some(expected_start) = match_seq_num
+            && self.start.seq_num != expected_start
+        {
+            return Err(ProtocolError::new(format!(
+                "append ack start.seq_num ({}) does not match expected match_seq_num ({expected_start})",
+                self.start.seq_num
+            )));
+        }
+        if self.end.timestamp < self.start.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack end.timestamp ({}) is less than start.timestamp ({})",
+                self.end.timestamp, self.start.timestamp
+            )));
+        }
+        if expected_records == 1 && self.end.timestamp != self.start.timestamp {
+            return Err(ProtocolError::new(format!(
+                "single-record append ack end.timestamp ({}) does not equal start.timestamp ({})",
+                self.end.timestamp, self.start.timestamp
+            )));
+        }
+        if self.tail.seq_num < self.end.seq_num {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.seq_num ({}) is less than end.seq_num ({})",
+                self.tail.seq_num, self.end.seq_num
+            )));
+        }
+        if self.tail.timestamp < self.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) is less than end.timestamp ({})",
+                self.tail.timestamp, self.end.timestamp
+            )));
+        }
+        if self.tail.seq_num == self.end.seq_num && self.tail.timestamp != self.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) does not equal end.timestamp ({}) when tail.seq_num == end.seq_num",
+                self.tail.timestamp, self.end.timestamp
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_monotonic(&self, prev: &Self) -> Result<(), ProtocolError> {
+        if self.start.seq_num < prev.end.seq_num {
+            return Err(ProtocolError::new(format!(
+                "append ack start.seq_num ({}) precedes previous ack end.seq_num ({})",
+                self.start.seq_num, prev.end.seq_num
+            )));
+        }
+        if self.start.timestamp < prev.end.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack start.timestamp ({}) precedes previous ack end.timestamp ({})",
+                self.start.timestamp, prev.end.timestamp
+            )));
+        }
+        if self.tail.seq_num < prev.tail.seq_num {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.seq_num ({}) regresses below previous ack tail.seq_num ({})",
+                self.tail.seq_num, prev.tail.seq_num
+            )));
+        }
+        if self.tail.timestamp < prev.tail.timestamp {
+            return Err(ProtocolError::new(format!(
+                "append ack tail.timestamp ({}) regresses below previous ack tail.timestamp ({})",
+                self.tail.timestamp, prev.tail.timestamp
             )));
         }
         Ok(())
@@ -779,7 +811,7 @@ impl ReadStart {
 
 /// Input for [`read`](crate::S2Stream::read), [`read_session`](crate::S2Stream::read_session),
 /// and [`read_batch_session`](crate::S2Stream::read_batch_session) operations.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ReadInput {
     start: ReadStart,
@@ -788,7 +820,7 @@ pub struct ReadInput {
     bytes: Option<u64>,
     until: Option<u64>,
     wait_secs: Option<u32>,
-    stream_config: Option<StreamConfig>,
+    retry_policy: ReadRetryPolicy,
 }
 
 impl From<ReadStart> for ReadInput {
@@ -810,7 +842,7 @@ impl ReadInput {
             bytes: None,
             until: None,
             wait_secs: None,
-            stream_config: None,
+            retry_policy: ReadRetryPolicy::default(),
         }
     }
 
@@ -850,10 +882,10 @@ impl ReadInput {
         self.wait_secs
     }
 
-    /// Return the stream configuration to apply if the stream is created on read, if set.
+    /// Return the configured retry policy (`T5b`).
     #[must_use]
-    pub fn stream_config(&self) -> Option<&StreamConfig> {
-        self.stream_config.as_ref()
+    pub fn retry_policy(&self) -> ReadRetryPolicy {
+        self.retry_policy
     }
 
     /// Set the starting position.
@@ -871,6 +903,12 @@ impl ReadInput {
     /// Set the limit on number of records.
     ///
     /// Defaults to `1000` for non-streaming [`read`](crate::S2Stream::read).
+    ///
+    /// For [`read_session`](crate::S2Stream::read_session) and
+    /// [`read_batch_session`](crate::S2Stream::read_batch_session), `count` must be at least `1`
+    /// when set (`0` fails with
+    /// [`ReadError::Validation`](crate::error::ReadError::Validation) when the
+    /// session is opened).
     pub fn with_count(self, count: u64) -> Self {
         Self {
             count: Some(count),
@@ -881,6 +919,12 @@ impl ReadInput {
     /// Set the limit on total metered bytes of records.
     ///
     /// Defaults to `1 MiB` for non-streaming [`read`](crate::S2Stream::read).
+    ///
+    /// For [`read_session`](crate::S2Stream::read_session) and
+    /// [`read_batch_session`](crate::S2Stream::read_batch_session), `bytes` must be at least `1`
+    /// when set (`0` fails with
+    /// [`ReadError::Validation`](crate::error::ReadError::Validation) when the
+    /// session is opened).
     pub fn with_bytes(self, bytes: u64) -> Self {
         Self {
             bytes: Some(bytes),
@@ -900,7 +944,9 @@ impl ReadInput {
 
     /// Set the number of seconds to wait for new records before stopping.
     ///
-    /// Will be clamped to `60` seconds for [`read`](crate::S2Stream::read).
+    /// Will be clamped to `60` seconds by the server for [`read`](crate::S2Stream::read), which
+    /// replays `wait_secs` unchanged on each retry with a per-attempt timeout of
+    /// `request_timeout + wait_secs`.
     ///
     /// Defaults to:
     /// - `0` (no wait) for [`read`](crate::S2Stream::read).
@@ -917,24 +963,38 @@ impl ReadInput {
         }
     }
 
-    /// Set the stream configuration to apply if the stream is created on read.
+    /// Set the retry policy for retryable failures (`T5b`).
     ///
-    /// Unset fields inherit the basin's default stream configuration. Ignored if the stream
-    /// already exists.
-    pub fn with_stream_config(self, stream_config: StreamConfig) -> Self {
+    /// Applies to unary [`S2Stream::read`](crate::S2Stream::read),
+    /// [`S2Stream::read_session`](crate::S2Stream::read_session), and
+    /// [`S2Stream::read_batch_session`](crate::S2Stream::read_batch_session).
+    /// Non-retryable failures and [`S2::close`](crate::S2::close) stop retries immediately;
+    /// dropping a unary `read` future cancels the call, whereas dropping a session `next()`
+    /// future cancels only that wait (closing or dropping the session stops it).
+    ///
+    /// Defaults to [`ReadRetryPolicy::Budgeted`].
+    pub fn with_retry_policy(self, retry_policy: ReadRetryPolicy) -> Self {
         Self {
-            stream_config: Some(stream_config),
+            retry_policy,
             ..self
         }
     }
 
-    pub(crate) fn into_api_parts(
-        self,
-    ) -> (
-        api::stream::ReadStart,
-        api::stream::ReadEnd,
-        Option<StreamConfig>,
-    ) {
+    pub(crate) fn validate_for_session(&self) -> Result<(), ValidationError> {
+        if self.count == Some(0) {
+            return Err(ValidationError::new(
+                "read session count must be at least 1",
+            ));
+        }
+        if self.bytes == Some(0) {
+            return Err(ValidationError::new(
+                "read session bytes must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_api_parts(self) -> (api::stream::ReadStart, api::stream::ReadEnd) {
         let (seq_num, timestamp, tail_offset) = match self.start {
             ReadStart::SeqNum(n) => (Some(n), None, None),
             ReadStart::Timestamp(t) => (None, Some(t), None),
@@ -953,7 +1013,7 @@ impl ReadInput {
             until: self.until,
             wait: self.wait_secs,
         };
-        (start, end, self.stream_config)
+        (start, end)
     }
 }
 
@@ -987,18 +1047,18 @@ impl SequencedRecord {
 
     /// Whether this is a command record (exactly one header with an empty name).
     #[must_use]
-    pub fn is_command_record(&self) -> bool {
+    pub fn is_command(&self) -> bool {
         self.headers.len() == 1 && self.headers[0].name.is_empty()
     }
 
     /// Decode this record as a recognized [`Command`] (`fence` or `trim`), if applicable.
     ///
     /// Returns `None` for regular records, unrecognized future command types, or malformed
-    /// command payloads. Use [`is_command_record`](Self::is_command_record) to distinguish any
-    /// command record (including unrecognized future commands) from regular data records.
+    /// command payloads. Use [`is_command`](Self::is_command) to distinguish any command record
+    /// (including unrecognized future commands) from regular data records.
     #[must_use]
     pub fn command(&self) -> Option<Command> {
-        if !self.is_command_record() {
+        if !self.is_command() {
             return None;
         }
         match self.headers[0].value.as_ref() {
@@ -1019,6 +1079,8 @@ impl SequencedRecord {
     }
 
     /// Return the metered byte size of this record.
+    ///
+    /// Computed as `8 + 2 * headers.len() + sum(name.len() + value.len()) + body.len()`.
     #[must_use]
     pub fn metered_bytes(&self) -> usize {
         record_metered_bytes(&self.headers, &self.body)
@@ -1031,12 +1093,6 @@ impl SequencedRecord {
             headers: value.headers.into_iter().map(Header::from_proto).collect(),
             timestamp: value.timestamp,
         }
-    }
-}
-
-impl MeteredBytes for SequencedRecord {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }
 
@@ -1053,7 +1109,7 @@ pub struct ReadBatch {
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of
     /// the last record.
     ///
-    /// It will only be present when reading recent records.
+    /// Present only when reading recent records or upon reaching the tail.
     pub tail: Option<StreamPosition>,
 }
 
@@ -1083,11 +1139,5 @@ impl ReadBatch {
                 .collect(),
             tail: batch.tail.map(StreamPosition::from_proto),
         }
-    }
-}
-
-impl MeteredBytes for ReadBatch {
-    fn metered_bytes(&self) -> usize {
-        Self::metered_bytes(self)
     }
 }

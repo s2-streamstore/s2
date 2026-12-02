@@ -14,26 +14,22 @@ mod tests;
 pub use bytes::Bytes;
 /// Wall-clock UTC timestamp.
 pub use jiff::Timestamp;
-/// Rustls cryptographic provider for [`S2Config::with_rustls_crypto_provider`].
+/// Rustls root certificate store for [`TlsConfig::with_root_cert_store`].
+pub use rustls::RootCertStore;
+/// Rustls cryptographic provider for [`TlsConfig::with_crypto_provider`].
 pub use rustls::crypto::CryptoProvider;
+/// Rustls DER-encoded X.509 certificate for populating a [`RootCertStore`].
+pub use rustls::pki_types::CertificateDer;
 /// Access token ID.
 ///
-/// **Note:** It must be unique to the account and between 1 and 96 bytes in length, and must
-/// not contain NUL bytes.
+/// **Note:** It must be unique to the account, between 1 and 96 bytes in length, must not be
+/// `"."` or `".."`, and must not contain NUL bytes.
 pub use s2_common::access::AccessTokenId;
-/// Prefix filter for [`ListAccessTokensInput::with_prefix`]. Must not contain NUL bytes.
-pub use s2_common::access::AccessTokenIdPrefix;
-/// Cursor for [`ListAccessTokensInput::with_start_after`]. Must not contain NUL bytes.
-pub use s2_common::access::AccessTokenIdStartAfter;
 /// Basin name.
 ///
 /// **Note:** It must be globally unique and between 8 and 48 bytes in length. It can only
 /// comprise lowercase letters, numbers, and hyphens. It cannot begin or end with a hyphen.
 pub use s2_common::basin::BasinName;
-/// Prefix filter for [`ListBasinsInput::with_prefix`].
-pub use s2_common::basin::BasinNamePrefix;
-/// Cursor for [`ListBasinsInput::with_start_after`].
-pub use s2_common::basin::BasinNameStartAfter;
 /// Location name.
 ///
 /// **Note:** It must be between 1 and 64 characters in length and can only comprise ASCII
@@ -53,21 +49,13 @@ pub use s2_common::network_policy::NetworkPolicySelector;
 /// **Note:** It must be unique to the account and between 1 and 96 bytes in length, and can
 /// only comprise ASCII letters, numbers, hyphens, and underscores.
 pub use s2_common::network_policy::NetworkPolicySlug;
-/// Prefix filter for [`ListNetworkPoliciesInput::with_prefix`].
-pub use s2_common::network_policy::NetworkPolicySlugPrefix;
-/// Cursor for [`ListNetworkPoliciesInput::with_start_after`].
-pub use s2_common::network_policy::NetworkPolicySlugStartAfter;
 /// AWS VPC endpoint ID, e.g. `vpce-0a1b2c3d4e5f67890`.
 pub use s2_common::network_policy::VpcEndpointId;
 /// Stream name.
 ///
-/// **Note:** It must be unique to the basin and between 1 and 253 bytes in length, and must
-/// not contain NUL bytes.
+/// **Note:** It must be unique to the basin, between 1 and 253 bytes in length, must not be
+/// `"."` or `".."`, and must not contain NUL bytes.
 pub use s2_common::stream::StreamName;
-/// Prefix filter for [`ListStreamsInput::with_prefix`]. Must not contain NUL bytes.
-pub use s2_common::stream::StreamNamePrefix;
-/// Cursor for [`ListStreamsInput::with_start_after`]. Must not contain NUL bytes.
-pub use s2_common::stream::StreamNameStartAfter;
 
 pub(crate) use self::config::AccessToken;
 pub use self::{access::*, config::*, metrics::*, network_policy::*, records::*, resources::*};
@@ -76,24 +64,98 @@ use crate::error::ValidationError;
 /// Record count and metered byte limits for a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BatchLimits {
-    /// Maximum number of records in a batch (`1000`).
-    pub count: usize,
-    /// Maximum metered bytes in a batch (`1 MiB`).
+    /// Maximum number of records.
+    pub records: usize,
+    /// Maximum metered bytes.
     pub bytes: usize,
 }
 
-/// Maximum record batch limits (count and metered bytes).
-pub const RECORD_BATCH_MAX: BatchLimits = BatchLimits {
-    count: s2_common::caps::RECORD_BATCH_MAX.count,
-    bytes: s2_common::caps::RECORD_BATCH_MAX.bytes,
-};
+impl BatchLimits {
+    /// Maximum record batch limits (`1000` records, `1 MiB` metered bytes).
+    ///
+    /// `MAX.bytes` (`1 MiB`) is also the maximum metered size of a single record (`D3`).
+    pub const MAX: Self = Self {
+        records: s2_common::caps::RECORD_BATCH_MAX.count,
+        bytes: s2_common::caps::RECORD_BATCH_MAX.bytes,
+    };
 
-pub(crate) const ONE_MIB: usize = 1024 * 1024;
+    /// Minimum valid record batch limits (`1` record, `8` metered bytes).
+    ///
+    /// `MIN.bytes` (`8`) is also the minimum metered size of a single record (`D3`).
+    pub const MIN: Self = Self {
+        records: 1,
+        bytes: 8,
+    };
+}
+
 pub(crate) const RFC3339_MIN: Timestamp = Timestamp::constant(-62_167_219_200, 0);
+
+macro_rules! impl_open_string_enum_traits {
+    ($ty:ty) => {
+        impl PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                self.as_str() == other.as_str()
+            }
+        }
+
+        impl Eq for $ty {}
+
+        impl PartialOrd for $ty {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $ty {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.as_str().cmp(other.as_str())
+            }
+        }
+
+        impl std::hash::Hash for $ty {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.as_str().hash(state);
+            }
+        }
+
+        impl AsRef<str> for $ty {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl From<&str> for $ty {
+            fn from(value: &str) -> Self {
+                Self::from_known_str(value).unwrap_or_else(|| Self::Unknown(value.to_owned()))
+            }
+        }
+
+        impl From<String> for $ty {
+            fn from(value: String) -> Self {
+                Self::from_known_str(&value).unwrap_or(Self::Unknown(value))
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = std::convert::Infallible;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Ok(Self::from(s))
+            }
+        }
+    };
+}
+pub(crate) use impl_open_string_enum_traits;
 
 pub(crate) fn validate_rfc3339_timestamp(ts: Timestamp) -> Result<Timestamp, ValidationError> {
     if ts < RFC3339_MIN {
-        return Err(ValidationError(format!(
+        return Err(ValidationError::new(format!(
             "timestamp ({ts}) year must be between 0000 and 9999 for RFC 3339"
         )));
     }
@@ -109,7 +171,7 @@ pub(crate) fn validate_metrics_timestamp(
     field: &str,
 ) -> Result<u32, ValidationError> {
     let err = || {
-        ValidationError(format!(
+        ValidationError::new(format!(
             "{field} ({ts}) must be between 0 and {} Unix epoch seconds",
             u32::MAX
         ))
@@ -118,6 +180,23 @@ pub(crate) fn validate_metrics_timestamp(
         return Err(err());
     }
     u32::try_from(ts.as_second()).map_err(|_| err())
+}
+
+pub(crate) fn validate_list_filters<P, S>(
+    prefix: &str,
+    start_after: &str,
+) -> Result<(), ValidationError>
+where
+    P: std::str::FromStr<Err = ValidationError>,
+    S: std::str::FromStr<Err = ValidationError>,
+{
+    if !prefix.is_empty() {
+        prefix.parse::<P>()?;
+    }
+    if !start_after.is_empty() {
+        start_after.parse::<S>()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn request_token() -> String {

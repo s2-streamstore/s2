@@ -181,7 +181,8 @@ pub fn s2_config(compression: Compression) -> Result<S2Config, ValidationError> 
         config = config.with_endpoints(S2Endpoints::from_env()?)
     }
     if std::env::var("S2_SSL_NO_VERIFY").is_ok() {
-        config = config.with_insecure_skip_cert_verification(true);
+        config = config
+            .with_tls(s2_sdk::types::TlsConfig::new().with_insecure_skip_cert_verification(true));
     }
     config = config.with_compression(compression);
     Ok(config)

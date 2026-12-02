@@ -23,7 +23,7 @@ async fn create_list_and_delete_basin() -> Result<(), Box<dyn std::error::Error>
     assert!(basin_info.deleted_at.is_none());
 
     let page = s2
-        .list_basins(ListBasinsInput::new().with_prefix(basin_name.clone().into()))
+        .list_basins(ListBasinsInput::new().with_prefix(basin_name.to_string()))
         .await?;
 
     assert_matches!(
@@ -40,7 +40,7 @@ async fn create_list_and_delete_basin() -> Result<(), Box<dyn std::error::Error>
     s2.delete_basin(basin_name.clone()).await?;
 
     let page = s2
-        .list_basins(ListBasinsInput::new().with_prefix(basin_name.clone().into()))
+        .list_basins(ListBasinsInput::new().with_prefix(basin_name.to_string()))
         .await?;
 
     match page.values.as_slice() {
@@ -161,14 +161,14 @@ async fn ensure_basin_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn list_basins_filters() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = s2();
-    let prefix_1: BasinNamePrefix = uuid().parse().expect("valid basin name prefix");
-    let prefix_2: BasinNamePrefix = uuid().parse().expect("valid basin name prefix");
+    let prefix_1 = uuid();
+    let prefix_2 = uuid();
     let basin_1a: BasinName = format!("{prefix_1}-a").parse().expect("valid basin name");
     let basin_1b: BasinName = format!("{prefix_1}-b").parse().expect("valid basin name");
     let basin_2a: BasinName = format!("{prefix_2}-a").parse().expect("valid basin name");
 
     for name in [&basin_1a, &basin_1b, &basin_2a] {
-        s2.create_basin(CreateBasinInput::new(name.clone())).await?;
+        s2.create_basin(name.clone()).await?;
     }
 
     let by_prefix = s2
@@ -193,7 +193,7 @@ async fn list_basins_filters() -> Result<(), Box<dyn std::error::Error>> {
         .list_basins(
             ListBasinsInput::new()
                 .with_prefix(prefix_1)
-                .with_start_after(basin_1a.as_ref().parse().expect("valid start after")),
+                .with_start_after(basin_1a.to_string()),
         )
         .await?;
     assert_eq!(after.values.len(), 1);
@@ -216,19 +216,17 @@ async fn issue_list_and_revoke_access_token() -> Result<(), Box<dyn std::error::
         .issue_access_token(
             IssueAccessTokenInput::new(
                 token_id.clone(),
-                AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all())
-                    .with_streams(StreamMatcher::Prefix(
-                        "namespace".parse().expect("valid prefix"),
-                    )),
+                AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write())
+                    .with_streams(ResourceSet::prefix("namespace")),
             )
-            .with_expires_at(expires_at)?
+            .with_expires_at(expires_at)
             .with_auto_prefix_streams(true),
         )
         .await?;
     assert!(!token.is_empty());
 
     let page = s2
-        .list_access_tokens(ListAccessTokensInput::new().with_prefix(token_id.clone().into()))
+        .list_access_tokens(ListAccessTokensInput::new().with_prefix(token_id.to_string()))
         .await?;
     let issued = page
         .values
@@ -241,7 +239,7 @@ async fn issue_list_and_revoke_access_token() -> Result<(), Box<dyn std::error::
     s2.revoke_access_token(token_id.clone()).await?;
 
     let page = s2
-        .list_access_tokens(ListAccessTokensInput::new().with_prefix(token_id.clone().into()))
+        .list_access_tokens(ListAccessTokensInput::new().with_prefix(token_id.to_string()))
         .await?;
     assert!(!page.values.iter().any(|t| t.id == token_id));
 
@@ -256,15 +254,14 @@ async fn list_access_tokens_with_prefix_and_limit() -> Result<(), Box<dyn std::e
     let token_id_2: AccessTokenId = format!("{prefix}-b").parse().expect("valid token id");
     let token_id_3: AccessTokenId = format!("{}-c", uuid()).parse().expect("valid token id");
 
-    let scope = AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all());
+    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write());
     for id in [&token_id_1, &token_id_2, &token_id_3] {
         s2.issue_access_token(IssueAccessTokenInput::new(id.clone(), scope.clone()))
             .await?;
     }
 
-    let prefix_parsed: AccessTokenIdPrefix = prefix.parse().expect("valid prefix");
     let by_prefix = s2
-        .list_access_tokens(ListAccessTokensInput::new().with_prefix(prefix_parsed.clone()))
+        .list_access_tokens(ListAccessTokensInput::new().with_prefix(prefix.clone()))
         .await?;
     assert_eq!(by_prefix.values.len(), 2);
     assert!(by_prefix.values.iter().any(|t| t.id == token_id_1));
@@ -273,7 +270,7 @@ async fn list_access_tokens_with_prefix_and_limit() -> Result<(), Box<dyn std::e
     let limited = s2
         .list_access_tokens(
             ListAccessTokensInput::new()
-                .with_prefix(prefix_parsed)
+                .with_prefix(prefix)
                 .with_limit(1),
         )
         .await?;
@@ -295,7 +292,7 @@ async fn issue_access_token_validation_errors() -> Result<(), Box<dyn std::error
         .issue_access_token(
             IssueAccessTokenInput::new(
                 token_id.clone(),
-                AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all()),
+                AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write()),
             )
             .with_auto_prefix_streams(true),
         )
@@ -306,7 +303,7 @@ async fn issue_access_token_validation_errors() -> Result<(), Box<dyn std::error
     });
 
     for scope in [
-        AccessTokenScope::from_op_group_perms(OperationGroupPermissions::new()),
+        AccessTokenScope::from_op_groups(OperationGroupPermissions::new()),
         AccessTokenScope::from_ops(vec![]),
     ] {
         let err = s2

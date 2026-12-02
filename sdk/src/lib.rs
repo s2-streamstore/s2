@@ -54,66 +54,83 @@ HTTP/2 connection pool:
 * Call [`S2::close`] to abort active sessions and in-flight requests and close pooled connections
   immediately. Dropping [`S2`] without calling `close()` keeps the underlying pool alive until all
   derived handles and sessions are dropped.
-* Single-page listings (`list_*`) return a [`Page`](types::Page) with a typed `next_start_after()`
-  cursor helper; full listings (`list_all_*`) return a lazy [`ListStream`](types::ListStream)
+* Single-page listings (`list_*`) return a [`Page`](types::Page) with a `next_start_after()`
+  cursor helper; full listings (`list_all_*`) return a lazy [`Listing`](types::Listing)
   (`Unpin` + `Stream` with an inherent `.next().await` method).
+* Configure optional per-stream [`EncryptionKey`](types::EncryptionKey) or create-on-first-use
+  [`StreamConfig`](types::StreamConfig) once on [`S2Stream`] via [`S2Stream::with_encryption_key`]
+  and [`S2Stream::with_stream_config`]; they apply to both appends and reads opened from that
+  handle.
+* Basin and stream metrics are available directly via [`S2Basin::get_metrics`] and
+  [`S2Stream::get_metrics`] (in addition to [`S2::get_account_metrics`], [`S2::get_basin_metrics`],
+  and [`S2::get_stream_metrics`]).
 
 ## Appending Records
 
 Choose the append surface that matches your workload:
 
-* **Unary**: [`S2Stream::append`] (or [`S2Stream::append_with_stream_config`] when creating a
-  stream on append) sends a single [`AppendInput`](types::AppendInput) batch.
+* **Unary**: [`S2Stream::append`] sends a single [`AppendInput`](types::AppendInput) batch.
 * **High-throughput producer**: [`S2Stream::producer`] returns a [`Producer`](producer::Producer)
   that batches individual [`AppendRecord`](types::AppendRecord)s according to
   [`ProducerConfig`](producer::ProducerConfig) (linger, batch size/count limits, backpressure,
   fencing token, and auto-incrementing `match_seq_num`). Call [`Producer::flush`](producer::Producer::flush)
-  to wait for previously accepted records, observe live queue depth and progress via
+  to wait for previously accepted records, observe live state and progress via
+  [`is_open`](producer::Producer::is_open),
   [`unacked_bytes`](producer::Producer::unacked_bytes),
-  [`unacked_records`](producer::Producer::unacked_records), and
-  [`acked_records`](producer::Producer::acked_records), and call
+  [`unacked_records`](producer::Producer::unacked_records),
+  [`acked_records`](producer::Producer::acked_records), and
+  [`last_ack`](producer::Producer::last_ack), and call
   [`Producer::close`](producer::Producer::close) before dropping so buffered batches are flushed
   cleanly.
 * **Pre-batched pipelining**: [`S2Stream::append_session`] returns an
-  [`AppendSession`](append_session::AppendSession) for submitting pre-formed
-  [`AppendInput`](types::AppendInput)s with backpressure ([`reserve`](append_session::AppendSession::reserve)
-  / [`submit`](append_session::AppendSession::submit)) and live depth accessors
-  ([`unacked_bytes`](append_session::AppendSession::unacked_bytes),
-  [`unacked_batches`](append_session::AppendSession::unacked_batches)). Standalone batching helpers
-  live in [`batching`] ([`Batcher`](batching::Batcher), [`TryBatcher`](batching::TryBatcher),
-  [`batch_iter`](batching::batch_iter), and [`try_batch_iter`](batching::try_batch_iter)).
+  [`AppendSession`](session::AppendSession) for submitting pre-formed
+  [`AppendInput`](types::AppendInput)s with backpressure ([`reserve`](session::AppendSession::reserve)
+  / [`submit`](session::AppendSession::submit)), [`flush`](session::AppendSession::flush),
+  and live state accessors
+  ([`is_open`](session::AppendSession::is_open),
+  [`unacked_bytes`](session::AppendSession::unacked_bytes),
+  [`unacked_batches`](session::AppendSession::unacked_batches),
+  [`acked_batches`](session::AppendSession::acked_batches),
+  [`last_ack`](session::AppendSession::last_ack)). Standalone batching helpers
+  live in [`batching`] ([`BatchAccumulator`](batching::BatchAccumulator),
+  [`BatchIter`](batching::BatchIter), [`TryBatchIter`](batching::TryBatchIter),
+  [`Batcher`](batching::Batcher), and [`TryBatcher`](batching::TryBatcher)).
 
 ## Reading Records
 
 * **Unary**: [`S2Stream::read`] fetches a single [`ReadBatch`](types::ReadBatch) configured via
   [`ReadInput`](types::ReadInput) (or a [`ReadStart`](types::ReadStart) directly).
 * **Continuous sessions**: [`S2Stream::read_session`] yields individual
-  [`SequencedRecord`](types::SequencedRecord)s via [`ReadSession`](read_session::ReadSession), and
+  [`SequencedRecord`](types::SequencedRecord)s via [`ReadSession`](session::ReadSession), and
   [`S2Stream::read_batch_session`] yields server batches via
-  [`ReadBatchSession`](read_session::ReadBatchSession). Both open synchronously, expose an
-  inherent `.next().await` method (as well as [`futures_core::Stream`]), reconnect automatically
-  according to [`ReadSessionConfig`](read_session::ReadSessionConfig), and provide
-  [`ReadSessionState`](read_session::ReadSessionState) / [`caught_up`](read_session::ReadSession::caught_up)
-  for concurrent progress observation. (Note: [`caught_up`](read_session::ReadSession::caught_up)
-  only observes session progress and does not drive reading; always poll `.next()` concurrently.)
+  [`ReadBatchSession`](session::ReadBatchSession). Both open synchronously, accept the same
+  [`ReadInput`](types::ReadInput) (or [`ReadStart`](types::ReadStart)), expose an inherent
+  `.next().await` method (as well as [`futures_core::Stream`]), reconnect automatically according
+  to [`ReadRetryPolicy`](types::ReadRetryPolicy), expose live state accessors including
+  [`is_open`](session::ReadSession::is_open), and provide
+  [`until_caught_up`](session::ReadSession::until_caught_up) for pull-driven catch-up before
+  switching to live tailing.
 
 ## Error Handling
 
 Every operation returns the narrowest flat error enum for its surface:
 
 * [`RequestError`](error::RequestError) — account, basin, stream-management, and metrics ops
-* [`ReadError`](error::ReadError) / [`ReadSessionError`](error::ReadSessionError) — `check_tail`, unary reads, and continuous read sessions
-* [`AppendError`](error::AppendError) / [`AppendSessionError`](error::AppendSessionError) — unary appends, append sessions, and producers
-* [`ClientClosedError`](error::ClientClosedError) — returned synchronously by session/producer openers when the client has been closed via [`S2::close`]
-* [`ValidationError`](error::ValidationError) — returned by client constructors, [`with_retry`](S2::with_retry), and validated type builders
+* [`ReadError`](error::ReadError) — `check_tail`, unary reads, and opening/iterating continuous read sessions
+* [`AppendError`](error::AppendError) — unary appends, and opening/using append sessions and producers
+* [`ValidationError`](error::ValidationError) — returned by client constructors, [`with_retry`](S2::with_retry), [`S2Stream::with_stream_config`], standalone batchers, and validated value types
 
-All of these convert into [`S2Error`]; [`S2Error`] and the five operation error enums expose
+All of these convert into [`S2Error`]; [`S2Error`] and the three operation error enums expose
 [`is_retryable`](S2Error::is_retryable),
 [`has_no_side_effects`](S2Error::has_no_side_effects),
-[`server_error`](S2Error::server_error), [`known_code`](S2Error::known_code), and
-[`has_error_code`](S2Error::has_error_code), and wrapper-bearing enums also expose
-[`root_cause`](S2Error::root_cause) to unwrap nested [`IndefiniteAppend`](S2Error::IndefiniteAppend)
-and [`SessionClosed`](S2Error::SessionClosed) wrappers.
+[`server_error`](S2Error::server_error), [`error_code`](S2Error::error_code), and
+[`has_error_code`](S2Error::has_error_code). [`S2Error`] and
+[`AppendError`](error::AppendError) also expose
+[`final_attempt_error`](S2Error::final_attempt_error) and
+[`session_failure`](S2Error::session_failure) (one level) alongside
+[`root_cause`](S2Error::root_cause) (recursive) to unwrap nested
+[`IndefiniteAppend`](S2Error::IndefiniteAppend) and [`SessionClosed`](S2Error::SessionClosed)
+wrappers.
 
 ## Reconfiguration
 
@@ -152,16 +169,21 @@ store). Optional features:
   `rustls-native-roots` and `rustls-webpki-roots` are enabled, the SDK tries native roots first and
   falls back to `webpki-roots` if no native roots are available.
 * Provider resolution order for HTTPS endpoints:
-  1. An explicit provider set on [`S2Config`] (`with_rustls_crypto_provider`,
-     `with_rustls_aws_lc_rs_crypto_provider`, or `with_rustls_ring_crypto_provider`).
+  1. An explicit provider set on [`TlsConfig`](types::TlsConfig) via [`S2Config::with_tls`]
+     ([`with_crypto_provider`](types::TlsConfig::with_crypto_provider),
+     `with_aws_lc_rs_crypto_provider`, or `with_ring_crypto_provider`).
   2. Rustls's process-global default installed via [`CryptoProvider::install_default`](types::CryptoProvider::install_default) (for
      example, a FIPS-validated provider).
   3. Compile-time feature fallback (`rustls-aws-lc-rs`, then `rustls-ring`).
 
   Plaintext `http://` endpoints do not require a TLS provider. When building with
   `default-features = false`, enable at least one root-store feature (`rustls-native-roots` or
-  `rustls-webpki-roots`) for HTTPS endpoints, plus a crypto provider (via feature,
-  [`CryptoProvider::install_default`](types::CryptoProvider::install_default), or [`S2Config::with_rustls_crypto_provider`]).
+  `rustls-webpki-roots`) or pass a custom [`RootCertStore`](types::RootCertStore) (populated with
+  [`CertificateDer`](types::CertificateDer)) via
+  [`TlsConfig::with_root_cert_store`](types::TlsConfig::with_root_cert_store) for HTTPS endpoints,
+  plus a crypto provider (via feature,
+  [`CryptoProvider::install_default`](types::CryptoProvider::install_default), or
+  [`TlsConfig::with_crypto_provider`](types::TlsConfig::with_crypto_provider)).
 
 # Integration tests with s2-lite
 
@@ -194,36 +216,45 @@ issue.
 #![warn(missing_docs)]
 
 mod api;
+mod cancel;
 mod client;
+mod limits;
 mod reconnect;
-mod send_gate;
-mod session;
+mod timer;
 
 pub mod batching;
 pub mod error;
 mod ops;
 pub mod producer;
 mod retry;
+pub mod session;
 pub mod types;
 
 pub use error::S2Error;
 pub use ops::{S2, S2Basin, S2Stream};
 pub use types::{S2Config, S2Endpoints};
-/// Append session for pipelining multiple appends with backpressure control.
+
+/// Zero-lock `Sync` wrapper around a `Send` value accessed exclusively via `&mut self`.
 ///
-/// See [`AppendSession`](append_session::AppendSession).
-pub mod append_session {
-    pub use crate::session::append::{
-        AppendSession, AppendSessionConfig, BatchSubmitPermit, BatchSubmitTicket,
-    };
+/// Uses [`std::sync::Mutex::get_mut`] solely to opt into `Sync` (`Mutex<T>: Sync` for `T: Send`)
+/// without ever locking at runtime or adding an external crate dependency.
+pub(crate) struct SyncCell<T>(std::sync::Mutex<T>);
+
+impl<T> SyncCell<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
-/// Continuous read sessions for streaming records or batches with automatic reconnect.
-///
-/// See [`ReadSession`](read_session::ReadSession) and
-/// [`ReadBatchSession`](read_session::ReadBatchSession).
-pub mod read_session {
-    pub use crate::session::read::{
-        CaughtUp, ReadBatchSession, ReadSession, ReadSessionConfig, ReadSessionRetryPolicy,
-        ReadSessionState,
-    };
+
+/// Conformance test hook for `api/specs/sdk/vectors/retry_after.json` (`T3`).
+#[doc(hidden)]
+#[cfg(feature = "_hidden")]
+pub fn parse_retry_after_ms_values(values: &[&str]) -> Option<std::time::Duration> {
+    retry::parse_retry_after_ms_values(values)
 }

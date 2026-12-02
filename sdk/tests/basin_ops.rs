@@ -122,7 +122,7 @@ async fn list_streams_pagination_and_filters(
         .create_stream(CreateStreamInput::new(eu_name.clone()))
         .await?;
 
-    let ca_prefix: StreamNamePrefix = format!("{root}/ca/").parse().expect("valid prefix");
+    let ca_prefix = format!("{root}/ca/");
 
     // Prefix filter returns matching streams in lexicographic order.
     let by_prefix = basin
@@ -146,7 +146,7 @@ async fn list_streams_pagination_and_filters(
         .list_streams(
             ListStreamsInput::new()
                 .with_prefix(ca_prefix.clone())
-                .with_start_after(ca_names[1].clone().into())
+                .with_start_after(ca_names[1].to_string())
                 .with_limit(2),
         )
         .await?;
@@ -157,7 +157,7 @@ async fn list_streams_pagination_and_filters(
         .list_streams(
             ListStreamsInput::new()
                 .with_prefix(ca_prefix.clone())
-                .with_start_after(ca_names[2].clone().into()),
+                .with_start_after(ca_names[2].to_string()),
         )
         .await?;
     assert!(empty.values.is_empty());
@@ -198,7 +198,7 @@ async fn create_stream_configs(basin: &SharedS2Basin) -> Result<(), RequestError
     let s1 = unique_stream_name();
     let full = StreamConfig::new()
         .with_storage_class("standard")
-        .with_retention_policy(RetentionPolicy::Age(86400))
+        .with_retention_policy(RetentionPolicy::AgeSecs(86400))
         .with_timestamping(
             TimestampingConfig::new()
                 .with_mode(TimestampingMode::ClientRequire)
@@ -212,7 +212,7 @@ async fn create_stream_configs(basin: &SharedS2Basin) -> Result<(), RequestError
     assert_eq!(retrieved.storage_class(), Some("standard"));
     assert_eq!(
         retrieved.retention_policy(),
-        Some(&RetentionPolicy::Age(86400))
+        Some(&RetentionPolicy::AgeSecs(86400))
     );
     assert_eq!(
         retrieved.timestamping().and_then(|t| t.mode()),
@@ -323,7 +323,7 @@ async fn reconfigure_stream_configs(basin: &SharedS2Basin) -> Result<(), Request
             stream_name.clone(),
             StreamReconfiguration::new()
                 .with_storage_class("standard")
-                .with_retention_policy(RetentionPolicy::Age(3600))
+                .with_retention_policy(RetentionPolicy::AgeSecs(3600))
                 .with_timestamping(
                     TimestampingReconfiguration::new()
                         .with_mode(TimestampingMode::ClientPrefer)
@@ -333,7 +333,10 @@ async fn reconfigure_stream_configs(basin: &SharedS2Basin) -> Result<(), Request
         )
         .await?;
     assert_eq!(config.storage_class(), Some("standard"));
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
     assert_eq!(
         config.delete_on_empty().map(|d| d.min_age_secs()),
         Some(3600)
@@ -352,7 +355,7 @@ async fn reconfigure_stream_configs(basin: &SharedS2Basin) -> Result<(), Request
     assert_eq!(retrieved.storage_class(), Some("standard"));
     assert_eq!(
         retrieved.retention_policy(),
-        Some(&RetentionPolicy::Age(3600))
+        Some(&RetentionPolicy::AgeSecs(3600))
     );
 
     // Partial update modifies only timestamping while preserving retention_policy.
@@ -368,7 +371,7 @@ async fn reconfigure_stream_configs(basin: &SharedS2Basin) -> Result<(), Request
         .await?;
     assert_eq!(
         partial.retention_policy(),
-        Some(&RetentionPolicy::Age(3600))
+        Some(&RetentionPolicy::AgeSecs(3600))
     );
     assert_eq!(
         partial.timestamping().and_then(|t| t.mode()),
@@ -450,12 +453,12 @@ async fn stream_management_errors_and_delete_idempotency(
     );
 
     // Invalid retention age 0 rejected on create and reconfigure.
-    let bad_create = basin
-        .create_stream(
-            CreateStreamInput::new(unique_stream_name())
-                .with_config(StreamConfig::new().with_retention_policy(RetentionPolicy::Age(0))),
-        )
-        .await;
+    let bad_create =
+        basin
+            .create_stream(CreateStreamInput::new(unique_stream_name()).with_config(
+                StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(0)),
+            ))
+            .await;
     assert_matches!(
         bad_create,
         Err(RequestError::Server(ServerError { code, .. })) => {
@@ -466,7 +469,7 @@ async fn stream_management_errors_and_delete_idempotency(
     let bad_reconf = basin
         .reconfigure_stream(
             stream_name.clone(),
-            StreamReconfiguration::new().with_retention_policy(RetentionPolicy::Age(0)),
+            StreamReconfiguration::new().with_retention_policy(RetentionPolicy::AgeSecs(0)),
         )
         .await;
     assert_matches!(

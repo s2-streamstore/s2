@@ -1,7 +1,7 @@
 [package]
 name = "s2-sdk"
 description = "Rust SDK for S2"
-version = "0.51.0"
+version = "0.53.0"
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/s2-streamstore/s2/tree/main/sdk"
@@ -21,7 +21,7 @@ features = [
 
 [features]
 default = ["rustls-aws-lc-rs", "rustls-native-roots"]
-_hidden = []
+_hidden = ["dep:async-trait"]
 rustls-aws-lc-rs = ["hyper-rustls/aws-lc-rs", "rustls/aws-lc-rs"]
 rustls-native-roots = ["hyper-rustls/native-tokio"]
 rustls-ring = ["hyper-rustls/ring", "rustls/ring"]
@@ -29,16 +29,14 @@ rustls-webpki-roots = ["hyper-rustls/webpki-tokio"]
 
 [dependencies]
 async-stream = { workspace = true }
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 flate2.workspace = true
 futures-core = { workspace = true }
 futures-util = { workspace = true }
-h2 = "0.4"
+h2 = "0.4.21"
 http = { workspace = true }
-http-body = "1"
-http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "tls12"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }

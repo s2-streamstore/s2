@@ -1,5 +1,11 @@
 //! Internal compression and buffer sizing helpers shared across workspace crates.
 
+/// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
+pub const COMPRESSION_THRESHOLD_BYTES: usize = 1024;
+
+/// Zstd compression level shared across S2S frames and unary HTTP bodies (`C6`).
+pub const ZSTD_COMPRESSION_LEVEL: i32 = 1;
+
 /// Maximum zstd decoder window log (2^24 = 16 MiB).
 ///
 /// Covers standard streaming zstd encoders (e.g. 8 MiB default `windowLog=23`) while bounding
@@ -16,7 +22,7 @@ pub fn shrink_if_excess_slack(buf: &mut Vec<u8>, min_slack: usize) {
 
 /// Upper bound on compressed output size for `raw_len` bytes of incompressible input.
 ///
-/// Covers libzstd's `ZSTD_COMPRESSBOUND` and gzip's framing/stored-block overhead so
+/// Covers gzip's framing/stored-block overhead (and libzstd's `ZSTD_COMPRESSBOUND`) so
 /// incompressible payloads do not overflow and reallocate mid-write.
 #[must_use]
 pub const fn compressed_capacity_bound(raw_len: usize) -> usize {

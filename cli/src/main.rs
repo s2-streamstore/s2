@@ -628,7 +628,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 print_token_activity(&metrics);
             } else if billable_usage {
                 print_time_range(range.as_ref());
-                let by_interval = range.is_some_and(|range| range.interval().is_some());
+                let by_interval = range.is_some_and(|range| range.interval.is_some());
                 print_estimated_billable_usage(&metrics, by_interval);
             } else {
                 print_metrics(&metrics, output, range.as_ref());
@@ -817,7 +817,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 for record in &batch.records {
                                     write_record(record, &mut writer, args.format).await?;
                                     let skip_newline = matches!(args.format, RecordFormat::Text)
-                                        && record.is_command_record();
+                                        && record.is_command();
                                     if !skip_newline {
                                         writer
                                             .write_all(b"\n")
@@ -861,7 +861,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             Some(Ok(record)) => {
                                 write_record(&record, &mut writer, args.format).await?;
                                 let skip_newline = matches!(args.format, RecordFormat::Text)
-                                    && record.is_command_record();
+                                    && record.is_command();
                                 if !skip_newline {
                                     writer
                                         .write_all(b"\n")
@@ -920,7 +920,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             );
 
             let mut stream_config = SdkStreamConfig::new()
-                .with_retention_policy(RetentionPolicy::Age(3600))
+                .with_retention_policy(RetentionPolicy::AgeSecs(3600))
                 .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(60))
                 .with_timestamping(
                     TimestampingConfig::new()
@@ -1119,7 +1119,7 @@ async fn write_record(
 ) -> Result<(), CliError> {
     match format {
         RecordFormat::Text => {
-            if record.is_command_record() {
+            if record.is_command() {
                 let cmd_desc = match record.command() {
                     Some(SdkCommand::Fence { fencing_token }) => {
                         format!("new fencing token \"{fencing_token}\"")
@@ -1198,9 +1198,12 @@ fn print_estimated_billable_usage(metrics: &[Metric], by_interval: bool) {
     print!("{rendered}");
 }
 
-fn print_time_range(range: Option<&s2_sdk::types::TimeRangeAndInterval>) {
+fn print_time_range(range: Option<&ops::MetricsRange>) {
     if let Some(range) = range {
-        print!("{}", metrics::render_time_range(range.start(), range.end()));
+        print!(
+            "{}",
+            metrics::render_time_range(range.span.start, range.span.end)
+        );
     }
 }
 
@@ -1209,7 +1212,7 @@ fn print_time_range(range: Option<&s2_sdk::types::TimeRangeAndInterval>) {
 fn print_metrics(
     metrics: &[Metric],
     output: cli::MetricsOutput,
-    range: Option<&s2_sdk::types::TimeRangeAndInterval>,
+    range: Option<&ops::MetricsRange>,
 ) {
     if output == cli::MetricsOutput::Json {
         println!(
@@ -1226,7 +1229,7 @@ fn print_metrics(
     }
 
     print_time_range(range);
-    let summed = range.is_some_and(|range| range.interval().is_none());
+    let summed = range.is_some_and(|range| range.interval.is_none());
     if summed {
         let series: Vec<_> = metrics
             .iter()

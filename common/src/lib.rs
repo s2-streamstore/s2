@@ -17,38 +17,35 @@ pub mod resources;
 pub mod stream;
 mod strings;
 
+/// Input or configuration validation error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct ValidationError(pub String);
+#[error("{message}")]
+#[non_exhaustive]
+pub struct ValidationError {
+    /// Diagnostic detail describing why validation failed.
+    pub message: String,
+}
 
 impl ValidationError {
-    /// Create a new [`ValidationError`] with the given message.
+    /// Construct a [`ValidationError`] with the given diagnostic message.
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-
-    /// Return the human-readable validation error message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.0
+        Self {
+            message: message.into(),
+        }
     }
 }
 
 impl From<String> for ValidationError {
-    fn from(value: String) -> Self {
-        ValidationError(value)
+    fn from(message: String) -> Self {
+        Self { message }
     }
 }
 
 impl From<&str> for ValidationError {
-    fn from(value: &str) -> Self {
-        ValidationError(value.to_owned())
-    }
-}
-
-impl From<record::FencingTokenTooLongError> for ValidationError {
-    fn from(e: record::FencingTokenTooLongError) -> Self {
-        ValidationError(e.to_string())
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+        }
     }
 }

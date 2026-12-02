@@ -249,9 +249,15 @@ impl std::fmt::Display for TokenSource {
 }
 
 fn is_auth_error(err: &SdkError) -> bool {
-    err.root_cause()
-        .known_code()
-        .is_some_and(ErrorCode::is_auth_error)
+    matches!(
+        err.root_cause().error_code(),
+        Some(
+            ErrorCode::Authn
+                | ErrorCode::PermissionDenied
+                | ErrorCode::AccessTokenNotFound
+                | ErrorCode::NetworkPolicyDenied
+        )
+    )
 }
 
 fn is_network_policy_denied(err: &SdkError) -> bool {
@@ -396,8 +402,8 @@ mod tests {
         #[case] expected: &str,
     ) {
         let sdk_error = || {
-            S2Error::Validation(s2_sdk::error::ValidationError(
-                "invalid access token: bad".into(),
+            S2Error::Validation(s2_sdk::error::ValidationError::new(
+                "invalid access token: bad",
             ))
         };
         for error in [
@@ -414,8 +420,8 @@ mod tests {
 
     #[test]
     fn operation_error_report_does_not_duplicate_sdk_error() {
-        let sdk_error = S2Error::Validation(s2_sdk::error::ValidationError(
-            "stream_not_found: stream 'my-stream' does not exist".into(),
+        let sdk_error = S2Error::Validation(s2_sdk::error::ValidationError::new(
+            "stream_not_found: stream 'my-stream' does not exist",
         ));
         let rendered = format!(
             "{:?}",

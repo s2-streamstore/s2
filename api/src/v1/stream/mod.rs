@@ -150,8 +150,8 @@ pub struct ReadStart {
     /// Start from number of records before the next sequence number.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub tail_offset: Option<u64>,
-    /// Start reading from the tail if the requested position is beyond it.
-    /// Otherwise, a `416 Range Not Satisfiable` response is returned.
+    /// Start reading from the tail if the requested position is beyond it (`seq_num > tail.seq_num` or `timestamp > tail.timestamp`).
+    /// Without `clamp`, such a request returns `416 Range Not Satisfiable`.
     #[cfg_attr(feature = "utoipa", param(value_type = bool, required = false))]
     pub clamp: Option<bool>,
 }
@@ -166,8 +166,8 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
             (None, None, Some(tail_offset)) => s2_common::stream::ReadFrom::TailOffset(tail_offset),
             (None, None, None) => s2_common::stream::ReadFrom::TailOffset(0),
             _ => {
-                return Err(s2_common::ValidationError(
-                    "only one of seq_num, timestamp, or tail_offset can be provided".to_owned(),
+                return Err(s2_common::ValidationError::new(
+                    "only one of seq_num, timestamp, or tail_offset can be provided",
                 ));
             }
         };
@@ -190,12 +190,15 @@ pub struct ReadEnd {
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
+    /// Since record timestamps never decrease, a read at the tail stops without waiting once `tail.timestamp >= until`.
     #[cfg_attr(feature = "utoipa", param(value_type = record::Timestamp, required = false))]
     pub until: Option<record::Timestamp>,
     /// Duration in seconds to wait for new records.
     /// The default duration is 0 if there is a bound on `count`, `bytes`, or `until`, and otherwise infinite.
     /// Non-streaming reads are always bounded on `count` and `bytes`, so you can achieve long poll semantics by specifying a non-zero duration up to 60 seconds.
     /// In the context of an SSE or S2S streaming read, the duration will bound how much time can elapse between records throughout the lifetime of the session.
+    /// When `wait` is 0 (explicitly or by default), a unary read that reaches the tail with no records returns `416` unless stopped first by `count`, `bytes`, or `until`.
+    /// When a streaming read ends cleanly at the tail without exhausting `count` or `bytes`, its final message carries `tail` (see `ReadBatch.tail`).
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,
 }
@@ -204,12 +207,8 @@ impl From<ReadEnd> for s2_common::stream::ReadEnd {
     fn from(value: ReadEnd) -> Self {
         Self {
             limit: s2_common::read_extent::ReadLimit::from_count_and_bytes(
-                value
-                    .count
-                    .map(|c| usize::try_from(c).unwrap_or(usize::MAX)),
-                value
-                    .bytes
-                    .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+                value.count,
+                value.bytes,
             ),
             until: value.until.into(),
             wait: value.wait.map(|w| Duration::from_secs(w as u64)),
@@ -387,7 +386,7 @@ impl AppendRecord {
         };
 
         s2_common::stream::AppendRecord::try_from(parts)
-            .map_err(|e| s2_common::ValidationError(e.to_string()))
+            .map_err(|e| s2_common::ValidationError::new(e.to_string()))
     }
 }
 
@@ -473,7 +472,7 @@ pub struct ReadBatch {
     /// This can only be empty in response to a unary read (i.e. not SSE), if the request cannot be satisfied without violating an explicit bound (`count`, `bytes`, `until`, or `wait`).
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
-    /// This will only be present when reading recent records.
+    /// Present only when reading recent records or upon reaching the tail. On a `200` unary read that reaches the tail without exhausting the effective `count` or `bytes` limit, `tail` is always populated. On a streaming read, reaching the tail without exhausting `count` or `bytes` is always signaled by either a `batch` with `tail.seq_num` one past its last record or an immediate `ping` event carrying `tail` (both when switching to live following and as a final message before `[DONE]` when ending cleanly at the tail).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<StreamPosition>,
 }

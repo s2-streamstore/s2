@@ -4,10 +4,7 @@ use std::time::Duration;
 
 use assert_matches::assert_matches;
 use common::{S2Stream, SharedS2Basin, s2, s2_config, unique_basin_name, unique_stream_name};
-use s2_sdk::{
-    append_session::AppendSessionConfig, error::*, producer::ProducerConfig,
-    read_session::ReadSessionConfig, types::*,
-};
+use s2_sdk::{error::*, producer::ProducerConfig, session::AppendSessionConfig, types::*};
 use test_context::test_context;
 
 fn now_millis() -> u64 {
@@ -23,21 +20,18 @@ fn past_millis(offset_ms: u64) -> u64 {
 async fn append_and_check_tail(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(stream.check_tail().await?.seq_num, 0);
 
-    let ack1 = stream.append(AppendRecord::new("lorem")?).await?;
+    let ack1 = stream.append(AppendRecord::new("lorem")).await?;
     assert_eq!(ack1.start.seq_num, 0);
     assert_eq!(ack1.end.seq_num, 1);
     assert_eq!(ack1.tail.seq_num, 1);
     assert_eq!(stream.check_tail().await?.seq_num, 1);
 
-    let ack2 = stream.append(AppendRecord::new("ipsum")?).await?;
+    let ack2 = stream.append(AppendRecord::new("ipsum")).await?;
     assert_eq!(ack2.start.seq_num, 1);
     assert_eq!(ack2.end.seq_num, 2);
 
     let ack3 = stream
-        .append(AppendInput::new(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("dolor")?,
-            AppendRecord::new("sit")?,
-        ])?))
+        .append([AppendRecord::new("dolor"), AppendRecord::new("sit")])
         .await?;
     assert_eq!(ack3.start.seq_num, 2);
     assert_eq!(ack3.end.seq_num, 4);
@@ -49,13 +43,13 @@ async fn append_and_check_tail(stream: &S2Stream) -> Result<(), Box<dyn std::err
 #[test_context(S2Stream)]
 #[tokio_shared_rt::test(shared)]
 async fn append_record_shapes(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
-    let input = AppendInput::new(AppendRecordBatch::try_from_iter([
-        AppendRecord::new("")?,
-        AppendRecord::new("lorem")?.with_headers([Header::new("key1", "value1")])?,
-        AppendRecord::new("ipsum")?
-            .with_headers([Header::new("key2", ""), Header::new("key3", "value3")])?,
-        AppendRecord::new("dolor")?,
-    ])?);
+    let input = AppendInput::new([
+        AppendRecord::new(""),
+        AppendRecord::new("lorem").with_headers([Header::new("key1", "value1")]),
+        AppendRecord::new("ipsum")
+            .with_headers([Header::new("key2", ""), Header::new("key3", "value3")]),
+        AppendRecord::new("dolor"),
+    ]);
 
     let ack = stream.append(input).await?;
     assert_eq!(ack.start.seq_num, 0);
@@ -83,35 +77,22 @@ async fn append_record_shapes(stream: &S2Stream) -> Result<(), Box<dyn std::erro
 async fn append_match_seq_num(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
     let ack1 = stream
         .append(
-            AppendInput::new(AppendRecordBatch::try_from_iter([
-                AppendRecord::new("lorem")?,
-                AppendRecord::new("ipsum")?,
-            ])?)
-            .with_match_seq_num(0),
+            AppendInput::new([AppendRecord::new("lorem"), AppendRecord::new("ipsum")])
+                .with_match_seq_num(0),
         )
         .await?;
     assert_eq!(ack1.start.seq_num, 0);
     assert_eq!(ack1.end.seq_num, 2);
 
     let ack2 = stream
-        .append(
-            AppendInput::new(AppendRecordBatch::try_from_iter([AppendRecord::new(
-                "dolor",
-            )?])?)
-            .with_match_seq_num(2),
-        )
+        .append(AppendInput::from(AppendRecord::new("dolor")).with_match_seq_num(2))
         .await?;
     assert_eq!(ack2.start.seq_num, 2);
     assert_eq!(ack2.end.seq_num, 3);
 
     // Unary mismatch -> SeqNumMismatchError(3).
     let unary_err = stream
-        .append(
-            AppendInput::new(AppendRecordBatch::try_from_iter([AppendRecord::new(
-                "stale",
-            )?])?)
-            .with_match_seq_num(0),
-        )
+        .append(AppendInput::from(AppendRecord::new("stale")).with_match_seq_num(0))
         .await;
     assert_matches!(
         unary_err,
@@ -121,20 +102,15 @@ async fn append_match_seq_num(stream: &S2Stream) -> Result<(), Box<dyn std::erro
         }))
     );
 
-    // S2S session mismatch -> AppendSessionError::SeqNumMismatch(3).
+    // S2S session mismatch -> AppendError::SeqNumMismatch(3).
     let session = stream.append_session(AppendSessionConfig::new())?;
     let session_err = session
-        .submit(
-            AppendInput::new(AppendRecordBatch::try_from_iter([AppendRecord::new(
-                "stale-s2s",
-            )?])?)
-            .with_match_seq_num(0),
-        )
+        .submit(AppendInput::from(AppendRecord::new("stale-s2s")).with_match_seq_num(0))
         .await?
         .await;
     assert_matches!(
         session_err,
-        Err(AppendSessionError::SeqNumMismatch(SeqNumMismatchError {
+        Err(AppendError::SeqNumMismatch(SeqNumMismatchError {
             assignable_seq_num: 3,
             ..
         }))
@@ -153,12 +129,7 @@ async fn append_fencing_token(stream: &S2Stream) -> Result<(), Box<dyn std::erro
 
     // Matching token succeeds.
     let ack = stream
-        .append(
-            AppendInput::new(AppendRecordBatch::try_from_iter([AppendRecord::new(
-                "fenced",
-            )?])?)
-            .with_fencing_token(token_1.clone()),
-        )
+        .append(AppendInput::from(AppendRecord::new("fenced")).with_fencing_token(token_1.clone()))
         .await?;
     assert_eq!(ack.start.seq_num, 1);
     assert_eq!(ack.end.seq_num, 2);
@@ -166,12 +137,7 @@ async fn append_fencing_token(stream: &S2Stream) -> Result<(), Box<dyn std::erro
     // Unary mismatched token fails with FencingTokenMismatchError.
     let token_2 = FencingToken::generate(30).expect("valid fencing token");
     let unary_err = stream
-        .append(
-            AppendInput::new(AppendRecordBatch::try_from_iter([AppendRecord::new(
-                "wrong",
-            )?])?)
-            .with_fencing_token(token_2.clone()),
-        )
+        .append(AppendInput::from(AppendRecord::new("wrong")).with_fencing_token(token_2.clone()))
         .await;
     assert_matches!(
         unary_err,
@@ -183,20 +149,15 @@ async fn append_fencing_token(stream: &S2Stream) -> Result<(), Box<dyn std::erro
         }
     );
 
-    // S2S session mismatched token fails with AppendSessionError::FencingTokenMismatch.
+    // S2S session mismatched token fails with AppendError::FencingTokenMismatch.
     let session = stream.append_session(AppendSessionConfig::new())?;
     let session_err = session
-        .submit(
-            AppendInput::new(AppendRecordBatch::try_from_iter([AppendRecord::new(
-                "wrong-s2s",
-            )?])?)
-            .with_fencing_token(token_2),
-        )
+        .submit(AppendInput::from(AppendRecord::new("wrong-s2s")).with_fencing_token(token_2))
         .await?
         .await;
     assert_matches!(
         session_err,
-        Err(AppendSessionError::FencingTokenMismatch(FencingTokenMismatchError {
+        Err(AppendError::FencingTokenMismatch(FencingTokenMismatchError {
             current_fencing_token,
             ..
         })) => {
@@ -208,7 +169,7 @@ async fn append_fencing_token(stream: &S2Stream) -> Result<(), Box<dyn std::erro
     let clear_token: FencingToken = "".parse().expect("valid empty fencing token");
     let ack = stream.append(CommandRecord::fence(clear_token)).await?;
     assert_eq!(ack.start.seq_num, 2);
-    let ack = stream.append(AppendRecord::new("unfenced")?).await?;
+    let ack = stream.append(AppendRecord::new("unfenced")).await?;
     assert_eq!(ack.start.seq_num, 3);
 
     Ok(())
@@ -223,12 +184,8 @@ async fn append_invalid_command_headers_error(
         vec![Header::new("", "not-a-command")],
         vec![Header::new("", "fence"), Header::new("extra", "value")],
     ] {
-        let record = AppendRecord::new("lorem")?.with_headers(headers)?;
-        let result = stream
-            .append(AppendInput::new(AppendRecordBatch::try_from_iter([
-                record,
-            ])?))
-            .await;
+        let record = AppendRecord::new("lorem").with_headers(headers);
+        let result = stream.append(record).await;
         assert_matches!(
             result,
             Err(AppendError::Server(ServerError { code, .. })) => {
@@ -244,11 +201,11 @@ async fn append_invalid_command_headers_error(
 #[tokio_shared_rt::test(shared)]
 async fn append_trim_commands(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
     let _ = stream
-        .append(AppendInput::new(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("record-1")?,
-            AppendRecord::new("record-2")?,
-            AppendRecord::new("record-3")?,
-        ])?))
+        .append([
+            AppendRecord::new("record-1"),
+            AppendRecord::new("record-2"),
+            AppendRecord::new("record-3"),
+        ])
         .await?;
 
     let ack1 = stream.append(CommandRecord::trim(2)).await?;
@@ -276,7 +233,7 @@ async fn append_timestamping_policies(
         .await?;
     let err = basin
         .stream(req_name.clone())
-        .append(AppendRecord::new("lorem")?)
+        .append(AppendRecord::new("lorem"))
         .await;
     assert_matches!(
         err,
@@ -296,12 +253,12 @@ async fn append_timestamping_policies(
     let capped = basin.stream(capped_name.clone());
     let future = now_millis() + 3_600_000;
     let ack_future = capped
-        .append(AppendRecord::new("future")?.with_timestamp(future))
+        .append(AppendRecord::new("future").with_timestamp(future))
         .await?;
     assert!(ack_future.start.timestamp < future);
 
     let ack_past = capped
-        .append(AppendRecord::new("past")?.with_timestamp(past_millis(10_000)))
+        .append(AppendRecord::new("past").with_timestamp(past_millis(10_000)))
         .await?;
     assert!(ack_past.start.timestamp >= ack_future.end.timestamp);
     basin.delete_stream(capped_name).await?;
@@ -316,7 +273,7 @@ async fn append_timestamping_policies(
     let future = now_millis() + 3_600_000;
     let ack = basin
         .stream(uncapped_name.clone())
-        .append(AppendRecord::new("future")?.with_timestamp(future))
+        .append(AppendRecord::new("future").with_timestamp(future))
         .await?;
     assert_eq!(ack.start.timestamp, future);
     basin.delete_stream(uncapped_name).await?;
@@ -327,12 +284,12 @@ async fn append_timestamping_policies(
 #[test_context(S2Stream)]
 #[tokio_shared_rt::test(shared)]
 async fn read_limits(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
-    let input = AppendInput::new(AppendRecordBatch::try_from_iter([
-        AppendRecord::new("lorem")?,
-        AppendRecord::new("ipsum")?,
-        AppendRecord::new("dolor")?,
-        AppendRecord::new("sit")?,
-    ])?);
+    let input = AppendInput::new([
+        AppendRecord::new("lorem"),
+        AppendRecord::new("ipsum"),
+        AppendRecord::new("dolor"),
+        AppendRecord::new("sit"),
+    ]);
     let r0_bytes = input.records()[0].metered_bytes() as u64;
     let r12_bytes =
         (input.records()[1].metered_bytes() + input.records()[2].metered_bytes()) as u64;
@@ -408,20 +365,18 @@ async fn read_limits(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>
 async fn read_with_count_over_max_clamps(
     stream: &S2Stream,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let records = (0..1000)
-        .map(|i| AppendRecord::new(format!("record-{i}")))
-        .collect::<Result<Vec<_>, _>>()?;
     let ack = stream
-        .append(AppendInput::new(AppendRecordBatch::try_from_iter(records)?))
+        .append(AppendInput::new(
+            (0..1000).map(|i| AppendRecord::new(format!("record-{i}"))),
+        ))
         .await?;
     assert_eq!(ack.start.seq_num, 0);
     assert_eq!(ack.end.seq_num, 1000);
 
-    let records = (0..5)
-        .map(|i| AppendRecord::new(format!("tail-{i}")))
-        .collect::<Result<Vec<_>, _>>()?;
     stream
-        .append(AppendInput::new(AppendRecordBatch::try_from_iter(records)?))
+        .append(AppendInput::new(
+            (0..5).map(|i| AppendRecord::new(format!("tail-{i}"))),
+        ))
         .await?;
 
     let batch = stream
@@ -438,8 +393,8 @@ async fn read_with_bytes_over_max_clamps(
     stream: &S2Stream,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let body = "a".repeat(700_000);
-    stream.append(AppendRecord::new(body.clone())?).await?;
-    stream.append(AppendRecord::new(body)?).await?;
+    stream.append(AppendRecord::new(body.clone())).await?;
+    stream.append(AppendRecord::new(body)).await?;
 
     let batch = stream
         .read(ReadInput::new(ReadStart::SeqNum(0)).with_bytes(2 * 1024 * 1024))
@@ -457,13 +412,13 @@ async fn read_from_tail_offset_variants(
     stream: &S2Stream,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = stream
-        .append(AppendInput::new(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("record-0")?,
-            AppendRecord::new("record-1")?,
-            AppendRecord::new("record-2")?,
-            AppendRecord::new("record-3")?,
-            AppendRecord::new("record-4")?,
-        ])?))
+        .append([
+            AppendRecord::new("record-0"),
+            AppendRecord::new("record-1"),
+            AppendRecord::new("record-2"),
+            AppendRecord::new("record-3"),
+            AppendRecord::new("record-4"),
+        ])
         .await?;
 
     let result = stream.read(ReadInput::new(ReadStart::TailOffset(0))).await;
@@ -493,12 +448,12 @@ async fn read_from_tail_offset_variants(
 #[tokio_shared_rt::test(shared)]
 async fn read_timestamp_bounds(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
     let base = past_millis(10_000);
-    let input = AppendInput::new(AppendRecordBatch::try_from_iter([
-        AppendRecord::new("lorem")?.with_timestamp(base),
-        AppendRecord::new("ipsum")?.with_timestamp(base + 1),
-        AppendRecord::new("dolor")?.with_timestamp(base + 2),
-        AppendRecord::new("sit")?.with_timestamp(base + 3),
-    ])?);
+    let input = AppendInput::new([
+        AppendRecord::new("lorem").with_timestamp(base),
+        AppendRecord::new("ipsum").with_timestamp(base + 1),
+        AppendRecord::new("dolor").with_timestamp(base + 2),
+        AppendRecord::new("sit").with_timestamp(base + 3),
+    ]);
     let bytes_for_one = (input.records()[1].metered_bytes() + 5) as u64;
 
     let ack = stream.append(input).await?;
@@ -586,7 +541,7 @@ async fn read_empty_and_beyond_tail_unary(
 
     // Beyond tail: without wait (with or without clamp) -> ReadUnwritten(1); with clamp + wait ->
     // empty batch.
-    let ack = stream.append(AppendRecord::new("lorem")?).await?;
+    let ack = stream.append(AppendRecord::new("lorem")).await?;
     assert_eq!(ack.end.seq_num, 1);
 
     for clamp in [false, true] {
@@ -619,14 +574,11 @@ async fn read_empty_and_beyond_tail_unary(
 async fn read_session_beyond_tail_and_clamp(
     stream: &S2Stream,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ack = stream.append(AppendRecord::new("lorem")?).await?;
+    let ack = stream.append(AppendRecord::new("lorem")).await?;
     assert_eq!(ack.end.seq_num, 1);
 
     // Without clamp -> ReadUnwritten(1).
-    let mut unclamped = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(10)),
-        ReadSessionConfig::default(),
-    )?;
+    let mut unclamped = stream.read_session(ReadStart::SeqNum(10))?;
     let err = unclamped
         .next()
         .await
@@ -634,17 +586,15 @@ async fn read_session_beyond_tail_and_clamp(
         .expect_err("should be err");
     assert_matches!(
         err,
-        ReadSessionError::ReadUnwritten(ReadUnwrittenError {
+        ReadError::ReadUnwritten(ReadUnwrittenError {
             tail: StreamPosition { seq_num: 1, .. },
             ..
         })
     );
 
     // With clamp -> clamps to tail and stays open waiting for new records.
-    let mut clamped = stream.read_session(
-        ReadInput::new(ReadStart::SeqNum(10)).with_clamp(true),
-        ReadSessionConfig::default(),
-    )?;
+    let mut clamped =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(10)).with_clamp(true))?;
     assert_eq!(clamped.next_seq_num(), None);
     let result = tokio::time::timeout(Duration::from_secs(1), clamped.next()).await;
     assert_matches!(result, Err(tokio::time::error::Elapsed { .. }));
@@ -659,40 +609,29 @@ async fn read_session_reports_caught_up_after_tail_delivery(
     stream: &S2Stream,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ack = stream
-        .append(AppendInput::new(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("first")?,
-            AppendRecord::new("second")?,
-        ])?))
+        .append([AppendRecord::new("first"), AppendRecord::new("second")])
         .await?;
-    let mut session = stream.read_session(
-        ReadInput::new(ReadStart::TailOffset(2)),
-        ReadSessionConfig::default(),
-    )?;
-    let mut caught_up = session.caught_up();
+    let mut session = stream.read_session(ReadStart::TailOffset(2))?;
     let mut seq_nums = Vec::new();
 
     assert!(!session.is_caught_up());
     assert_eq!(session.next_seq_num(), None);
-    let caught_up_tail = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            tokio::select! {
-                tail = &mut caught_up => break tail,
-                record = session.next() => {
-                    let record = record.expect("session should reach the tail")?;
-                    seq_nums.push(record.seq_num);
-                }
-            }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut catching_up = session.until_caught_up();
+        while let Some(record) = catching_up.next().await {
+            seq_nums.push(record?.seq_num);
         }
+        Ok::<_, ReadError>(())
     })
     .await
     .expect("session should reach the tail within 30 seconds")?;
 
     assert!(session.is_caught_up());
     assert_eq!(seq_nums, [ack.tail.seq_num - 2, ack.tail.seq_num - 1]);
-    assert_eq!(caught_up_tail, ack.tail);
+    assert_eq!(session.last_observed_tail(), Some(ack.tail));
     assert_eq!(session.next_seq_num(), Some(ack.tail.seq_num));
 
-    let next_ack = stream.append(AppendRecord::new("third")?).await?;
+    let next_ack = stream.append(AppendRecord::new("third")).await?;
     let next_record = tokio::time::timeout(Duration::from_secs(30), session.next())
         .await
         .expect("session should keep reading after catching up")
@@ -701,6 +640,48 @@ async fn read_session_reports_caught_up_after_tail_delivery(
     assert_eq!(next_record.seq_num, ack.tail.seq_num);
     assert!(session.is_caught_up());
     assert_eq!(session.last_observed_tail(), Some(next_ack.tail));
+
+    Ok(())
+}
+
+#[test_context(S2Stream)]
+#[tokio_shared_rt::test(shared)]
+async fn read_session_bounded_at_tail_ends_caught_up_and_rejects_zero_limits(
+    stream: &S2Stream,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // R2: ReadSession and ReadBatchSession reject count = 0 and bytes = 0 at open.
+    for bad_input in [
+        ReadInput::new(ReadStart::SeqNum(0)).with_count(0),
+        ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0),
+    ] {
+        assert_matches!(
+            stream.read_session(bad_input),
+            Err(ReadError::Validation(_))
+        );
+        assert_matches!(
+            stream.read_batch_session(bad_input),
+            Err(ReadError::Validation(_))
+        );
+    }
+
+    // Empty stream: bounded read session starting at seq_num = 0 ends cleanly caught up at tail 0.
+    let mut empty_sess =
+        stream.read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(10))?;
+    assert!(empty_sess.next().await.is_none());
+    assert!(empty_sess.is_caught_up());
+    assert_eq!(empty_sess.next_seq_num(), Some(0));
+    assert_eq!(empty_sess.last_observed_tail().map(|t| t.seq_num), Some(0));
+    assert!(empty_sess.until_caught_up().next().await.is_none());
+
+    // Non-empty stream: wait = 0 starting at tail ends cleanly caught up at current tail.
+    let ack = stream.append(AppendRecord::new("only")).await?;
+    let mut tail_sess = stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(ack.tail.seq_num)).with_wait_secs(0))?;
+    assert!(tail_sess.next().await.is_none());
+    assert!(tail_sess.is_caught_up());
+    assert_eq!(tail_sess.next_seq_num(), Some(ack.tail.seq_num));
+    assert_eq!(tail_sess.last_observed_tail(), Some(ack.tail));
+    assert!(tail_sess.until_caught_up().next().await.is_none());
 
     Ok(())
 }
@@ -719,7 +700,7 @@ async fn nonexistent_stream_errors(
         }
     );
     assert_matches!(
-        stream.append(AppendRecord::new("lorem")?).await,
+        stream.append(AppendRecord::new("lorem")).await,
         Err(AppendError::Server(ServerError { code, .. })) => {
             assert_eq!(code.as_deref(), Some("stream_not_found"));
         }
@@ -732,18 +713,18 @@ async fn nonexistent_stream_errors(
     );
 
     let session = stream.append_session(AppendSessionConfig::new())?;
-    let session_res = match session.submit(AppendRecord::new("lorem")?).await {
+    let session_res = match session.submit(AppendRecord::new("lorem")).await {
         Ok(ticket) => ticket.await,
         Err(e) => Err(e),
     };
     match session_res {
-        Err(AppendSessionError::Server(err)) => {
+        Err(AppendError::Server(err)) => {
             assert_eq!(err.code.as_deref(), Some("stream_not_found"));
         }
-        Err(AppendSessionError::SessionClosed(closed)) => {
+        Err(AppendError::SessionClosed(closed)) => {
             assert_matches!(
                 closed.failure(),
-                Some(AppendSessionError::Server(err)) => {
+                Some(AppendError::Server(err)) => {
                     assert_eq!(err.code.as_deref(), Some("stream_not_found"));
                 }
             );
@@ -762,13 +743,10 @@ async fn append_session_and_producer_roundtrip(
     // Pipelined AppendSession batches + close().
     let session = stream.append_session(AppendSessionConfig::default())?;
     let t1 = session
-        .submit(AppendInput::new(AppendRecordBatch::try_from_iter([
-            AppendRecord::new("lorem")?,
-            AppendRecord::new("ipsum")?,
-        ])?))
+        .submit([AppendRecord::new("lorem"), AppendRecord::new("ipsum")])
         .await?;
-    let t2 = session.submit(AppendRecord::new("dolor")?).await?;
-    let t3 = session.submit(AppendRecord::new("sit")?).await?;
+    let t2 = session.submit(AppendRecord::new("dolor")).await?;
+    let t3 = session.submit(AppendRecord::new("sit")).await?;
     session.close().await?;
 
     let ack1 = t1.await?;
@@ -784,9 +762,9 @@ async fn append_session_and_producer_roundtrip(
             .with_match_seq_num(4)
             .with_linger(Duration::from_secs(60)),
     )?;
-    let p1 = producer.submit(AppendRecord::new("a")?).await?;
-    let p2 = producer.submit(AppendRecord::new("b")?).await?;
-    let p3 = producer.submit(AppendRecord::new("c")?).await?;
+    let p1 = producer.submit(AppendRecord::new("a")).await?;
+    let p2 = producer.submit(AppendRecord::new("b")).await?;
+    let p3 = producer.submit(AppendRecord::new("c")).await?;
     producer.flush().await?;
 
     let pa1 = p1.await?;
@@ -796,7 +774,7 @@ async fn append_session_and_producer_roundtrip(
     assert_eq!(pa1.batch, pa2.batch);
     assert_eq!(pa2.batch, pa3.batch);
 
-    let p4 = producer.submit(AppendRecord::new("d")?).await?;
+    let p4 = producer.submit(AppendRecord::new("d")).await?;
     producer.close().await?;
     assert_eq!(p4.await?.seq_num, 7);
 
@@ -818,10 +796,10 @@ async fn compression_roundtrip(basin: &SharedS2Basin) -> Result<(), Box<dyn std:
 
         // Unary roundtrip with payloads above 1 KiB.
         let ack = stream
-            .append(AppendInput::new(AppendRecordBatch::try_from_iter([
-                AppendRecord::new("s".repeat(2048))?,
-                AppendRecord::new("2".repeat(2048))?,
-            ])?))
+            .append([
+                AppendRecord::new("s".repeat(2048)),
+                AppendRecord::new("2".repeat(2048)),
+            ])
             .await?;
         assert_eq!((ack.start.seq_num, ack.end.seq_num), (0, 2));
 
@@ -831,16 +809,13 @@ async fn compression_roundtrip(basin: &SharedS2Basin) -> Result<(), Box<dyn std:
         // S2S session roundtrip with payload >= 1 KiB compression threshold.
         let session = stream.append_session(AppendSessionConfig::default())?;
         let ticket = session
-            .submit(AppendRecord::new("s2".repeat(10240))?)
+            .submit(AppendRecord::new("s2".repeat(10240)))
             .await?;
         session.close().await?;
         let ack = ticket.await?;
         assert_eq!((ack.start.seq_num, ack.end.seq_num), (2, 3));
 
-        let mut records = stream.read_session(
-            ReadInput::new(ReadStart::SeqNum(2)),
-            ReadSessionConfig::default(),
-        )?;
+        let mut records = stream.read_session(ReadStart::SeqNum(2))?;
         let record = records.next().await.expect("should have record")?;
         assert_eq!(record.body.len(), 20480);
 
@@ -856,7 +831,7 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     let basin_name = unique_basin_name();
     let default_stream_config = StreamConfig::new()
         .with_storage_class("standard")
-        .with_retention_policy(RetentionPolicy::Age(7200))
+        .with_retention_policy(RetentionPolicy::AgeSecs(7200))
         .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(600));
     s2.create_basin(
         CreateBasinInput::new(basin_name.clone()).with_config(
@@ -878,7 +853,7 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     assert_eq!(inherited.storage_class(), Some("standard"));
     assert_eq!(
         inherited.retention_policy(),
-        Some(&RetentionPolicy::Age(7200))
+        Some(&RetentionPolicy::AgeSecs(7200))
     );
     assert_eq!(
         inherited.delete_on_empty().map(|d| d.min_age_secs()),
@@ -886,66 +861,79 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     );
 
     let override_config = StreamConfig::new()
-        .with_retention_policy(RetentionPolicy::Age(3600))
+        .with_retention_policy(RetentionPolicy::AgeSecs(3600))
         .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(300));
 
-    // 2. Unary append_with_stream_config applies override when auto-creating a stream.
+    // 2. Unary append on a stream configured via with_stream_config applies override when
+    //    auto-creating.
     let unary_stream = unique_stream_name();
     basin
         .stream(unary_stream.clone())
-        .append_with_stream_config(AppendRecord::new("hello")?, override_config.clone())
+        .with_stream_config(override_config.clone())?
+        .append(AppendRecord::new("hello"))
         .await?;
     let config = basin.get_stream_config(unary_stream).await?;
     assert_eq!(config.storage_class(), Some("standard"));
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
     assert_eq!(
         config.delete_on_empty().map(|d| d.min_age_secs()),
         Some(300)
     );
 
-    // 3. Producer with_stream_config applies override when auto-creating a stream.
+    // 3. Producer opened on a with_stream_config stream applies override when auto-creating.
     let session_stream = unique_stream_name();
     let producer = basin
         .stream(session_stream.clone())
-        .producer(ProducerConfig::new().with_stream_config(override_config.clone()))?;
-    producer.submit(AppendRecord::new("hello")?).await?.await?;
+        .with_stream_config(override_config.clone())?
+        .producer(ProducerConfig::new())?;
+    producer.submit(AppendRecord::new("hello")).await?.await?;
     producer.close().await?;
     let config = basin.get_stream_config(session_stream).await?;
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
     assert_eq!(
         config.delete_on_empty().map(|d| d.min_age_secs()),
         Some(300)
     );
 
-    // 4. append_with_stream_config on an existing stream leaves its config unchanged.
+    // 4. with_stream_config on an existing stream leaves its config unchanged.
     basin
         .stream(existing_stream.clone())
-        .append_with_stream_config(AppendRecord::new("hello")?, override_config.clone())
+        .with_stream_config(override_config.clone())?
+        .append(AppendRecord::new("hello"))
         .await?;
     let after = basin.get_stream_config(existing_stream).await?;
     assert_eq!(after, inherited);
-    assert_ne!(after.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_ne!(
+        after.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
 
-    // 5. read_session with_stream_config applies override when auto-creating a stream.
+    // 5. read_session opened on a with_stream_config stream applies override when auto-creating.
     let read_stream = unique_stream_name();
-    let mut session = basin.stream(read_stream.clone()).read_session(
-        ReadInput::new(ReadStart::TAIL).with_stream_config(override_config),
-        ReadSessionConfig::default(),
-    )?;
-    let mut caught_up = session.caught_up();
+    let mut session = basin
+        .stream(read_stream.clone())
+        .with_stream_config(override_config)?
+        .read_session(ReadStart::TAIL)?;
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            res = &mut caught_up => res.map(|_| ()),
-            item = session.next() => match item {
-                Some(Err(e)) => Err(e),
-                _ => Ok(()),
-            },
+        let mut catching_up = session.until_caught_up();
+        while let Some(item) = catching_up.next().await {
+            item?;
         }
+        Ok::<_, ReadError>(())
     })
     .await
     .expect("read session should connect and create stream")?;
     let config = basin.get_stream_config(read_stream).await?;
-    assert_eq!(config.retention_policy(), Some(&RetentionPolicy::Age(3600)));
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
 
     s2.delete_basin(basin_name).await?;
     Ok(())

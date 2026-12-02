@@ -70,7 +70,9 @@ fn retention_policy_to_sdk(
     retention_policy: s2_resource_spec::RetentionPolicy,
 ) -> s2_sdk::types::RetentionPolicy {
     match retention_policy.0 {
-        RetentionPolicy::Age(duration) => s2_sdk::types::RetentionPolicy::Age(duration.as_secs()),
+        RetentionPolicy::Age(duration) => {
+            s2_sdk::types::RetentionPolicy::AgeSecs(duration.as_secs())
+        }
         RetentionPolicy::Infinite() => s2_sdk::types::RetentionPolicy::Infinite,
     }
 }
@@ -268,7 +270,7 @@ fn format_timestamping_mode(m: TimestampingMode) -> &'static str {
 
 fn format_sdk_retention_policy(rp: &s2_sdk::types::RetentionPolicy) -> String {
     match rp {
-        s2_sdk::types::RetentionPolicy::Age(secs) => {
+        s2_sdk::types::RetentionPolicy::AgeSecs(secs) => {
             humantime::format_duration(Duration::from_secs(*secs)).to_string()
         }
         s2_sdk::types::RetentionPolicy::Infinite => "infinite".to_string(),

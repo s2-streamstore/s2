@@ -7,7 +7,7 @@ use std::{
 use config::{Config, FileFormat};
 use s2_sdk::{
     self as sdk,
-    types::{AccountEndpoint, BasinEndpoint, S2Config, S2Endpoints},
+    types::{S2Config, S2Endpoints},
 };
 use serde::{Deserialize, Serialize};
 
@@ -393,17 +393,12 @@ pub fn sdk_config(
 
     let mut sdk_config = S2Config::new(access_token)
         .with_user_agent(user_agent)
-        .expect("valid user agent")
         .with_request_timeout(Duration::from_secs(30))
         .with_compression(compression);
 
     match (&config.account_endpoint, &config.basin_endpoint) {
         (Some(account_endpoint_str), Some(basin_endpoint_str)) => {
-            let account_endpoint = AccountEndpoint::new(account_endpoint_str)
-                .map_err(|e| CliError::EndpointsInvalid(e.to_string()))?;
-            let basin_endpoint = BasinEndpoint::new(basin_endpoint_str)
-                .map_err(|e| CliError::EndpointsInvalid(e.to_string()))?;
-            let endpoints = S2Endpoints::new(account_endpoint, basin_endpoint)
+            let endpoints = S2Endpoints::new(account_endpoint_str, basin_endpoint_str)
                 .map_err(|e| CliError::EndpointsInvalid(e.to_string()))?;
             sdk_config = sdk_config.with_endpoints(endpoints);
         }
@@ -426,7 +421,8 @@ pub fn sdk_config(
 
     if config.ssl_no_verify == Some(true) {
         tracing::warn!("SSL certificate verification is disabled.");
-        sdk_config = sdk_config.with_insecure_skip_cert_verification(true);
+        sdk_config = sdk_config
+            .with_tls(s2_sdk::types::TlsConfig::new().with_insecure_skip_cert_verification(true));
     }
 
     Ok(sdk_config)

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use s2_sdk::{
     S2,
-    types::{AccountMetricSet, BasinMetricSet, StreamMetricSet, TimeRange, Timestamp},
+    types::{AccountMetricSet, BasinMetricSet, StreamMetricSet, Timestamp},
 };
 
 #[tokio::main]
@@ -21,17 +21,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Account-level: active basins over the last 30 days
     let account_metrics = client
-        .get_account_metrics(AccountMetricSet::ActiveBasins(TimeRange::new(
-            thirty_days_ago,
-            now,
-        )?))
+        .get_account_metrics(AccountMetricSet::ActiveBasins(thirty_days_ago..now))
         .await?;
 
     // Basin-level: storage usage with hourly resolution
     let basin_metrics = client
         .get_basin_metrics(
             "my-events".parse()?,
-            BasinMetricSet::Storage(TimeRange::new(six_hours_ago, now)?),
+            BasinMetricSet::Storage(six_hours_ago..now),
         )
         .await?;
 
@@ -40,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get_stream_metrics(
             "my-events".parse()?,
             "user-actions".parse()?,
-            StreamMetricSet::Storage(TimeRange::new(hour_ago, now)?),
+            StreamMetricSet::Storage(hour_ago..now),
         )
         .await?;
     // ANCHOR_END: metrics

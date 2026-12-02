@@ -39,7 +39,7 @@ dashmap = "6.2"
 dirs = "7.0"
 enumset = "1.1"
 eyre = "0.6"
-flate2 = "1.1"
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 fs2 = "0.4"
 futures = "0.3"
 futures-core = "0.3"
@@ -66,12 +66,12 @@ rkyv = "0.8"
 rpassword = "7.5"
 rstest = "0.29"
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
-s2-api = { path = "api", version = "0.51.0" }
-s2-common = { path = "common", version = "0.51.0" }
-s2-lite = { path = "lite", version = "0.51.0" }
-s2-resource-spec = { path = "resource-spec", version = "0.51.0" }
-s2-sdk = { path = "sdk", version = "0.51.0" }
-s2-storage = { path = "storage", version = "0.51.0" }
+s2-api = { path = "api", version = "0.53.0" }
+s2-common = { path = "common", version = "0.53.0" }
+s2-lite = { path = "lite", version = "0.53.0" }
+s2-resource-spec = { path = "resource-spec", version = "0.53.0" }
+s2-sdk = { path = "sdk", version = "0.53.0" }
+s2-storage = { path = "storage", version = "0.53.0" }
 schemars = "1.2"
 secrecy = "0.10.3"
 semver = "1.0"
@@ -81,12 +81,12 @@ slatedb = "0.18.1"
 strum = "0.28"
 tabled = "0.22"
 tempfile = "3.27"
-testcontainers = "0.28"
+testcontainers = { version = "0.28", default-features = false, features = ["aws-lc-rs"] }
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
 tokio = "1.53"
 tokio-stream = "0.1"
-tokio-util = "0.7"
+tokio-util = "0.7.20"
 toml = "1.1"
 tower-http = "0.7"
 tracing = "0.1"

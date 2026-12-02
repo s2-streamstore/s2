@@ -1,8 +1,8 @@
 use s2_sdk::{
     S2,
     types::{
-        AccessTokenScope, BasinMatcher, BasinName, IssueAccessTokenInput, Operation,
-        OperationGroupPermissions, ReadWritePermissions, StreamMatcher,
+        AccessTokenScope, BasinName, IssueAccessTokenInput, Operation, OperationGroupPermissions,
+        ReadWritePermissions, ResourceSet,
     },
 };
 
@@ -16,12 +16,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input = IssueAccessTokenInput::new(
         "ro-token".parse()?,
-        AccessTokenScope::from_op_group_perms(
+        AccessTokenScope::from_op_groups(
             OperationGroupPermissions::new().with_account(ReadWritePermissions::read_only()),
         )
         .with_ops([Operation::CreateStream])
-        .with_streams(StreamMatcher::Prefix("audit".parse()?))
-        .with_basins(BasinMatcher::Exact(basin_name)),
+        .with_streams(ResourceSet::prefix("audit"))
+        .with_basins(ResourceSet::Exact(basin_name)),
     );
     let issued_token = s2.issue_access_token(input).await?;
     println!("Issued access token: {issued_token}");
