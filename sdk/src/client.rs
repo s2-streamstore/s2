@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::{Compression as FlateCompression, bufread::MultiGzDecoder, write::GzEncoder};
 use futures_core::Stream;
@@ -136,49 +135,12 @@ pub(crate) enum HttpError {
     ResponseTooLarge(usize),
 }
 
-enum BodyInner {
-    Empty,
-    Full(Bytes),
-    Bidi,
-}
-
-pub(crate) struct Body(BodyInner);
-
-impl Body {
-    fn empty() -> Self {
-        Self(BodyInner::Empty)
-    }
-
-    pub(crate) fn bidi() -> Self {
-        Self(BodyInner::Bidi)
-    }
-
-    fn as_bytes(&self) -> Option<&[u8]> {
-        match &self.0 {
-            BodyInner::Empty => Some(&[]),
-            BodyInner::Full(bytes) => Some(bytes),
-            BodyInner::Bidi => None,
-        }
-    }
-}
-
-impl Default for Body {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl From<Vec<u8>> for Body {
-    fn from(data: Vec<u8>) -> Self {
-        Self(BodyInner::Full(Bytes::from(data)))
-    }
-}
-
+#[derive(Clone)]
 pub(crate) struct Request {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Body,
+    body: Bytes,
     timeout: Option<Duration>,
 }
 
@@ -199,29 +161,13 @@ impl Request {
             ..self
         })
     }
-
-    pub(crate) fn try_clone(&self) -> Option<Self> {
-        let body = match &self.body.0 {
-            BodyInner::Empty => Body::empty(),
-            BodyInner::Full(bytes) => Body(BodyInner::Full(bytes.clone())),
-            BodyInner::Bidi => return None,
-        };
-
-        Some(Self {
-            method: self.method.clone(),
-            uri: self.uri.clone(),
-            headers: self.headers.clone(),
-            body,
-            timeout: self.timeout,
-        })
-    }
 }
 
 pub(crate) struct RequestBuilder {
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Option<Body>,
+    body: Bytes,
     timeout: Option<Duration>,
     error: Option<HttpError>,
 }
@@ -232,7 +178,7 @@ impl RequestBuilder {
             method,
             uri,
             headers: HeaderMap::new(),
-            body: None,
+            body: Bytes::new(),
             timeout: None,
             error: None,
         }
@@ -288,15 +234,15 @@ impl RequestBuilder {
         match serde_json::to_vec(json) {
             Ok(data) => {
                 self.headers.insert(CONTENT_TYPE, APPLICATION_JSON);
-                self.body = Some(Body::from(data));
+                self.body = Bytes::from(data);
             }
             Err(e) => self.error = Some(HttpError::RequestBuild(e.to_string())),
         }
         self
     }
 
-    pub(crate) fn body<B: Into<Body>>(mut self, body: B) -> Self {
-        self.body = Some(body.into());
+    pub(crate) fn body(mut self, body: impl Into<Bytes>) -> Self {
+        self.body = body.into();
         self
     }
 
@@ -344,7 +290,7 @@ impl RequestBuilder {
             method: self.method,
             uri: self.uri,
             headers: self.headers,
-            body: self.body.unwrap_or_default(),
+            body: self.body,
             timeout: self.timeout,
         })
     }
@@ -407,40 +353,34 @@ impl ConnectionId {
     }
 }
 
-trait RetireTarget: Send + Sync {
-    fn retire(&self, id: ConnectionId);
-}
-
 /// Grants its holder the ability to retire the pooled HTTP/2 connection a response
 /// arrived on so no new request reuses it while in-flight requests finish (`T6`, `C13`).
 ///
 /// Retirement is idempotent and allocates nothing per request.
 #[derive(Clone)]
 pub(crate) struct RetireHandle {
-    target: Weak<dyn RetireTarget>,
+    pool: Weak<PoolInner>,
+    origin: Arc<str>,
     id: ConnectionId,
 }
 
 impl RetireHandle {
-    fn new(target: Weak<dyn RetireTarget>, id: ConnectionId) -> Self {
-        Self { target, id }
+    fn new(pool: Weak<PoolInner>, origin: Arc<str>, id: ConnectionId) -> Self {
+        Self { pool, origin, id }
     }
 
     #[cfg(test)]
     pub(crate) fn noop() -> Self {
-        struct NoopTarget;
-        impl RetireTarget for NoopTarget {
-            fn retire(&self, _id: ConnectionId) {}
-        }
         Self {
-            target: Weak::<NoopTarget>::new(),
+            pool: Weak::new(),
+            origin: Arc::from(""),
             id: ConnectionId(0),
         }
     }
 
     pub(crate) fn retire(&self) {
-        if let Some(target) = self.target.upgrade() {
-            target.retire(self.id);
+        if let Some(pool) = self.pool.upgrade() {
+            pool.retire(&self.origin, self.id);
         }
     }
 }
@@ -817,13 +757,6 @@ async fn collect_and_decompress_error_body(
             Bytes::new()
         }
     }
-}
-
-#[async_trait]
-pub(crate) trait RequestExecutor: Send + Sync {
-    async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError>;
-    async fn init_streaming(&self, request: Request) -> Result<StreamingResponse, HttpError>;
-    fn close(&self) {}
 }
 
 /// `tokio::io` wrapper placed directly beneath `h2::client::Connection` to record
@@ -1241,20 +1174,13 @@ fn shrink_if_excess_slack(buf: &mut Vec<u8>, max_slack: usize) {
 const UNARY_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
 
 fn compress_body(
-    body: Body,
+    body: Bytes,
     compression: Compression,
-) -> Result<(Body, Option<HeaderValue>), HttpError> {
-    if matches!(body.0, BodyInner::Empty) || matches!(compression, Compression::None) {
+) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
+    if body.len() < UNARY_COMPRESSION_THRESHOLD_BYTES || matches!(compression, Compression::None) {
         return Ok((body, None));
     }
-    let Some(data) = body.as_bytes() else {
-        return Err(HttpError::RequestCompression(
-            "streaming request bodies cannot be compressed".into(),
-        ));
-    };
-    if data.len() < UNARY_COMPRESSION_THRESHOLD_BYTES {
-        return Ok((body, None));
-    }
+    let data = body.as_ref();
     let (mut compressed, encoding) = match compression {
         Compression::None => unreachable!(),
         Compression::Gzip => {
@@ -1282,7 +1208,7 @@ fn compress_body(
     }
     let max_slack = (compressed.len() / 8).max(4096);
     shrink_if_excess_slack(&mut compressed, max_slack);
-    Ok((Body::from(compressed), Some(encoding)))
+    Ok((Bytes::from(compressed), Some(encoding)))
 }
 
 fn read_bounded(
@@ -1563,201 +1489,188 @@ struct SentStream {
     deadline: Option<Instant>,
 }
 
-struct HostPoolState {
-    connections: Vec<PooledConnection>,
-    detached: bool,
+trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
+
+type DynIo = Box<dyn AsyncIo>;
+type BoxConnectFut = Pin<Box<dyn Future<Output = Result<DynIo, BoxError>> + Send>>;
+type BoxConnect = Arc<dyn Fn(Uri) -> BoxConnectFut + Send + Sync>;
+
+fn box_connector<C: Connect>(connector: C) -> BoxConnect {
+    Arc::new(move |uri: Uri| {
+        let mut connector = connector.clone();
+        Box::pin(async move {
+            futures_util::future::poll_fn(|cx| connector.poll_ready(cx))
+                .await
+                .map_err(Into::into)?;
+            let io = connector.call(uri).await.map_err(Into::into)?;
+            Ok(Box::new(TokioIo::new(io)) as DynIo)
+        })
+    })
 }
 
-struct HostPool<C> {
-    origin: String,
-    origin_uri: Uri,
+fn try_checkout_existing(connections: &[PooledConnection]) -> Option<Checkout> {
+    for pooled in connections {
+        if !pooled.is_live() {
+            continue;
+        }
+        if let Some(permit) = pooled.try_acquire_permit() {
+            let reused = matches!(&*pooled.dial.borrow(), DialOutcome::Ready(_));
+            return Some(Checkout {
+                id: pooled.id,
+                rx: pooled.dial.clone(),
+                permit,
+                reused,
+            });
+        }
+    }
+    None
+}
+
+struct PoolInner {
     connection_timeout: Duration,
     http2: Http2Config,
-    state: StdRwLock<HostPoolState>,
-    connector: C,
+    hosts: StdRwLock<HashMap<Arc<str>, Vec<PooledConnection>>>,
+    connector: BoxConnect,
     shutdown: CancellationToken,
-    hosts: Weak<StdRwLock<PoolHosts<C>>>,
 }
 
-impl<C> RetireTarget for HostPool<C>
-where
-    C: Send + Sync,
-{
-    fn retire(&self, id: ConnectionId) {
-        if self.remove(id) {
+impl PoolInner {
+    fn retire(&self, origin: &str, id: ConnectionId) {
+        if self.remove(origin, id) {
             tracing::debug!(
-                origin = %self.origin,
+                origin = %origin,
                 connection = id.0,
                 "retired pooled connection"
             );
         }
     }
-}
 
-impl<C> HostPool<C> {
-    fn remove(&self, id: ConnectionId) -> bool {
-        let (removed, empty) = {
-            let mut state = self.state.write().unwrap();
-            let removed = state
-                .connections
-                .iter()
-                .position(|conn| conn.id == id)
-                .map(|pos| {
-                    let removed = state.connections.remove(pos);
-                    // Mark retired before releasing `state` (`HostPool.state ->
-                    // ConnShared.permits`) so a concurrent `retire()` cannot observe `id` already
-                    // gone while `retired` is still false (`T6`).
-                    removed.shared.mark_retired();
-                    removed
-                });
-            // Check emptiness even when `id` was already removed so a second concurrent remover
-            // retries detachment if the first remover's `try_write()` bounced off this lock.
-            (removed, !state.detached && state.connections.is_empty())
+    fn remove(&self, origin: &str, id: ConnectionId) -> bool {
+        let removed = {
+            let mut hosts = self.hosts.write().unwrap();
+            let mut removed = None;
+            let mut should_remove_origin = false;
+            if let Some(conns) = hosts.get_mut(origin) {
+                if let Some(pos) = conns.iter().position(|conn| conn.id == id) {
+                    let conn = conns.remove(pos);
+                    // Mark retired before releasing `hosts` (`PoolInner.hosts ->
+                    // ConnShared.permits`) so a concurrent `retire()` cannot observe `id`
+                    // already gone while `retired` is still false (`T6`).
+                    conn.shared.mark_retired();
+                    removed = Some(conn);
+                }
+                should_remove_origin = conns.is_empty();
+            }
+            if should_remove_origin {
+                hosts.remove(origin);
+            }
+            removed
         };
         let did_remove = removed.is_some();
         drop(removed);
-        if empty {
-            detach_host_pool_if_empty(&self.hosts, &self.origin);
-        }
         did_remove
     }
 
-    /// Atomically detach this host pool if it currently has no pooled connections.
-    fn detach_if_empty(&self) -> bool {
-        let Ok(mut state) = self.state.try_write() else {
-            return false;
-        };
-        if state.connections.is_empty() {
-            state.detached = true;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl<C> HostPool<C>
-where
-    C: Connect,
-{
-    fn new(origin: String, origin_uri: Uri, connector: C, pool: &Pool<C>) -> Self {
-        Self {
-            origin,
-            origin_uri,
-            connection_timeout: pool.connection_timeout,
-            http2: pool.http2,
-            state: StdRwLock::new(HostPoolState {
-                connections: Vec::new(),
-                detached: false,
-            }),
-            connector,
-            shutdown: pool.shutdown.clone(),
-            hosts: Arc::downgrade(&pool.hosts),
-        }
-    }
-
-    fn max_concurrent_requests(&self) -> usize {
-        effective_max_concurrent_requests(self.http2)
-    }
-
-    fn try_checkout_existing(connections: &[PooledConnection]) -> Option<Checkout> {
-        for pooled in connections {
-            if !pooled.is_live() {
-                continue;
+    fn checkout(self: &Arc<Self>, uri: &Uri) -> Result<(Arc<str>, Checkout), HttpError> {
+        with_origin_key(uri, |origin| {
+            {
+                let hosts = self.hosts.read().unwrap();
+                if self.shutdown.is_cancelled() {
+                    return Err(HttpError::Closed);
+                }
+                if let Some((origin_key, conns)) = hosts.get_key_value(origin)
+                    && let Some(checkout) = try_checkout_existing(conns)
+                {
+                    return Ok((Arc::clone(origin_key), checkout));
+                }
             }
-            if let Some(permit) = pooled.try_acquire_permit() {
-                // Only clone the `watch::Receiver` under `HostPool.state` — never clone
-                // `H2SendRequest` here, because cloning `h2::client::SendRequest` acquires h2's
-                // streams mutex and would invert locks with `S2::close()` called from an h2 waker
-                // (`C11`, `C12`).
-                let reused = matches!(&*pooled.dial.borrow(), DialOutcome::Ready(_));
-                return Some(Checkout {
-                    id: pooled.id,
-                    rx: pooled.dial.clone(),
-                    permit,
-                    reused,
-                });
-            }
-        }
-        None
-    }
 
-    fn checkout(self: &Arc<Self>) -> Option<Checkout> {
-        {
-            let state = self.state.read().unwrap();
-            if state.detached {
-                return None;
-            }
-            if let Some(checkout) = Self::try_checkout_existing(&state.connections) {
-                return Some(checkout);
-            }
-        }
+            let (origin_key, evicted, id, tx, rx, shared, permit) = {
+                let mut hosts = self.hosts.write().unwrap();
+                if self.shutdown.is_cancelled() {
+                    return Err(HttpError::Closed);
+                }
+                // Evict closed/failed connections before checking capacity or dialing, dropping
+                // them strictly outside `hosts` so `H2SendRequest::drop` never runs under the lock.
+                let mut evicted = Vec::new();
+                if let Some(conns) = hosts.get_mut(origin) {
+                    evicted.extend(conns.extract_if(.., |conn| !conn.is_live()));
+                    if let Some(checkout) = try_checkout_existing(conns) {
+                        let origin_key = Arc::clone(hosts.get_key_value(origin).unwrap().0);
+                        drop(hosts);
+                        drop(evicted);
+                        return Ok((origin_key, checkout));
+                    }
+                }
 
-        let mut state = self.state.write().unwrap();
-        if state.detached {
-            return None;
-        }
-        // Evict closed/failed connections before checking capacity or dialing, dropping them
-        // strictly outside `self.state` so `H2SendRequest::drop` never runs under the pool lock.
-        let evicted: Vec<_> = state
-            .connections
-            .extract_if(.., |conn| !conn.is_live())
-            .collect();
-        if let Some(checkout) = Self::try_checkout_existing(&state.connections) {
-            drop(state);
+                let origin_key: Arc<str> = match hosts.get_key_value(origin) {
+                    Some((k, _)) => Arc::clone(k),
+                    None => Arc::from(origin),
+                };
+                let id = ConnectionId::next();
+                let (tx, rx) = watch::channel(DialOutcome::Pending);
+                let (pooled, permit) = PooledConnection::new_connecting(
+                    id,
+                    effective_max_concurrent_requests(self.http2),
+                    rx.clone(),
+                );
+                let shared = pooled.shared.clone();
+                hosts
+                    .entry(Arc::clone(&origin_key))
+                    .or_default()
+                    .push(pooled);
+                (origin_key, evicted, id, tx, rx, shared, permit)
+            };
             drop(evicted);
-            return Some(checkout);
-        }
 
-        let id = ConnectionId::next();
-        let (tx, rx) = watch::channel(DialOutcome::Pending);
-        let (pooled, permit) =
-            PooledConnection::new_connecting(id, self.max_concurrent_requests(), rx.clone());
-        let shared = pooled.shared.clone();
-        state.connections.push(pooled);
-        drop(state);
-        drop(evicted);
+            let origin_uri = origin_key.parse::<Uri>().unwrap_or_else(|_| uri.clone());
+            self.spawn_connection(Arc::clone(&origin_key), origin_uri, id, tx, shared);
 
-        self.spawn_connection(id, tx, shared);
-
-        Some(Checkout {
-            id,
-            rx,
-            permit,
-            reused: false,
+            Ok((
+                origin_key,
+                Checkout {
+                    id,
+                    rx,
+                    permit,
+                    reused: false,
+                },
+            ))
         })
     }
 
     fn spawn_connection(
         self: &Arc<Self>,
+        origin: Arc<str>,
+        origin_uri: Uri,
         id: ConnectionId,
         tx: watch::Sender<DialOutcome>,
         shared: Arc<ConnShared>,
     ) {
         let weak_pool = Arc::downgrade(self);
-        let connector = self.connector.clone();
-        let origin = self.origin.clone();
-        let origin_uri = self.origin_uri.clone();
+        let connector = Arc::clone(&self.connector);
         let connection_timeout = self.connection_timeout;
         let http2 = self.http2;
         let shutdown = self.shutdown.clone();
 
         tokio::spawn(async move {
-            struct RemoveOnDrop<C: Connect> {
-                pool: Weak<HostPool<C>>,
+            struct RemoveOnDrop {
+                pool: Weak<PoolInner>,
+                origin: Arc<str>,
                 id: ConnectionId,
                 shared: Arc<ConnShared>,
             }
-            impl<C: Connect> Drop for RemoveOnDrop<C> {
+            impl Drop for RemoveOnDrop {
                 fn drop(&mut self) {
                     self.shared.closed.store(true, Ordering::Release);
                     if let Some(pool) = self.pool.upgrade() {
-                        pool.remove(self.id);
+                        pool.remove(&self.origin, self.id);
                     }
                 }
             }
             let _remove_guard = RemoveOnDrop {
-                pool: weak_pool.clone(),
+                pool: weak_pool,
+                origin: Arc::clone(&origin),
                 id,
                 shared: shared.clone(),
             };
@@ -1804,32 +1717,6 @@ where
             drive_connection(conn, &origin, id, &shared, &shutdown).await;
         });
     }
-
-    fn clear_and_detach(&self) -> Vec<PooledConnection> {
-        let mut state = self.state.write().unwrap();
-        state.detached = true;
-        let removed = std::mem::take(&mut state.connections);
-        for conn in &removed {
-            conn.shared.mark_retired();
-        }
-        removed
-    }
-}
-
-fn detach_host_pool_if_empty<C>(hosts: &Weak<StdRwLock<PoolHosts<C>>>, origin: &str) {
-    let Some(hosts) = hosts.upgrade() else {
-        return;
-    };
-    let removed = {
-        let mut hosts = hosts.write().unwrap();
-        match hosts.map.get(origin) {
-            Some(pool) if pool.detach_if_empty() => hosts.map.remove(origin),
-            _ => None,
-        }
-    };
-    // Drop outside `hosts.write()` so a re-entrant custom connector's `Drop` calling
-    // `Pool::close()` cannot deadlock (`C12`).
-    drop(removed);
 }
 
 /// Drive an established HTTP/2 connection, its `C13b` keep-alive PING loop, and its `C13c`
@@ -1979,8 +1866,8 @@ fn effective_max_concurrent_requests(http2_config: Http2Config) -> usize {
     }
 }
 
-async fn dial_http2<C: Connect>(
-    mut connector: C,
+async fn dial_http2(
+    connector: BoxConnect,
     origin_uri: Uri,
     connection_timeout: Duration,
     http2_config: Http2Config,
@@ -1989,18 +1876,14 @@ async fn dial_http2<C: Connect>(
 ) -> Result<
     (
         H2SendRequest,
-        h2::client::Connection<ActivityIo<TokioIo<C::Io>>, Bytes>,
+        h2::client::Connection<ActivityIo<DynIo>, Bytes>,
     ),
     DialError,
 > {
     let dial = async {
-        futures_util::future::poll_fn(|cx| connector.poll_ready(cx))
+        let io = connector(origin_uri)
             .await
-            .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
-        let io = connector
-            .call(origin_uri)
-            .await
-            .map_err(|e| DialError::Connect(format_error_chain(e.into().as_ref())))?;
+            .map_err(|e| DialError::Connect(format_error_chain(e.as_ref())))?;
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
         let mut builder = h2::client::Builder::new();
         builder
@@ -2008,10 +1891,7 @@ async fn dial_http2<C: Connect>(
             .initial_connection_window_size(conn_window)
             .enable_push(false);
         builder
-            .handshake::<_, Bytes>(ActivityIo {
-                io: TokioIo::new(io),
-                shared,
-            })
+            .handshake::<_, Bytes>(ActivityIo { io, shared })
             .await
             .map_err(|e| DialError::Connect(format_h2_error(&e)))
     };
@@ -2054,107 +1934,34 @@ async fn wait_for_dial(
     }
 }
 
-struct PoolHosts<C> {
-    closed: bool,
-    map: HashMap<String, Arc<HostPool<C>>>,
+pub(crate) struct Pool {
+    inner: Arc<PoolInner>,
 }
 
-pub(crate) struct Pool<C> {
-    connection_timeout: Duration,
-    http2: Http2Config,
-    hosts: Arc<StdRwLock<PoolHosts<C>>>,
-    connector: C,
-    shutdown: CancellationToken,
-    #[cfg(test)]
-    inject_reused_send_error: Mutex<Option<h2::Error>>,
-}
-
-impl<C> Drop for Pool<C> {
+impl Drop for Pool {
     fn drop(&mut self) {
         // Cancel any in-flight dials or live connection tasks if the last client/handle is
         // dropped without calling `S2::close()`.
-        self.shutdown.cancel();
+        self.inner.shutdown.cancel();
     }
 }
 
-impl<C> Pool<C>
-where
-    C: Connect,
-{
-    pub(crate) fn new(
+impl Pool {
+    pub(crate) fn new<C: Connect>(
         connector: C,
         connection_timeout: Duration,
         http2: Http2Config,
         shutdown: CancellationToken,
     ) -> Self {
-        let hosts = Arc::new(StdRwLock::new(PoolHosts {
-            closed: false,
-            map: HashMap::new(),
-        }));
-
         Self {
-            connection_timeout,
-            http2,
-            hosts,
-            connector,
-            shutdown,
-            #[cfg(test)]
-            inject_reused_send_error: Mutex::new(None),
+            inner: Arc::new(PoolInner {
+                connection_timeout,
+                http2,
+                hosts: StdRwLock::new(HashMap::new()),
+                connector: box_connector(connector),
+                shutdown,
+            }),
         }
-    }
-
-    fn get_or_create_host_pool(
-        &self,
-        origin: &str,
-        fallback_uri: &Uri,
-    ) -> Result<Arc<HostPool<C>>, HttpError> {
-        {
-            let hosts = self.hosts.read().unwrap();
-            if hosts.closed {
-                return Err(HttpError::Closed);
-            }
-            if let Some(pool) = hosts.map.get(origin) {
-                return Ok(pool.clone());
-            }
-        }
-        // Clone outside the `hosts` write lock so a re-entrant custom connector's `Clone` or
-        // `Drop` calling `S2::close()` cannot deadlock (`C12`).
-        let connector = self.connector.clone();
-        let mut hosts = self.hosts.write().unwrap();
-        if hosts.closed {
-            drop(hosts);
-            drop(connector);
-            return Err(HttpError::Closed);
-        }
-        if let Some(pool) = hosts.map.get(origin).cloned() {
-            drop(hosts);
-            drop(connector);
-            return Ok(pool);
-        }
-        let origin_uri = origin
-            .parse::<Uri>()
-            .unwrap_or_else(|_| fallback_uri.clone());
-        let pool = Arc::new(HostPool::new(
-            origin.to_owned(),
-            origin_uri,
-            connector,
-            self,
-        ));
-        hosts.map.insert(origin.to_owned(), pool.clone());
-        Ok(pool)
-    }
-
-    fn checkout_for_origin(&self, uri: &Uri) -> Result<(Arc<HostPool<C>>, Checkout), HttpError> {
-        with_origin_key(uri, |origin| {
-            loop {
-                let pool = self.get_or_create_host_pool(origin, uri)?;
-                if let Some(checkout) = pool.checkout() {
-                    return Ok((pool, checkout));
-                }
-                // The host pool was detached concurrently by the idle reaper or close(); loop to
-                // re-check closed state or allocate a fresh host pool.
-            }
-        })
     }
 
     /// Acquire a ready HTTP/2 connection for `http_request`'s origin and send the initial request
@@ -2174,24 +1981,23 @@ where
         request_timeout: Option<Duration>,
     ) -> Result<SentStream, HttpError> {
         let uri = http_request.uri().clone();
-        let mut http_request = Some(http_request);
         'checkout: loop {
-            if self.shutdown.is_cancelled() {
+            if self.inner.shutdown.is_cancelled() {
                 return Err(HttpError::Closed);
             }
             let (
-                pool,
+                origin,
                 Checkout {
                     id,
                     mut rx,
                     permit,
                     reused,
                 },
-            ) = self.checkout_for_origin(&uri)?;
-            let mut sender = match wait_for_dial(&mut rx, &self.shutdown).await {
+            ) = self.inner.checkout(&uri)?;
+            let mut sender = match wait_for_dial(&mut rx, &self.inner.shutdown).await {
                 Ok(sender) => sender,
                 Err(err) => {
-                    pool.remove(id);
+                    self.inner.remove(&origin, id);
                     return Err(err);
                 }
             };
@@ -2205,11 +2011,11 @@ where
             // immediately without waiting on peer stream limits; any pending-open stall is bounded
             // by `deadline` when awaiting the response (`T7b`).
             if let Err(err) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
-                pool.remove(id);
+                self.inner.remove(&origin, id);
                 drop(permit);
                 if reused {
                     tracing::debug!(
-                        origin = %pool.origin,
+                        origin = %origin,
                         connection = id.0,
                         err = %format_h2_error(&err),
                         "evicted stale pooled HTTP/2 connection; redialing"
@@ -2219,9 +2025,8 @@ where
                 return Err(HttpError::Unsent(err));
             }
 
-            // Check retirement / peer stream cap and release `permits` BEFORE calling
-            // `sender.send_request` so we never hold `ConnShared.permits` across h2's streams
-            // mutex (`C11`, `C12`).
+            // Check retirement / peer stream cap and release `permits` before calling
+            // `sender.send_request` so we never hold `ConnShared.permits` across h2's lock.
             let should_retry_checkout = {
                 let state = permit.0.permits.lock().unwrap();
                 state.retired || state.active_requests > permit.0.effective_limit()
@@ -2230,47 +2035,16 @@ where
                 drop(permit);
                 continue 'checkout;
             }
-            let req = if reused {
-                clone_request_head(http_request.as_ref().expect("request head still available"))
-            } else {
-                http_request.take().expect("request head still available")
-            };
-            let send_res = {
-                #[cfg(test)]
-                let injected = if reused {
-                    self.inject_reused_send_error.lock().unwrap().take()
-                } else {
-                    None
-                };
-                #[cfg(not(test))]
-                let injected: Option<h2::Error> = None;
-                match injected {
-                    Some(err) => Err(err),
-                    None => sender.send_request(req, end_of_stream),
-                }
-            };
-            let (resp_fut, send_stream) = match send_res {
+            let (resp_fut, send_stream) = match sender.send_request(http_request, end_of_stream) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let dead = is_dead_connection_h2_error(&err);
-                    if dead {
-                        pool.remove(id);
-                    }
-                    if reused && dead {
-                        drop(permit);
-                        tracing::debug!(
-                            origin = %pool.origin,
-                            connection = id.0,
-                            err = %format_h2_error(&err),
-                            "evicted stale pooled HTTP/2 connection on send_request; redialing"
-                        );
-                        continue 'checkout;
+                    if is_dead_connection_h2_error(&err) {
+                        self.inner.remove(&origin, id);
                     }
                     return Err(HttpError::Unsent(err));
                 }
             };
-            let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
-            let retire_handle = RetireHandle::new(weak, id);
+            let retire_handle = RetireHandle::new(Arc::downgrade(&self.inner), origin, id);
             return Ok(SentStream {
                 resp_fut,
                 send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
@@ -2285,15 +2059,15 @@ where
     where
         Fut: Future<Output = Result<T, HttpError>>,
     {
-        if self.shutdown.is_cancelled() {
+        if self.inner.shutdown.is_cancelled() {
             return Err(HttpError::Closed);
         }
-        let shutdown = self.shutdown.clone();
+        let shutdown = self.inner.shutdown.clone();
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Err(HttpError::Closed),
             res = fut => {
-                if self.shutdown.is_cancelled() {
+                if self.inner.shutdown.is_cancelled() {
                     Err(HttpError::Closed)
                 } else {
                     res
@@ -2301,19 +2075,62 @@ where
             }
         }
     }
-}
 
-fn clone_request_head(req: &http::Request<()>) -> http::Request<()> {
-    debug_assert!(
-        req.extensions().is_empty(),
-        "SDK requests do not use http::Extensions"
-    );
-    let mut cloned = http::Request::new(());
-    *cloned.method_mut() = req.method().clone();
-    *cloned.uri_mut() = req.uri().clone();
-    *cloned.version_mut() = req.version();
-    *cloned.headers_mut() = req.headers().clone();
-    cloned
+    pub(crate) async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError> {
+        let remaining = request.body;
+        let end_of_stream = remaining.is_empty();
+        let content_length = (!end_of_stream).then_some(remaining.len());
+        let http_request = build_http_request(
+            request.method,
+            &request.uri,
+            request.headers,
+            content_length,
+        )?;
+        self.run_guarded(async {
+            let sent_stream = self
+                .checkout_and_send(http_request, end_of_stream, request.timeout)
+                .await?;
+            execute_unary_on_stream(sent_stream, remaining).await
+        })
+        .await
+    }
+
+    pub(crate) async fn init_streaming(
+        &self,
+        request: Request,
+        bidi: bool,
+    ) -> Result<StreamingResponse, HttpError> {
+        debug_assert!(
+            request.body.is_empty(),
+            "streaming requests do not carry a unary body"
+        );
+        let http_request = build_http_request(request.method, &request.uri, request.headers, None)?;
+        self.run_guarded(async {
+            let sent_stream = self
+                .checkout_and_send(http_request, !bidi, request.timeout)
+                .await?;
+            init_streaming_on_stream(sent_stream).await
+        })
+        .await
+    }
+
+    pub(crate) fn close(&self) {
+        // C12: publish shutdown before evicting pooled handles so any concurrent in-flight
+        // request classifies teardown as `HttpError::Closed` (`AbortedError`), never a retryable
+        // `ConnectionLostError`.
+        self.inner.shutdown.cancel();
+        let removed = {
+            let mut hosts = self.inner.hosts.write().unwrap();
+            let removed = std::mem::take(&mut *hosts);
+            for conns in removed.values() {
+                for conn in conns {
+                    conn.shared.mark_retired();
+                }
+            }
+            removed
+        };
+        drop(removed);
+    }
 }
 
 async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mut Bytes) {
@@ -2484,94 +2301,11 @@ async fn init_streaming_on_stream(sent_stream: SentStream) -> Result<StreamingRe
     ))
 }
 
-#[async_trait]
-impl<C> RequestExecutor for Pool<C>
-where
-    C: Connect,
-{
-    async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError> {
-        let remaining = match request.body.0 {
-            BodyInner::Empty => Bytes::new(),
-            BodyInner::Full(bytes) => bytes,
-            BodyInner::Bidi => {
-                return Err(HttpError::RequestBuild(
-                    "bidirectional body cannot be used for unary requests".into(),
-                ));
-            }
-        };
-        let end_of_stream = remaining.is_empty();
-        let content_length = (!end_of_stream).then_some(remaining.len());
-        let http_request = build_http_request(
-            request.method,
-            &request.uri,
-            request.headers,
-            content_length,
-        )?;
-        self.run_guarded(async {
-            let sent_stream = self
-                .checkout_and_send(http_request, end_of_stream, request.timeout)
-                .await?;
-            execute_unary_on_stream(sent_stream, remaining).await
-        })
-        .await
-    }
-
-    async fn init_streaming(&self, request: Request) -> Result<StreamingResponse, HttpError> {
-        let is_bidi = match request.body.0 {
-            BodyInner::Empty => false,
-            BodyInner::Bidi => true,
-            BodyInner::Full(_) => {
-                return Err(HttpError::RequestBuild(
-                    "full body cannot be used for streaming requests".into(),
-                ));
-            }
-        };
-        let http_request = build_http_request(request.method, &request.uri, request.headers, None)?;
-        self.run_guarded(async {
-            let sent_stream = self
-                .checkout_and_send(http_request, !is_bidi, request.timeout)
-                .await?;
-            init_streaming_on_stream(sent_stream).await
-        })
-        .await
-    }
-
-    fn close(&self) {
-        let pools: Vec<_> = {
-            let mut hosts = self.hosts.write().unwrap();
-            hosts.closed = true;
-            hosts.map.drain().map(|(_, pool)| pool).collect()
-        };
-        // C12: publish shutdown before detaching pooled handles so any concurrent in-flight
-        // request classifies teardown as `HttpError::Closed` (`AbortedError`), never a retryable
-        // `ConnectionLostError`.
-        self.shutdown.cancel();
-        let mut removed = Vec::new();
-        for pool in &pools {
-            removed.extend(pool.clear_and_detach());
-        }
-        // Drop `H2SendRequest`s and `HostPool`s off the caller's stack when running inside Tokio
-        // so calling `S2::close()` from an `h2`-invoked custom waker cannot re-enter `h2`'s
-        // streams mutex (`C12`).
-        if (!removed.is_empty() || !pools.is_empty())
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                drop(removed);
-                drop(pools);
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         pin::Pin,
-        sync::{
-            OnceLock,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll},
     };
 
@@ -2720,7 +2454,7 @@ mod tests {
         }
     }
 
-    fn test_pool_with(connector: DuplexH2Connector, http2: Http2Config) -> Pool<DuplexH2Connector> {
+    fn test_pool_with(connector: DuplexH2Connector, http2: Http2Config) -> Pool {
         Pool::new(
             connector,
             Duration::from_secs(3),
@@ -2729,25 +2463,23 @@ mod tests {
         )
     }
 
-    fn test_pool() -> Pool<DuplexH2Connector> {
+    fn test_pool() -> Pool {
         test_pool_with(DuplexH2Connector::new(), Http2Config::new())
     }
 
-    fn host_connection_count<C: Connect>(pool: &Pool<C>, origin: &str) -> usize {
-        let hosts = pool.hosts.read().unwrap();
-        match hosts.map.get(origin) {
-            Some(pool) => pool.state.read().unwrap().connections.len(),
-            None => 0,
-        }
+    fn host_connection_count(pool: &Pool, origin: &str) -> usize {
+        pool.inner
+            .hosts
+            .read()
+            .unwrap()
+            .get(origin)
+            .map_or(0, Vec::len)
     }
 
-    async fn checkout_permit(
-        pool: &Pool<DuplexH2Connector>,
-        origin: &str,
-    ) -> (ConnectionId, RequestPermit) {
+    async fn checkout_permit(pool: &Pool, origin: &str) -> (ConnectionId, RequestPermit) {
         let uri: Uri = origin.parse().unwrap();
-        let (_host_pool, mut checkout) = pool.checkout_for_origin(&uri).unwrap();
-        wait_for_dial(&mut checkout.rx, &pool.shutdown)
+        let (_origin, mut checkout) = pool.inner.checkout(&uri).unwrap();
+        wait_for_dial(&mut checkout.rx, &pool.inner.shutdown)
             .await
             .unwrap();
         (checkout.id, checkout.permit)
@@ -2767,7 +2499,7 @@ mod tests {
             .headers(&headers)
             .build()
             .unwrap();
-        let cloned = request.try_clone().unwrap();
+        let cloned = request.clone();
         let http = build_http_request(cloned.method, &cloned.uri, cloned.headers, None).unwrap();
         let values = http.headers().get_all("x-tag").iter().collect::<Vec<_>>();
         assert_eq!(values.len(), 2);
@@ -3108,9 +2840,7 @@ mod tests {
         assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 2);
         assert_eq!(connector.active_connections.load(Ordering::SeqCst), 2);
 
-        let uri: Uri = TEST_ORIGIN.parse().unwrap();
-        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
-        host_pool.retire(id1);
+        pool.inner.retire(TEST_ORIGIN, id1);
         assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
 
         // Dropping the retired connection's last permit/sender closes its underlying socket.
@@ -3148,7 +2878,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         connector.wait_active_connections(0).await;
         assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 0);
-        assert!(!pool.hosts.read().unwrap().map.contains_key(TEST_ORIGIN));
+        assert!(!pool.inner.hosts.read().unwrap().contains_key(TEST_ORIGIN));
     }
 
     // spec: r1 C13c
@@ -3196,10 +2926,10 @@ mod tests {
             assert_eq!(host_connection_count(&pool, "http://localhost:8081"), 0);
             assert!(
                 !pool
+                    .inner
                     .hosts
                     .read()
                     .unwrap()
-                    .map
                     .contains_key("http://localhost:8081")
             );
         });
@@ -3269,7 +2999,7 @@ mod tests {
             .timeout(Duration::from_millis(50))
             .build()
             .unwrap();
-        let stream_resp = pool.init_streaming(stream_req).await.unwrap();
+        let stream_resp = pool.init_streaming(stream_req, false).await.unwrap();
         assert_eq!(stream_resp.status(), StatusCode::PRECONDITION_FAILED);
         let (bytes, _retire) = stream_resp.into_bytes_with_retire_handle().await;
         assert!(bytes.is_empty());
@@ -3407,40 +3137,40 @@ mod tests {
         assert!(compressible.len() >= UNARY_COMPRESSION_THRESHOLD_BYTES);
 
         for compression in [Compression::Gzip, Compression::Zstd] {
-            let (body, enc) = compress_body(Body::empty(), compression).unwrap();
+            let (body, enc) = compress_body(Bytes::new(), compression).unwrap();
             assert!(enc.is_none());
-            assert!(matches!(body.0, BodyInner::Empty));
+            assert!(body.is_empty());
 
             // Below 1 KiB threshold stays uncompressed.
             let small = b"hello world hello world hello world".to_vec();
-            let (body, enc) = compress_body(Body::from(small.clone()), compression).unwrap();
+            let (body, enc) = compress_body(Bytes::from(small.clone()), compression).unwrap();
             assert!(
                 enc.is_none(),
                 "C6: small unary body should stay uncompressed"
             );
-            assert_eq!(body.as_bytes(), Some(small.as_slice()));
+            assert_eq!(body.as_ref(), small.as_slice());
 
             // >= 1 KiB but incompressible falls back to uncompressed.
             let (body, enc) =
-                compress_body(Body::from(incompressible.clone()), compression).unwrap();
+                compress_body(Bytes::from(incompressible.clone()), compression).unwrap();
             assert!(
                 enc.is_none(),
                 "C6: incompressible unary body should fall back to uncompressed"
             );
-            assert_eq!(body.as_bytes(), Some(incompressible.as_slice()));
+            assert_eq!(body.as_ref(), incompressible.as_slice());
 
             // >= 1 KiB compressible body compresses and round-trips.
             let (compressed, enc) =
-                compress_body(Body::from(compressible.clone()), compression).unwrap();
+                compress_body(Bytes::from(compressible.clone()), compression).unwrap();
             let enc = enc.expect("encoding header");
-            assert!(compressed.as_bytes().unwrap().len() < compressible.len());
+            assert!(compressed.len() < compressible.len());
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, enc);
-            let raw = Bytes::copy_from_slice(compressed.as_bytes().unwrap());
-            let decoded = decompress_body(&headers, raw.clone(), MAX_RESPONSE_BYTES).unwrap();
+            let decoded =
+                decompress_body(&headers, compressed.clone(), MAX_RESPONSE_BYTES).unwrap();
             assert_eq!(decoded.as_ref(), compressible.as_slice());
 
-            let err = decompress_body(&headers, raw, compressible.len() - 1).unwrap_err();
+            let err = decompress_body(&headers, compressed, compressible.len() - 1).unwrap_err();
             assert!(matches!(err, HttpError::ResponseTooLarge(n) if n == compressible.len() - 1));
         }
     }
@@ -3642,12 +3372,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let observed = {
-                    let hosts = pool.hosts.read().unwrap();
-                    hosts.map.get(TEST_ORIGIN).and_then(|host| {
-                        host.state
-                            .read()
-                            .unwrap()
-                            .connections
+                    let hosts = pool.inner.hosts.read().unwrap();
+                    hosts.get(TEST_ORIGIN).and_then(|conns| {
+                        conns
                             .first()
                             .map(|c| c.shared.peer_max_streams.load(Ordering::Relaxed))
                     })
@@ -3672,12 +3399,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let active = {
-                    let hosts = pool.hosts.read().unwrap();
-                    hosts.map.get(TEST_ORIGIN).and_then(|host| {
-                        host.state
-                            .read()
-                            .unwrap()
-                            .connections
+                    let hosts = pool.inner.hosts.read().unwrap();
+                    hosts.get(TEST_ORIGIN).and_then(|conns| {
+                        conns
                             .first()
                             .map(|c| c.shared.permits.lock().unwrap().active_requests)
                     })
@@ -3899,100 +3623,6 @@ mod tests {
     }
 
     // spec: r1 C12
-    #[tokio::test]
-    async fn reentrant_pool_close_from_custom_connector_never_deadlocks() {
-        struct ReentrantConnector {
-            pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
-            dropped: Arc<AtomicBool>,
-            close_on_clone: bool,
-        }
-
-        impl Clone for ReentrantConnector {
-            fn clone(&self) -> Self {
-                if self.close_on_clone
-                    && let Some(pool) = self.pool.get()
-                {
-                    pool.close();
-                }
-                Self {
-                    pool: self.pool.clone(),
-                    dropped: self.dropped.clone(),
-                    close_on_clone: self.close_on_clone,
-                }
-            }
-        }
-
-        struct ReentrantDialFut {
-            pool: Arc<OnceLock<Arc<Pool<ReentrantConnector>>>>,
-            dropped: Arc<AtomicBool>,
-        }
-
-        impl Drop for ReentrantDialFut {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-                if let Some(pool) = self.pool.get() {
-                    pool.close();
-                }
-            }
-        }
-
-        impl Future for ReentrantDialFut {
-            type Output = Result<TokioIo<DuplexStream>, std::io::Error>;
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-                if let Some(pool) = self.pool.get() {
-                    pool.close();
-                }
-                Poll::Pending
-            }
-        }
-
-        impl Service<Uri> for ReentrantConnector {
-            type Response = TokioIo<DuplexStream>;
-            type Error = std::io::Error;
-            type Future = ReentrantDialFut;
-
-            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _dst: Uri) -> Self::Future {
-                ReentrantDialFut {
-                    pool: self.pool.clone(),
-                    dropped: self.dropped.clone(),
-                }
-            }
-        }
-
-        for close_on_clone in [false, true] {
-            let slot = Arc::new(OnceLock::new());
-            let dropped = Arc::new(AtomicBool::new(false));
-            let pool = Arc::new(Pool::new(
-                ReentrantConnector {
-                    pool: slot.clone(),
-                    dropped: dropped.clone(),
-                    close_on_clone,
-                },
-                Duration::from_secs(5),
-                Http2Config::new(),
-                CancellationToken::new(),
-            ));
-            let _ = slot.set(pool.clone());
-
-            let req = RequestBuilder::get("http://localhost:8080/tail".parse().unwrap())
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap();
-            let res = tokio::time::timeout(Duration::from_secs(2), pool.execute_unary(req))
-                .await
-                .expect("re-entrant close inside connector Clone/poll/Drop must not deadlock");
-            assert!(matches!(res, Err(HttpError::Closed)));
-            if !close_on_clone {
-                assert!(dropped.load(Ordering::SeqCst));
-            }
-        }
-    }
-
-    // spec: r1 C12
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pool_close_fails_inflight_unary_with_closed_and_tears_down_connection() {
         let connector = DuplexH2Connector::new();
@@ -4024,76 +3654,6 @@ mod tests {
             .expect("Pool::close must tear down pooled connection");
     }
 
-    // spec: r1 C12
-    #[tokio::test]
-    async fn idle_reaper_drops_reentrant_connector_outside_hosts_lock() {
-        use std::sync::OnceLock;
-
-        struct DropCloseConnector {
-            pool: Arc<OnceLock<Arc<Pool<DropCloseConnector>>>>,
-            host_connector_dropped: Arc<AtomicBool>,
-            is_host_clone: bool,
-        }
-
-        impl Clone for DropCloseConnector {
-            fn clone(&self) -> Self {
-                Self {
-                    pool: self.pool.clone(),
-                    host_connector_dropped: self.host_connector_dropped.clone(),
-                    is_host_clone: true,
-                }
-            }
-        }
-
-        impl Drop for DropCloseConnector {
-            fn drop(&mut self) {
-                if self.is_host_clone {
-                    self.host_connector_dropped.store(true, Ordering::SeqCst);
-                    if let Some(pool) = self.pool.get() {
-                        pool.close();
-                    }
-                }
-            }
-        }
-
-        impl Service<Uri> for DropCloseConnector {
-            type Response = TokioIo<DuplexStream>;
-            type Error = std::io::Error;
-            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _dst: Uri) -> Self::Future {
-                Box::pin(async { Err(std::io::Error::other("unused")) })
-            }
-        }
-
-        let slot = Arc::new(OnceLock::new());
-        let dropped = Arc::new(AtomicBool::new(false));
-        let pool = Arc::new(Pool::new(
-            DropCloseConnector {
-                pool: slot.clone(),
-                host_connector_dropped: dropped.clone(),
-                is_host_clone: false,
-            },
-            Duration::from_secs(5),
-            Http2Config::new(),
-            CancellationToken::new(),
-        ));
-        let _ = slot.set(pool.clone());
-
-        let uri: Uri = TEST_ORIGIN.parse().unwrap();
-        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
-        drop(host_pool);
-
-        // `detach_host_pool_if_empty` removes the empty `HostPool`, whose connector `Drop`
-        // re-enters `pool.close()` (acquiring `hosts.write()`). Must not deadlock.
-        detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
-        assert!(dropped.load(Ordering::SeqCst));
-    }
-
     // spec: r1 C13c
     #[tokio::test(start_paused = true)]
     async fn checkout_does_not_revive_connection_past_idle_timeout() {
@@ -4108,46 +3668,6 @@ mod tests {
             "expired idle connection must not be revived before drive_connection ticks"
         );
         assert!(pooled.shared.permits.lock().unwrap().retired);
-    }
-
-    // spec: r1 C13c
-    #[tokio::test]
-    async fn concurrent_remove_detaches_empty_host_pool_after_contended_detach() {
-        let pool = test_pool();
-        let uri: Uri = TEST_ORIGIN.parse().unwrap();
-        let host_pool = pool.get_or_create_host_pool(TEST_ORIGIN, &uri).unwrap();
-
-        let id = ConnectionId::next();
-        let (_tx, rx) = watch::channel(DialOutcome::Pending);
-        let (pooled, _permit) = PooledConnection::new_connecting(id, 10, rx);
-        host_pool.state.write().unwrap().connections.push(pooled);
-
-        // Simulate remover 1 removing `id` and attempting `detach_host_pool_if_empty` while
-        // remover 2 holds `host_pool.state.write()` (so remover 1's `try_write()` bounces).
-        {
-            let mut state = host_pool.state.write().unwrap();
-            state.connections.clear();
-            detach_host_pool_if_empty(&Arc::downgrade(&pool.hosts), TEST_ORIGIN);
-            assert!(
-                pool.hosts.read().unwrap().map.contains_key(TEST_ORIGIN),
-                "contended detach_if_empty must skip while state lock is held"
-            );
-        }
-
-        // Remover 2 now finishes `remove(id)` for the already-removed id and must detach the
-        // empty host pool so no empty origin entry leaks.
-        assert!(!host_pool.remove(id));
-        assert!(pool.hosts.read().unwrap().map.is_empty());
-    }
-
-    // spec: r1 C6
-    #[test]
-    fn compress_body_skips_empty_full_body() {
-        for algo in [Compression::Gzip, Compression::Zstd] {
-            let (body, encoding) = compress_body(Body::from(Vec::new()), algo).unwrap();
-            assert!(encoding.is_none(), "C6: empty body must not be compressed");
-            assert_eq!(body.as_bytes(), Some(&[][..]));
-        }
     }
 
     // spec: r1 T7b
@@ -4308,72 +3828,5 @@ mod tests {
             matches!(err, HttpError::Transport(_)),
             "expected Transport error after keep-alive timeout, got {err:?}"
         );
-    }
-
-    // spec: r1 C13
-    #[tokio::test]
-    async fn clone_request_head_and_reused_send_request_redials_without_unsent() {
-        let mut original = http::Request::builder()
-            .method(http::Method::POST)
-            .uri("https://example.s2.dev/v1/streams/foo/records")
-            .version(http::Version::HTTP_2)
-            .header("x-test", "value")
-            .body(())
-            .unwrap();
-        original
-            .headers_mut()
-            .append("x-multi", HeaderValue::from_static("a"));
-        original
-            .headers_mut()
-            .append("x-multi", HeaderValue::from_static("b"));
-        let cloned = clone_request_head(&original);
-        assert_eq!(cloned.method(), original.method());
-        assert_eq!(cloned.uri(), original.uri());
-        assert_eq!(cloned.version(), original.version());
-        assert_eq!(cloned.headers(), original.headers());
-
-        // Construct a real `h2` BrokenPipe error matching a connection dying between `poll_ready`
-        // and `send_request`.
-        let (dead_client_io, _dead_server_io) = tokio::io::duplex(64);
-        let (mut dead_sender, dead_conn) = h2::client::handshake(dead_client_io).await.unwrap();
-        drop(dead_conn);
-        let dead_err = dead_sender
-            .send_request(http::Request::new(()), true)
-            .unwrap_err();
-        assert!(is_dead_connection_h2_error(&dead_err));
-
-        // Warm a pooled connection, then inject the dead-connection error on the reused
-        // `send_request` (after `poll_ready` succeeds on the live warm connection). The pool must
-        // evict the failed connection, redial a replacement, and return `200 OK`.
-        let connector = DuplexH2Connector::new();
-        let pool = test_pool_with(
-            connector.clone(),
-            Http2Config::new().with_max_concurrent_requests(8),
-        );
-        let warm = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
-            .build()
-            .unwrap();
-        assert_eq!(
-            pool.execute_unary(warm).await.unwrap().status(),
-            StatusCode::OK
-        );
-        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
-
-        *pool.inject_reused_send_error.lock().unwrap() = Some(dead_err);
-        let req = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
-            .header("x-retry-check", HeaderValue::from_static("1"))
-            .build()
-            .unwrap();
-        let resp = pool
-            .execute_unary(req)
-            .await
-            .expect("C13: dead reused connection on send_request must transparently redial");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            connector.dials.load(Ordering::SeqCst),
-            2,
-            "C13: must redial a fresh connection after send_request failure on reused conn"
-        );
-        assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
     }
 }

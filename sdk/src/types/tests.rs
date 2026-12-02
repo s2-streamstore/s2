@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use http::uri::{Authority, Scheme};
+use http::uri::Scheme;
 #[cfg(feature = "_hidden")]
 use http::{HeaderMap, HeaderValue};
 use s2_api::v1 as api;
@@ -181,10 +181,12 @@ fn endpoint_validation_edge_cases() {
 
     // S2Endpoints::single convenience constructor.
     let ep = S2Endpoints::single("localhost:8080").unwrap();
-    let authority: Authority = "localhost:8080".parse().unwrap();
     assert_eq!(ep.scheme, Scheme::HTTPS);
-    assert_eq!(ep.account_authority, authority);
-    assert_eq!(ep.basin_authority, BasinAuthority::Direct(authority));
+    assert_eq!(ep.account_authority, "localhost:8080");
+    assert_eq!(
+        ep.basin_authority,
+        BasinAuthority::Direct("localhost:8080".to_owned())
+    );
     assert_eq!(ep.account_endpoint(), "https://localhost:8080");
     assert_eq!(ep.basin_endpoint(), "https://localhost:8080");
     assert_eq!(

@@ -166,8 +166,47 @@ pub(crate) fn authorization_header(access_token: &str) -> Result<HeaderValue, Va
     Ok(header)
 }
 
+enum Transport {
+    Pool(client::Pool),
+    #[cfg(all(test, feature = "_hidden"))]
+    Mock(Arc<dyn tests::MockTransport>),
+}
+
+impl Transport {
+    async fn execute_unary(
+        &self,
+        request: client::Request,
+    ) -> Result<UnaryResponse, client::HttpError> {
+        match self {
+            Self::Pool(pool) => pool.execute_unary(request).await,
+            #[cfg(all(test, feature = "_hidden"))]
+            Self::Mock(mock) => mock.execute_unary(request),
+        }
+    }
+
+    async fn init_streaming(
+        &self,
+        request: client::Request,
+        bidi: bool,
+    ) -> Result<StreamingResponse, client::HttpError> {
+        match self {
+            Self::Pool(pool) => pool.init_streaming(request, bidi).await,
+            #[cfg(all(test, feature = "_hidden"))]
+            Self::Mock(mock) => mock.init_streaming(request, bidi),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Pool(pool) => pool.close(),
+            #[cfg(all(test, feature = "_hidden"))]
+            Self::Mock(_) => {}
+        }
+    }
+}
+
 struct BaseClientInner {
-    client: Arc<dyn client::RequestExecutor>,
+    client: Transport,
     shutdown: CancellationToken,
     default_headers: HeaderMap,
     #[cfg(feature = "_hidden")]
@@ -286,7 +325,7 @@ impl BaseClient {
         let _ = access_token_provider;
         Self {
             inner: Arc::new(BaseClientInner {
-                client: Arc::new(pool),
+                client: Transport::Pool(pool),
                 shutdown,
                 default_headers,
                 #[cfg(feature = "_hidden")]
@@ -424,6 +463,7 @@ impl BaseClient {
     async fn init_streaming_authorized<E: TransportError>(
         &self,
         mut request: client::Request,
+        bidi: bool,
         context: ErrorContext,
     ) -> Result<(StreamingResponse, Option<String>), E> {
         let access_token = self
@@ -432,7 +472,7 @@ impl BaseClient {
         let response = self
             .inner
             .client
-            .init_streaming(request)
+            .init_streaming(request, bidi)
             .await
             .map_err(|e| self.http_err::<E>(e, context))?;
         Ok((response, access_token))
@@ -604,8 +644,7 @@ impl<'a> UnaryCall<'a> {
                     request
                         .as_ref()
                         .expect("request available before final attempt")
-                        .try_clone()
-                        .expect("body should not be a stream")
+                        .clone()
                 };
                 r.headers_mut()
                     .insert(S2_ATTEMPT, attempt_header_value(attempts));
@@ -916,6 +955,7 @@ impl BasinClient {
     async fn init_s2s_response<E>(
         &self,
         builder: client::RequestBuilder,
+        bidi: bool,
         headers: &StreamHeaders,
         attempt: u32,
         ctx: ErrorContext,
@@ -933,7 +973,7 @@ impl BasinClient {
 
         let (response, access_token) = self
             .base
-            .init_streaming_authorized::<E>(request, ctx.clone())
+            .init_streaming_authorized::<E>(request, bidi, ctx.clone())
             .await
             .map_err(SessionOpenError::without_retry_after)?;
 
@@ -1062,7 +1102,6 @@ impl BasinClient {
                         "truncated s2s frame at end of stream ({} bytes remaining)",
                         buffer.len()
                     ),
-                    false,
                     ctx.clone(),
                 )))?;
             }
@@ -1087,11 +1126,9 @@ impl BasinClient {
         // Keep attempts at 1 here; the session task owns retry accounting across budget resets
         // (`T5a`) and attaches the real attempt count when settling an error (`E7`).
         let ctx = self.stream_scope(op, name, false).context(1);
-        let builder = self
-            .post(stream_records_path(name))
-            .body(client::Body::bidi());
+        let builder = self.post(stream_records_path(name));
         let (response, access_token) = self
-            .init_s2s_response::<AppendError>(builder, headers, attempt, ctx.clone())
+            .init_s2s_response::<AppendError>(builder, true, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, send_stream, retire_handle) = response.into_bidi_stream();
         let streaming = self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx);
@@ -1113,7 +1150,7 @@ impl BasinClient {
             .query(&start)
             .query(&end);
         let (response, access_token) = self
-            .init_s2s_response::<ReadError>(builder, headers, attempt, ctx.clone())
+            .init_s2s_response::<ReadError>(builder, false, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, retire_handle) = response.into_stream();
         Ok(self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx))
@@ -1249,6 +1286,22 @@ mod tests {
     use crate::error::{AppendError, ServerError};
 
     #[cfg(feature = "_hidden")]
+    pub(super) trait MockTransport: Send + Sync {
+        fn execute_unary(
+            &self,
+            request: client::Request,
+        ) -> Result<UnaryResponse, client::HttpError>;
+
+        fn init_streaming(
+            &self,
+            _request: client::Request,
+            _bidi: bool,
+        ) -> Result<StreamingResponse, client::HttpError> {
+            unreachable!("unary test does not initialize a stream")
+        }
+    }
+
+    #[cfg(feature = "_hidden")]
     #[derive(Default)]
     struct HeaderCapture {
         unary: Mutex<Vec<HeaderMap>>,
@@ -1256,9 +1309,8 @@ mod tests {
     }
 
     #[cfg(feature = "_hidden")]
-    #[async_trait]
-    impl client::RequestExecutor for HeaderCapture {
-        async fn execute_unary(
+    impl MockTransport for HeaderCapture {
+        fn execute_unary(
             &self,
             mut request: client::Request,
         ) -> Result<UnaryResponse, client::HttpError> {
@@ -1278,9 +1330,10 @@ mod tests {
             })
         }
 
-        async fn init_streaming(
+        fn init_streaming(
             &self,
             mut request: client::Request,
+            _bidi: bool,
         ) -> Result<StreamingResponse, client::HttpError> {
             self.streaming
                 .lock()
@@ -1292,15 +1345,15 @@ mod tests {
     }
 
     #[cfg(feature = "_hidden")]
-    fn base_with_executor(
+    fn base_with_mock(
         config: &S2Config,
-        executor: Arc<dyn client::RequestExecutor>,
+        mock: Arc<dyn MockTransport>,
         retry: RetryConfig,
     ) -> BaseClient {
         let (default_headers, access_token_provider) = BaseClient::prepare(config).unwrap();
         BaseClient {
             inner: Arc::new(BaseClientInner {
-                client: executor,
+                client: Transport::Mock(mock),
                 shutdown: CancellationToken::new(),
                 default_headers,
                 access_token_provider: access_token_provider.provider,
@@ -1347,7 +1400,7 @@ mod tests {
             .with_min_base_delay(Duration::ZERO)
             .with_max_base_delay(Duration::ZERO)
             .with_max_attempts(2);
-        let base = base_with_executor(&config, executor.clone(), retry);
+        let base = base_with_mock(&config, executor.clone(), retry);
 
         let account_uri: Uri = "http://example.test/v1/basins".parse().unwrap();
         let _: s2_api::v1::basin::ListBasinsResponse = base
@@ -1537,9 +1590,8 @@ mod tests {
     }
 
     #[cfg(feature = "_hidden")]
-    #[async_trait]
-    impl client::RequestExecutor for RejectOldTokenExecutor {
-        async fn execute_unary(
+    impl MockTransport for RejectOldTokenExecutor {
+        fn execute_unary(
             &self,
             mut request: client::Request,
         ) -> Result<UnaryResponse, client::HttpError> {
@@ -1562,13 +1614,6 @@ mod tests {
             } else {
                 Ok(UnaryResponse::new_for_test(StatusCode::OK, "ok"))
             }
-        }
-
-        async fn init_streaming(
-            &self,
-            _request: client::Request,
-        ) -> Result<StreamingResponse, client::HttpError> {
-            unreachable!("unary retry test does not initialize a stream")
         }
     }
 
@@ -1646,7 +1691,7 @@ mod tests {
             .with_max_attempts(2);
         let client = BaseClient {
             inner: Arc::new(BaseClientInner {
-                client: executor.clone(),
+                client: Transport::Mock(executor.clone()),
                 shutdown: CancellationToken::new(),
                 default_headers: HeaderMap::new(),
                 access_token_provider: Some(provider.clone()),
@@ -1786,9 +1831,8 @@ mod tests {
             attempt_times: Mutex<Vec<tokio::time::Instant>>,
         }
 
-        #[async_trait]
-        impl client::RequestExecutor for RetryAfterExecutor {
-            async fn execute_unary(
+        impl MockTransport for RetryAfterExecutor {
+            fn execute_unary(
                 &self,
                 _request: client::Request,
             ) -> Result<UnaryResponse, client::HttpError> {
@@ -1810,13 +1854,6 @@ mod tests {
                     ))
                 }
             }
-
-            async fn init_streaming(
-                &self,
-                _request: client::Request,
-            ) -> Result<StreamingResponse, client::HttpError> {
-                unreachable!("unary test")
-            }
         }
 
         let config = S2Config::new("token")
@@ -1833,7 +1870,7 @@ mod tests {
             .with_max_attempts(4)
             .with_min_base_delay(Duration::from_millis(5))
             .with_max_base_delay(Duration::from_millis(10));
-        let base = base_with_executor(&config, cap_exec.clone(), cap_retry);
+        let base = base_with_mock(&config, cap_exec.clone(), cap_retry);
         let _: s2_api::v1::basin::ListBasinsResponse = base
             .unary(
                 base.get(account_uri.clone()).build(),
@@ -1869,7 +1906,7 @@ mod tests {
             .with_max_attempts(2)
             .with_min_base_delay(Duration::from_secs(120))
             .with_max_base_delay(Duration::from_secs(120));
-        let base = base_with_executor(&config, large_backoff_exec.clone(), large_retry);
+        let base = base_with_mock(&config, large_backoff_exec.clone(), large_retry);
         let _: s2_api::v1::basin::ListBasinsResponse = base
             .unary(
                 base.get(account_uri).build(),

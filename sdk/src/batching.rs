@@ -584,12 +584,10 @@ struct BatchIterCore {
 }
 
 impl BatchIterCore {
-    fn from_validated(op: &'static str, config: BatchingConfig, initial_cap: usize) -> Self {
-        let mut acc = BatchAccumulator::from_validated_config(config);
-        acc.next_cap = initial_cap;
+    fn from_validated(op: &'static str, config: BatchingConfig) -> Self {
         Self {
             op,
-            acc,
+            acc: BatchAccumulator::from_validated_config(config),
             overflowed_record: None,
             exhausted: false,
         }
@@ -704,11 +702,9 @@ impl<I> BatchIter<I> {
         config
             .validate()
             .map_err(|e| batch_validation_error("batch_iter", e))?;
-        let iter = records.into_iter();
-        let initial_cap = iter.size_hint().0.min(config.max_batch_records);
         Ok(Self {
-            records: iter,
-            core: BatchIterCore::from_validated("batch_iter", config, initial_cap),
+            records: records.into_iter(),
+            core: BatchIterCore::from_validated("batch_iter", config),
         })
     }
 }
@@ -776,11 +772,9 @@ impl<I> TryBatchIter<I> {
         config
             .validate()
             .map_err(|e| batch_validation_error("try_batch_iter", e))?;
-        let iter = records.into_iter();
-        let initial_cap = iter.size_hint().0.min(config.max_batch_records);
         Ok(Self {
-            records: iter,
-            core: BatchIterCore::from_validated("try_batch_iter", config, initial_cap),
+            records: records.into_iter(),
+            core: BatchIterCore::from_validated("try_batch_iter", config),
         })
     }
 }

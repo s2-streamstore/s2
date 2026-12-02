@@ -74,7 +74,7 @@ impl<'a> OpScope<'a> {
 
     pub(crate) fn context(self, attempts: u32) -> ErrorContext {
         ErrorContext(Some(Arc::new(ErrorContextInner {
-            operation: Some(self.operation),
+            operation: self.operation,
             basin: self.basin.map(str::to_owned),
             stream: self.stream.map(str::to_owned),
             attempts,
@@ -93,9 +93,9 @@ impl<'a> OpScope<'a> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ErrorContext(Option<Arc<ErrorContextInner>>);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct ErrorContextInner {
-    operation: Option<&'static str>,
+    operation: &'static str,
     basin: Option<String>,
     stream: Option<String>,
     attempts: u32,
@@ -106,89 +106,43 @@ impl ErrorContext {
         OpScope::stream(operation, basin, stream, false).context(1)
     }
 
-    fn inner_mut(&mut self) -> &mut ErrorContextInner {
-        Arc::make_mut(
-            self.0
-                .get_or_insert_with(|| Arc::new(ErrorContextInner::default())),
-        )
-    }
-
     pub(crate) fn with_attempts(mut self, attempts: u32) -> Self {
-        if self
-            .0
-            .as_ref()
-            .is_none_or(|inner| inner.attempts != attempts)
+        if let Some(inner) = self.0.as_mut()
+            && inner.attempts != attempts
         {
-            self.inner_mut().attempts = attempts;
+            Arc::make_mut(inner).attempts = attempts;
         }
         self
     }
 
-    fn merge_missing(&mut self, other: &ErrorContext) {
-        let Some(other_inner) = other.0.as_deref() else {
-            return;
+    fn fmt_prefix(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        let Some(inner) = self.0.as_deref() else {
+            return Ok(());
         };
-        let Some(self_inner) = self.0.as_deref() else {
-            self.0 = other.0.clone();
-            return;
-        };
-        let needs_update = (self_inner.operation.is_none() && other_inner.operation.is_some())
-            || (self_inner.basin.is_none() && other_inner.basin.is_some())
-            || (self_inner.stream.is_none() && other_inner.stream.is_some())
-            || (self_inner.attempts <= 1 && other_inner.attempts > 1);
-        if !needs_update {
-            return;
+        write!(f, "{}", inner.operation)?;
+        match (&inner.basin, &inner.stream) {
+            (Some(basin), Some(stream)) => write!(f, " (basin={basin}, stream={stream})")?,
+            (Some(basin), None) => write!(f, " (basin={basin})")?,
+            (None, Some(stream)) => write!(f, " (stream={stream})")?,
+            (None, None) => {}
         }
-        let inner = self.inner_mut();
-        if inner.operation.is_none() {
-            inner.operation = other_inner.operation;
+        if inner.attempts > 1 {
+            write!(f, " after {} attempts", inner.attempts)?;
         }
-        if inner.basin.is_none() {
-            inner.basin.clone_from(&other_inner.basin);
-        }
-        if inner.stream.is_none() {
-            inner.stream.clone_from(&other_inner.stream);
-        }
-        if inner.attempts <= 1 && other_inner.attempts > 1 {
-            inner.attempts = other_inner.attempts;
-        }
-    }
-
-    fn format_with(&self, f: &mut fmt::Formatter<'_>, detail: impl fmt::Display) -> fmt::Result {
-        if let Some(inner) = self.0.as_deref()
-            && let Some(op) = inner.operation
-        {
-            write!(f, "{op}")?;
-            match (&inner.basin, &inner.stream) {
-                (Some(basin), Some(stream)) => write!(f, " (basin={basin}, stream={stream})")?,
-                (Some(basin), None) => write!(f, " (basin={basin})")?,
-                (None, Some(stream)) => write!(f, " (stream={stream})")?,
-                (None, None) => {}
-            }
-            if inner.attempts > 1 {
-                write!(f, " after {} attempts", inner.attempts)?;
-            }
-            write!(f, ": {detail}")
-        } else {
-            write!(f, "{detail}")
-        }
+        f.write_str(": ")
     }
 
     pub(crate) fn format_validation(&self, detail: impl fmt::Display) -> ValidationError {
-        struct ContextDisplay<'a, D>(&'a ErrorContext, D);
-        impl<D: fmt::Display> fmt::Display for ContextDisplay<'_, D> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.format_with(f, &self.1)
-            }
-        }
-        ValidationError::new(ContextDisplay(self, detail).to_string())
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = self.fmt_prefix(&mut out);
+        let _ = write!(out, "{detail}");
+        ValidationError::new(out)
     }
 
     fn debug_fields(&self, ds: &mut fmt::DebugStruct<'_, '_>) {
         if let Some(inner) = self.0.as_deref() {
-            if let Some(op) = inner.operation {
-                ds.field("operation", &op);
-            }
+            ds.field("operation", &inner.operation);
             if let Some(basin) = inner.basin.as_deref() {
                 ds.field("basin", &basin);
             }
@@ -344,7 +298,7 @@ impl ServerError {
     }
 
     pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.context.merge_missing(context);
+        self.context = context.clone();
         self
     }
 
@@ -419,24 +373,19 @@ impl ServerError {
 
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Detail<'a>(&'a ServerError);
-        impl fmt::Display for Detail<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self.0.code.as_deref() {
-                    Some(code) => write!(
-                        f,
-                        "{code} (HTTP {}): {}",
-                        self.0.status.as_u16(),
-                        self.0.message
-                    ),
-                    None if self.0.message == self.0.status.as_str() => {
-                        write!(f, "HTTP {}", self.0.status.as_u16())
-                    }
-                    None => write!(f, "HTTP {}: {}", self.0.status.as_u16(), self.0.message),
-                }
+        self.context.fmt_prefix(f)?;
+        match self.code.as_deref() {
+            Some(code) => write!(
+                f,
+                "{code} (HTTP {}): {}",
+                self.status.as_u16(),
+                self.message
+            ),
+            None if self.message == self.status.as_str() => {
+                write!(f, "HTTP {}", self.status.as_u16())
             }
+            None => write!(f, "HTTP {}: {}", self.status.as_u16(), self.message),
         }
-        self.context.format_with(f, Detail(self))
     }
 }
 
@@ -486,7 +435,7 @@ impl SeqNumMismatchError {
     }
 
     pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.server.context.merge_missing(context);
+        self.server.context = context.clone();
         self
     }
 
@@ -499,12 +448,11 @@ impl SeqNumMismatchError {
 
 impl fmt::Display for SeqNumMismatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.server.context.format_with(
+        self.server.context.fmt_prefix(f)?;
+        write!(
             f,
-            format_args!(
-                "sequence number mismatch (assignable_seq_num={})",
-                self.assignable_seq_num
-            ),
+            "sequence number mismatch (assignable_seq_num={})",
+            self.assignable_seq_num
         )
     }
 }
@@ -556,7 +504,7 @@ impl FencingTokenMismatchError {
     }
 
     pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.server.context.merge_missing(context);
+        self.server.context = context.clone();
         self
     }
 
@@ -569,12 +517,11 @@ impl FencingTokenMismatchError {
 
 impl fmt::Display for FencingTokenMismatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.server.context.format_with(
+        self.server.context.fmt_prefix(f)?;
+        write!(
             f,
-            format_args!(
-                "fencing token mismatch (current_fencing_token={:?})",
-                &*self.current_fencing_token
-            ),
+            "fencing token mismatch (current_fencing_token={:?})",
+            &*self.current_fencing_token
         )
     }
 }
@@ -624,7 +571,7 @@ impl ReadUnwrittenError {
     }
 
     pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.server.context.merge_missing(context);
+        self.server.context = context.clone();
         self
     }
 
@@ -637,10 +584,8 @@ impl ReadUnwrittenError {
 
 impl fmt::Display for ReadUnwrittenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.server.context.format_with(
-            f,
-            format_args!("read from unwritten position (tail={})", self.tail),
-        )
+        self.server.context.fmt_prefix(f)?;
+        write!(f, "read from unwritten position (tail={})", self.tail)
     }
 }
 
@@ -689,7 +634,7 @@ macro_rules! define_message_error {
             }
 
             pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-                self.context.merge_missing(context);
+                self.context = context.clone();
                 self
             }
 
@@ -724,8 +669,8 @@ macro_rules! define_message_error {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.context
-                    .format_with(f, format_args!("{}: {}", $prefix, self.message))
+                self.context.fmt_prefix(f)?;
+                write!(f, "{}: {}", $prefix, self.message)
             }
         }
 
@@ -798,90 +743,15 @@ define_message_error! {
     }
 }
 
-/// A request or connection broke, or a response ended prematurely.
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct ConnectionLostError {
-    /// Diagnostic detail describing the transport failure.
-    pub message: String,
-    pub(crate) no_side_effects: bool,
-    pub(crate) context: ErrorContext,
-}
-
-impl fmt::Debug for ConnectionLostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ds = f.debug_struct("ConnectionLostError");
-        ds.field("message", &self.message)
-            .field("has_no_side_effects", &self.has_no_side_effects());
-        self.context.debug_fields(&mut ds);
-        ds.finish()
+define_message_error! {
+    /// A request or connection broke, or a response ended prematurely.
+    pub struct ConnectionLostError {
+        field_doc: "Diagnostic detail describing the transport failure.",
+        prefix: "connection lost",
+        retryable: true,
+        retryable_doc: "Whether retrying the request may succeed (always `true`).",
     }
 }
-
-impl ConnectionLostError {
-    /// Construct a [`ConnectionLostError`] with the given diagnostic message.
-    ///
-    /// Defaults [`has_no_side_effects`](Self::has_no_side_effects) to `false` (indefinite); call
-    /// [`with_no_side_effects`](Self::with_no_side_effects) to mark an unsent or server-refused
-    /// failure as definite. Intended for building fixtures in downstream tests.
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self::new_with_context(message, false, ErrorContext::default())
-    }
-
-    /// Mark whether the connection failure occurred before any side effects were possible.
-    #[must_use]
-    pub fn with_no_side_effects(mut self, no_side_effects: bool) -> Self {
-        self.no_side_effects = no_side_effects;
-        self
-    }
-
-    pub(crate) fn new_with_context(
-        message: impl Into<String>,
-        no_side_effects: bool,
-        context: ErrorContext,
-    ) -> Self {
-        Self {
-            message: message.into(),
-            no_side_effects,
-            context,
-        }
-    }
-
-    pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.context.merge_missing(context);
-        self
-    }
-
-    pub(crate) fn into_read_only(mut self) -> Self {
-        self.no_side_effects = true;
-        self
-    }
-
-    /// Whether retrying the request may succeed (always `true`).
-    #[must_use]
-    pub fn is_retryable(&self) -> bool {
-        true
-    }
-
-    /// Whether the failed attempt certainly had no side effects.
-    ///
-    /// True for read-only operations, when nothing unacked was sent before the connection broke,
-    /// or when the server reported the stream unprocessed (such as HTTP/2 `REFUSED_STREAM`).
-    #[must_use]
-    pub fn has_no_side_effects(&self) -> bool {
-        self.no_side_effects
-    }
-}
-
-impl fmt::Display for ConnectionLostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.context
-            .format_with(f, format_args!("connection lost: {}", self.message))
-    }
-}
-
-impl std::error::Error for ConnectionLostError {}
 
 define_message_error! {
     /// A request, acknowledgement, or read-session heartbeat timed out.
@@ -938,14 +808,15 @@ impl ClientClosedError {
     }
 
     pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
-        self.context.merge_missing(context);
+        self.context = context.clone();
         self
     }
 }
 
 impl fmt::Display for ClientClosedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.context.format_with(f, "client is closed")
+        self.context.fmt_prefix(f)?;
+        f.write_str("client is closed")
     }
 }
 
@@ -1005,21 +876,21 @@ impl<E> IndefiniteAppendError<E> {
     }
 }
 
-macro_rules! impl_indefinite_is_retryable {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl IndefiniteAppendError<$ty> {
-                /// Whether retrying the underlying error may succeed.
-                #[must_use]
-                pub fn is_retryable(&self) -> bool {
-                    self.final_attempt_error.is_retryable()
-                }
-            }
-        )+
-    };
+impl IndefiniteAppendError<AppendError> {
+    /// Whether retrying the underlying error may succeed.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        self.final_attempt_error.is_retryable()
+    }
 }
 
-impl_indefinite_is_retryable!(AppendError, S2Error);
+impl IndefiniteAppendError<S2Error> {
+    /// Whether retrying the underlying error may succeed.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        self.final_attempt_error.is_retryable()
+    }
+}
 
 impl From<IndefiniteAppendError<AppendError>> for S2Error {
     fn from(error: IndefiniteAppendError<AppendError>) -> Self {
@@ -1096,18 +967,6 @@ impl<E> SessionClosedError<E> {
             context: self.context,
         }
     }
-
-    pub(crate) fn with_context(
-        mut self,
-        context: &ErrorContext,
-        map_failure: impl FnOnce(E, &ErrorContext) -> E,
-    ) -> Self {
-        self.context.merge_missing(context);
-        self.failure = self
-            .failure
-            .map(|failure| Box::new(map_failure(*failure, context)));
-        self
-    }
 }
 
 impl From<SessionClosedError<AppendError>> for S2Error {
@@ -1120,7 +979,10 @@ impl<E: fmt::Display> fmt::Display for SessionClosedError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.failure {
             Some(failure) => write!(f, "session closed: {failure}"),
-            None => self.context.format_with(f, "session closed"),
+            None => {
+                self.context.fmt_prefix(f)?;
+                f.write_str("session closed")
+            }
         }
     }
 }
@@ -1133,93 +995,7 @@ impl<E: std::error::Error + 'static> std::error::Error for SessionClosedError<E>
     }
 }
 
-macro_rules! delegate_is_retryable {
-    ($self:expr, [$($variant:ident),* $(,)?]) => {
-        delegate_is_retryable!(@build $self; $($variant,)* ; )
-    };
-    (@build $self:expr; ; $($arms:tt)*) => {
-        match $self {
-            $($arms)*
-            #[cfg(feature = "_hidden")]
-            Self::AccessTokenProvider(e) => e.is_retryable(),
-        }
-    };
-    (@build $self:expr; Connect, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::Connect(_) => true,)
-    };
-    (@build $self:expr; SeqNumMismatch, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::SeqNumMismatch(_) => false,)
-    };
-    (@build $self:expr; FencingTokenMismatch, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::FencingTokenMismatch(_) => false,)
-    };
-    (@build $self:expr; ReadUnwritten, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::ReadUnwritten(_) => false,)
-    };
-    (@build $self:expr; SessionClosed, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::SessionClosed(_) => false,)
-    };
-    (@build $self:expr; Validation, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::Validation(_) => false,)
-    };
-    (@build $self:expr; ClientClosed, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::ClientClosed(_) => false,)
-    };
-    (@build $self:expr; $variant:ident, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_is_retryable!(@build $self; $($rest,)* ; $($arms)* Self::$variant(e) => e.is_retryable(),)
-    };
-}
-
-macro_rules! delegate_has_no_side_effects {
-    ($self:expr, [$($variant:ident),* $(,)?]) => {
-        delegate_has_no_side_effects!(@build $self; $($variant,)* ; )
-    };
-    (@build $self:expr; ; $($arms:tt)*) => {
-        match $self {
-            $($arms)*
-            #[cfg(feature = "_hidden")]
-            Self::AccessTokenProvider(_) => true,
-        }
-    };
-    (@build $self:expr; SeqNumMismatch, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::SeqNumMismatch(_) => true,)
-    };
-    (@build $self:expr; FencingTokenMismatch, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::FencingTokenMismatch(_) => true,)
-    };
-    (@build $self:expr; ReadUnwritten, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::ReadUnwritten(_) => true,)
-    };
-    (@build $self:expr; SessionClosed, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::SessionClosed(_) => true,)
-    };
-    (@build $self:expr; Validation, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::Validation(_) => true,)
-    };
-    (@build $self:expr; Connect, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::Connect(_) => true,)
-    };
-    (@build $self:expr; ClientClosed, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::ClientClosed(_) => true,)
-    };
-    (@build $self:expr; $variant:ident, $($rest:ident,)* ; $($arms:tt)*) => {
-        delegate_has_no_side_effects!(@build $self; $($rest,)* ; $($arms)* Self::$variant(e) => e.has_no_side_effects(),)
-    };
-}
-
-macro_rules! impl_read_only_from {
-    ($dst:ident { $($variant:ident($ty:ty)),* $(,)? }) => {
-        $(
-            impl From<$ty> for $dst {
-                fn from(error: $ty) -> Self {
-                    Self::$variant(error.into_read_only())
-                }
-            }
-        )*
-    };
-}
-
-// Both `impl_read_only_from!` and `read_only` arms below mark read-origin leaf errors as
+// Both `From<Leaf> for ReadError` and the `read_only` arms below mark read-origin leaf errors as
 // definite: `From<Leaf>` covers SDK/builder conversions, while `read_only` covers values
 // constructed directly via public tuple variants (e.g.
 // `ReadError::Timeout(TimeoutError::new(..))`).
@@ -1298,47 +1074,43 @@ impl S2Error {
     /// Whether retrying the operation may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        delegate_is_retryable!(
-            self,
-            [
-                Server,
-                SeqNumMismatch,
-                FencingTokenMismatch,
-                ReadUnwritten,
-                IndefiniteAppend,
-                SessionClosed,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.is_retryable(),
+            Self::IndefiniteAppend(e) => e.is_retryable(),
+            Self::Connect(_) | Self::ConnectionLost(_) | Self::Timeout(_) => true,
+            Self::SeqNumMismatch(_)
+            | Self::FencingTokenMismatch(_)
+            | Self::ReadUnwritten(_)
+            | Self::SessionClosed(_)
+            | Self::Validation(_)
+            | Self::Protocol(_)
+            | Self::ClientClosed(_)
+            | Self::Aborted(_) => false,
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(e) => e.is_retryable(),
+        }
     }
 
     /// Whether the failed attempt certainly had no side effects.
     #[must_use]
     pub fn has_no_side_effects(&self) -> bool {
-        delegate_has_no_side_effects!(
-            self,
-            [
-                Server,
-                SeqNumMismatch,
-                FencingTokenMismatch,
-                ReadUnwritten,
-                IndefiniteAppend,
-                SessionClosed,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.has_no_side_effects(),
+            Self::ConnectionLost(e) => e.has_no_side_effects(),
+            Self::Timeout(e) => e.has_no_side_effects(),
+            Self::Protocol(e) => e.has_no_side_effects(),
+            Self::Aborted(e) => e.has_no_side_effects(),
+            Self::IndefiniteAppend(_) => false,
+            Self::SeqNumMismatch(_)
+            | Self::FencingTokenMismatch(_)
+            | Self::ReadUnwritten(_)
+            | Self::SessionClosed(_)
+            | Self::Validation(_)
+            | Self::Connect(_)
+            | Self::ClientClosed(_) => true,
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(_) => true,
+        }
     }
 
     /// Return the underlying [`ServerError`] when this error is a direct server error
@@ -1455,37 +1227,30 @@ impl RequestError {
     /// Whether retrying the operation may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        delegate_is_retryable!(
-            self,
-            [
-                Server,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.is_retryable(),
+            Self::Connect(_) | Self::ConnectionLost(_) | Self::Timeout(_) => true,
+            Self::Validation(_) | Self::Protocol(_) | Self::ClientClosed(_) | Self::Aborted(_) => {
+                false
+            }
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(e) => e.is_retryable(),
+        }
     }
 
     /// Whether the failed attempt certainly had no side effects.
     #[must_use]
     pub fn has_no_side_effects(&self) -> bool {
-        delegate_has_no_side_effects!(
-            self,
-            [
-                Server,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.has_no_side_effects(),
+            Self::ConnectionLost(e) => e.has_no_side_effects(),
+            Self::Timeout(e) => e.has_no_side_effects(),
+            Self::Protocol(e) => e.has_no_side_effects(),
+            Self::Aborted(e) => e.has_no_side_effects(),
+            Self::Validation(_) | Self::Connect(_) | Self::ClientClosed(_) => true,
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(_) => true,
+        }
     }
 
     /// Return the server error, if present.
@@ -1566,32 +1331,51 @@ pub enum ReadError {
     AccessTokenProvider(#[source] crate::types::AccessTokenProviderError),
 }
 
-impl_read_only_from!(ReadError {
-    Server(ServerError),
-    ConnectionLost(ConnectionLostError),
-    Timeout(TimeoutError),
-    Protocol(ProtocolError),
-    Aborted(AbortedError),
-});
+impl From<ServerError> for ReadError {
+    fn from(error: ServerError) -> Self {
+        Self::Server(error.into_read_only())
+    }
+}
+
+impl From<ConnectionLostError> for ReadError {
+    fn from(error: ConnectionLostError) -> Self {
+        Self::ConnectionLost(error.into_read_only())
+    }
+}
+
+impl From<TimeoutError> for ReadError {
+    fn from(error: TimeoutError) -> Self {
+        Self::Timeout(error.into_read_only())
+    }
+}
+
+impl From<ProtocolError> for ReadError {
+    fn from(error: ProtocolError) -> Self {
+        Self::Protocol(error.into_read_only())
+    }
+}
+
+impl From<AbortedError> for ReadError {
+    fn from(error: AbortedError) -> Self {
+        Self::Aborted(error.into_read_only())
+    }
+}
 
 impl ReadError {
     /// Whether retrying the operation may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        delegate_is_retryable!(
-            self,
-            [
-                Server,
-                ReadUnwritten,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.is_retryable(),
+            Self::Connect(_) | Self::ConnectionLost(_) | Self::Timeout(_) => true,
+            Self::ReadUnwritten(_)
+            | Self::Validation(_)
+            | Self::Protocol(_)
+            | Self::ClientClosed(_)
+            | Self::Aborted(_) => false,
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(e) => e.is_retryable(),
+        }
     }
 
     /// Whether the failed attempt certainly had no side effects (always `true` for reads).
@@ -1625,30 +1409,17 @@ impl ReadError {
 
     pub(crate) fn with_context(self, context: &ErrorContext) -> Self {
         match self {
-            Self::Server(e) => Self::Server(e.with_context(context).into_read_only()),
+            Self::Server(e) => Self::Server(e.with_context(context)),
             Self::ReadUnwritten(e) => Self::ReadUnwritten(e.with_context(context)),
             Self::Validation(e) => Self::Validation(e),
             Self::Connect(e) => Self::Connect(e.with_context(context)),
-            Self::ConnectionLost(e) => {
-                Self::ConnectionLost(e.with_context(context).into_read_only())
-            }
-            Self::Timeout(e) => Self::Timeout(e.with_context(context).into_read_only()),
-            Self::Protocol(e) => Self::Protocol(e.with_context(context).into_read_only()),
+            Self::ConnectionLost(e) => Self::ConnectionLost(e.with_context(context)),
+            Self::Timeout(e) => Self::Timeout(e.with_context(context)),
+            Self::Protocol(e) => Self::Protocol(e.with_context(context)),
             Self::ClientClosed(e) => Self::ClientClosed(e.with_context(context)),
-            Self::Aborted(e) => Self::Aborted(e.with_context(context).into_read_only()),
+            Self::Aborted(e) => Self::Aborted(e.with_context(context)),
             #[cfg(feature = "_hidden")]
             Self::AccessTokenProvider(e) => Self::AccessTokenProvider(e),
-        }
-    }
-
-    pub(crate) fn into_read_only(self) -> Self {
-        match self {
-            Self::Server(e) => Self::Server(e.into_read_only()),
-            Self::ConnectionLost(e) => Self::ConnectionLost(e.into_read_only()),
-            Self::Timeout(e) => Self::Timeout(e.into_read_only()),
-            Self::Protocol(e) => Self::Protocol(e.into_read_only()),
-            Self::Aborted(e) => Self::Aborted(e.into_read_only()),
-            other => other,
         }
     }
 }
@@ -1714,45 +1485,41 @@ impl AppendError {
     /// Whether retrying the operation may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        delegate_is_retryable!(
-            self,
-            [
-                Server,
-                SeqNumMismatch,
-                FencingTokenMismatch,
-                IndefiniteAppend,
-                SessionClosed,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.is_retryable(),
+            Self::IndefiniteAppend(e) => e.is_retryable(),
+            Self::Connect(_) | Self::ConnectionLost(_) | Self::Timeout(_) => true,
+            Self::SeqNumMismatch(_)
+            | Self::FencingTokenMismatch(_)
+            | Self::SessionClosed(_)
+            | Self::Validation(_)
+            | Self::Protocol(_)
+            | Self::ClientClosed(_)
+            | Self::Aborted(_) => false,
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(e) => e.is_retryable(),
+        }
     }
 
     /// Whether the failed attempt certainly had no side effects.
     #[must_use]
     pub fn has_no_side_effects(&self) -> bool {
-        delegate_has_no_side_effects!(
-            self,
-            [
-                Server,
-                SeqNumMismatch,
-                FencingTokenMismatch,
-                IndefiniteAppend,
-                SessionClosed,
-                Validation,
-                Connect,
-                ConnectionLost,
-                Timeout,
-                Protocol,
-                ClientClosed,
-                Aborted,
-            ]
-        )
+        match self {
+            Self::Server(e) => e.has_no_side_effects(),
+            Self::ConnectionLost(e) => e.has_no_side_effects(),
+            Self::Timeout(e) => e.has_no_side_effects(),
+            Self::Protocol(e) => e.has_no_side_effects(),
+            Self::Aborted(e) => e.has_no_side_effects(),
+            Self::IndefiniteAppend(_) => false,
+            Self::SeqNumMismatch(_)
+            | Self::FencingTokenMismatch(_)
+            | Self::SessionClosed(_)
+            | Self::Validation(_)
+            | Self::Connect(_)
+            | Self::ClientClosed(_) => true,
+            #[cfg(feature = "_hidden")]
+            Self::AccessTokenProvider(_) => true,
+        }
     }
 
     /// Return the underlying [`ServerError`] for direct server errors (including `412` mismatches).
@@ -1833,20 +1600,25 @@ impl AppendError {
             Self::Server(e) => Self::Server(e.with_context(context)),
             Self::SeqNumMismatch(e) => Self::SeqNumMismatch(e.with_context(context)),
             Self::FencingTokenMismatch(e) => Self::FencingTokenMismatch(e.with_context(context)),
-            Self::IndefiniteAppend(e) => Self::IndefiniteAppend(e.map(|i| i.with_context(context))),
-            Self::SessionClosed(e) => {
-                Self::SessionClosed(e.with_context(context, Self::with_context))
-            }
-            Self::Validation(e) => Self::Validation(e),
             Self::Connect(e) => Self::Connect(e.with_context(context)),
             Self::ConnectionLost(e) => Self::ConnectionLost(e.with_context(context)),
             Self::Timeout(e) => Self::Timeout(e.with_context(context)),
             Self::Protocol(e) => Self::Protocol(e.with_context(context)),
             Self::ClientClosed(e) => Self::ClientClosed(e.with_context(context)),
             Self::Aborted(e) => Self::Aborted(e.with_context(context)),
+            other @ (Self::IndefiniteAppend(_) | Self::SessionClosed(_) | Self::Validation(_)) => {
+                other
+            }
             #[cfg(feature = "_hidden")]
             Self::AccessTokenProvider(e) => Self::AccessTokenProvider(e),
         }
+    }
+
+    pub(crate) fn mark_unsent_connection_lost(mut self, unsent: bool) -> Self {
+        if unsent && let Self::ConnectionLost(ref mut conn_lost) = self {
+            conn_lost.no_side_effects = true;
+        }
+        self
     }
 }
 
@@ -1909,17 +1681,6 @@ pub(crate) trait TransportError:
     /// Format this error for SDK debug logs without leaking untrusted server/proxy bodies (`L3`).
     fn log_redacted(&self) -> RedactedLogError<'_, Self> {
         RedactedLogError(self)
-    }
-
-    fn connection_lost_mut(&mut self) -> Option<&mut ConnectionLostError> {
-        None
-    }
-
-    fn mark_unsent_connection_lost(mut self, unsent: bool) -> Self {
-        if unsent && let Some(conn_lost) = self.connection_lost_mut() {
-            conn_lost.no_side_effects = true;
-        }
-        self
     }
 
     fn is_authentication_error(&self) -> bool {
@@ -2018,90 +1779,86 @@ where
     ServerError::from_response(status, body, context).into()
 }
 
-macro_rules! impl_transport_error {
-    (
-        $ty:ident,
-        from_http_response: $from_resp:expr
-        $(, into_read_only: $ro:tt)?
-        $(, unsent_conn_lost: $unsent:tt)?
-        $(, prior_uncertainty: $prior:tt)?
-        $(,)?
-    ) => {
-        impl TransportError for $ty {
-            fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
-                ($from_resp)(status, body, context)
-            }
+impl TransportError for RequestError {
+    fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
+        Self::Server(ServerError::from_response(status, body, context))
+    }
 
-            #[cfg(feature = "_hidden")]
-            fn from_access_token_provider(err: crate::types::AccessTokenProviderError) -> Self {
-                Self::AccessTokenProvider(err)
-            }
+    #[cfg(feature = "_hidden")]
+    fn from_access_token_provider(err: crate::types::AccessTokenProviderError) -> Self {
+        Self::AccessTokenProvider(err)
+    }
 
-            fn is_retryable(&self) -> bool {
-                Self::is_retryable(self)
-            }
+    fn is_retryable(&self) -> bool {
+        Self::is_retryable(self)
+    }
 
-            fn has_no_side_effects(&self) -> bool {
-                Self::has_no_side_effects(self)
-            }
+    fn has_no_side_effects(&self) -> bool {
+        Self::has_no_side_effects(self)
+    }
 
-            fn server_error(&self) -> Option<&ServerError> {
-                Self::server_error(self)
-            }
+    fn server_error(&self) -> Option<&ServerError> {
+        Self::server_error(self)
+    }
 
-            $(
-                impl_transport_error!(@into_read_only $ro);
-            )?
-
-            $(
-                impl_transport_error!(@unsent $unsent);
-            )?
-
-            $(
-                impl_transport_error!(@prior $prior);
-            )?
-        }
-    };
-    (@into_read_only true) => {
-        fn into_read_only(self) -> Self {
-            Self::into_read_only(self)
-        }
-    };
-    (@unsent true) => {
-        fn connection_lost_mut(&mut self) -> Option<&mut ConnectionLostError> {
-            match self {
-                Self::ConnectionLost(e) => Some(e),
-                _ => None,
-            }
-        }
-    };
-    (@prior true) => {
-        fn wrap_if_may_have_been_appended(self, may_have_been_appended: bool) -> Self {
-            if may_have_been_appended && self.has_no_side_effects() {
-                Self::IndefiniteAppend(IndefiniteAppendError::new(self))
-            } else {
-                self
-            }
-        }
-    };
+    fn into_read_only(self) -> Self {
+        Self::into_read_only(self)
+    }
 }
 
-impl_transport_error!(
-    RequestError,
-    from_http_response: |status, body, ctx| RequestError::Server(ServerError::from_response(status, body, ctx)),
-    into_read_only: true,
-);
-impl_transport_error!(
-    ReadError,
-    from_http_response: parse_read_response,
-    into_read_only: true,
-);
-impl_transport_error!(
-    AppendError,
-    from_http_response: parse_append_response,
-    unsent_conn_lost: true,
-    prior_uncertainty: true,
-);
+impl TransportError for ReadError {
+    fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
+        parse_read_response(status, body, context)
+    }
+
+    #[cfg(feature = "_hidden")]
+    fn from_access_token_provider(err: crate::types::AccessTokenProviderError) -> Self {
+        Self::AccessTokenProvider(err)
+    }
+
+    fn is_retryable(&self) -> bool {
+        Self::is_retryable(self)
+    }
+
+    fn has_no_side_effects(&self) -> bool {
+        Self::has_no_side_effects(self)
+    }
+
+    fn server_error(&self) -> Option<&ServerError> {
+        Self::server_error(self)
+    }
+}
+
+impl TransportError for AppendError {
+    fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
+        parse_append_response(status, body, context)
+    }
+
+    #[cfg(feature = "_hidden")]
+    fn from_access_token_provider(err: crate::types::AccessTokenProviderError) -> Self {
+        Self::AccessTokenProvider(err)
+    }
+
+    fn is_retryable(&self) -> bool {
+        Self::is_retryable(self)
+    }
+
+    fn has_no_side_effects(&self) -> bool {
+        Self::has_no_side_effects(self)
+    }
+
+    fn server_error(&self) -> Option<&ServerError> {
+        Self::server_error(self)
+    }
+
+    fn wrap_if_may_have_been_appended(self, may_have_been_appended: bool) -> Self {
+        if may_have_been_appended && self.has_no_side_effects() {
+            Self::IndefiniteAppend(IndefiniteAppendError::new(self))
+        } else {
+            self
+        }
+    }
+}
 
 pub(crate) fn classify_http_error<E: TransportError>(
     err: client::HttpError,
@@ -2120,10 +1877,13 @@ pub(crate) fn classify_http_error<E: TransportError>(
         client::HttpError::Transport(h2_err) => {
             let detail = client::format_h2_error(&h2_err);
             let refused = h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM);
-            ConnectionLostError::new_with_context(detail, refused, context).into()
+            ConnectionLostError::new_with_context(detail, context)
+                .with_no_side_effects(refused)
+                .into()
         }
         client::HttpError::Unsent(h2_err) => {
-            ConnectionLostError::new_with_context(client::format_h2_error(&h2_err), true, context)
+            ConnectionLostError::new_with_context(client::format_h2_error(&h2_err), context)
+                .with_no_side_effects(true)
                 .into()
         }
         client::HttpError::RequestBuild(message) => {

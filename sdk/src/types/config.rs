@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     env::VarError,
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{Ipv4Addr, Ipv6Addr},
     str::FromStr,
     sync::Arc,
     time::Duration,
@@ -11,11 +11,7 @@ use std::{
 #[cfg(feature = "_hidden")]
 use async_trait::async_trait;
 use base64ct::{Base64, Encoding};
-use http::{
-    HeaderMap,
-    header::HeaderValue,
-    uri::{Authority, Scheme},
-};
+use http::{HeaderMap, header::HeaderValue, uri::Scheme};
 use rustls::{RootCertStore, crypto::CryptoProvider};
 use s2_api::v1::stream::s2s::CompressionAlgorithm;
 use s2_common::basin::BasinName;
@@ -170,9 +166,9 @@ impl fmt::Debug for EncryptionKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum BasinAuthority {
     /// Parent zone for basins. DNS is used to route to the correct cell for the basin.
-    ParentZone(Authority),
+    ParentZone(String),
     /// Direct cell authority. Basin is expected to be hosted by this cell.
-    Direct(Authority),
+    Direct(String),
 }
 
 fn parse_endpoint_scheme_and_rest<'a>(
@@ -200,98 +196,101 @@ fn parse_endpoint_scheme_and_rest<'a>(
     Ok((scheme, rest))
 }
 
-fn parse_endpoint_authority(authority: &str, kind: &str) -> Result<Authority, ValidationError> {
+/// Parse and validate an endpoint authority (`host` or `host:port`), returning `(canonical,
+/// is_dns)`.
+fn parse_endpoint_authority(
+    authority: &str,
+    kind: &str,
+) -> Result<(String, bool), ValidationError> {
     if authority.is_empty() {
         return Err(format!("invalid {kind} endpoint authority: empty").into());
     }
     if authority.contains('@') {
         return Err(format!("invalid {kind} endpoint authority: user info is not allowed").into());
     }
-    if authority.ends_with(':') {
-        return Err(format!("invalid {kind} endpoint authority: port cannot be empty").into());
-    }
-    let parsed: Authority = authority.parse().map_err(|e| {
-        // A bare IPv6 address has several colons, which `Authority` cannot tell
-        // apart from the port separator.
-        if !authority.contains('[') && authority.matches(':').count() > 1 {
-            ValidationError::new(format!(
-                "invalid {kind} endpoint authority: {e}; IPv6 addresses must be enclosed in \
-                 brackets, e.g. [::1]:8080"
-            ))
-        } else {
-            ValidationError::new(format!("invalid {kind} endpoint authority: {e}"))
-        }
-    })?;
-    if parsed.host().is_empty() {
-        return Err(format!("invalid {kind} endpoint authority: empty host").into());
-    }
-    // Userinfo (`@`) is already rejected above, so the authority must be either `host` alone or
-    // `host:port` with a decimal port in `1..=65535`. Checking the exact suffix after `host()`
-    // also rejects malformed IPv6 authorities like `[::1]extra:443` that `http::uri::Authority`
-    // accepts (`C3`). Canonicalize leading-zero ports so arbitrarily long zero-padded ports cannot
-    // exceed `http::Uri`'s length limit.
-    let host = parsed.host();
-    validate_endpoint_host(host, kind)?;
-    let parsed = match &parsed.as_str()[host.len()..] {
-        "" => parsed,
-        rest => match rest.strip_prefix(':') {
-            Some(port_str) if port_str.bytes().all(|b| b.is_ascii_digit()) => {
-                let port = port_str
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|&p| p != 0)
-                    .ok_or_else(|| {
-                        ValidationError::new(format!(
-                            "invalid {kind} endpoint authority: port must be between 1 and 65535"
-                        ))
-                    })?;
-                if port_str.starts_with('0') {
-                    format!("{host}:{port}").parse().map_err(|e| {
-                        ValidationError::new(format!("invalid {kind} endpoint authority: {e}"))
-                    })?
-                } else {
-                    parsed
-                }
-            }
-            Some(_) => {
-                return Err(format!(
-                    "invalid {kind} endpoint authority: port must be between 1 and 65535"
-                )
-                .into());
-            }
-            None => {
-                return Err(format!(
-                    "invalid {kind} endpoint authority `{authority}`: unexpected characters after host"
-                )
-                .into());
-            }
-        },
-    };
-    Ok(parsed)
-}
 
-fn validate_endpoint_host(host: &str, kind: &str) -> Result<(), ValidationError> {
-    if host.starts_with('[') || host.ends_with(']') {
-        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+    let (host, port_str) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
             return Err(format!(
-                "invalid {kind} endpoint host `{host}`: malformed bracketed IPv6 literal"
+                "invalid {kind} endpoint host `{authority}`: malformed bracketed IPv6 literal"
             )
             .into());
         };
+        let host = &authority[..=end];
+        let rest = &authority[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!(
+                "invalid {kind} endpoint authority `{authority}`: unexpected characters after host"
+            )
+            .into());
+        };
+        (host, port)
+    } else {
+        if !authority.contains('[') && authority.matches(':').count() > 1 {
+            return Err(format!(
+                "invalid {kind} endpoint authority: IPv6 addresses must be enclosed in brackets, \
+                 e.g. [::1]:8080"
+            )
+            .into());
+        }
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+
+    if host.is_empty() {
+        return Err(format!("invalid {kind} endpoint authority: empty host").into());
+    }
+
+    let is_dns = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         inner.parse::<Ipv6Addr>().map_err(|_| {
             ValidationError::new(format!(
                 "invalid {kind} endpoint host `{host}`: invalid IPv6 address"
             ))
         })?;
-        return Ok(());
-    }
-    if host.parse::<Ipv4Addr>().is_ok() {
-        return Ok(());
-    }
-    if is_valid_dns_name(host) {
-        return Ok(());
-    }
-    Err(format!("invalid {kind} endpoint host `{host}`: must be a DNS name or IP address").into())
+        false
+    } else if host.parse::<Ipv4Addr>().is_ok() {
+        false
+    } else if is_valid_dns_name(host) {
+        true
+    } else {
+        return Err(format!(
+            "invalid {kind} endpoint host `{host}`: must be a DNS name or IP address"
+        )
+        .into());
+    };
+
+    let canonical = match port_str {
+        None => host.to_owned(),
+        Some("") => {
+            return Err(format!("invalid {kind} endpoint authority: port cannot be empty").into());
+        }
+        Some(port_str) => {
+            if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid {kind} endpoint authority: port must be between 1 and 65535"
+                )
+                .into());
+            }
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| {
+                    ValidationError::new(format!(
+                        "invalid {kind} endpoint authority: port must be between 1 and 65535"
+                    ))
+                })?;
+            format!("{host}:{port}")
+        }
+    };
+
+    Ok((canonical, is_dns))
 }
 
 fn is_valid_dns_name(host: &str) -> bool {
@@ -320,45 +319,37 @@ fn is_valid_dns_name(host: &str) -> bool {
     })
 }
 
-/// Whether the authority's host is an IP address (`127.0.0.1`, `[::1]`) rather than a DNS name.
-fn is_ip_literal(authority: &Authority) -> bool {
-    let host = authority.host();
-    if host.starts_with('[') || host.ends_with(']') {
-        return true;
-    }
-    host.parse::<IpAddr>().is_ok()
-}
-
-fn parse_account_endpoint(s: &str) -> Result<(Scheme, Authority), ValidationError> {
+fn parse_account_endpoint(s: &str) -> Result<(Scheme, String), ValidationError> {
     let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "account")?;
-    Ok((scheme, parse_endpoint_authority(authority, "account")?))
+    let (canonical, _) = parse_endpoint_authority(authority, "account")?;
+    Ok((scheme, canonical))
 }
 
 fn parse_basin_endpoint(s: &str) -> Result<(Scheme, BasinAuthority), ValidationError> {
     let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "basin")?;
-    let authority = if let Some(authority) = authority.strip_prefix("{basin}.") {
-        let zone = parse_endpoint_authority(authority, "basin")?;
-        if is_ip_literal(&zone) {
+    let authority = if let Some(rest) = authority.strip_prefix("{basin}.") {
+        let (zone, is_dns) = parse_endpoint_authority(rest, "basin")?;
+        if !is_dns {
             return Err(format!(
                 "invalid basin endpoint: the {{basin}}. placeholder requires a DNS name, but \
-                 {} is an IP address; remove the placeholder to connect to the address \
+                 {zone} is an IP address; remove the placeholder to connect to the address \
                  directly",
-                zone.host()
             )
             .into());
         }
-        let zone_dns = zone.host().strip_suffix('.').unwrap_or(zone.host());
+        let host = zone.split_once(':').map_or(zone.as_str(), |(h, _)| h);
+        let zone_dns = host.strip_suffix('.').unwrap_or(host);
         if s2_common::caps::MIN_BASIN_NAME_LEN + 1 + zone_dns.len() > 253 {
             return Err(format!(
-                "invalid basin endpoint: parent zone `{}` leaves no room for a basin subdomain \
+                "invalid basin endpoint: parent zone `{host}` leaves no room for a basin subdomain \
                  within the 253-byte DNS name limit",
-                zone.host()
             )
             .into());
         }
         BasinAuthority::ParentZone(zone)
     } else {
-        BasinAuthority::Direct(parse_endpoint_authority(authority, "basin")?)
+        let (direct, _) = parse_endpoint_authority(authority, "basin")?;
+        BasinAuthority::Direct(direct)
     };
     Ok((scheme, authority))
 }
@@ -368,7 +359,7 @@ fn parse_basin_endpoint(s: &str) -> Result<(Scheme, BasinAuthority), ValidationE
 #[must_use]
 pub struct S2Endpoints {
     pub(crate) scheme: Scheme,
-    pub(crate) account_authority: Authority,
+    pub(crate) account_authority: String,
     pub(crate) basin_authority: BasinAuthority,
 }
 
@@ -483,10 +474,8 @@ impl S2Endpoints {
     pub fn cloud() -> Self {
         Self {
             scheme: Scheme::HTTPS,
-            account_authority: "a.s2.dev".try_into().expect("valid authority"),
-            basin_authority: BasinAuthority::ParentZone(
-                "b.s2.dev".try_into().expect("valid authority"),
-            ),
+            account_authority: "a.s2.dev".to_owned(),
+            basin_authority: BasinAuthority::ParentZone("b.s2.dev".to_owned()),
         }
     }
 
