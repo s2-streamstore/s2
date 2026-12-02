@@ -447,9 +447,29 @@ pub async fn append(
         v1t::stream::AppendRequest::S2s {
             encryption_key,
             create_stream_config_patch,
-            inputs,
+            mut inputs,
             response_compression,
         } => {
+            // Decode the first input before opening the stream. `open_for_append` may auto-create
+            // the stream, and a request whose body is empty or malformed must stay side-effect free
+            // (`BadFrame` has no side effects), matching the unary path, which validates the body
+            // during extraction before the handler runs.
+            let inputs = match inputs.next().await {
+                None => {
+                    return Ok(s2s_append_response(
+                        response_compression,
+                        futures::stream::empty(),
+                    ));
+                }
+                Some(Err(e)) => {
+                    return Ok(s2s_append_response(
+                        response_compression,
+                        futures::stream::once(async move { Err(ServiceError::from(e)) }),
+                    ));
+                }
+                Some(Ok(first)) => futures::stream::once(async move { Ok(first) }).chain(inputs),
+            };
+
             let handle = backend
                 .open_for_append(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?;
@@ -483,20 +503,26 @@ pub async fn append(
                 }
             });
 
-            let response_stream = s2s::FramedMessageStream::<_>::new(
+            Ok(s2s_append_response(
                 response_compression,
-                Box::pin(ack_stream.chain(input_err_stream)),
-            );
-
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "s2s/proto")
-                .header(http::header::CACHE_CONTROL, "no-cache, no-transform")
-                .header("x-accel-buffering", "no")
-                .body(Body::from_stream(response_stream))
-                .expect("valid response builder"))
+                ack_stream.chain(input_err_stream),
+            ))
         }
     }
+}
+
+fn s2s_append_response(
+    compression: s2s::CompressionAlgorithm,
+    acks: impl Stream<Item = Result<v1t::stream::proto::AppendAck, ServiceError>> + Send + 'static,
+) -> Response {
+    let response_stream = s2s::FramedMessageStream::<_>::new(compression, Box::pin(acks));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "s2s/proto")
+        .header(http::header::CACHE_CONTROL, "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(response_stream))
+        .expect("valid response builder")
 }
 
 #[cfg(test)]
@@ -1120,6 +1146,65 @@ mod tests {
             .await
             .expect("get stream config");
         assert_eq!(config, expected_auto_created_config());
+    }
+
+    #[tokio::test]
+    async fn s2s_append_with_malformed_body_does_not_auto_create_stream() {
+        let (app, backend, basin, stream) = setup_app_without_stream(
+            "append-s2s-malformed-body",
+            basin_config_with_create_stream_on_append(),
+        )
+        .await;
+
+        // A regular frame (no compression) whose payload is not a valid `AppendInput` proto.
+        let body = Bytes::from_static(&[0x00, 0x00, 0x03, 0x00, 0xff, 0xff]);
+
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "s2s/proto")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let frames = decode_all_frames(response_bytes(response, "s2s body").await);
+        let [SessionMessage::Terminal(msg)] = frames.as_slice() else {
+            panic!("expected a single terminal frame, got {frames:?}");
+        };
+        assert!(
+            msg.status >= 400,
+            "expected an error status, got {}",
+            msg.status
+        );
+
+        // A rejected request must be side-effect free.
+        assert_no_streams(&backend, &basin).await;
+    }
+
+    #[tokio::test]
+    async fn s2s_append_with_empty_body_does_not_auto_create_stream() {
+        let (app, backend, basin, stream) = setup_app_without_stream(
+            "append-s2s-empty-body",
+            basin_config_with_create_stream_on_append(),
+        )
+        .await;
+
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "s2s/proto")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let frames = decode_all_frames(response_bytes(response, "s2s body").await);
+        assert!(frames.is_empty(), "expected no frames, got {frames:?}");
+
+        assert_no_streams(&backend, &basin).await;
     }
 
     #[rstest::rstest]
