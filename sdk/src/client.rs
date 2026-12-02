@@ -2304,6 +2304,10 @@ where
 }
 
 fn clone_request_head(req: &http::Request<()>) -> http::Request<()> {
+    debug_assert!(
+        req.extensions().is_empty(),
+        "SDK requests do not use http::Extensions"
+    );
     let mut cloned = http::Request::new(());
     *cloned.method_mut() = req.method().clone();
     *cloned.uri_mut() = req.uri().clone();

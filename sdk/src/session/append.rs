@@ -394,6 +394,9 @@ impl PostLock {
                 if self.cancel_abort {
                     self.cancel_abort = false;
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.shared.worker_abort.cancel();
+                    }));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.shared.abort_token.cancel();
                     }));
                 }
@@ -442,6 +445,9 @@ impl PostLock {
         }
         if guard.cancel_abort {
             guard.cancel_abort = false;
+            // Cancel the worker-only token first so a panicking caller custom `Waker` registered
+            // on `abort_token` cannot block the worker task from observing abort (`A8c`).
+            guard.shared.worker_abort.cancel();
             guard.shared.abort_token.cancel();
         }
         for notify in guard.permit_waiters.by_ref() {
@@ -752,12 +758,8 @@ impl PendingWorker {
             .runtime
             .expect("PendingWorker::runtime resolved before spawning");
         let op = shared.op();
-        let span = debug_span!(
-            "append_session",
-            op,
-            basin = %shared.basin,
-            stream = %shared.stream,
-        );
+        // Construct `AppendSessionTask` before `debug_span!` so its `Drop` still settles the
+        // session if a tracing subscriber panics while entering/creating the span.
         let task = AppendSessionTask {
             client: self.client,
             headers: self.headers,
@@ -767,6 +769,12 @@ impl PendingWorker {
             batcher: self.batcher,
             attempt: None,
         };
+        let span = debug_span!(
+            "append_session",
+            op,
+            basin = %task.shared.basin,
+            stream = %task.shared.stream,
+        );
         handle.spawn(task.run().instrument(span));
     }
 }
@@ -842,6 +850,9 @@ pub(crate) struct SessionShared {
     is_producer: bool,
     state: StdMutex<SessionMutexState>,
     task_notify: Notify,
+    /// Worker-only cancellation token (never polled by caller futures) so a panicking caller
+    /// custom `Waker` on `abort_token` cannot strand the worker task (`A8c`).
+    worker_abort: CancellationToken,
     abort_token: CancellationToken,
     progress: watch::Sender<SessionProgress>,
 }
@@ -880,6 +891,7 @@ impl SessionShared {
         let op = session_op_name(is_producer);
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref());
         let (progress, _) = watch::channel(SessionProgress::default());
+        let worker_abort = client.shutdown_token().child_token();
         let abort_token = client.shutdown_token().child_token();
         let runtime = tokio::runtime::Handle::try_current().ok();
         Arc::new_cyclic(|weak| Self {
@@ -906,6 +918,7 @@ impl SessionShared {
                 }),
             }),
             task_notify: Notify::new(),
+            worker_abort,
             abort_token,
             progress,
         })
@@ -932,7 +945,9 @@ impl SessionShared {
     /// listens on `abort_token.cancelled()`, and `PermitWaiter` holds no `Waker`s).
     fn lock(&self) -> MutexGuard<'_, SessionMutexState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
+        if !state.phase.is_sealed()
+            && (self.worker_abort.is_cancelled() || self.abort_token.is_cancelled())
+        {
             state.seal_aborted(|| self.aborted_err("client closed"), None);
         }
         state
@@ -1988,7 +2003,7 @@ impl Attempt {
         inflight: &VecDeque<InflightAppend>,
         shared: &SessionShared,
     ) -> bool {
-        if shared.abort_token.is_cancelled() {
+        if shared.worker_abort.is_cancelled() {
             return false;
         }
         let is_new_batch = self.writing.is_none();
@@ -2097,7 +2112,7 @@ impl AppendSessionTask {
             && !b.is_empty()
             && b.linger.elapsed()
         {
-            if self.shared.abort_token.is_cancelled() {
+            if self.shared.worker_abort.is_cancelled() {
                 self.unsettled_commands.extend(cmds);
                 return None;
             }
@@ -2105,7 +2120,7 @@ impl AppendSessionTask {
         }
 
         while let Some(cmd) = cmds.pop_front() {
-            if self.shared.abort_token.is_cancelled() {
+            if self.shared.worker_abort.is_cancelled() {
                 self.unsettled_commands.push_back(cmd);
                 self.unsettled_commands.extend(cmds);
                 return None;
@@ -2139,7 +2154,7 @@ impl AppendSessionTask {
             && !b.is_empty()
             && (b.linger.is_zero() || closing)
         {
-            if self.shared.abort_token.is_cancelled() {
+            if self.shared.worker_abort.is_cancelled() {
                 return None;
             }
             b.cut(&mut self.inflight_appends, compression);
@@ -2237,7 +2252,7 @@ impl AppendSessionTask {
                         );
                         tokio::select! {
                             biased;
-                            _ = self.shared.abort_token.cancelled() => return None,
+                            _ = self.shared.worker_abort.cancelled() => return None,
                             _ = RetrySleep::new(delay) => {}
                         }
                     } else {
@@ -2277,7 +2292,7 @@ impl AppendSessionTask {
             };
             tokio::select! {
                 biased;
-                _ = shared.abort_token.cancelled() => return false,
+                _ = shared.worker_abort.cancelled() => return false,
                 _ = notified => {}
                 _ = wait_linger, if linger_active => {}
             }
@@ -2356,7 +2371,7 @@ impl AppendSessionTask {
         advised_reconnects: &mut AdvisedReconnects,
         attempt_num: u32,
     ) -> (AttemptExit, bool, usize) {
-        if self.shared.abort_token.is_cancelled() {
+        if self.shared.worker_abort.is_cancelled() {
             return (AttemptExit::Sealed, false, 0);
         }
         let connect_fut = self.client.append_session(
@@ -2368,7 +2383,7 @@ impl AppendSessionTask {
 
         let (acks, send_stream) = tokio::select! {
             biased;
-            _ = self.shared.abort_token.cancelled() => return (AttemptExit::Sealed, false, 0),
+            _ = self.shared.worker_abort.cancelled() => return (AttemptExit::Sealed, false, 0),
             res = connect_fut => match res {
                 Ok(pair) => pair,
                 Err(SessionOpenError { error, retry_after }) => {
@@ -2486,7 +2501,7 @@ impl AppendSessionTask {
 
                 // Abort seals atomically (`A8`): once observed, end the attempt immediately rather
                 // than processing acks buffered in HTTP/2 after the abort (`Terms`).
-                _ = shared.abort_token.cancelled() => return AttemptExit::Sealed,
+                _ = shared.worker_abort.cancelled() => return AttemptExit::Sealed,
 
                 // Process incoming acks / terminal errors / EOF ahead of timers and writes (`T10`).
                 frame = attempt.acks.next() => match frame {
@@ -2675,6 +2690,7 @@ mod tests {
                 pending_worker: None,
             }),
             task_notify: Notify::new(),
+            worker_abort: CancellationToken::new(),
             abort_token: CancellationToken::new(),
             progress,
         })
@@ -3837,13 +3853,15 @@ mod tests {
         assert_eq!(count_task.0.load(Ordering::SeqCst), 1);
         assert_eq!(count_ticket.0.load(Ordering::SeqCst), 1);
 
-        // 4. `abort()` wakes a second blocked reservation even when the first waiter's custom waker
-        //    panics inside `abort_token.cancel()`.
+        // 4. `abort()` wakes both the worker-only abort token and a second blocked reservation even
+        //    when the first waiter's custom waker panics inside `abort_token.cancel()`.
         let shared = test_shared(100);
         let held = shared.reserve(100).now_or_never().unwrap().unwrap();
         let mut r1 = Box::pin(shared.reserve(50));
         let mut r2 = Box::pin(shared.reserve(50));
+        let mut worker_wait = Box::pin(shared.worker_abort.cancelled());
         let count_r2 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let count_worker = Arc::new(CountWake(AtomicUsize::new(0)));
         assert!(
             r1.as_mut()
                 .poll(&mut Context::from_waker(&panic_waker))
@@ -3854,10 +3872,21 @@ mod tests {
                 .poll(&mut Context::from_waker(&Waker::from(count_r2.clone())))
                 .is_pending()
         );
+        assert!(
+            worker_wait
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(count_worker.clone())))
+                .is_pending()
+        );
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.abort("aborted");
         }));
         assert!(res.is_err(), "panicking reservation waker must propagate");
+        assert_eq!(
+            count_worker.0.load(Ordering::SeqCst),
+            1,
+            "worker_abort must wake even if a caller reservation waker panics"
+        );
         assert!(
             count_r2.0.load(Ordering::SeqCst) >= 1,
             "second blocked reservation must still be woken on abort"
