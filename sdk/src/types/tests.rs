@@ -622,7 +622,7 @@ fn error_helpers_debug_and_conversions() {
     // Clean Debug does not dump internal ErrorContext internals.
     let proto = ProtocolError::new_with_context(
         "bad frame",
-        ErrorContext::stream("append_session", "b", "s", false),
+        ErrorContext::stream("append_session", "b", "s"),
     );
     assert!(!proto.has_no_side_effects());
     let proto_dbg = format!("{proto:?}");

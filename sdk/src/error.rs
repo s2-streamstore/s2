@@ -78,7 +78,6 @@ impl<'a> OpScope<'a> {
             basin: self.basin.map(str::to_owned),
             stream: self.stream.map(str::to_owned),
             attempts,
-            read_only: self.read_only,
         })))
     }
 
@@ -87,7 +86,7 @@ impl<'a> OpScope<'a> {
     }
 }
 
-/// Context attached to SDK errors for diagnostic display (`E7`) and read-only classification.
+/// Context attached to SDK errors for diagnostic display (`E7`).
 ///
 /// Stored behind an `Option<Arc<...>>` so error values stay compact on the stack and `Clone` is
 /// O(1) without heap allocation on the default path.
@@ -100,17 +99,11 @@ struct ErrorContextInner {
     basin: Option<String>,
     stream: Option<String>,
     attempts: u32,
-    read_only: bool,
 }
 
 impl ErrorContext {
-    pub(crate) fn stream(
-        operation: &'static str,
-        basin: &str,
-        stream: &str,
-        read_only: bool,
-    ) -> Self {
-        OpScope::stream(operation, basin, stream, read_only).context(1)
+    pub(crate) fn stream(operation: &'static str, basin: &str, stream: &str) -> Self {
+        OpScope::stream(operation, basin, stream, false).context(1)
     }
 
     fn inner_mut(&mut self) -> &mut ErrorContextInner {
@@ -118,20 +111,6 @@ impl ErrorContext {
             self.0
                 .get_or_insert_with(|| Arc::new(ErrorContextInner::default())),
         )
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.0.as_ref().is_some_and(|inner| inner.read_only)
-    }
-
-    fn set_read_only(&mut self) {
-        self.set_read_only_flag(true);
-    }
-
-    fn set_read_only_flag(&mut self, read_only: bool) {
-        if self.is_read_only() != read_only {
-            self.inner_mut().read_only = read_only;
-        }
     }
 
     pub(crate) fn with_attempts(mut self, attempts: u32) -> Self {
@@ -142,11 +121,6 @@ impl ErrorContext {
         {
             self.inner_mut().attempts = attempts;
         }
-        self
-    }
-
-    pub(crate) fn into_read_only(mut self) -> Self {
-        self.set_read_only();
         self
     }
 
@@ -161,8 +135,7 @@ impl ErrorContext {
         let needs_update = (self_inner.operation.is_none() && other_inner.operation.is_some())
             || (self_inner.basin.is_none() && other_inner.basin.is_some())
             || (self_inner.stream.is_none() && other_inner.stream.is_some())
-            || (self_inner.attempts <= 1 && other_inner.attempts > 1)
-            || (!self_inner.read_only && other_inner.read_only);
+            || (self_inner.attempts <= 1 && other_inner.attempts > 1);
         if !needs_update {
             return;
         }
@@ -179,7 +152,6 @@ impl ErrorContext {
         if inner.attempts <= 1 && other_inner.attempts > 1 {
             inner.attempts = other_inner.attempts;
         }
-        inner.read_only = inner.read_only || other_inner.read_only;
     }
 
     fn format_with(&self, f: &mut fmt::Formatter<'_>, detail: impl fmt::Display) -> fmt::Result {
@@ -289,6 +261,7 @@ pub struct ServerError {
     /// Verbatim error message from the response body, or the decimal HTTP status if empty or
     /// unreadable.
     pub message: String,
+    pub(crate) no_side_effects: bool,
     pub(crate) context: ErrorContext,
 }
 
@@ -314,6 +287,7 @@ impl ServerError {
             status,
             code: None,
             message: message.into(),
+            no_side_effects: false,
             context: ErrorContext::default(),
         }
     }
@@ -332,7 +306,7 @@ impl ServerError {
     /// Intended for building fixtures in downstream tests.
     #[must_use]
     pub fn with_no_side_effects(mut self, no_side_effects: bool) -> Self {
-        self.context.set_read_only_flag(no_side_effects);
+        self.no_side_effects = no_side_effects;
         self
     }
 
@@ -342,6 +316,7 @@ impl ServerError {
                 status,
                 code: None,
                 message: status.as_str().to_owned(),
+                no_side_effects: false,
                 context,
             };
         };
@@ -350,6 +325,7 @@ impl ServerError {
                 status,
                 code: Some(parsed.code),
                 message: parsed.message,
+                no_side_effects: false,
                 context,
             };
         }
@@ -362,6 +338,7 @@ impl ServerError {
             status,
             code: None,
             message,
+            no_side_effects: false,
             context,
         }
     }
@@ -372,7 +349,7 @@ impl ServerError {
     }
 
     pub(crate) fn into_read_only(mut self) -> Self {
-        self.context.set_read_only();
+        self.no_side_effects = true;
         self
     }
 
@@ -416,7 +393,7 @@ impl ServerError {
     /// Whether the failed attempt certainly had no side effects.
     #[must_use]
     pub fn has_no_side_effects(&self) -> bool {
-        self.context.is_read_only()
+        self.no_side_effects
             || self.status == StatusCode::PRECONDITION_FAILED
             || self
                 .error_code()
@@ -681,14 +658,13 @@ macro_rules! define_message_error {
             )?
         }
     ) => {
-        $(#[$meta])*
-        #[derive(Clone)]
-        #[non_exhaustive]
-        pub struct $name {
-            #[doc = $field_doc]
-            pub message: String,
-            pub(crate) context: ErrorContext,
-        }
+        define_message_error!(@struct
+            $(#[$meta])*
+            pub struct $name {
+                field_doc: $field_doc,
+                $(retryable: $retryable,)?
+            }
+        );
 
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -712,16 +688,6 @@ macro_rules! define_message_error {
                 Self::new_with_context(message, ErrorContext::default())
             }
 
-            pub(crate) fn new_with_context(
-                message: impl Into<String>,
-                context: ErrorContext,
-            ) -> Self {
-                Self {
-                    message: message.into(),
-                    context,
-                }
-            }
-
             pub(crate) fn with_context(mut self, context: &ErrorContext) -> Self {
                 self.context.merge_missing(context);
                 self
@@ -733,12 +699,12 @@ macro_rules! define_message_error {
                 /// Intended for building fixtures in downstream tests.
                 #[must_use]
                 pub fn with_no_side_effects(mut self, no_side_effects: bool) -> Self {
-                    self.context.set_read_only_flag(no_side_effects);
+                    self.no_side_effects = no_side_effects;
                     self
                 }
 
                 pub(crate) fn into_read_only(mut self) -> Self {
-                    self.context.set_read_only();
+                    self.no_side_effects = true;
                     self
                 }
 
@@ -751,7 +717,7 @@ macro_rules! define_message_error {
                 /// Whether the failed attempt certainly had no side effects.
                 #[must_use]
                 pub fn has_no_side_effects(&self) -> bool {
-                    self.context.is_read_only()
+                    self.no_side_effects
                 }
             )?
         }
@@ -764,6 +730,63 @@ macro_rules! define_message_error {
         }
 
         impl std::error::Error for $name {}
+    };
+    (@struct
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            field_doc: $field_doc:literal,
+            retryable: $_retryable:expr,
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone)]
+        #[non_exhaustive]
+        pub struct $name {
+            #[doc = $field_doc]
+            pub message: String,
+            pub(crate) no_side_effects: bool,
+            pub(crate) context: ErrorContext,
+        }
+
+        impl $name {
+            pub(crate) fn new_with_context(
+                message: impl Into<String>,
+                context: ErrorContext,
+            ) -> Self {
+                Self {
+                    message: message.into(),
+                    no_side_effects: false,
+                    context,
+                }
+            }
+        }
+    };
+    (@struct
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            field_doc: $field_doc:literal,
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone)]
+        #[non_exhaustive]
+        pub struct $name {
+            #[doc = $field_doc]
+            pub message: String,
+            pub(crate) context: ErrorContext,
+        }
+
+        impl $name {
+            pub(crate) fn new_with_context(
+                message: impl Into<String>,
+                context: ErrorContext,
+            ) -> Self {
+                Self {
+                    message: message.into(),
+                    context,
+                }
+            }
+        }
     };
 }
 
@@ -810,9 +833,6 @@ impl ConnectionLostError {
     #[must_use]
     pub fn with_no_side_effects(mut self, no_side_effects: bool) -> Self {
         self.no_side_effects = no_side_effects;
-        if !no_side_effects {
-            self.context.set_read_only_flag(false);
-        }
         self
     }
 
@@ -834,7 +854,7 @@ impl ConnectionLostError {
     }
 
     pub(crate) fn into_read_only(mut self) -> Self {
-        self.context.set_read_only();
+        self.no_side_effects = true;
         self
     }
 
@@ -850,7 +870,7 @@ impl ConnectionLostError {
     /// or when the server reported the stream unprocessed (such as HTTP/2 `REFUSED_STREAM`).
     #[must_use]
     pub fn has_no_side_effects(&self) -> bool {
-        self.no_side_effects || self.context.is_read_only()
+        self.no_side_effects
     }
 }
 
@@ -1489,6 +1509,17 @@ impl RequestError {
     pub fn has_error_code(&self, code: ErrorCode) -> bool {
         self.error_code() == Some(code)
     }
+
+    pub(crate) fn into_read_only(self) -> Self {
+        match self {
+            Self::Server(e) => Self::Server(e.into_read_only()),
+            Self::ConnectionLost(e) => Self::ConnectionLost(e.into_read_only()),
+            Self::Timeout(e) => Self::Timeout(e.into_read_only()),
+            Self::Protocol(e) => Self::Protocol(e.into_read_only()),
+            Self::Aborted(e) => Self::Aborted(e.into_read_only()),
+            other => other,
+        }
+    }
 }
 
 impl_error_upcast!(RequestError => S2Error {
@@ -1593,19 +1624,31 @@ impl ReadError {
     }
 
     pub(crate) fn with_context(self, context: &ErrorContext) -> Self {
-        let context = context.clone().into_read_only();
         match self {
-            Self::Server(e) => Self::Server(e.with_context(&context)),
-            Self::ReadUnwritten(e) => Self::ReadUnwritten(e.with_context(&context)),
+            Self::Server(e) => Self::Server(e.with_context(context).into_read_only()),
+            Self::ReadUnwritten(e) => Self::ReadUnwritten(e.with_context(context)),
             Self::Validation(e) => Self::Validation(e),
-            Self::Connect(e) => Self::Connect(e.with_context(&context)),
-            Self::ConnectionLost(e) => Self::ConnectionLost(e.with_context(&context)),
-            Self::Timeout(e) => Self::Timeout(e.with_context(&context)),
-            Self::Protocol(e) => Self::Protocol(e.with_context(&context)),
-            Self::ClientClosed(e) => Self::ClientClosed(e.with_context(&context)),
-            Self::Aborted(e) => Self::Aborted(e.with_context(&context)),
+            Self::Connect(e) => Self::Connect(e.with_context(context)),
+            Self::ConnectionLost(e) => {
+                Self::ConnectionLost(e.with_context(context).into_read_only())
+            }
+            Self::Timeout(e) => Self::Timeout(e.with_context(context).into_read_only()),
+            Self::Protocol(e) => Self::Protocol(e.with_context(context).into_read_only()),
+            Self::ClientClosed(e) => Self::ClientClosed(e.with_context(context)),
+            Self::Aborted(e) => Self::Aborted(e.with_context(context).into_read_only()),
             #[cfg(feature = "_hidden")]
             Self::AccessTokenProvider(e) => Self::AccessTokenProvider(e),
+        }
+    }
+
+    pub(crate) fn into_read_only(self) -> Self {
+        match self {
+            Self::Server(e) => Self::Server(e.into_read_only()),
+            Self::ConnectionLost(e) => Self::ConnectionLost(e.into_read_only()),
+            Self::Timeout(e) => Self::Timeout(e.into_read_only()),
+            Self::Protocol(e) => Self::Protocol(e.into_read_only()),
+            Self::Aborted(e) => Self::Aborted(e.into_read_only()),
+            other => other,
         }
     }
 }
@@ -1898,6 +1941,18 @@ pub(crate) trait TransportError:
             .is_some_and(ServerError::should_retire_connection)
     }
 
+    fn into_read_only(self) -> Self {
+        self
+    }
+
+    fn with_read_only(self, read_only: bool) -> Self {
+        if read_only {
+            self.into_read_only()
+        } else {
+            self
+        }
+    }
+
     fn wrap_if_may_have_been_appended(self, _may_have_been_appended: bool) -> Self {
         self
     }
@@ -1952,7 +2007,6 @@ fn parse_read_response<E>(status: StatusCode, body: &[u8], context: ErrorContext
 where
     E: From<ServerError> + From<ReadUnwrittenError>,
 {
-    let context = context.into_read_only();
     if status == StatusCode::RANGE_NOT_SATISFIABLE
         && let Ok(text) = std::str::from_utf8(body)
         && let Ok(ObjectOnly(parsed)) = serde_json::from_str::<ObjectOnly<TailResponseBody>>(text)
@@ -1968,16 +2022,12 @@ macro_rules! impl_transport_error {
     (
         $ty:ident,
         from_http_response: $from_resp:expr
-        $(, read_only: $ro:tt)?
+        $(, into_read_only: $ro:tt)?
         $(, unsent_conn_lost: $unsent:tt)?
         $(, prior_uncertainty: $prior:tt)?
         $(,)?
     ) => {
         impl TransportError for $ty {
-            $(
-                impl_transport_error!(@read_only $ro);
-            )?
-
             fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
                 ($from_resp)(status, body, context)
             }
@@ -2000,6 +2050,10 @@ macro_rules! impl_transport_error {
             }
 
             $(
+                impl_transport_error!(@into_read_only $ro);
+            )?
+
+            $(
                 impl_transport_error!(@unsent $unsent);
             )?
 
@@ -2008,9 +2062,9 @@ macro_rules! impl_transport_error {
             )?
         }
     };
-    (@read_only true) => {
-        fn from_http(err: client::HttpError, context: ErrorContext) -> Self {
-            classify_http_error(err, context.into_read_only())
+    (@into_read_only true) => {
+        fn into_read_only(self) -> Self {
+            Self::into_read_only(self)
         }
     };
     (@unsent true) => {
@@ -2035,11 +2089,12 @@ macro_rules! impl_transport_error {
 impl_transport_error!(
     RequestError,
     from_http_response: |status, body, ctx| RequestError::Server(ServerError::from_response(status, body, ctx)),
+    into_read_only: true,
 );
 impl_transport_error!(
     ReadError,
     from_http_response: parse_read_response,
-    read_only: true,
+    into_read_only: true,
 );
 impl_transport_error!(
     AppendError,
@@ -2141,7 +2196,7 @@ mod tests {
     // spec: r1 E1, E5, E5a, E5b, E6
     #[test]
     fn wrapper_upcast_clean_close_and_retryable_indefinite_append() {
-        let ctx = ErrorContext::stream("append", "my-basin", "my-stream", false);
+        let ctx = ErrorContext::stream("append", "my-basin", "my-stream");
 
         // Retryable definite error (`429 rate_limited`) wrapped in IndefiniteAppend preserves
         // `is_retryable() == true` while turning `has_no_side_effects()` to `false`, and preserves
@@ -2320,8 +2375,8 @@ mod tests {
 
     #[test]
     fn request_build_and_compression_errors_map_to_protocol_error() {
-        let write_ctx = ErrorContext::stream("append", "b", "s", false);
-        let read_ctx = ErrorContext::stream("read", "b", "s", true);
+        let write_ctx = ErrorContext::stream("append", "b", "s");
+        let read_ctx = ErrorContext::stream("read", "b", "s");
         for err in [
             client::HttpError::RequestBuild("bad header".into()),
             client::HttpError::RequestCompression("zstd failed".into()),
@@ -2334,7 +2389,8 @@ mod tests {
         let classified = classify_http_error::<RequestError>(
             client::HttpError::RequestBuild("bad header".into()),
             read_ctx,
-        );
+        )
+        .into_read_only();
         assert!(matches!(classified, RequestError::Protocol(_)));
         assert!(classified.has_no_side_effects());
         assert!(!classified.is_retryable());
@@ -2343,7 +2399,7 @@ mod tests {
     // spec: r1 E3, T2c
     #[test]
     fn h2_unsent_maps_to_definite_connection_lost_even_for_writes() {
-        let write_ctx = ErrorContext::stream("append", "b", "s", false);
+        let write_ctx = ErrorContext::stream("append", "b", "s");
         let unsent = classify_http_error::<AppendError>(
             client::HttpError::Unsent(h2::Error::from(h2::Reason::INTERNAL_ERROR)),
             write_ctx.clone(),
@@ -2364,8 +2420,8 @@ mod tests {
     // spec: r1 E2, E4, E4a, T2c
     #[test]
     fn json_array_error_bodies_fall_back_to_plain_server_errors() {
-        let append_ctx = ErrorContext::stream("append", "b", "s", false);
-        let read_ctx = ErrorContext::stream("read", "b", "s", true);
+        let append_ctx = ErrorContext::stream("append", "b", "s");
+        let read_ctx = ErrorContext::stream("read", "b", "s");
 
         // 503 with positional JSON array must NOT be parsed as definite `server_draining` (would
         // cause unsafe replay under `AppendRetryPolicy::NoSideEffects`).
@@ -2493,8 +2549,8 @@ mod tests {
     // spec: r1 E2, E4, T2c
     #[test]
     fn invalid_utf8_in_ignored_fields_falls_back_to_plain_server_error() {
-        let append_ctx = ErrorContext::stream("append", "b", "s", false);
-        let read_ctx = ErrorContext::stream("read", "b", "s", true);
+        let append_ctx = ErrorContext::stream("append", "b", "s");
+        let read_ctx = ErrorContext::stream("read", "b", "s");
 
         // 503 with valid `server_draining` code plus invalid UTF-8 inside an unknown field must
         // fall back to a plain, indefinite 503 so `NoSideEffects` does not replay it.
@@ -2615,5 +2671,95 @@ mod tests {
         assert!(matches!(classified, RequestError::ConnectionLost(_)));
         assert!(!classified.to_string().contains("SECRET_GOAWAY_TOKEN_XYZ"));
         server_task.abort();
+    }
+
+    // spec: r1 E4
+    #[test]
+    fn no_side_effects_is_stored_on_leaf_errors_independently_of_context() {
+        let ctx = ErrorContext::stream("get_stream_config", "b", "s");
+
+        // Attaching diagnostic `ErrorContext` never flips `has_no_side_effects()`.
+        let server = ServerError::new(StatusCode::INTERNAL_SERVER_ERROR, "boom").with_context(&ctx);
+        assert!(!server.has_no_side_effects());
+        assert!(
+            server
+                .clone()
+                .with_no_side_effects(true)
+                .has_no_side_effects()
+        );
+        assert!(
+            !server
+                .with_no_side_effects(true)
+                .with_no_side_effects(false)
+                .has_no_side_effects()
+        );
+
+        let conn_lost = ConnectionLostError::new("eof").with_context(&ctx);
+        assert!(!conn_lost.has_no_side_effects());
+        let conn_lost_def = conn_lost.with_no_side_effects(true);
+        assert!(conn_lost_def.has_no_side_effects());
+        assert!(
+            !conn_lost_def
+                .with_no_side_effects(false)
+                .has_no_side_effects()
+        );
+
+        let timeout = TimeoutError::new("timed out").with_context(&ctx);
+        assert!(!timeout.has_no_side_effects());
+        assert!(
+            timeout
+                .clone()
+                .with_no_side_effects(true)
+                .has_no_side_effects()
+        );
+        assert!(
+            !timeout
+                .with_no_side_effects(true)
+                .with_no_side_effects(false)
+                .has_no_side_effects()
+        );
+
+        let proto = ProtocolError::new("bad frame").with_context(&ctx);
+        assert!(!proto.has_no_side_effects());
+        assert!(
+            proto
+                .clone()
+                .with_no_side_effects(true)
+                .has_no_side_effects()
+        );
+        assert!(
+            !proto
+                .with_no_side_effects(true)
+                .with_no_side_effects(false)
+                .has_no_side_effects()
+        );
+
+        let aborted = AbortedError::new("closed").with_context(&ctx);
+        assert!(!aborted.has_no_side_effects());
+        assert!(
+            aborted
+                .clone()
+                .with_no_side_effects(true)
+                .has_no_side_effects()
+        );
+        assert!(
+            !aborted
+                .with_no_side_effects(true)
+                .with_no_side_effects(false)
+                .has_no_side_effects()
+        );
+
+        // `ReadError::from` and `RequestError::into_read_only` mark the inner leaf directly.
+        let ReadError::Timeout(inner_timeout) = ReadError::from(TimeoutError::new("hb")) else {
+            panic!("expected ReadError::Timeout");
+        };
+        assert!(inner_timeout.has_no_side_effects());
+
+        let RequestError::Server(inner_server) =
+            RequestError::Server(ServerError::new(StatusCode::BAD_GATEWAY, "502")).into_read_only()
+        else {
+            panic!("expected RequestError::Server");
+        };
+        assert!(inner_server.has_no_side_effects());
     }
 }

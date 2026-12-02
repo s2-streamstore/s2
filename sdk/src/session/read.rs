@@ -204,7 +204,7 @@ impl ReadSessionCore {
         op_name: &'static str,
     ) -> Result<Self, ReadError> {
         let basin = client.name.clone();
-        let context = ErrorContext::stream(op_name, basin.as_ref(), name.as_ref(), true);
+        let context = ErrorContext::stream(op_name, basin.as_ref(), name.as_ref());
         input
             .validate_for_session()
             .map_err(|e| context.format_validation(e))?;
@@ -353,7 +353,7 @@ impl ReadSessionCore {
 
     /// Finalize after observing client shutdown (`C12`/`R9d`).
     fn abort_now(&mut self) -> TerminalClose {
-        let err = ReadError::Aborted(AbortedError::new_with_context(
+        let err = ReadError::from(AbortedError::new_with_context(
             "client closed",
             self.context.clone().with_attempts(self.current_attempt),
         ));
@@ -469,10 +469,8 @@ impl ReadSessionCore {
         ) {
             Ok(msg) => msg,
             Err(msg) => {
-                let err = ReadError::Protocol(ProtocolError::new_with_context(
-                    msg,
-                    self.attempt_context(),
-                ));
+                let err =
+                    ReadError::from(ProtocolError::new_with_context(msg, self.attempt_context()));
                 return Err(self.finish_session(TerminalClose::Error(err)));
             }
         };
@@ -538,22 +536,24 @@ impl ReadSessionCore {
         if self.has_stop_option() {
             debug_assert!(!read_limits_exhausted(&self.end));
             // R10d: if this attempt ran with a reduced `wait` budget, fetched new records
-            // (restarting the idle clock), and ended cleanly while caught up (`is_caught_up`),
-            // continue with the refreshed wait rather than stopping prematurely when the server's
-            // shorter timer expires. Requiring `is_caught_up` avoids an unnecessary follow-up
-            // request on pre-tail `until` or partial-`bytes` cutoffs.
+            // (restarting the idle clock), and ended cleanly while caught up (`is_caught_up`) with
+            // remaining wait > 0, restart the idle clock and continue with the full configured
+            // `wait` so subsequent idle windows do not split across reduced-`wait` continuations.
+            // Requiring `is_caught_up` avoids an unnecessary follow-up request on pre-tail `until`
+            // or partial-`bytes` cutoffs.
             if fetched_record
                 && self.state.is_caught_up()
                 && let (Some(base_w), Some(sent_w)) = (self.baseline_wait, self.end.wait)
                 && sent_w < base_w
                 && remaining_wait(self.baseline_wait, self.idle_since).is_some_and(|w| w > 0)
             {
+                self.idle_since = Some(Instant::now());
                 return Ok(());
             }
             debug!("read session ended cleanly on stop condition");
             return Err(self.finish_session(TerminalClose::Clean));
         }
-        let err = ReadError::ConnectionLost(ConnectionLostError::new_with_context(
+        let err = ReadError::from(ConnectionLostError::new_with_context(
             "read stream ended cleanly without a stop condition",
             true,
             self.context.clone(),
@@ -613,7 +613,7 @@ impl ReadSessionCore {
                         // A non-panic `JoinError` means the spawning Tokio runtime shut down
                         // while opening; surface a non-retryable abort rather than retrying.
                         Err(_) => Err(SessionOpenError {
-                            error: ReadError::Aborted(AbortedError::new_with_context(
+                            error: ReadError::from(AbortedError::new_with_context(
                                 "read session open task cancelled",
                                 self.attempt_context(),
                             )),
@@ -675,7 +675,7 @@ impl ReadSessionCore {
                             Poll::Ready(()) => {
                                 attempt.stream.retire_connection();
                                 self.end_attempt()?;
-                                let err = ReadError::Timeout(TimeoutError::new_with_context(
+                                let err = ReadError::from(TimeoutError::new_with_context(
                                     "heartbeat timeout",
                                     self.context.clone(),
                                 ));
@@ -1511,7 +1511,7 @@ mod tests {
             ConnectionLostError::new_with_context(
                 "conn reset during close",
                 true,
-                ErrorContext::default().into_read_only(),
+                ErrorContext::default(),
             ),
         )));
         session.core.active_mut().phase = DriverPhase::Active(ActiveAttempt::new(
@@ -1579,11 +1579,7 @@ mod tests {
                 .with_max_base_delay(Duration::from_secs(60)),
         );
         tx.send(Err(ReadError::ConnectionLost(
-            ConnectionLostError::new_with_context(
-                "transient",
-                true,
-                ErrorContext::default().into_read_only(),
-            ),
+            ConnectionLostError::new_with_context("transient", true, ErrorContext::default()),
         )))
         .unwrap();
         assert!(poll!(std::pin::pin!(session.next())).is_pending());
@@ -2147,11 +2143,7 @@ mod tests {
         );
         max_tx
             .send(Err(ReadError::ConnectionLost(
-                ConnectionLostError::new_with_context(
-                    "transient",
-                    true,
-                    ErrorContext::default().into_read_only(),
-                ),
+                ConnectionLostError::new_with_context("transient", true, ErrorContext::default()),
             )))
             .unwrap();
         assert!(poll!(std::pin::pin!(max_session.next())).is_pending());

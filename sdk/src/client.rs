@@ -1238,14 +1238,13 @@ fn shrink_if_excess_slack(buf: &mut Vec<u8>, max_slack: usize) {
     }
 }
 
+const UNARY_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
+
 fn compress_body(
     body: Body,
     compression: Compression,
 ) -> Result<(Body, Option<HeaderValue>), HttpError> {
-    if matches!(body.0, BodyInner::Empty)
-        || body.as_bytes().is_some_and(<[u8]>::is_empty)
-        || matches!(compression, Compression::None)
-    {
+    if matches!(body.0, BodyInner::Empty) || matches!(compression, Compression::None) {
         return Ok((body, None));
     }
     let Some(data) = body.as_bytes() else {
@@ -1253,10 +1252,13 @@ fn compress_body(
             "streaming request bodies cannot be compressed".into(),
         ));
     };
-    let initial_capacity = data.len() + (data.len() >> 8) + 64;
-    match compression {
+    if data.len() < UNARY_COMPRESSION_THRESHOLD_BYTES {
+        return Ok((body, None));
+    }
+    let (mut compressed, encoding) = match compression {
         Compression::None => unreachable!(),
         Compression::Gzip => {
+            let initial_capacity = data.len() + (data.len() >> 8) + 64;
             let mut encoder = GzEncoder::new(
                 Vec::with_capacity(initial_capacity),
                 FlateCompression::fast(),
@@ -1264,28 +1266,23 @@ fn compress_body(
             encoder
                 .write_all(data)
                 .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            let mut compressed = encoder
+            let compressed = encoder
                 .finish()
                 .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            let max_slack = (compressed.len() / 8).max(4096);
-            shrink_if_excess_slack(&mut compressed, max_slack);
-            Ok((
-                Body::from(compressed),
-                Some(HeaderValue::from_static("gzip")),
-            ))
+            (compressed, HeaderValue::from_static("gzip"))
         }
         Compression::Zstd => {
-            let mut compressed = Vec::with_capacity(initial_capacity);
-            zstd::stream::copy_encode(data, &mut compressed, 1)
+            let compressed = zstd::bulk::compress(data, 1)
                 .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            let max_slack = (compressed.len() / 8).max(4096);
-            shrink_if_excess_slack(&mut compressed, max_slack);
-            Ok((
-                Body::from(compressed),
-                Some(HeaderValue::from_static("zstd")),
-            ))
+            (compressed, HeaderValue::from_static("zstd"))
         }
+    };
+    if compressed.len() >= data.len() {
+        return Ok((body, None));
     }
+    let max_slack = (compressed.len() / 8).max(4096);
+    shrink_if_excess_slack(&mut compressed, max_slack);
+    Ok((Body::from(compressed), Some(encoding)))
 }
 
 fn read_bounded(
@@ -1801,6 +1798,8 @@ where
             // Drop the watch sender immediately so the pooled `watch::Receiver` owns the stored
             // `SendRequest` and releases it once evicted or reaped.
             drop(tx);
+            // Anchor the `C13b` keep-alive idle window at handshake completion, not dial start.
+            shared.activity.touch();
 
             drive_connection(conn, &origin, id, &shared, &shutdown).await;
         });
@@ -2066,6 +2065,8 @@ pub(crate) struct Pool<C> {
     hosts: Arc<StdRwLock<PoolHosts<C>>>,
     connector: C,
     shutdown: CancellationToken,
+    #[cfg(test)]
+    inject_reused_send_error: Mutex<Option<h2::Error>>,
 }
 
 impl<C> Drop for Pool<C> {
@@ -2097,6 +2098,8 @@ where
             hosts,
             connector,
             shutdown,
+            #[cfg(test)]
+            inject_reused_send_error: Mutex::new(None),
         }
     }
 
@@ -2171,6 +2174,7 @@ where
         request_timeout: Option<Duration>,
     ) -> Result<SentStream, HttpError> {
         let uri = http_request.uri().clone();
+        let mut http_request = Some(http_request);
         'checkout: loop {
             if self.shutdown.is_cancelled() {
                 return Err(HttpError::Closed);
@@ -2226,16 +2230,47 @@ where
                 drop(permit);
                 continue 'checkout;
             }
+            let req = if reused {
+                clone_request_head(http_request.as_ref().expect("request head still available"))
+            } else {
+                http_request.take().expect("request head still available")
+            };
+            let send_res = {
+                #[cfg(test)]
+                let injected = if reused {
+                    self.inject_reused_send_error.lock().unwrap().take()
+                } else {
+                    None
+                };
+                #[cfg(not(test))]
+                let injected: Option<h2::Error> = None;
+                match injected {
+                    Some(err) => Err(err),
+                    None => sender.send_request(req, end_of_stream),
+                }
+            };
+            let (resp_fut, send_stream) = match send_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let dead = is_dead_connection_h2_error(&err);
+                    if dead {
+                        pool.remove(id);
+                    }
+                    if reused && dead {
+                        drop(permit);
+                        tracing::debug!(
+                            origin = %pool.origin,
+                            connection = id.0,
+                            err = %format_h2_error(&err),
+                            "evicted stale pooled HTTP/2 connection on send_request; redialing"
+                        );
+                        continue 'checkout;
+                    }
+                    return Err(HttpError::Unsent(err));
+                }
+            };
             let weak: Weak<dyn RetireTarget> = Arc::downgrade(&(pool as Arc<dyn RetireTarget>));
             let retire_handle = RetireHandle::new(weak, id);
-            let (resp_fut, send_stream) = sender
-                .send_request(http_request, end_of_stream)
-                .map_err(|err| {
-                    if is_dead_connection_h2_error(&err) {
-                        retire_handle.retire();
-                    }
-                    HttpError::Unsent(err)
-                })?;
             return Ok(SentStream {
                 resp_fut,
                 send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
@@ -2266,6 +2301,19 @@ where
             }
         }
     }
+}
+
+fn clone_request_head(req: &http::Request<()>) -> http::Request<()> {
+    debug_assert!(
+        req.extensions().is_empty(),
+        "SDK requests do not use http::Extensions"
+    );
+    let mut cloned = http::Request::new(());
+    *cloned.method_mut() = req.method().clone();
+    *cloned.uri_mut() = req.uri().clone();
+    *cloned.version_mut() = req.version();
+    *cloned.headers_mut() = req.headers().clone();
+    cloned
 }
 
 async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mut Bytes) {
@@ -3343,25 +3391,57 @@ mod tests {
             .expect("in-flight dial should be cancelled immediately when Pool drops");
     }
 
+    // spec: r1 C6
     #[test]
-    fn compress_body_skips_empty_body_and_roundtrips() {
+    fn compress_body_skips_empty_small_and_incompressible_and_roundtrips_large() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let incompressible: Vec<u8> = (0..UNARY_COMPRESSION_THRESHOLD_BYTES * 2)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 56) as u8
+            })
+            .collect();
+        let compressible = b"hello world ".repeat(128);
+        assert!(compressible.len() >= UNARY_COMPRESSION_THRESHOLD_BYTES);
+
         for compression in [Compression::Gzip, Compression::Zstd] {
             let (body, enc) = compress_body(Body::empty(), compression).unwrap();
             assert!(enc.is_none());
             assert!(matches!(body.0, BodyInner::Empty));
 
-            let payload = b"hello world hello world hello world".to_vec();
+            // Below 1 KiB threshold stays uncompressed.
+            let small = b"hello world hello world hello world".to_vec();
+            let (body, enc) = compress_body(Body::from(small.clone()), compression).unwrap();
+            assert!(
+                enc.is_none(),
+                "C6: small unary body should stay uncompressed"
+            );
+            assert_eq!(body.as_bytes(), Some(small.as_slice()));
+
+            // >= 1 KiB but incompressible falls back to uncompressed.
+            let (body, enc) =
+                compress_body(Body::from(incompressible.clone()), compression).unwrap();
+            assert!(
+                enc.is_none(),
+                "C6: incompressible unary body should fall back to uncompressed"
+            );
+            assert_eq!(body.as_bytes(), Some(incompressible.as_slice()));
+
+            // >= 1 KiB compressible body compresses and round-trips.
             let (compressed, enc) =
-                compress_body(Body::from(payload.clone()), compression).unwrap();
+                compress_body(Body::from(compressible.clone()), compression).unwrap();
             let enc = enc.expect("encoding header");
+            assert!(compressed.as_bytes().unwrap().len() < compressible.len());
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, enc);
             let raw = Bytes::copy_from_slice(compressed.as_bytes().unwrap());
             let decoded = decompress_body(&headers, raw.clone(), MAX_RESPONSE_BYTES).unwrap();
-            assert_eq!(decoded.as_ref(), payload.as_slice());
+            assert_eq!(decoded.as_ref(), compressible.as_slice());
 
-            let err = decompress_body(&headers, raw, payload.len() - 1).unwrap_err();
-            assert!(matches!(err, HttpError::ResponseTooLarge(n) if n == payload.len() - 1));
+            let err = decompress_body(&headers, raw, compressible.len() - 1).unwrap_err();
+            assert!(matches!(err, HttpError::ResponseTooLarge(n) if n == compressible.len() - 1));
         }
     }
 
@@ -4114,5 +4194,186 @@ mod tests {
             0,
             "T7b: timed-out connection must be retired from the pool"
         );
+    }
+
+    // spec: r1 C13b
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_window_starts_after_slow_dial() {
+        #[derive(Clone)]
+        struct SlowSilentConnector {
+            dial_delay: Duration,
+            dial_started: Arc<Notify>,
+            dial_finished: Arc<Notify>,
+            _held_server_ios: Arc<Mutex<Vec<DuplexStream>>>,
+        }
+
+        impl Service<Uri> for SlowSilentConnector {
+            type Response = TokioIo<DuplexStream>;
+            type Error = std::io::Error;
+            type Future =
+                Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _dst: Uri) -> Self::Future {
+                let dial_delay = self.dial_delay;
+                let dial_started = self.dial_started.clone();
+                let dial_finished = self.dial_finished.clone();
+                let held = self._held_server_ios.clone();
+                Box::pin(async move {
+                    dial_started.notify_one();
+                    tokio::time::sleep(dial_delay).await;
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    // Hold `server_io` open without sending any bytes (silent blackhole peer).
+                    held.lock().unwrap().push(server_io);
+                    dial_finished.notify_one();
+                    Ok(TokioIo::new(client_io))
+                })
+            }
+        }
+
+        let dial_delay = KEEP_ALIVE_INTERVAL + Duration::from_secs(5);
+        let dial_started = Arc::new(Notify::new());
+        let dial_finished = Arc::new(Notify::new());
+        let connector = SlowSilentConnector {
+            dial_delay,
+            dial_started: dial_started.clone(),
+            dial_finished: dial_finished.clone(),
+            _held_server_ios: Arc::new(Mutex::new(Vec::new())),
+        };
+        let pool = Pool::new(
+            connector,
+            dial_delay + Duration::from_secs(5),
+            Http2Config::new(),
+            CancellationToken::new(),
+        );
+        let req = RequestBuilder::get(format!("{TEST_ORIGIN}/stall").parse().unwrap())
+            .build()
+            .unwrap();
+        let req_task = tokio::spawn(async move { pool.execute_unary(req).await });
+
+        // Synchronize on dial start BEFORE advancing paused time so the 25 s sleep starts at t=0.
+        dial_started.notified().await;
+        tokio::time::advance(dial_delay).await;
+        dial_finished.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // 15 s after handshake (40 s after dial start), the connection must still be alive.
+        // Without anchoring keep-alive at handshake completion, the 25 s dial already exhausted the
+        // 20 s interval so PING fires at t=25 s and PONG times out at t=35 s.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !req_task.is_finished(),
+            "C13b: dial time must not be charged against the first keep-alive PING window"
+        );
+
+        // At 20 s after handshake, the PING fires and arms the 10 s PONG timeout; at 29 s it must
+        // still be waiting for PONG.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !req_task.is_finished(),
+            "C13b: keep-alive PONG timeout must not fire before 10 s after PING"
+        );
+
+        // Advancing 2 s more crosses the 10 s PONG deadline -> silent peer times out immediately
+        // without requiring any further virtual-time auto-advance.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            req_task.is_finished(),
+            "C13b: silent peer must time out within 30 s after handshake completion"
+        );
+        let err = req_task
+            .await
+            .unwrap()
+            .err()
+            .expect("C13b: silent peer must fail after post-handshake keep-alive timeout");
+        assert!(
+            matches!(err, HttpError::Transport(_)),
+            "expected Transport error after keep-alive timeout, got {err:?}"
+        );
+    }
+
+    // spec: r1 C13
+    #[tokio::test]
+    async fn clone_request_head_and_reused_send_request_redials_without_unsent() {
+        let mut original = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.s2.dev/v1/streams/foo/records")
+            .version(http::Version::HTTP_2)
+            .header("x-test", "value")
+            .body(())
+            .unwrap();
+        original
+            .headers_mut()
+            .append("x-multi", HeaderValue::from_static("a"));
+        original
+            .headers_mut()
+            .append("x-multi", HeaderValue::from_static("b"));
+        let cloned = clone_request_head(&original);
+        assert_eq!(cloned.method(), original.method());
+        assert_eq!(cloned.uri(), original.uri());
+        assert_eq!(cloned.version(), original.version());
+        assert_eq!(cloned.headers(), original.headers());
+
+        // Construct a real `h2` BrokenPipe error matching a connection dying between `poll_ready`
+        // and `send_request`.
+        let (dead_client_io, _dead_server_io) = tokio::io::duplex(64);
+        let (mut dead_sender, dead_conn) = h2::client::handshake(dead_client_io).await.unwrap();
+        drop(dead_conn);
+        let dead_err = dead_sender
+            .send_request(http::Request::new(()), true)
+            .unwrap_err();
+        assert!(is_dead_connection_h2_error(&dead_err));
+
+        // Warm a pooled connection, then inject the dead-connection error on the reused
+        // `send_request` (after `poll_ready` succeeds on the live warm connection). The pool must
+        // evict the failed connection, redial a replacement, and return `200 OK`.
+        let connector = DuplexH2Connector::new();
+        let pool = test_pool_with(
+            connector.clone(),
+            Http2Config::new().with_max_concurrent_requests(8),
+        );
+        let warm = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.execute_unary(warm).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(connector.dials.load(Ordering::SeqCst), 1);
+
+        *pool.inject_reused_send_error.lock().unwrap() = Some(dead_err);
+        let req = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+            .header("x-retry-check", HeaderValue::from_static("1"))
+            .build()
+            .unwrap();
+        let resp = pool
+            .execute_unary(req)
+            .await
+            .expect("C13: dead reused connection on send_request must transparently redial");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            connector.dials.load(Ordering::SeqCst),
+            2,
+            "C13: must redial a fresh connection after send_request failure on reused conn"
+        );
+        assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
     }
 }

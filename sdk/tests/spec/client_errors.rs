@@ -193,24 +193,48 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
         })
     };
     let large_input = sized_append_input(2048);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let incompressible_body: Vec<u8> = (0..2048)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 56) as u8
+        })
+        .collect();
+    let incompressible_input = AppendRecord::new(incompressible_body);
 
     make_compressed_stream(Compression::None)
-        .append(sample_append_input())
+        .append(large_input.clone())
         .await
         .unwrap();
     let gzip_stream = make_compressed_stream(Compression::Gzip);
     gzip_stream.append(sample_append_input()).await.unwrap();
+    gzip_stream
+        .append(incompressible_input.clone())
+        .await
+        .unwrap();
+    gzip_stream.append(large_input.clone()).await.unwrap();
     let zstd_stream = make_compressed_stream(Compression::Zstd);
     zstd_stream.append(sample_append_input()).await.unwrap();
+    zstd_stream.append(incompressible_input).await.unwrap();
+    zstd_stream.append(large_input.clone()).await.unwrap();
 
     assert_eq!(
         *seen_unary.lock().unwrap(),
         vec![
             (None, None),
+            // Gzip: < 1 KiB and incompressible >= 1 KiB omit Content-Encoding while advertising
+            // Accept-Encoding; compressible >= 1 KiB sends gzip.
+            (None, Some("gzip".to_owned())),
+            (None, Some("gzip".to_owned())),
             (Some("gzip".to_owned()), Some("gzip".to_owned())),
+            // Zstd: same threshold and size-growth fallback behavior.
+            (None, Some("zstd".to_owned())),
+            (None, Some("zstd".to_owned())),
             (Some("zstd".to_owned()), Some("zstd".to_owned())),
         ],
-        "C6: unary requests compress and advertise only the configured algorithm"
+        "C6: unary requests skip compression below 1 KiB or on size growth, compress compressible >= 1 KiB bodies, and always advertise only the configured algorithm"
     );
 
     // Session frames: < 1 KiB stays uncompressed; >= 1 KiB uses configured algorithm.

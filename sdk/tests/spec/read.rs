@@ -1337,6 +1337,187 @@ async fn regression_read_session_r10d_reduced_wait_refreshes_after_record() {
     );
     assert_eq!(pretail_waits[0], Some(4));
     assert!(pretail_waits[1].unwrap() < 4);
+
+    // 3. R10d sawtooth healing: when a reduced-wait attempt delivers a record and then idles until
+    //    the server's shorter timer expires before sending clean EOF (with remaining_wait > 0), the
+    //    continuation resets to the full configured `wait` rather than sending another reduced
+    //    wait, so the next clean EOF after full `wait` finishes cleanly without opening Attempt 4.
+    let heal_waits = Arc::new(Mutex::new(Vec::<Option<u32>>::new()));
+    let heal_attempt = Arc::new(AtomicUsize::new(0));
+    let heal_reset = Arc::new(tokio::sync::Notify::new());
+    let heal_eof2 = Arc::new(tokio::sync::Notify::new());
+    let heal_eof3 = Arc::new(tokio::sync::Notify::new());
+    let heal_server = MockH2Server::start({
+        let heal_waits = heal_waits.clone();
+        let heal_attempt = heal_attempt.clone();
+        let heal_reset = heal_reset.clone();
+        let heal_eof2 = heal_eof2.clone();
+        let heal_eof3 = heal_eof3.clone();
+        move |_conn_id, req, respond| {
+            let heal_waits = heal_waits.clone();
+            let heal_attempt = heal_attempt.clone();
+            let heal_reset = heal_reset.clone();
+            let heal_eof2 = heal_eof2.clone();
+            let heal_eof3 = heal_eof3.clone();
+            async move {
+                let wait_param = query_pairs(req.uri())
+                    .get("wait")
+                    .and_then(|v| v.parse::<u32>().ok());
+                heal_waits.lock().unwrap().push(wait_param);
+                let n = heal_attempt.fetch_add(1, Ordering::SeqCst);
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                match n {
+                    0 => {
+                        s2s.send_regular(&proto_heartbeat(0), false, false);
+                        heal_reset.notified().await;
+                        s2s.reset(h2::Reason::INTERNAL_ERROR);
+                    }
+                    1 => {
+                        s2s.send_regular(&proto_read_batch(0, 1), false, false);
+                        heal_eof2.notified().await;
+                        s2s.send_eof();
+                    }
+                    2 => {
+                        s2s.send_regular(&proto_read_batch(1, 2), false, false);
+                        heal_eof3.notified().await;
+                        s2s.send_eof();
+                    }
+                    _ => {
+                        panic!("R10d sawtooth was not healed: unexpected attempt {}", n + 1);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let mut heal_sess = heal_server
+        .stream(fast_retry_config(3))
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(4))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), heal_sess.until_caught_up().next())
+            .await
+            .expect("heartbeat must finish until_caught_up")
+            .is_none()
+    );
+    advance_virtual_time(Duration::from_millis(1200)).await;
+    heal_reset.notify_one();
+
+    // Attempt 2 runs with reduced wait (3s) and delivers record 0 (caught up).
+    assert_eq!(heal_sess.next().await.unwrap().unwrap().seq_num, 0);
+    assert!(heal_sess.is_caught_up());
+
+    // Simulate the server's reduced wait expiring 2.5s after record 0 (< full 4s wait).
+    advance_virtual_time(Duration::from_millis(2500)).await;
+    heal_eof2.notify_one();
+
+    // Attempt 3 must open with full wait = 4s (restarting the idle clock) and deliver record 1.
+    assert_eq!(heal_sess.next().await.unwrap().unwrap().seq_num, 1);
+    assert!(heal_sess.is_caught_up());
+
+    // After 2.5s on Attempt 3 (sent full wait = 4s), clean EOF finishes cleanly without Attempt 4.
+    advance_virtual_time(Duration::from_millis(2500)).await;
+    heal_eof3.notify_one();
+    assert!(heal_sess.next().await.is_none());
+
+    let waits = heal_waits.lock().unwrap().clone();
+    assert_eq!(
+        waits.len(),
+        3,
+        "R10d: continuation must reset to full wait and end sawtooth: {waits:?}"
+    );
+    assert_eq!(waits[0], Some(4));
+    assert!(
+        matches!(waits[1], Some(1..=3)),
+        "attempt 2 should have reduced wait: {waits:?}"
+    );
+    assert_eq!(
+        waits[2],
+        Some(4),
+        "attempt 3 must reset to full configured wait: {waits:?}"
+    );
+
+    // 4. R10d paused-caller gate: if the full configured `wait` has ALREADY elapsed before the
+    //    caller observes clean EOF on the reduced-wait attempt (`remaining_wait == 0`), finish
+    //    cleanly without opening an unnecessary 3rd request.
+    let paused_waits = Arc::new(Mutex::new(Vec::<Option<u32>>::new()));
+    let paused_attempt = Arc::new(AtomicUsize::new(0));
+    let paused_reset = Arc::new(tokio::sync::Notify::new());
+    let paused_eof2 = Arc::new(tokio::sync::Notify::new());
+    let paused_server = MockH2Server::start({
+        let paused_waits = paused_waits.clone();
+        let paused_attempt = paused_attempt.clone();
+        let paused_reset = paused_reset.clone();
+        let paused_eof2 = paused_eof2.clone();
+        move |_conn_id, req, respond| {
+            let paused_waits = paused_waits.clone();
+            let paused_attempt = paused_attempt.clone();
+            let paused_reset = paused_reset.clone();
+            let paused_eof2 = paused_eof2.clone();
+            async move {
+                let wait_param = query_pairs(req.uri())
+                    .get("wait")
+                    .and_then(|v| v.parse::<u32>().ok());
+                paused_waits.lock().unwrap().push(wait_param);
+                let n = paused_attempt.fetch_add(1, Ordering::SeqCst);
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                match n {
+                    0 => {
+                        s2s.send_regular(&proto_heartbeat(0), false, false);
+                        paused_reset.notified().await;
+                        s2s.reset(h2::Reason::INTERNAL_ERROR);
+                    }
+                    1 => {
+                        s2s.send_regular(&proto_read_batch(0, 1), false, false);
+                        paused_eof2.notified().await;
+                        s2s.send_eof();
+                    }
+                    _ => {
+                        panic!(
+                            "paused caller past full wait must not open attempt {}",
+                            n + 1
+                        );
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let mut paused_sess = paused_server
+        .stream(fast_retry_config(3))
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(4))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), paused_sess.until_caught_up().next())
+            .await
+            .expect("heartbeat must finish until_caught_up")
+            .is_none()
+    );
+    advance_virtual_time(Duration::from_millis(1200)).await;
+    paused_reset.notify_one();
+
+    assert_eq!(paused_sess.next().await.unwrap().unwrap().seq_num, 0);
+    // Caller pauses past the full 4s wait before pulling EOF -> remaining_wait == 0 -> finish.
+    advance_virtual_time(Duration::from_millis(4500)).await;
+    paused_eof2.notify_one();
+    assert!(paused_sess.next().await.is_none());
+    let paused_waits = paused_waits.lock().unwrap().clone();
+    assert_eq!(
+        paused_waits.len(),
+        2,
+        "R10d: paused caller past full wait must not open a continuation request: {paused_waits:?}"
+    );
+    assert_eq!(paused_waits[0], Some(4));
+    assert!(
+        matches!(paused_waits[1], Some(1..=3)),
+        "attempt 2 should have reduced wait: {paused_waits:?}"
+    );
 }
 
 // spec: r1 R7, R9a, R10c, T9
