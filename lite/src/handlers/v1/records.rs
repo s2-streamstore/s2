@@ -3,6 +3,7 @@ use axum::{
     extract::{FromRequest, Path, Query, State},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderValue, StatusCode, header};
 use s2_api::{
@@ -447,9 +448,27 @@ pub async fn append(
         v1t::stream::AppendRequest::S2s {
             encryption_key,
             create_stream_config_patch,
-            inputs,
+            mut inputs,
             response_compression,
         } => {
+            // Opening the stream can create it, so take the first input first: a session whose
+            // opening frame cannot be decoded reports that error without leaving a stream behind,
+            // which is how the unary path already behaves, since its body is validated while the
+            // request is extracted.
+            let first_input = match inputs.next().await {
+                Some(Ok(input)) => Some(input),
+                Some(Err(e)) => {
+                    let error = futures::stream::once(async move {
+                        Err::<v1t::stream::proto::AppendAck, _>(ServiceError::from(e))
+                    });
+                    return Ok(s2s_response(s2s::FramedMessageStream::<_>::new(
+                        response_compression,
+                        Box::pin(error),
+                    )));
+                }
+                None => None,
+            };
+
             let handle = backend
                 .open_for_append(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?;
@@ -458,6 +477,9 @@ pub async fn append(
             let inputs = async_stream::stream! {
                 tokio::pin!(inputs);
                 let mut err_tx = Some(err_tx);
+                if let Some(first_input) = first_input {
+                    yield first_input;
+                }
                 while let Some(input) = inputs.next().await {
                     match input {
                         Ok(input) => yield input,
@@ -483,20 +505,26 @@ pub async fn append(
                 }
             });
 
-            let response_stream = s2s::FramedMessageStream::<_>::new(
+            Ok(s2s_response(s2s::FramedMessageStream::<_>::new(
                 response_compression,
                 Box::pin(ack_stream.chain(input_err_stream)),
-            );
-
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "s2s/proto")
-                .header(http::header::CACHE_CONTROL, "no-cache, no-transform")
-                .header("x-accel-buffering", "no")
-                .body(Body::from_stream(response_stream))
-                .expect("valid response builder"))
+            )))
         }
     }
+}
+
+/// The streaming response shape every s2s append session answers with.
+fn s2s_response<S>(response_stream: S) -> Response
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "s2s/proto")
+        .header(http::header::CACHE_CONTROL, "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(response_stream))
+        .expect("valid response builder")
 }
 
 #[cfg(test)]
@@ -1068,6 +1096,47 @@ mod tests {
                 "{message}"
             );
         }
+        assert_no_streams(&backend, &basin).await;
+    }
+
+    #[tokio::test]
+    async fn s2s_append_session_with_undecodable_opening_frame_does_not_create_stream() {
+        let (app, backend, basin, stream) = setup_app_without_stream(
+            "append-s2s-bad-frame",
+            basin_config_with_create_stream_on_append(),
+        )
+        .await;
+
+        // A frame header that claims far more payload than the body carries, so the session's
+        // first input cannot be decoded.
+        let mut body = BytesMut::new();
+        body.extend_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff]);
+        body.extend_from_slice(b"truncated");
+
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "s2s/proto")
+                .header(STREAM_CONFIG_HEADER.as_str(), STREAM_CONFIG_HEADER_VALUE)
+                .body(Body::from(body.freeze()))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_bytes(response, "s2s body").await;
+        let mut decoder = FrameDecoder;
+        let mut buf = BytesMut::from(body.as_ref());
+        let mut frames = Vec::new();
+        while let Some(frame) = decoder.decode(&mut buf).expect("frame decode") {
+            frames.push(frame);
+        }
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, SessionMessage::Terminal(_))),
+            "the session must report the undecodable frame, got {frames:?}"
+        );
         assert_no_streams(&backend, &basin).await;
     }
 
