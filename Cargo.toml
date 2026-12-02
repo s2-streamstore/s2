@@ -81,7 +81,7 @@ slatedb = "0.18.1"
 strum = "0.28"
 tabled = "0.22"
 tempfile = "3.27"
-testcontainers = "0.28"
+testcontainers = { version = "0.28", default-features = false, features = ["aws-lc-rs"] }
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
 tokio = "1.53"
