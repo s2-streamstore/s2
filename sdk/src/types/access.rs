@@ -430,7 +430,7 @@ impl OperationGroupPermissions {
     }
 
     /// Create read-only permissions for all groups.
-    pub fn read_only_all() -> Self {
+    pub fn all_read_only() -> Self {
         Self {
             account: Some(ReadWritePermissions::read_only()),
             basin: Some(ReadWritePermissions::read_only()),
@@ -439,7 +439,7 @@ impl OperationGroupPermissions {
     }
 
     /// Create write-only permissions for all groups.
-    pub fn write_only_all() -> Self {
+    pub fn all_write_only() -> Self {
         Self {
             account: Some(ReadWritePermissions::write_only()),
             basin: Some(ReadWritePermissions::write_only()),
@@ -448,7 +448,7 @@ impl OperationGroupPermissions {
     }
 
     /// Create read-write permissions for all groups.
-    pub fn read_write_all() -> Self {
+    pub fn all_read_write() -> Self {
         Self {
             account: Some(ReadWritePermissions::read_write()),
             basin: Some(ReadWritePermissions::read_write()),

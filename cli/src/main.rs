@@ -817,7 +817,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 for record in &batch.records {
                                     write_record(record, &mut writer, args.format).await?;
                                     let skip_newline = matches!(args.format, RecordFormat::Text)
-                                        && record.is_command_record();
+                                        && record.is_command();
                                     if !skip_newline {
                                         writer
                                             .write_all(b"\n")
@@ -861,7 +861,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             Some(Ok(record)) => {
                                 write_record(&record, &mut writer, args.format).await?;
                                 let skip_newline = matches!(args.format, RecordFormat::Text)
-                                    && record.is_command_record();
+                                    && record.is_command();
                                 if !skip_newline {
                                     writer
                                         .write_all(b"\n")
@@ -1119,7 +1119,7 @@ async fn write_record(
 ) -> Result<(), CliError> {
     match format {
         RecordFormat::Text => {
-            if record.is_command_record() {
+            if record.is_command() {
                 let cmd_desc = match record.command() {
                     Some(SdkCommand::Fence { fencing_token }) => {
                         format!("new fencing token \"{fencing_token}\"")

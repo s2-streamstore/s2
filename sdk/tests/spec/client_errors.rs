@@ -3370,7 +3370,7 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
 #[test]
 fn public_config_validate_checks_bounds_and_cross_field_constraints() {
     use s2_sdk::{
-        batching::BatcherConfig, producer::ProducerConfig, session::AppendSessionConfig,
+        batching::BatchingConfig, producer::ProducerConfig, session::AppendSessionConfig,
         types::Http2Config,
     };
 
@@ -3380,7 +3380,7 @@ fn public_config_validate_checks_bounds_and_cross_field_constraints() {
     Http2Config::new().validate().unwrap();
     AppendSessionConfig::new().validate().unwrap();
     ProducerConfig::new().validate().unwrap();
-    BatcherConfig::new().validate().unwrap();
+    BatchingConfig::new().validate().unwrap();
 
     // S2Config: empty/invalid static token, zero timeouts, nested invalid retry/http2.
     assert!(S2Config::new("").validate().is_err());
@@ -3465,15 +3465,15 @@ fn public_config_validate_checks_bounds_and_cross_field_constraints() {
             .is_err()
     );
 
-    // BatcherConfig: max_batch_records and max_batch_bytes bounds.
+    // BatchingConfig: max_batch_records and max_batch_bytes bounds.
     assert!(
-        BatcherConfig::new()
+        BatchingConfig::new()
             .with_max_batch_records(0)
             .validate()
             .is_err()
     );
     assert!(
-        BatcherConfig::new()
+        BatchingConfig::new()
             .with_max_batch_bytes(7)
             .validate()
             .is_err()

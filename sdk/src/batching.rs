@@ -55,7 +55,7 @@ impl MatchSeqState {
 /// [`BatchAccumulator::from_config`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
-pub struct BatcherConfig {
+pub struct BatchingConfig {
     linger: Duration,
     max_batch_records: usize,
     max_batch_bytes: usize,
@@ -63,7 +63,7 @@ pub struct BatcherConfig {
     match_seq_num: Option<u64>,
 }
 
-impl Default for BatcherConfig {
+impl Default for BatchingConfig {
     fn default() -> Self {
         Self {
             linger: Duration::from_millis(5),
@@ -75,8 +75,8 @@ impl Default for BatcherConfig {
     }
 }
 
-impl BatcherConfig {
-    /// Create a new [`BatcherConfig`] with default settings.
+impl BatchingConfig {
+    /// Create a new [`BatchingConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()
     }
@@ -310,7 +310,7 @@ impl BatchAccumulator {
         }
     }
 
-    fn from_validated_config(config: BatcherConfig) -> Self {
+    fn from_validated_config(config: BatchingConfig) -> Self {
         Self::from_parts(
             BatchLimits {
                 records: config.max_batch_records,
@@ -321,7 +321,7 @@ impl BatchAccumulator {
         )
     }
 
-    /// Create a new [`BatchAccumulator`] from a [`BatcherConfig`].
+    /// Create a new [`BatchAccumulator`] from a [`BatchingConfig`].
     ///
     /// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
     /// `match_seq_num`. `linger` is ignored.
@@ -329,7 +329,7 @@ impl BatchAccumulator {
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `config` is invalid.
-    pub fn from_config(config: BatcherConfig) -> Result<Self, ValidationError> {
+    pub fn from_config(config: BatchingConfig) -> Result<Self, ValidationError> {
         config
             .validate()
             .map_err(|e| batch_validation_error("batch_accumulator", e))?;
@@ -406,7 +406,7 @@ impl BatchAccumulator {
     ///
     /// Pure capacity check; does not validate fence command bodies or `match_seq_num` overflow.
     #[must_use]
-    pub fn can_fit_bytes(&self, metered_bytes: usize) -> bool {
+    pub(crate) fn can_fit_bytes(&self, metered_bytes: usize) -> bool {
         self.records.len() < self.limits.records && metered_bytes <= self.remaining_bytes()
     }
 
@@ -584,7 +584,7 @@ struct BatchIterCore {
 }
 
 impl BatchIterCore {
-    fn from_validated(op: &'static str, config: BatcherConfig, initial_cap: usize) -> Self {
+    fn from_validated(op: &'static str, config: BatchingConfig, initial_cap: usize) -> Self {
         let mut acc = BatchAccumulator::from_validated_config(config);
         acc.next_cap = initial_cap;
         Self {
@@ -662,7 +662,7 @@ impl BatchIterCore {
 /// [`AppendInput`]s.
 ///
 /// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
-/// `match_seq_num` from [`BatcherConfig`] (`linger` is ignored). Pulls from the input iterator
+/// `match_seq_num` from [`BatchingConfig`] (`linger` is ignored). Pulls from the input iterator
 /// only as batches are requested.
 ///
 /// On a validation error (such as a record exceeding `max_batch_bytes` or `match_seq_num`
@@ -672,10 +672,10 @@ impl BatchIterCore {
 /// # Examples
 ///
 /// ```rust
-/// # use s2_sdk::batching::{BatchIter, BatcherConfig};
+/// # use s2_sdk::batching::{BatchIter, BatchingConfig};
 /// # use s2_sdk::types::AppendRecord;
 /// let records = [AppendRecord::new("one"), AppendRecord::new("two")];
-/// let batches: Vec<_> = BatchIter::new(records, BatcherConfig::new().with_max_batch_records(1))?
+/// let batches: Vec<_> = BatchIter::new(records, BatchingConfig::new().with_max_batch_records(1))?
 ///     .collect::<Result<_, _>>()?;
 /// assert_eq!(batches.len(), 2);
 /// # Ok::<(), s2_sdk::error::ValidationError>(())
@@ -695,7 +695,7 @@ impl<I> BatchIter<I> {
     /// `max_batch_bytes`, or `fencing_token` out of range).
     pub fn new<R>(
         records: impl IntoIterator<IntoIter = I, Item = R>,
-        config: BatcherConfig,
+        config: BatchingConfig,
     ) -> Result<Self, ValidationError>
     where
         I: Iterator<Item = R>,
@@ -747,7 +747,7 @@ impl<I> fmt::Debug for BatchIter<I> {
 /// [`AppendInput`]s.
 ///
 /// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
-/// `match_seq_num` from [`BatcherConfig`] (`linger` is ignored). Pulls from the input iterator
+/// `match_seq_num` from [`BatchingConfig`] (`linger` is ignored). Pulls from the input iterator
 /// only as batches are requested.
 ///
 /// If the input iterator yields an error or a record fails validation, any partial batch is
@@ -767,7 +767,7 @@ impl<I> TryBatchIter<I> {
     /// `max_batch_bytes`, or `fencing_token` out of range).
     pub fn new<R, E>(
         records: impl IntoIterator<IntoIter = I, Item = Result<R, E>>,
-        config: BatcherConfig,
+        config: BatchingConfig,
     ) -> Result<Self, ValidationError>
     where
         I: Iterator<Item = Result<R, E>>,
@@ -843,7 +843,7 @@ impl<S> Batcher<S> {
     ///
     /// Returns [`ValidationError`] if `config` is invalid (such as `max_batch_records`,
     /// `max_batch_bytes`, or `fencing_token` out of range).
-    pub fn new<R>(records: S, config: BatcherConfig) -> Result<Self, ValidationError>
+    pub fn new<R>(records: S, config: BatchingConfig) -> Result<Self, ValidationError>
     where
         S: Stream<Item = R>,
         R: Into<AppendRecord>,
@@ -928,7 +928,7 @@ impl<S> TryBatcher<S> {
     ///
     /// Returns [`ValidationError`] if `config` is invalid (such as `max_batch_records`,
     /// `max_batch_bytes`, or `fencing_token` out of range).
-    pub fn new<R, E>(records: S, config: BatcherConfig) -> Result<Self, ValidationError>
+    pub fn new<R, E>(records: S, config: BatchingConfig) -> Result<Self, ValidationError>
     where
         S: Stream<Item = Result<R, E>>,
         R: Into<AppendRecord>,
@@ -1019,7 +1019,7 @@ struct BatcherCore {
 }
 
 impl BatcherCore {
-    fn new(op: &'static str, config: BatcherConfig) -> Result<Self, ValidationError> {
+    fn new(op: &'static str, config: BatchingConfig) -> Result<Self, ValidationError> {
         config
             .validate()
             .map_err(|e| batch_validation_error(op, e))?;
@@ -1158,7 +1158,7 @@ mod tests {
             .map(|i| AppendRecord::new(format!("record{i}")))
             .collect();
         let records = futures_util::stream::iter(records).chain(futures_util::stream::pending());
-        let config = BatcherConfig::new().with_linger(Duration::from_millis(5));
+        let config = BatchingConfig::new().with_linger(Duration::from_millis(5));
         let mut batcher = Batcher::new(records, config)?;
         let next_batch = tokio::spawn(async move { batcher.next().await });
 
@@ -1181,7 +1181,7 @@ mod tests {
             AppendRecord::new(format!("r{i}"))
         });
 
-        let config = BatcherConfig::new().with_max_batch_records(2);
+        let config = BatchingConfig::new().with_max_batch_records(2);
         let mut batcher = Batcher::new(source, config)?;
 
         let first = batcher.next().await.unwrap()?;
@@ -1209,7 +1209,7 @@ mod tests {
         let stream = futures_util::stream::iter([r1]).chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
             stream,
-            BatcherConfig::new()
+            BatchingConfig::new()
                 .with_max_batch_bytes(21) // 21 - 14 = 7 < 8
                 .with_linger(Duration::from_secs(60)),
         )?;
@@ -1232,7 +1232,7 @@ mod tests {
         let stream = futures_util::stream::iter([r1, r2]).chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
             stream,
-            BatcherConfig::new()
+            BatchingConfig::new()
                 .with_max_batch_bytes(25)
                 .with_linger(Duration::from_millis(50)),
         )?;
@@ -1266,7 +1266,7 @@ mod tests {
             .chain(futures_util::stream::pending());
         let mut batcher = Batcher::new(
             input,
-            BatcherConfig::new().with_linger(Duration::from_millis(40)),
+            BatchingConfig::new().with_linger(Duration::from_millis(40)),
         )
         .unwrap();
 
@@ -1334,7 +1334,7 @@ mod tests {
             })
             .is_err()
         );
-        let cfg_err = BatchAccumulator::from_config(BatcherConfig::new().with_max_batch_bytes(7))
+        let cfg_err = BatchAccumulator::from_config(BatchingConfig::new().with_max_batch_bytes(7))
             .unwrap_err();
         assert!(
             cfg_err.message.starts_with("batch_accumulator: "),
@@ -1343,7 +1343,7 @@ mod tests {
         // Batcher / BatchIter keep their own single E7 prefix (not double-prefixed).
         let batcher_err = Batcher::new(
             futures_util::stream::empty::<AppendRecord>(),
-            BatcherConfig::new().with_max_batch_records(0),
+            BatchingConfig::new().with_max_batch_records(0),
         )
         .unwrap_err();
         assert!(
@@ -1422,7 +1422,7 @@ mod tests {
     fn batch_accumulator_fencing_match_seq_chaining_clear_and_overflow() {
         let token: FencingToken = "tok-1".parse().unwrap();
         let mut acc = BatchAccumulator::from_config(
-            BatcherConfig::new()
+            BatchingConfig::new()
                 .with_max_batch_records(2)
                 .with_max_batch_bytes(25)
                 .with_fencing_token(token.clone())
@@ -1462,7 +1462,7 @@ mod tests {
         // Overflow near u64::MAX:
         // Case 1: record fits in partial batch -> fails without mutating partial batch.
         let mut acc = BatchAccumulator::from_config(
-            BatcherConfig::new()
+            BatchingConfig::new()
                 .with_max_batch_records(2)
                 .with_max_batch_bytes(64)
                 .with_match_seq_num(u64::MAX - 1),
@@ -1482,7 +1482,7 @@ mod tests {
         // Case 2: record does NOT fit in partial batch -> returns Full(record) first so partial
         // batch with end == u64::MAX can be taken, then next push fails with overflow.
         let mut acc = BatchAccumulator::from_config(
-            BatcherConfig::new()
+            BatchingConfig::new()
                 .with_max_batch_records(2)
                 .with_max_batch_bytes(20)
                 .with_match_seq_num(u64::MAX - 1),
@@ -1504,7 +1504,7 @@ mod tests {
 
         // Case 3: starting at u64::MAX rejects the very first record with E7 operation context.
         let mut acc =
-            BatchAccumulator::from_config(BatcherConfig::new().with_match_seq_num(u64::MAX))
+            BatchAccumulator::from_config(BatchingConfig::new().with_match_seq_num(u64::MAX))
                 .unwrap();
         let err = acc.try_push(AppendRecord::new("a")).unwrap_err();
         assert!(err.message.starts_with("batch_accumulator: "), "{err}");
@@ -1539,20 +1539,20 @@ mod tests {
             type Item = T;
             type IntoIter = std::iter::Empty<T>;
             fn into_iter(self) -> Self::IntoIter {
-                panic!("into_iter() must not be called when BatcherConfig is invalid");
+                panic!("into_iter() must not be called when BatchingConfig is invalid");
             }
         }
         assert!(
             BatchIter::new(
                 PanicIntoIter::<AppendRecord>(std::marker::PhantomData),
-                BatcherConfig::new().with_max_batch_records(0),
+                BatchingConfig::new().with_max_batch_records(0),
             )
             .is_err()
         );
         assert!(
             TryBatchIter::new(
                 PanicIntoIter::<Result<AppendRecord, &'static str>>(std::marker::PhantomData),
-                BatcherConfig::new().with_max_batch_records(0),
+                BatchingConfig::new().with_max_batch_records(0),
             )
             .is_err()
         );
@@ -1564,7 +1564,7 @@ mod tests {
             AppendRecord::new(format!("r{i}"))
         });
 
-        let mut iter = BatchIter::new(source, BatcherConfig::new().with_max_batch_records(2))?;
+        let mut iter = BatchIter::new(source, BatchingConfig::new().with_max_batch_records(2))?;
         assert_eq!(pulled.load(Ordering::SeqCst), 0);
 
         let first = iter.next().unwrap()?;
@@ -1590,7 +1590,7 @@ mod tests {
                 called = true;
                 Some(Err::<AppendRecord, _>("boom"))
             }),
-            BatcherConfig::new().with_max_batch_records(0),
+            BatchingConfig::new().with_max_batch_records(0),
         );
         assert!(bad.is_err());
         assert!(!called);
@@ -1604,7 +1604,7 @@ mod tests {
                 _ => Some(Ok(AppendRecord::new("should-never-be-polled"))),
             }
         });
-        let mut try_iter = TryBatchIter::new(non_fused, BatcherConfig::new())?;
+        let mut try_iter = TryBatchIter::new(non_fused, BatchingConfig::new())?;
         assert_matches!(try_iter.next(), Some(Err(TryBatchError::Input("upstream"))));
         assert!(try_iter.next().is_none());
         assert!(try_iter.next().is_none());
