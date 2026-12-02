@@ -6,7 +6,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use crate::{
     api::BasinClient,
-    batching::BatcherConfig,
+    batching::BatchingConfig,
     error::{AppendError, ValidationError},
     limits::{ONE_MIB, validate_max_unacked_bytes, validate_record_size, validate_reserve_bytes},
     session::{AppendPermit, SessionKind, SessionShared, StreamHeaders, SubmitTicket},
@@ -43,14 +43,14 @@ impl RecordAck {
 #[must_use]
 pub struct ProducerConfig {
     max_unacked_bytes: usize,
-    batching: BatcherConfig,
+    batching: BatchingConfig,
 }
 
 impl Default for ProducerConfig {
     fn default() -> Self {
         Self {
             max_unacked_bytes: 5 * ONE_MIB,
-            batching: BatcherConfig::default(),
+            batching: BatchingConfig::default(),
         }
     }
 }

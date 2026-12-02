@@ -216,7 +216,7 @@ async fn issue_list_and_revoke_access_token() -> Result<(), Box<dyn std::error::
         .issue_access_token(
             IssueAccessTokenInput::new(
                 token_id.clone(),
-                AccessTokenScope::from_op_groups(OperationGroupPermissions::read_write_all())
+                AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write())
                     .with_streams(ResourceSet::prefix("namespace")),
             )
             .with_expires_at(expires_at)
@@ -254,7 +254,7 @@ async fn list_access_tokens_with_prefix_and_limit() -> Result<(), Box<dyn std::e
     let token_id_2: AccessTokenId = format!("{prefix}-b").parse().expect("valid token id");
     let token_id_3: AccessTokenId = format!("{}-c", uuid()).parse().expect("valid token id");
 
-    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::read_write_all());
+    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write());
     for id in [&token_id_1, &token_id_2, &token_id_3] {
         s2.issue_access_token(IssueAccessTokenInput::new(id.clone(), scope.clone()))
             .await?;
@@ -292,7 +292,7 @@ async fn issue_access_token_validation_errors() -> Result<(), Box<dyn std::error
         .issue_access_token(
             IssueAccessTokenInput::new(
                 token_id.clone(),
-                AccessTokenScope::from_op_groups(OperationGroupPermissions::read_write_all()),
+                AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write()),
             )
             .with_auto_prefix_streams(true),
         )

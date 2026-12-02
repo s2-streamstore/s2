@@ -1047,18 +1047,18 @@ impl SequencedRecord {
 
     /// Whether this is a command record (exactly one header with an empty name).
     #[must_use]
-    pub fn is_command_record(&self) -> bool {
+    pub fn is_command(&self) -> bool {
         self.headers.len() == 1 && self.headers[0].name.is_empty()
     }
 
     /// Decode this record as a recognized [`Command`] (`fence` or `trim`), if applicable.
     ///
     /// Returns `None` for regular records, unrecognized future command types, or malformed
-    /// command payloads. Use [`is_command_record`](Self::is_command_record) to distinguish any
-    /// command record (including unrecognized future commands) from regular data records.
+    /// command payloads. Use [`is_command`](Self::is_command) to distinguish any command record
+    /// (including unrecognized future commands) from regular data records.
     #[must_use]
     pub fn command(&self) -> Option<Command> {
-        if !self.is_command_record() {
+        if !self.is_command() {
             return None;
         }
         match self.headers[0].value.as_ref() {

@@ -943,7 +943,7 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
 
     // Batcher and Producer options reject oversized server tokens when opened (`A2c`).
     let rec = AppendRecord::new("payload");
-    let cfg = crate::batching::BatcherConfig::new().with_fencing_token(oversized.clone());
+    let cfg = crate::batching::BatchingConfig::new().with_fencing_token(oversized.clone());
     assert!(crate::batching::BatchIter::new([rec], cfg.clone()).is_err());
     assert!(
         crate::batching::TryBatchIter::new(
@@ -987,7 +987,7 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     // with one via AppendInput::with_fencing_token is still rejected by AppendInput::validate().
     assert!(
         crate::batching::BatchAccumulator::from_config(
-            crate::batching::BatcherConfig::new().with_fencing_token(oversized.clone()),
+            crate::batching::BatchingConfig::new().with_fencing_token(oversized.clone()),
         )
         .is_err()
     );
@@ -1009,7 +1009,7 @@ fn server_oversized_fencing_token_rejected_when_reused_for_writes() {
     assert!(fence_cmd.validate().is_err());
     assert!(AppendInput::from(fence_cmd.clone()).validate().is_err());
     assert!(
-        crate::batching::BatchIter::new([fence_cmd], crate::batching::BatcherConfig::new())
+        crate::batching::BatchIter::new([fence_cmd], crate::batching::BatchingConfig::new())
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .is_err()
@@ -1224,7 +1224,7 @@ fn open_string_enums_wire_identity_eq_hash_ord_and_canonical_parsing() {
 
 #[test]
 fn access_token_scope_ops_are_deduped_sorted_and_hashable() {
-    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::read_only_all())
+    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_only())
         .with_ops([
             Operation::Read,
             Operation::Unknown("read".to_owned()),
@@ -1233,7 +1233,7 @@ fn access_token_scope_ops_are_deduped_sorted_and_hashable() {
         ]);
     assert_eq!(
         scope.op_groups(),
-        Some(OperationGroupPermissions::read_only_all())
+        Some(OperationGroupPermissions::all_read_only())
     );
     let ordered: Vec<&str> = scope.ops().iter().map(Operation::as_str).collect();
     assert_eq!(ordered, vec!["append", "read", "zzz-future"]);

@@ -25,7 +25,7 @@ use s2_api::v1::{
 use s2_sdk::{
     S2,
     batching::{
-        BatchAccumulator, BatchIter, BatchPush, Batcher, BatcherConfig, TryBatchError,
+        BatchAccumulator, BatchIter, BatchPush, Batcher, BatchingConfig, TryBatchError,
         TryBatchIter, TryBatcher,
     },
     error::{AppendError, ReadError, RequestError, S2Error, ValidationError},
@@ -380,7 +380,7 @@ struct NumberCase {
 async fn assert_batching_cfg(
     stream: &s2_sdk::S2Stream,
     label: &str,
-    batcher_cfg: BatcherConfig,
+    batcher_cfg: BatchingConfig,
     prod_cfg: ProducerConfig,
     expect_valid: bool,
 ) {
@@ -518,7 +518,7 @@ async fn spec_vectors_numbers() {
                         assert_batching_cfg(
                             &stream,
                             &label,
-                            BatcherConfig::new().with_match_seq_num(v),
+                            BatchingConfig::new().with_match_seq_num(v),
                             ProducerConfig::new().with_match_seq_num(v),
                             expect_valid,
                         )
@@ -632,7 +632,7 @@ async fn spec_vectors_numbers() {
                         assert_batching_cfg(
                             &stream,
                             &label,
-                            BatcherConfig::new().with_max_batch_records(v),
+                            BatchingConfig::new().with_max_batch_records(v),
                             ProducerConfig::new().with_max_batch_records(v),
                             expect_valid,
                         )
@@ -645,7 +645,7 @@ async fn spec_vectors_numbers() {
                         assert_batching_cfg(
                             &stream,
                             &label,
-                            BatcherConfig::new().with_max_batch_bytes(v),
+                            BatchingConfig::new().with_max_batch_bytes(v),
                             ProducerConfig::new().with_max_batch_bytes(v),
                             expect_valid,
                         )
@@ -750,7 +750,7 @@ async fn spec_vectors_numbers() {
                                 assert_batching_cfg(
                                     &stream,
                                     &label,
-                                    BatcherConfig::new().with_linger(dur),
+                                    BatchingConfig::new().with_linger(dur),
                                     ProducerConfig::new().with_linger(dur),
                                     expect_valid,
                                 )
@@ -889,7 +889,7 @@ async fn spec_vectors_records() {
                     .producer(ProducerConfig::new().with_linger(Duration::ZERO))
                     .unwrap();
                 let prod_res = prod.submit(record.clone()).await;
-                let iter_res: Result<Vec<_>, _> = BatchIter::new([record], BatcherConfig::new())
+                let iter_res: Result<Vec<_>, _> = BatchIter::new([record], BatchingConfig::new())
                     .unwrap()
                     .collect();
                 if expect_valid {
@@ -963,7 +963,7 @@ async fn spec_vectors_records() {
             match case["expect"].as_str().unwrap() {
                 "valid" => {
                     let token = res.unwrap_or_else(|e| panic!("{label}: {e}"));
-                    let cfg = BatcherConfig::new().with_fencing_token(token.clone());
+                    let cfg = BatchingConfig::new().with_fencing_token(token.clone());
                     let mut acc = BatchAccumulator::from_config(cfg.clone())
                         .unwrap_or_else(|e| panic!("{label} (BatchAccumulator): {e}"));
                     assert!(matches!(
@@ -1014,7 +1014,7 @@ async fn spec_vectors_records() {
                 .collect();
             let rec = SequencedRecord::new(0, Bytes::new(), headers, 0);
             assert_eq!(
-                rec.is_command_record(),
+                rec.is_command(),
                 case["expect"].as_bool().unwrap(),
                 "{label}"
             );
@@ -1254,7 +1254,7 @@ async fn spec_d4_wall_clock_and_metrics_timestamps() {
     let file: DatesFile = read_json("sdk/vectors/dates.json");
     assert!(!file.cases.is_empty());
 
-    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::read_write_all());
+    let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write());
     let last_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let last_query_srv = last_query.clone();
     let server = MockH2Server::start(move |_conn_id, req, respond| {
@@ -3383,8 +3383,8 @@ async fn spec_vectors_batcher() {
             continue;
         }
 
-        // Build BatcherConfig with 60s linger per vectors/README.md.
-        let mut cfg = BatcherConfig::new().with_linger(Duration::from_secs(60));
+        // Build BatchingConfig with 60s linger per vectors/README.md.
+        let mut cfg = BatchingConfig::new().with_linger(Duration::from_secs(60));
         if let Some(n) = case.options.max_batch_records {
             cfg = cfg.with_max_batch_records(n);
         }
