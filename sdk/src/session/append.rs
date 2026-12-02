@@ -72,25 +72,6 @@ impl TicketSlotState for BatchTicketSlot {
     }
 }
 
-/// Wake every waker in `iter`, continuing through remaining wakers on panic unwind so one
-/// panicking custom waker cannot strand sibling tickets (`A6`).
-fn wake_all<I: IntoIterator<Item = Waker>>(iter: I) {
-    struct WakeRemaining<I: Iterator<Item = Waker>>(I);
-
-    impl<I: Iterator<Item = Waker>> Drop for WakeRemaining<I> {
-        fn drop(&mut self) {
-            for waker in self.0.by_ref() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
-            }
-        }
-    }
-
-    let mut guard = WakeRemaining(iter.into_iter());
-    for waker in guard.0.by_ref() {
-        waker.wake();
-    }
-}
-
 /// Two-phase ticket sender separating lock-free outcome publication from `Waker::wake` so caller
 /// wakers never execute or drop while [`SessionShared`]'s state mutex is held.
 struct BatchTicketSender {
@@ -371,99 +352,25 @@ struct PostLock {
 
 impl PostLock {
     fn finish(self, shared: &SessionShared) {
-        // Guard against a panicking custom `Waker` (in `permit_waiters`, `abort_token`,
-        // `progress`, or `wakers`) stranding subsequent notifications or ticket wakes (`A6`).
-        struct FinishGuard<'a> {
-            shared: &'a SessionShared,
-            spawn_worker: Option<PendingWorker>,
-            drop_worker: Option<PendingWorker>,
-            cancel_abort: bool,
-            publish_acked: Option<u64>,
-            notify_task: bool,
-            permit_waiters: std::vec::IntoIter<Arc<Notify>>,
-            wakers: std::vec::IntoIter<Waker>,
-        }
-
-        impl Drop for FinishGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(worker) = self.spawn_worker.take() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker.spawn();
-                    }));
-                }
-                if self.cancel_abort {
-                    self.cancel_abort = false;
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.shared.worker_abort.cancel();
-                    }));
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.shared.abort_token.cancel();
-                    }));
-                }
-                for notify in self.permit_waiters.by_ref() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        notify.notify_one();
-                    }));
-                }
-                if let Some(acked) = self.publish_acked.take() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.shared.progress.send_modify(|p| p.acked_count = acked);
-                    }));
-                }
-                if self.notify_task {
-                    self.notify_task = false;
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        self.shared.task_notify.notify_one();
-                    }));
-                }
-                for waker in self.wakers.by_ref() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        waker.wake();
-                    }));
-                }
-                if let Some(worker) = self.drop_worker.take() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        drop(worker);
-                    }));
-                }
-            }
-        }
-
-        let mut guard = FinishGuard {
-            shared,
-            spawn_worker: self.spawn_worker,
-            drop_worker: self.drop_worker,
-            cancel_abort: self.cancel_abort,
-            publish_acked: self.publish_acked,
-            notify_task: self.notify_task,
-            permit_waiters: self.permit_waiters.into_iter(),
-            wakers: self.wakers.into_iter(),
-        };
-
-        if let Some(worker) = guard.spawn_worker.take() {
+        if let Some(worker) = self.spawn_worker {
             worker.spawn();
         }
-        if guard.cancel_abort {
-            guard.cancel_abort = false;
-            // Cancel the worker-only token first so a panicking caller custom `Waker` registered
-            // on `abort_token` cannot block the worker task from observing abort (`A8c`).
-            guard.shared.worker_abort.cancel();
-            guard.shared.abort_token.cancel();
+        if self.cancel_abort {
+            shared.abort_token.cancel();
         }
-        for notify in guard.permit_waiters.by_ref() {
+        for notify in self.permit_waiters {
             notify.notify_one();
         }
-        if let Some(acked) = guard.publish_acked.take() {
-            guard.shared.progress.send_modify(|p| p.acked_count = acked);
+        if let Some(acked) = self.publish_acked {
+            shared.progress.send_modify(|p| p.acked_count = acked);
         }
-        if guard.notify_task {
-            guard.notify_task = false;
-            guard.shared.task_notify.notify_one();
+        if self.notify_task {
+            shared.task_notify.notify_one();
         }
-        for waker in guard.wakers.by_ref() {
+        for waker in self.wakers {
             waker.wake();
         }
-        drop(guard.drop_worker.take());
+        drop(self.drop_worker);
     }
 }
 
@@ -820,20 +727,14 @@ impl SessionMutexState {
         self.discard_pending_worker(post);
     }
 
-    /// Seal on abort or client close (`A8c`, `C12`). When `post` is provided (explicit `abort()`),
-    /// blocked permit waiters are also queued onto `post.permit_waiters` so `FinishGuard` still
-    /// wakes every independent waiter even if an earlier waiter's custom `Waker` panics inside
-    /// `abort_token.cancel()`. When called from `lock()` folding a parent `S2::close()`, every
-    /// live waiter holds its own `Arc<Notify>` clone (dropped strictly after its `Notified`), so
-    /// clearing `waiters` never drops a registered `Waker` under the mutex.
-    fn seal_aborted(&mut self, err: impl FnOnce() -> AppendError, post: Option<&mut PostLock>) {
+    /// Seal on abort or client close (`A8c`, `C12`). Waiters and the worker task are woken via
+    /// `abort_token`, so no per-waiter `Notify` wakeup is required. Every live waiter holds its own
+    /// `Arc<Notify>` clone (dropped strictly after its `Notified`), so clearing `waiters` never
+    /// drops a registered `Waker` under the mutex.
+    fn seal_aborted(&mut self, err: impl FnOnce() -> AppendError) {
         self.phase = Phase::Sealed;
         self.terminal_err = (self.accepted_count > self.acked_count).then(err);
-        if let Some(post) = post {
-            self.permits.reject_waiters(post);
-        } else {
-            self.permits.waiters.clear();
-        }
+        self.permits.waiters.clear();
     }
 }
 
@@ -850,9 +751,6 @@ pub(crate) struct SessionShared {
     is_producer: bool,
     state: StdMutex<SessionMutexState>,
     task_notify: Notify,
-    /// Worker-only cancellation token (never polled by caller futures) so a panicking caller
-    /// custom `Waker` on `abort_token` cannot strand the worker task (`A8c`).
-    worker_abort: CancellationToken,
     abort_token: CancellationToken,
     progress: watch::Sender<SessionProgress>,
 }
@@ -891,7 +789,6 @@ impl SessionShared {
         let op = session_op_name(is_producer);
         let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref());
         let (progress, _) = watch::channel(SessionProgress::default());
-        let worker_abort = client.shutdown_token().child_token();
         let abort_token = client.shutdown_token().child_token();
         let runtime = tokio::runtime::Handle::try_current().ok();
         Arc::new_cyclic(|weak| Self {
@@ -918,7 +815,6 @@ impl SessionShared {
                 }),
             }),
             task_notify: Notify::new(),
-            worker_abort,
             abort_token,
             progress,
         })
@@ -945,10 +841,8 @@ impl SessionShared {
     /// listens on `abort_token.cancelled()`, and `PermitWaiter` holds no `Waker`s).
     fn lock(&self) -> MutexGuard<'_, SessionMutexState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.phase.is_sealed()
-            && (self.worker_abort.is_cancelled() || self.abort_token.is_cancelled())
-        {
-            state.seal_aborted(|| self.aborted_err("client closed"), None);
+        if !state.phase.is_sealed() && self.abort_token.is_cancelled() {
+            state.seal_aborted(|| self.aborted_err("client closed"));
         }
         state
     }
@@ -1390,7 +1284,7 @@ impl SessionShared {
     pub(crate) fn abort(&self, reason: &'static str) {
         let finish_unused = self.with_state(|state, post| {
             if !state.phase.is_sealed() {
-                state.seal_aborted(|| self.aborted_err(reason), Some(post));
+                state.seal_aborted(|| self.aborted_err(reason));
                 post.cancel_abort = true;
             }
             state.discard_pending_worker(post);
@@ -1744,7 +1638,11 @@ impl ProducerBatchSettlement {
 
     fn publish_err_and_wake(&self, err: Arc<AppendError>) {
         let _ = self.outcome.set(Err(err));
-        wake_all(self.slots.iter().filter_map(|slot| slot.waker.take()));
+        for slot in &self.slots {
+            if let Some(waker) = slot.waker.take() {
+                waker.wake();
+            }
+        }
     }
 
     fn settle_err(self, err: Arc<AppendError>) {
@@ -2003,7 +1901,7 @@ impl Attempt {
         inflight: &VecDeque<InflightAppend>,
         shared: &SessionShared,
     ) -> bool {
-        if shared.worker_abort.is_cancelled() {
+        if shared.abort_token.is_cancelled() {
             return false;
         }
         let is_new_batch = self.writing.is_none();
@@ -2112,7 +2010,7 @@ impl AppendSessionTask {
             && !b.is_empty()
             && b.linger.elapsed()
         {
-            if self.shared.worker_abort.is_cancelled() {
+            if self.shared.abort_token.is_cancelled() {
                 self.unsettled_commands.extend(cmds);
                 return None;
             }
@@ -2120,7 +2018,7 @@ impl AppendSessionTask {
         }
 
         while let Some(cmd) = cmds.pop_front() {
-            if self.shared.worker_abort.is_cancelled() {
+            if self.shared.abort_token.is_cancelled() {
                 self.unsettled_commands.push_back(cmd);
                 self.unsettled_commands.extend(cmds);
                 return None;
@@ -2154,7 +2052,7 @@ impl AppendSessionTask {
             && !b.is_empty()
             && (b.linger.is_zero() || closing)
         {
-            if self.shared.worker_abort.is_cancelled() {
+            if self.shared.abort_token.is_cancelled() {
                 return None;
             }
             b.cut(&mut self.inflight_appends, compression);
@@ -2252,7 +2150,7 @@ impl AppendSessionTask {
                         );
                         tokio::select! {
                             biased;
-                            _ = self.shared.worker_abort.cancelled() => return None,
+                            _ = self.shared.abort_token.cancelled() => return None,
                             _ = RetrySleep::new(delay) => {}
                         }
                     } else {
@@ -2292,7 +2190,7 @@ impl AppendSessionTask {
             };
             tokio::select! {
                 biased;
-                _ = shared.worker_abort.cancelled() => return false,
+                _ = shared.abort_token.cancelled() => return false,
                 _ = notified => {}
                 _ = wait_linger, if linger_active => {}
             }
@@ -2371,7 +2269,7 @@ impl AppendSessionTask {
         advised_reconnects: &mut AdvisedReconnects,
         attempt_num: u32,
     ) -> (AttemptExit, bool, usize) {
-        if self.shared.worker_abort.is_cancelled() {
+        if self.shared.abort_token.is_cancelled() {
             return (AttemptExit::Sealed, false, 0);
         }
         let connect_fut = self.client.append_session(
@@ -2383,7 +2281,7 @@ impl AppendSessionTask {
 
         let (acks, send_stream) = tokio::select! {
             biased;
-            _ = self.shared.worker_abort.cancelled() => return (AttemptExit::Sealed, false, 0),
+            _ = self.shared.abort_token.cancelled() => return (AttemptExit::Sealed, false, 0),
             res = connect_fut => match res {
                 Ok(pair) => pair,
                 Err(SessionOpenError { error, retry_after }) => {
@@ -2501,7 +2399,7 @@ impl AppendSessionTask {
 
                 // Abort seals atomically (`A8`): once observed, end the attempt immediately rather
                 // than processing acks buffered in HTTP/2 after the abort (`Terms`).
-                _ = shared.worker_abort.cancelled() => return AttemptExit::Sealed,
+                _ = shared.abort_token.cancelled() => return AttemptExit::Sealed,
 
                 // Process incoming acks / terminal errors / EOF ahead of timers and writes (`T10`).
                 frame = attempt.acks.next() => match frame {
@@ -2690,7 +2588,6 @@ mod tests {
                 pending_worker: None,
             }),
             task_notify: Notify::new(),
-            worker_abort: CancellationToken::new(),
             abort_token: CancellationToken::new(),
             progress,
         })
@@ -3717,183 +3614,6 @@ mod tests {
             }
             setter.join().unwrap();
         }
-    }
-
-    // spec: r1 A6
-    #[test]
-    fn panicking_waker_does_not_strand_sibling_tickets() {
-        use super::{
-            BatchSettlement, ProducerBatchSettlement, SubmitTicket, record_ticket_channel,
-        };
-
-        struct PanicWake;
-        impl Wake for PanicWake {
-            fn wake(self: Arc<Self>) {
-                panic!("custom waker panic");
-            }
-        }
-
-        struct CountWake(AtomicUsize);
-        impl Wake for CountWake {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        // 1. ProducerBatchSettlement::settle_err still wakes remaining siblings after a panic.
-        let mut settlement = ProducerBatchSettlement::new();
-        let (tx0, slot0) = record_ticket_channel();
-        let (tx1, slot1) = record_ticket_channel();
-        let (tx2, slot2) = record_ticket_channel();
-        settlement.push(tx0);
-        settlement.push(tx1);
-        settlement.push(tx2);
-
-        let mut t0 = SubmitTicket::new(slot0);
-        let mut t1 = SubmitTicket::new(slot1);
-        let mut t2 = SubmitTicket::new(slot2);
-
-        let panic_waker = Waker::from(Arc::new(PanicWake));
-        let count1 = Arc::new(CountWake(AtomicUsize::new(0)));
-        let count2 = Arc::new(CountWake(AtomicUsize::new(0)));
-        assert!(
-            std::pin::Pin::new(&mut t0)
-                .poll(&mut Context::from_waker(&panic_waker))
-                .is_pending()
-        );
-        assert!(
-            std::pin::Pin::new(&mut t1)
-                .poll(&mut Context::from_waker(&Waker::from(count1.clone())))
-                .is_pending()
-        );
-        assert!(
-            std::pin::Pin::new(&mut t2)
-                .poll(&mut Context::from_waker(&Waker::from(count2.clone())))
-                .is_pending()
-        );
-
-        let err = Arc::new(AppendError::Server(ServerError::new(
-            StatusCode::BAD_GATEWAY,
-            "boom",
-        )));
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            BatchSettlement::Producer(settlement).settle_err(err);
-        }));
-        assert!(res.is_err(), "first waker panic should propagate");
-        assert_eq!(count1.0.load(Ordering::SeqCst), 1);
-        assert_eq!(count2.0.load(Ordering::SeqCst), 1);
-        assert!(t1.now_or_never().is_some());
-        assert!(t2.now_or_never().is_some());
-
-        // 2. PostLock::finish publishes progress, notifies task, and wakes remaining wakers even
-        //    when the first waker panics.
-        let shared = test_shared(1024);
-        let count_after = Arc::new(CountWake(AtomicUsize::new(0)));
-        let post = PostLock {
-            publish_acked: Some(7),
-            notify_task: true,
-            wakers: vec![
-                Waker::from(Arc::new(PanicWake)),
-                Waker::from(count_after.clone()),
-            ],
-            ..Default::default()
-        };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            post.finish(&shared);
-        }));
-        assert!(res.is_err());
-        assert_eq!(shared.progress.borrow().acked_count, 7);
-        assert_eq!(count_after.0.load(Ordering::SeqCst), 1);
-
-        // 3. PostLock::finish still notifies remaining permit waiters, publishes progress, notifies
-        //    the worker task, and wakes ticket wakers even when an earlier permit waiter's custom
-        //    waker panics inside `notify.notify_one()`.
-        let shared = test_shared(1024);
-        let permit_panic = Arc::new(Notify::new());
-        let permit_ok = Arc::new(Notify::new());
-        let mut fut_panic = Box::pin(permit_panic.notified());
-        let mut fut_ok = Box::pin(permit_ok.notified());
-        let mut task_fut = Box::pin(shared.task_notify.notified());
-
-        let count_permit = Arc::new(CountWake(AtomicUsize::new(0)));
-        let count_task = Arc::new(CountWake(AtomicUsize::new(0)));
-        let count_ticket = Arc::new(CountWake(AtomicUsize::new(0)));
-        assert!(
-            fut_panic
-                .as_mut()
-                .poll(&mut Context::from_waker(&panic_waker))
-                .is_pending()
-        );
-        assert!(
-            fut_ok
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(count_permit.clone())))
-                .is_pending()
-        );
-        assert!(
-            task_fut
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(count_task.clone())))
-                .is_pending()
-        );
-
-        let post = PostLock {
-            permit_waiters: vec![permit_panic.clone(), permit_ok.clone()],
-            publish_acked: Some(11),
-            notify_task: true,
-            wakers: vec![Waker::from(count_ticket.clone())],
-            ..Default::default()
-        };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            post.finish(&shared);
-        }));
-        assert!(res.is_err(), "panicking permit waiter must propagate");
-        assert_eq!(count_permit.0.load(Ordering::SeqCst), 1);
-        assert_eq!(shared.progress.borrow().acked_count, 11);
-        assert_eq!(count_task.0.load(Ordering::SeqCst), 1);
-        assert_eq!(count_ticket.0.load(Ordering::SeqCst), 1);
-
-        // 4. `abort()` wakes both the worker-only abort token and a second blocked reservation even
-        //    when the first waiter's custom waker panics inside `abort_token.cancel()`.
-        let shared = test_shared(100);
-        let held = shared.reserve(100).now_or_never().unwrap().unwrap();
-        let mut r1 = Box::pin(shared.reserve(50));
-        let mut r2 = Box::pin(shared.reserve(50));
-        let mut worker_wait = Box::pin(shared.worker_abort.cancelled());
-        let count_r2 = Arc::new(CountWake(AtomicUsize::new(0)));
-        let count_worker = Arc::new(CountWake(AtomicUsize::new(0)));
-        assert!(
-            r1.as_mut()
-                .poll(&mut Context::from_waker(&panic_waker))
-                .is_pending()
-        );
-        assert!(
-            r2.as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(count_r2.clone())))
-                .is_pending()
-        );
-        assert!(
-            worker_wait
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(count_worker.clone())))
-                .is_pending()
-        );
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            shared.abort("aborted");
-        }));
-        assert!(res.is_err(), "panicking reservation waker must propagate");
-        assert_eq!(
-            count_worker.0.load(Ordering::SeqCst),
-            1,
-            "worker_abort must wake even if a caller reservation waker panics"
-        );
-        assert!(
-            count_r2.0.load(Ordering::SeqCst) >= 1,
-            "second blocked reservation must still be woken on abort"
-        );
-        let err = r2.now_or_never().expect("r2 ready").unwrap_err();
-        assert!(matches!(err, AppendError::SessionClosed(e) if e.failure().is_none()));
-        drop(held);
     }
 
     // spec: r1 A3, A8, C12
