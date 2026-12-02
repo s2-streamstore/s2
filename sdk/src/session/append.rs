@@ -3,7 +3,7 @@ use std::{
     fmt,
     future::Future,
     pin::{Pin, pin},
-    sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -352,10 +352,11 @@ impl AppendSessionConfig {
 // Single-mutex session state, RAII permits, and PostLock wake discipline
 // ---------------------------------------------------------------------------
 
-/// Deferred notifications collected while mutating [`SessionShared::state`].
+/// Deferred notifications and worker lifecycle transitions collected while mutating
+/// [`SessionShared::state`].
 ///
-/// Enforces one uniform lock discipline across the entire session layer: caller wakers NEVER
-/// execute while any SDK mutex is held.
+/// Enforces one uniform lock discipline across the entire session layer: caller wakers,
+/// `tokio::spawn`, and dropped client handles NEVER execute while any SDK mutex is held.
 #[must_use]
 #[derive(Default)]
 struct PostLock {
@@ -364,23 +365,99 @@ struct PostLock {
     publish_acked: Option<u64>,
     notify_task: bool,
     cancel_abort: bool,
+    spawn_worker: Option<PendingWorker>,
+    drop_worker: Option<PendingWorker>,
 }
 
 impl PostLock {
     fn finish(self, shared: &SessionShared) {
-        if self.cancel_abort {
-            shared.abort_token.cancel();
+        // Guard against a panicking custom `Waker` (in `permit_waiters`, `abort_token`,
+        // `progress`, or `wakers`) stranding subsequent notifications or ticket wakes (`A6`).
+        struct FinishGuard<'a> {
+            shared: &'a SessionShared,
+            spawn_worker: Option<PendingWorker>,
+            drop_worker: Option<PendingWorker>,
+            cancel_abort: bool,
+            publish_acked: Option<u64>,
+            notify_task: bool,
+            permit_waiters: std::vec::IntoIter<Arc<Notify>>,
+            wakers: std::vec::IntoIter<Waker>,
         }
-        for notify in self.permit_waiters {
+
+        impl Drop for FinishGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(worker) = self.spawn_worker.take() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker.spawn();
+                    }));
+                }
+                if self.cancel_abort {
+                    self.cancel_abort = false;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.shared.abort_token.cancel();
+                    }));
+                }
+                for notify in self.permit_waiters.by_ref() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        notify.notify_one();
+                    }));
+                }
+                if let Some(acked) = self.publish_acked.take() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.shared.progress.send_modify(|p| p.acked_count = acked);
+                    }));
+                }
+                if self.notify_task {
+                    self.notify_task = false;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.shared.task_notify.notify_one();
+                    }));
+                }
+                for waker in self.wakers.by_ref() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        waker.wake();
+                    }));
+                }
+                if let Some(worker) = self.drop_worker.take() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(worker);
+                    }));
+                }
+            }
+        }
+
+        let mut guard = FinishGuard {
+            shared,
+            spawn_worker: self.spawn_worker,
+            drop_worker: self.drop_worker,
+            cancel_abort: self.cancel_abort,
+            publish_acked: self.publish_acked,
+            notify_task: self.notify_task,
+            permit_waiters: self.permit_waiters.into_iter(),
+            wakers: self.wakers.into_iter(),
+        };
+
+        if let Some(worker) = guard.spawn_worker.take() {
+            worker.spawn();
+        }
+        if guard.cancel_abort {
+            guard.cancel_abort = false;
+            guard.shared.abort_token.cancel();
+        }
+        for notify in guard.permit_waiters.by_ref() {
             notify.notify_one();
         }
-        if let Some(acked) = self.publish_acked {
-            shared.progress.send_modify(|p| p.acked_count = acked);
+        if let Some(acked) = guard.publish_acked.take() {
+            guard.shared.progress.send_modify(|p| p.acked_count = acked);
         }
-        if self.notify_task {
-            shared.task_notify.notify_one();
+        if guard.notify_task {
+            guard.notify_task = false;
+            guard.shared.task_notify.notify_one();
         }
-        wake_all(self.wakers);
+        for waker in guard.wakers.by_ref() {
+            waker.wake();
+        }
+        drop(guard.drop_worker.take());
     }
 }
 
@@ -648,6 +725,45 @@ struct SessionProgress {
     closed: Option<Result<(), AppendError>>,
 }
 
+/// State needed to lazily spawn the background [`AppendSessionTask`] on first `reserve()` or
+/// `submit()` so constructing an [`AppendSession`] or [`Producer`](crate::producer::Producer) does
+/// not require a Tokio runtime (`A3`) and unused sessions never allocate a task.
+///
+/// Holds a [`Weak`] reference to [`SessionShared`] so there is no reference cycle while stored
+/// inside [`SessionMutexState`], while keeping [`BasinClient`] alive so dropping the client handle
+/// keeps an unused open session alive (`C12`).
+struct PendingWorker {
+    client: BasinClient,
+    headers: StreamHeaders,
+    batcher: Option<ProducerBatcher>,
+    shared: Weak<SessionShared>,
+}
+
+impl PendingWorker {
+    fn spawn(self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let op = shared.op();
+        let span = debug_span!(
+            "append_session",
+            op,
+            basin = %shared.basin,
+            stream = %shared.stream,
+        );
+        let task = AppendSessionTask {
+            client: self.client,
+            headers: self.headers,
+            shared,
+            inflight_appends: VecDeque::new(),
+            unsettled_commands: VecDeque::new(),
+            batcher: self.batcher,
+            attempt: None,
+        };
+        tokio::spawn(task.run().instrument(span));
+    }
+}
+
 struct SessionMutexState {
     phase: Phase,
     terminal_err: Option<AppendError>,
@@ -657,13 +773,28 @@ struct SessionMutexState {
     match_seq: MatchSeqState,
     permits: PermitsState,
     commands: VecDeque<SessionCommand>,
+    pending_worker: Option<PendingWorker>,
 }
 
 impl SessionMutexState {
+    fn ensure_worker_spawned(&mut self, post: &mut PostLock) {
+        if let Some(worker) = self.pending_worker.take() {
+            debug_assert!(post.spawn_worker.is_none());
+            post.spawn_worker = Some(worker);
+        }
+    }
+
+    fn discard_pending_worker(&mut self, post: &mut PostLock) {
+        if let Some(worker) = self.pending_worker.take() {
+            post.drop_worker = Some(worker);
+        }
+    }
+
     fn seal(&mut self, failure: Option<AppendError>, post: &mut PostLock) {
         self.phase = Phase::Sealed;
         self.terminal_err = failure;
         self.permits.reject_waiters(post);
+        self.discard_pending_worker(post);
     }
 
     /// Seal on abort or client close (`A8c`, `C12`). Waiters and the worker task are woken via
@@ -703,7 +834,7 @@ fn session_op_name(is_producer: bool) -> &'static str {
 }
 
 impl SessionShared {
-    pub(crate) fn spawn(
+    pub(crate) fn new(
         client: BasinClient,
         stream: StreamName,
         headers: StreamHeaders,
@@ -726,9 +857,10 @@ impl SessionShared {
             ),
         };
         let op = session_op_name(is_producer);
-        let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref(), false);
+        let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref());
         let (progress, _) = watch::channel(SessionProgress::default());
-        let shared = Arc::new(Self {
+        let abort_token = client.shutdown_token().child_token();
+        Arc::new_cyclic(|weak| Self {
             basin,
             stream,
             compression,
@@ -743,28 +875,17 @@ impl SessionShared {
                 match_seq: MatchSeqState(match_seq_num),
                 permits: PermitsState::new(bytes_permits),
                 commands: VecDeque::new(),
+                pending_worker: Some(PendingWorker {
+                    client,
+                    headers,
+                    batcher,
+                    shared: weak.clone(),
+                }),
             }),
             task_notify: Notify::new(),
-            abort_token: client.shutdown_token().child_token(),
+            abort_token,
             progress,
-        });
-        let span = debug_span!(
-            "append_session",
-            op,
-            basin = %shared.basin,
-            stream = %shared.stream,
-        );
-        let task = AppendSessionTask {
-            client,
-            headers,
-            shared: shared.clone(),
-            inflight_appends: VecDeque::new(),
-            unsettled_commands: VecDeque::new(),
-            batcher,
-            attempt: None,
-        };
-        tokio::spawn(task.run().instrument(span));
-        shared
+        })
     }
 
     fn op(&self) -> &'static str {
@@ -955,6 +1076,9 @@ impl SessionShared {
                 },
                 "acquire_capacity on_grant must debit exactly `bytes` on Ok and 0 on Err"
             );
+            if res.is_ok() {
+                state.ensure_worker_spawned(post);
+            }
             res
         }
 
@@ -962,6 +1086,7 @@ impl SessionShared {
         // the same lock to establish FIFO position immediately.
         let fast = self.with_state(|state, post| {
             if !state.phase.is_open() {
+                state.discard_pending_worker(post);
                 return Err(self.closed_err_locked(state));
             }
             if state.permits.can_satisfy_new(bytes) {
@@ -1007,6 +1132,7 @@ impl SessionShared {
             let outcome = self.with_state(|state, post| {
                 if !state.phase.is_open() {
                     guard.waiter_id = None;
+                    state.discard_pending_worker(post);
                     return Some(Err(self.closed_err_locked(state)));
                 }
                 if state.permits.pop_eligible_waiter(waiter_id) {
@@ -1143,6 +1269,9 @@ impl SessionShared {
                 }
                 post.notify_task = true;
             }
+            if state.phase.is_sealed() {
+                state.discard_pending_worker(post);
+            }
             // A3 / A8a / A8c: a never-used session has no attempt to tear down, no tickets to
             // settle, and no pending work (so even abort closes cleanly per A8).
             let unused = state.phase.is_sealed() && state.accepted_count == 0;
@@ -1163,12 +1292,17 @@ impl SessionShared {
     /// `state`, sealing immediately so A9 counters drop to `0` and cancelling `abort_token`
     /// strictly outside the lock (`T10`).
     pub(crate) fn abort(&self, reason: &'static str) {
-        self.with_state(|state, post| {
+        let finish_unused = self.with_state(|state, post| {
             if !state.phase.is_sealed() {
                 state.seal_aborted(|| self.aborted_err(reason));
                 post.cancel_abort = true;
             }
+            state.discard_pending_worker(post);
+            state.phase.is_sealed() && state.accepted_count == 0
         });
+        if finish_unused {
+            self.finish(0, None);
+        }
     }
 
     /// Atomically validate monotonicity and commit a validated ack (`A1`, `A8a`, `A8c`, `A9`).
@@ -1261,7 +1395,7 @@ impl AppendSession {
     ) -> Self {
         debug_assert!(config.validate().is_ok());
         Self {
-            shared: SessionShared::spawn(client, stream, headers, SessionKind::Append(config)),
+            shared: SessionShared::new(client, stream, headers, SessionKind::Append(config)),
         }
     }
 
@@ -1696,8 +1830,10 @@ struct Attempt {
     /// Remaining bytes of the batch currently being written to `send_stream`.
     writing: Option<Bytes>,
     /// Cumulative batches whose first byte passed `H2SendStream::next_capacity` and succeeded in
-    /// `send_data` in this attempt (`Terms: Sent`, `A1`).
+    /// `send_data` in this attempt (`Terms: Sent`, `A6a`).
     batches_started: usize,
+    /// Cumulative batches whose final frame byte succeeded in `send_data` in this attempt (`A1`).
+    batches_finished: usize,
     /// Cumulative valid acks received in this attempt (`T5a`).
     acked: usize,
     /// Whether `T6a` reconnect advice was acted on for this attempt.
@@ -1715,6 +1851,7 @@ impl Attempt {
             acks,
             writing: None,
             batches_started: 0,
+            batches_finished: 0,
             acked: 0,
             draining_for_reconnect: false,
             phase_since: Instant::now(),
@@ -1782,9 +1919,12 @@ impl Attempt {
         }
         if !rem.is_empty() {
             self.writing = Some(rem);
-        } else if self.draining_for_reconnect {
-            // T6a: finished partially written frame; half-close request stream immediately.
-            self.send_stream.close_gracefully();
+        } else {
+            self.batches_finished += 1;
+            if self.draining_for_reconnect {
+                // T6a: finished partially written frame; half-close request stream immediately.
+                self.send_stream.close_gracefully();
+            }
         }
         true
     }
@@ -2336,10 +2476,10 @@ fn on_ack(
     proto_ack: proto::AppendAck,
     reconnect_advised: bool,
 ) -> Result<(), AttemptExit> {
-    if attempt.sent_unacked() == 0 {
+    if attempt.acked >= attempt.batches_finished {
         return Err(AttemptExit::error(AppendError::Protocol(
             ProtocolError::new_with_context(
-                "received ack for a batch that was not sent on this attempt",
+                "received ack for a batch that was not completely sent on this attempt",
                 shared.context.clone(),
             ),
         )));
@@ -2443,6 +2583,7 @@ mod tests {
                 match_seq: MatchSeqState(None),
                 permits: PermitsState::new(bytes_permits),
                 commands: VecDeque::new(),
+                pending_worker: None,
             }),
             task_notify: Notify::new(),
             abort_token: CancellationToken::new(),
@@ -3558,5 +3699,118 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(shared.progress.borrow().acked_count, 7);
         assert_eq!(count_after.0.load(Ordering::SeqCst), 1);
+
+        // 3. PostLock::finish still notifies remaining permit waiters, publishes progress, notifies
+        //    the worker task, and wakes ticket wakers even when an earlier permit waiter's custom
+        //    waker panics inside `notify.notify_one()`.
+        let shared = test_shared(1024);
+        let permit_panic = Arc::new(Notify::new());
+        let permit_ok = Arc::new(Notify::new());
+        let mut fut_panic = Box::pin(permit_panic.notified());
+        let mut fut_ok = Box::pin(permit_ok.notified());
+        let mut task_fut = Box::pin(shared.task_notify.notified());
+
+        let count_permit = Arc::new(CountWake(AtomicUsize::new(0)));
+        let count_task = Arc::new(CountWake(AtomicUsize::new(0)));
+        let count_ticket = Arc::new(CountWake(AtomicUsize::new(0)));
+        assert!(
+            fut_panic
+                .as_mut()
+                .poll(&mut Context::from_waker(&panic_waker))
+                .is_pending()
+        );
+        assert!(
+            fut_ok
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(count_permit.clone())))
+                .is_pending()
+        );
+        assert!(
+            task_fut
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(count_task.clone())))
+                .is_pending()
+        );
+
+        let post = PostLock {
+            permit_waiters: vec![permit_panic.clone(), permit_ok.clone()],
+            publish_acked: Some(11),
+            notify_task: true,
+            wakers: vec![Waker::from(count_ticket.clone())],
+            ..Default::default()
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            post.finish(&shared);
+        }));
+        assert!(res.is_err(), "panicking permit waiter must propagate");
+        assert_eq!(count_permit.0.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.progress.borrow().acked_count, 11);
+        assert_eq!(count_task.0.load(Ordering::SeqCst), 1);
+        assert_eq!(count_ticket.0.load(Ordering::SeqCst), 1);
+    }
+
+    // spec: r1 A3, A8, C12
+    #[test]
+    fn opening_append_session_and_producer_outside_tokio_runtime_does_not_panic() {
+        use crate::{
+            S2,
+            producer::ProducerConfig,
+            session::AppendSessionConfig,
+            types::{AppendRecord, S2Config, S2Endpoints},
+        };
+
+        let config = S2Config::new("test-token")
+            .with_endpoints(S2Endpoints::single("http://127.0.0.1:1").unwrap());
+        let s2 = S2::new(config).unwrap();
+        let stream = s2
+            .basin("test-basin".parse().unwrap())
+            .stream("test-stream".parse().unwrap());
+
+        // Construct, inspect A9 counters, flush, and close unused sessions without a Tokio runtime.
+        let session = stream.append_session(AppendSessionConfig::new()).unwrap();
+        assert!(session.is_open());
+        assert_eq!(session.unacked_bytes(), 0);
+        assert_eq!(session.unacked_batches(), 0);
+        assert_eq!(session.acked_batches(), 0);
+        assert!(session.last_ack().is_none());
+        assert!(session.flush().now_or_never().unwrap().is_ok());
+        assert!(session.close().now_or_never().unwrap().is_ok());
+        assert!(!session.is_open());
+
+        let producer = stream.producer(ProducerConfig::new()).unwrap();
+        assert!(producer.is_open());
+        assert_eq!(producer.unacked_bytes(), 0);
+        assert_eq!(producer.unacked_records(), 0);
+        assert_eq!(producer.acked_records(), 0);
+        assert!(producer.last_ack().is_none());
+        assert!(producer.flush().now_or_never().unwrap().is_ok());
+        assert!(producer.close().now_or_never().unwrap().is_ok());
+        assert!(!producer.is_open());
+
+        // Dropping or aborting unused sessions outside a Tokio runtime does not panic.
+        let dropped = stream.append_session(AppendSessionConfig::new()).unwrap();
+        drop(dropped);
+        let aborted = stream.producer(ProducerConfig::new()).unwrap();
+        aborted.abort();
+        assert!(!aborted.is_open());
+        assert!(aborted.close().now_or_never().unwrap().is_ok());
+
+        // Parent `S2::close()` seals an unused session cleanly without spawning a worker.
+        let unused_after_client_close = stream.append_session(AppendSessionConfig::new()).unwrap();
+        s2.close();
+        assert!(!unused_after_client_close.is_open());
+        let err = unused_after_client_close
+            .submit(AppendRecord::new("hello"))
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, AppendError::SessionClosed(e) if e.failure().is_none()));
+        assert!(
+            unused_after_client_close
+                .close()
+                .now_or_never()
+                .unwrap()
+                .is_ok()
+        );
     }
 }

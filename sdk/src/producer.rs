@@ -228,7 +228,7 @@ impl Producer {
     ) -> Self {
         debug_assert!(config.validate().is_ok());
         let max_batch_bytes = config.max_batch_bytes();
-        let shared = SessionShared::spawn(client, stream, headers, SessionKind::Producer(config));
+        let shared = SessionShared::new(client, stream, headers, SessionKind::Producer(config));
         Self {
             shared,
             max_batch_bytes,

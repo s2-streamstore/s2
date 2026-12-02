@@ -73,13 +73,16 @@ where
             if let Some(last_key) = last_key {
                 let sent_start_after = start_after(&cursor);
                 if !sent_start_after.is_empty() && last_key <= sent_start_after {
-                    Err(RequestError::Protocol(ProtocolError::new_with_context(
-                        format!(
-                            "list page did not advance past start_after {sent_start_after:?} \
-                             (last key {last_key:?})"
-                        ),
-                        context.clone().with_attempts(attempts),
-                    )))?;
+                    Err(RequestError::Protocol(
+                        ProtocolError::new_with_context(
+                            format!(
+                                "list page did not advance past start_after {sent_start_after:?} \
+                                 (last key {last_key:?})"
+                            ),
+                            context.clone().with_attempts(attempts),
+                        )
+                        .into_read_only(),
+                    ))?;
                 }
             }
 
@@ -1022,7 +1025,6 @@ impl S2Stream {
                 op,
                 self.client.name.as_ref(),
                 self.name.as_ref(),
-                false,
             )));
         }
         Ok(())
@@ -1145,10 +1147,6 @@ impl S2Stream {
     ///
     /// Returns [`AppendError::Validation`] if `config` is invalid, or
     /// [`AppendError::ClientClosed`] if [`S2::close`] has already been called.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside the context of a Tokio runtime.
     pub fn append_session(
         &self,
         config: AppendSessionConfig,
@@ -1172,10 +1170,6 @@ impl S2Stream {
     ///
     /// Returns [`AppendError::Validation`] if `config` is invalid, or
     /// [`AppendError::ClientClosed`] if [`S2::close`] has already been called.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside the context of a Tokio runtime.
     pub fn producer(&self, config: ProducerConfig) -> Result<Producer, AppendError> {
         let scope = self.client.stream_scope("producer", &self.name, false);
         config.validate().map_err(|e| scope.validation(e))?;

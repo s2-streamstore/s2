@@ -446,13 +446,17 @@ impl BaseClient {
     ) -> Result<(UnaryResponse, Option<String>), E> {
         let access_token = self
             .authorize_for_send::<E>(&mut request, || scope.context(attempts))
-            .await?;
+            .await
+            .map_err(|e| e.with_read_only(scope.read_only))?;
         let response = self
             .inner
             .client
             .execute_unary(request)
             .await
-            .map_err(|e| self.http_err::<E>(e, scope.context(attempts)))?;
+            .map_err(|e| {
+                self.http_err::<E>(e, scope.context(attempts))
+                    .with_read_only(scope.read_only)
+            })?;
         Ok((response, access_token))
     }
 
@@ -568,9 +572,9 @@ impl<'a> UnaryCall<'a> {
     }
 
     async fn send_raw_inner<E: TransportError>(self) -> Result<(UnaryResponse, u32), E> {
-        let request = self
-            .request
-            .map_err(|e| E::from_http(e, self.scope.context(1)))?;
+        let request = self.request.map_err(|e| {
+            E::from_http(e, self.scope.context(1)).with_read_only(self.scope.read_only)
+        })?;
         if self.client.is_closed() {
             return Err(ClientClosedError::new_with_context(self.scope.context(1)).into());
         }
@@ -578,9 +582,9 @@ impl<'a> UnaryCall<'a> {
         // Compress the unary request body once before the retry loop so retries clone O(1)
         // `Bytes` without re-compressing.
         let compression = self.client.compression();
-        let request = request
-            .compress(compression)
-            .map_err(|e| E::from_http(e, self.scope.context(1)))?;
+        let request = request.compress(compression).map_err(|e| {
+            E::from_http(e, self.scope.context(1)).with_read_only(self.scope.read_only)
+        })?;
 
         let mut retry_backoff = if self.unbounded_retries {
             RetryBackoff::unbounded(&self.client.retry_config())
@@ -625,7 +629,8 @@ impl<'a> UnaryCall<'a> {
                         status,
                         &resp.into_bytes(),
                         self.scope.context(attempts),
-                    );
+                    )
+                    .with_read_only(self.scope.read_only);
                     if err.should_retire_connection()
                         && let Some(handle) = retire_handle
                     {
@@ -668,6 +673,7 @@ impl<'a> UnaryCall<'a> {
                         "client closed",
                         self.scope.context(attempts),
                     )
+                    .with_no_side_effects(self.scope.read_only)
                     .into());
                 }
             } else {
@@ -694,9 +700,10 @@ impl<'a> UnaryCall<'a> {
     ) -> Result<(T, u32), crate::error::RequestError> {
         let scope = self.scope;
         let (response, attempts) = self.send_raw::<crate::error::RequestError>().await?;
-        let decoded = response
-            .json::<T>()
-            .map_err(|e| crate::error::RequestError::from_http(e, scope.context(attempts)))?;
+        let decoded = response.json::<T>().map_err(|e| {
+            crate::error::RequestError::from_http(e, scope.context(attempts))
+                .with_read_only(scope.read_only)
+        })?;
         Ok((decoded, attempts))
     }
 
@@ -705,7 +712,7 @@ impl<'a> UnaryCall<'a> {
         let (response, attempts) = self.send_raw::<E>().await?;
         response
             .json::<T>()
-            .map_err(|e| E::from_http(e, scope.context(attempts)))
+            .map_err(|e| E::from_http(e, scope.context(attempts)).with_read_only(scope.read_only))
     }
 
     pub(crate) async fn send_proto<T: Message + Default, E: TransportError>(
@@ -714,10 +721,13 @@ impl<'a> UnaryCall<'a> {
         let scope = self.scope;
         let (response, attempts) = self.send_raw::<E>().await?;
         let decoded = T::decode(response.into_bytes()).map_err(|e| {
-            E::from(ProtocolError::new_with_context(
-                format!("protobuf decode: {e}"),
-                scope.context(attempts),
-            ))
+            E::from(
+                ProtocolError::new_with_context(
+                    format!("protobuf decode: {e}"),
+                    scope.context(attempts),
+                )
+                .with_no_side_effects(scope.read_only),
+            )
         })?;
         Ok((decoded, attempts))
     }
@@ -733,9 +743,10 @@ impl<'a> UnaryCall<'a> {
             .get(&PROVISION_RESULT_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let info = response
-            .json::<T>()
-            .map_err(|e| crate::error::RequestError::from_http(e, scope.context(attempts)))?;
+        let info = response.json::<T>().map_err(|e| {
+            crate::error::RequestError::from_http(e, scope.context(attempts))
+                .with_read_only(scope.read_only)
+        })?;
         Ok(ensure_output_from_parts(
             status,
             header_value.as_deref(),
@@ -1441,14 +1452,32 @@ mod tests {
                 HeaderValue::from_static("gzip, zstd"),
             )]));
         let client = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
-        let mut request = client
+        // Below 1 KiB stays uncompressed (`Content-Encoding` omitted) while `Accept-Encoding`
+        // still advertises the configured compression algorithm (`C6`).
+        let mut small = client
             .post("http://example.test/v1/basins".parse().unwrap())
             .json(&serde_json::json!({"name": "test-basin"}))
             .build()
             .unwrap()
             .compress(client.compression())
             .unwrap();
-        let headers = request.headers_mut();
+        assert_eq!(
+            small.headers_mut().get(http::header::CONTENT_ENCODING),
+            None
+        );
+        assert_eq!(
+            small.headers_mut()[http::header::ACCEPT_ENCODING],
+            accept_encoding
+        );
+
+        let mut large = client
+            .post("http://example.test/v1/basins".parse().unwrap())
+            .json(&serde_json::json!({"name": "a".repeat(2048)}))
+            .build()
+            .unwrap()
+            .compress(client.compression())
+            .unwrap();
+        let headers = large.headers_mut();
         assert_eq!(
             headers
                 .get(http::header::CONTENT_ENCODING)

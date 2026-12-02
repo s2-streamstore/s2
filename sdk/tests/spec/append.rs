@@ -2592,3 +2592,56 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
         assert!(dropped_closed.load(Ordering::SeqCst));
     }
 }
+
+// spec: r1 A1, T9
+// Regression: an AppendSession must reject a premature ack received while the batch's s2s frame
+// is only partially uploaded (flow-control blocked mid-frame) with an indefinite ProtocolError.
+#[tokio::test]
+async fn regression_premature_ack_for_partially_uploaded_frame_fails_with_protocol_error() {
+    let server =
+        MockH2Server::start_with_initial_window(1024, |_conn_id, req, respond| async move {
+            let Some(mut s2s) = S2sResponder::open(respond) else {
+                return;
+            };
+            let mut body = req.into_body();
+            // Wait until at least one partial chunk of the 8 KiB batch frame has arrived, WITHOUT
+            // releasing flow-control capacity so the rest of the frame remains blocked on the
+            // client.
+            let chunk = body
+                .data()
+                .await
+                .expect("partial frame chunk")
+                .expect("partial frame ok");
+            assert!(
+                !chunk.is_empty() && chunk.len() <= 1024 && !body.is_end_stream(),
+                "expected partial flow-controlled chunk, got {} bytes",
+                chunk.len()
+            );
+            // Send a premature AppendAck before the client has finished transmitting the batch
+            // frame.
+            s2s.send_ack(0, 1, false, false);
+            // Keep the stream open until the client resets it after classifying ProtocolError.
+            let _ = body.data().await;
+        })
+        .await;
+
+    let session = server
+        .stream(no_retry_config())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let ticket = session.submit(sized_append_input(8 * 1024)).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), ticket)
+        .await
+        .expect("premature ack must settle immediately")
+        .unwrap_err();
+    assert!(
+        matches!(err, AppendError::Protocol(_)),
+        "expected ProtocolError for premature ack on partially uploaded frame, got {err:?}"
+    );
+    assert!(
+        !err.has_no_side_effects(),
+        "partially uploaded batch must remain indefinite when failing with ProtocolError"
+    );
+    let close_err = session.close().await.unwrap_err();
+    assert!(matches!(close_err, AppendError::Protocol(_)));
+}
