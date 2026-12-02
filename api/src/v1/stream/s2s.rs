@@ -137,16 +137,14 @@ impl CompressedData {
                 payload: data.into(),
             });
         }
-        let mut buf = Vec::with_capacity(data.len());
-        match compression {
+        let buf = match compression {
             CompressionAlgorithm::Gzip => {
-                let mut encoder = GzEncoder::new(buf, Compression::fast());
+                let mut encoder =
+                    GzEncoder::new(Vec::with_capacity(data.len()), Compression::fast());
                 encoder.write_all(data.as_slice())?;
-                buf = encoder.finish()?;
+                encoder.finish()?
             }
-            CompressionAlgorithm::Zstd => {
-                zstd::stream::copy_encode(data.as_slice(), &mut buf, 1)?;
-            }
+            CompressionAlgorithm::Zstd => zstd::bulk::compress(data.as_slice(), 1)?,
             CompressionAlgorithm::None => unreachable!("handled above"),
         };
         if buf.len() >= data.len() || buf.len() > MAX_FRAME_PAYLOAD_BYTES {

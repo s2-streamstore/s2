@@ -1255,10 +1255,10 @@ fn compress_body(
     if data.len() < UNARY_COMPRESSION_THRESHOLD_BYTES {
         return Ok((body, None));
     }
-    let initial_capacity = data.len() + (data.len() >> 8) + 64;
     let (mut compressed, encoding) = match compression {
         Compression::None => unreachable!(),
         Compression::Gzip => {
+            let initial_capacity = data.len() + (data.len() >> 8) + 64;
             let mut encoder = GzEncoder::new(
                 Vec::with_capacity(initial_capacity),
                 FlateCompression::fast(),
@@ -1272,8 +1272,7 @@ fn compress_body(
             (compressed, HeaderValue::from_static("gzip"))
         }
         Compression::Zstd => {
-            let mut compressed = Vec::with_capacity(initial_capacity);
-            zstd::stream::copy_encode(data, &mut compressed, 1)
+            let compressed = zstd::bulk::compress(data, 1)
                 .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
             (compressed, HeaderValue::from_static("zstd"))
         }
