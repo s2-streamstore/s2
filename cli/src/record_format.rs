@@ -86,7 +86,7 @@ where
     F: std::io::Read + Send + 'static,
 {
     let lines = std::io::BufReader::new(f).lines();
-    let (tx, rx) = mpsc::channel(s2_sdk::types::RECORD_BATCH_MAX.count);
+    let (tx, rx) = mpsc::channel(s2_sdk::types::BatchLimits::MAX.records);
     let _handle = std::thread::spawn(move || {
         for line in lines {
             if tx.blocking_send(line).is_err() {
@@ -180,9 +180,7 @@ mod body {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
-                Poll::Ready(Some(Ok(s))) => Poll::Ready(Some(
-                    AppendRecord::new(s).map_err(|e| RecordParseError::Parse(e.to_string())),
-                )),
+                Poll::Ready(Some(Ok(s))) => Poll::Ready(Some(Ok(AppendRecord::new(s)))),
             }
         }
     }
@@ -341,7 +339,7 @@ mod json {
             } = value;
 
             let body_bytes: Bytes = body.try_into()?;
-            let mut record = AppendRecord::new(body_bytes).map_err(|e| e.to_string())?;
+            let mut record = AppendRecord::new(body_bytes);
 
             if !headers.is_empty() {
                 let parsed_headers: Vec<Header> = headers
@@ -352,9 +350,7 @@ mod json {
                         Ok(Header::new(name_bytes, value_bytes))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                record = record
-                    .with_headers(parsed_headers)
-                    .map_err(|e| e.to_string())?;
+                record = record.with_headers(parsed_headers);
             }
 
             if let Some(ts) = timestamp {

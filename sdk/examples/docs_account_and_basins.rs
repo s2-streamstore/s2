@@ -5,9 +5,9 @@
 use s2_sdk::{
     S2,
     types::{
-        AccessTokenScope, BasinMatcher, BasinName, CreateBasinInput, CreateStreamInput,
-        IssueAccessTokenInput, ListAccessTokensInput, ListAllStreamsInput, ListBasinsInput,
-        ListStreamsInput, OperationGroupPermissions, ReadWritePermissions, StreamMatcher,
+        AccessTokenScope, BasinName, CreateBasinInput, CreateStreamInput, IssueAccessTokenInput,
+        ListAccessTokensInput, ListAllStreamsInput, ListBasinsInput, ListStreamsInput,
+        OperationGroupPermissions, ReadWritePermissions, ResourceSet,
     },
 };
 
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR: stream-operations
     // List streams
     let streams = basin
-        .list_streams(ListStreamsInput::new().with_prefix("user-".parse()?))
+        .list_streams(ListStreamsInput::new().with_prefix("user-"))
         .await?;
 
     // Create a stream
@@ -69,14 +69,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .issue_access_token(
             IssueAccessTokenInput::new(
                 "user-1234-rw-token".parse()?,
-                AccessTokenScope::from_op_group_perms(
+                AccessTokenScope::from_op_groups(
                     OperationGroupPermissions::new()
                         .with_stream(ReadWritePermissions::read_write()),
                 )
-                .with_basins(BasinMatcher::all())
-                .with_streams(StreamMatcher::Prefix("users/1234/".parse()?)),
+                .with_basins(ResourceSet::all())
+                .with_streams(ResourceSet::prefix("users/1234/")),
             )
-            .with_expires_at("2027-01-01T00:00:00Z".parse()?)?,
+            .with_expires_at("2027-01-01T00:00:00Z".parse()?),
         )
         .await?;
 
@@ -91,11 +91,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client
         .issue_access_token(IssueAccessTokenInput::new(
             "restricted-token".parse()?,
-            AccessTokenScope::from_op_group_perms(
+            AccessTokenScope::from_op_groups(
                 OperationGroupPermissions::new().with_stream(ReadWritePermissions::read_only()),
             )
-            .with_basins(BasinMatcher::Exact("production".parse()?))
-            .with_streams(StreamMatcher::Prefix("logs/".parse()?)),
+            .with_basins(ResourceSet::Exact("production".parse()?))
+            .with_streams(ResourceSet::prefix("logs/")),
         ))
         .await?;
     // ANCHOR_END: access-token-restricted
@@ -116,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // ANCHOR: pagination-filtering
         // List streams with a prefix filter
-        let input = ListAllStreamsInput::new().with_prefix("events/".parse()?);
+        let input = ListAllStreamsInput::new().with_prefix("events/");
         let mut stream = basin.list_all_streams(input);
         while let Some(info) = stream.next().await {
             println!("{}", info?.name);

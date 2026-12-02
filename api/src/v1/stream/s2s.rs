@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use futures_core::Stream;
 use strum::FromRepr;
 
@@ -138,29 +138,27 @@ impl CompressedData {
                 payload: data.into(),
             });
         }
-        let mut buf = Vec::with_capacity(data.len());
-        match compression {
+        let buf = match compression {
             CompressionAlgorithm::Gzip => {
-                let mut encoder = GzEncoder::new(buf, Compression::default());
+                let mut encoder =
+                    GzEncoder::new(Vec::with_capacity(data.len()), Compression::fast());
                 encoder.write_all(data.as_slice())?;
-                buf = encoder.finish()?;
+                encoder.finish()?
             }
-            CompressionAlgorithm::Zstd => {
-                zstd::stream::copy_encode(data.as_slice(), &mut buf, 0)?;
-            }
+            CompressionAlgorithm::Zstd => zstd::bulk::compress(data.as_slice(), 1)?,
             CompressionAlgorithm::None => unreachable!("handled above"),
         };
-        let payload = Bytes::from(buf.into_boxed_slice());
-        if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "compressed payload exceeds frame limit",
-            ));
+        if buf.len() >= data.len() || buf.len() > MAX_FRAME_PAYLOAD_BYTES {
+            return Ok(Self {
+                compression: CompressionAlgorithm::None,
+                reconnect_advised: false,
+                payload: data.into(),
+            });
         }
         Ok(Self {
             compression,
             reconnect_advised: false,
-            payload,
+            payload: Bytes::from(buf.into_boxed_slice()),
         })
     }
 
@@ -201,7 +199,7 @@ impl CompressedData {
                 Ok(self.payload)
             }
             CompressionAlgorithm::Gzip => {
-                let mut decoder = GzDecoder::new(&self.payload[..]);
+                let mut decoder = MultiGzDecoder::new(&self.payload[..]);
                 read_to_end_limited(&mut decoder, initial_capacity)
             }
             CompressionAlgorithm::Zstd => {
@@ -703,16 +701,21 @@ mod test {
             prop_assert!(matches!(decoded, SessionMessage::Regular(_)));
             let SessionMessage::Regular(data) = decoded else { unreachable!() };
 
-            let expected_compression = if algo == CompressionAlgorithm::None || proto.encoded_len() < COMPRESSION_THRESHOLD_BYTES {
-                CompressionAlgorithm::None
-            } else {
-                algo
-            };
             let actual_compression = data.compression;
+            let wire_payload_len = data.payload.len();
+            let encoded_len = proto.encoded_len();
 
             let restored = data.try_into_proto::<TestProto>().unwrap();
             prop_assert_eq!(restored.payload, payload);
-            prop_assert_eq!(actual_compression, expected_compression);
+            if algo == CompressionAlgorithm::None || encoded_len < COMPRESSION_THRESHOLD_BYTES {
+                prop_assert_eq!(actual_compression, CompressionAlgorithm::None);
+                prop_assert_eq!(wire_payload_len, encoded_len);
+            } else if actual_compression == CompressionAlgorithm::None {
+                prop_assert_eq!(wire_payload_len, encoded_len);
+            } else {
+                prop_assert_eq!(actual_compression, algo);
+                prop_assert!(wire_payload_len < encoded_len);
+            }
         }
 
         #[test]
@@ -811,6 +814,53 @@ mod test {
         match decoded {
             SessionMessage::Regular(data) => {
                 assert_eq!(data.compression, CompressionAlgorithm::None);
+                let restored = data.try_into_proto::<TestProto>().unwrap();
+                assert_eq!(restored, proto);
+            }
+            SessionMessage::Terminal(_) => panic!("expected regular message"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(CompressionAlgorithm::Gzip)]
+    #[case(CompressionAlgorithm::Zstd)]
+    fn regular_session_message_compresses_compressible_payload(#[case] algo: CompressionAlgorithm) {
+        let proto = TestProto::new(vec![b'a'; COMPRESSION_THRESHOLD_BYTES * 2]);
+        let msg = SessionMessage::regular(algo, &proto).unwrap();
+        let decoded = decode_once(&msg.encode()).unwrap();
+
+        match decoded {
+            SessionMessage::Regular(data) => {
+                assert_eq!(data.compression, algo);
+                assert!(data.payload.len() < proto.encoded_len());
+                let restored = data.try_into_proto::<TestProto>().unwrap();
+                assert_eq!(restored, proto);
+            }
+            SessionMessage::Terminal(_) => panic!("expected regular message"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(CompressionAlgorithm::Gzip)]
+    #[case(CompressionAlgorithm::Zstd)]
+    fn regular_session_message_falls_back_when_incompressible(#[case] algo: CompressionAlgorithm) {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let payload: Vec<u8> = (0..COMPRESSION_THRESHOLD_BYTES * 2)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 56) as u8
+            })
+            .collect();
+        let proto = TestProto::new(payload);
+        let msg = SessionMessage::regular(algo, &proto).unwrap();
+        let decoded = decode_once(&msg.encode()).unwrap();
+
+        match decoded {
+            SessionMessage::Regular(data) => {
+                assert_eq!(data.compression, CompressionAlgorithm::None);
+                assert_eq!(data.payload.len(), proto.encoded_len());
                 let restored = data.try_into_proto::<TestProto>().unwrap();
                 assert_eq!(restored, proto);
             }
@@ -1014,7 +1064,7 @@ mod test {
     }
 
     #[test]
-    fn compress_rejects_incompressible_payload_that_exceeds_frame_limit_after_compression() {
+    fn compress_falls_back_to_uncompressed_when_incompressible_payload_exceeds_frame_limit() {
         let mut payload = vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES];
         let mut x = 0x1234_5678u32;
         for byte in &mut payload {
@@ -1025,13 +1075,34 @@ mod test {
         }
 
         for algo in [CompressionAlgorithm::Gzip, CompressionAlgorithm::Zstd] {
-            let err = CompressedData::compress(algo, payload.clone()).expect_err("should fail");
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            assert!(
-                err.to_string()
-                    .contains("compressed payload exceeds frame limit")
+            let compressed = CompressedData::compress(algo, payload.clone()).unwrap();
+            assert_eq!(compressed.compression, CompressionAlgorithm::None);
+            assert_eq!(compressed.payload.len(), MAX_DECOMPRESSED_PAYLOAD_BYTES);
+            let encoded = SessionMessage::from(compressed.clone()).encode();
+            assert_eq!(encoded.len(), LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
+            assert_eq!(
+                compressed.decompressed().unwrap().as_ref(),
+                payload.as_slice()
             );
         }
+    }
+
+    #[test]
+    fn decompresses_multi_member_gzip_frame() {
+        let mut member1 = GzEncoder::new(Vec::new(), Compression::default());
+        member1.write_all(b"hello ").unwrap();
+        let mut combined = member1.finish().unwrap();
+
+        let mut member2 = GzEncoder::new(Vec::new(), Compression::default());
+        member2.write_all(b"world").unwrap();
+        combined.extend_from_slice(&member2.finish().unwrap());
+
+        let frame = CompressedData {
+            compression: CompressionAlgorithm::Gzip,
+            reconnect_advised: false,
+            payload: Bytes::from(combined),
+        };
+        assert_eq!(frame.decompressed().unwrap().as_ref(), b"hello world");
     }
 
     #[test]

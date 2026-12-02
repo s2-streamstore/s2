@@ -122,7 +122,7 @@ macro_rules! impl_validated_str {
 
         impl<$t: $crate::strings::StrProps> ::std::fmt::Debug for $name<$t> {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                f.write_str(&self.0)
+                ::std::fmt::Debug::fmt(&self.0, f)
             }
         }
 
@@ -210,7 +210,7 @@ macro_rules! impl_validated_str {
 
         impl ::std::fmt::Debug for $name {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                f.write_str(&self.0)
+                ::std::fmt::Debug::fmt(&self.0, f)
             }
         }
 

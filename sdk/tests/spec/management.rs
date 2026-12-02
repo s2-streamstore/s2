@@ -9,10 +9,10 @@ use s2_sdk::{
     types::{
         AccessTokenId, AccessTokenScope, AppendRetryPolicy, BasinReconfiguration,
         CreateNetworkPolicyInput, DeleteOnEmptyReconfiguration, EnsureBasinInput, EnsureOutput,
-        EnsureStreamInput, IssueAccessTokenInput, ListAllBasinsInput, ListAllStreamsInput,
-        ListBasinsInput, ListStreamsInput, NetworkPolicy, Operation, OperationGroupPermissions,
-        PublicNetPolicy, Reconfigure, RetentionPolicy, StreamReconfiguration, TimestampingMode,
-        TimestampingReconfiguration,
+        EnsureStreamInput, IssueAccessTokenInput, ListAllAccessTokensInput, ListAllBasinsInput,
+        ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput, ListStreamsInput,
+        NetworkPolicy, Operation, OperationGroupPermissions, PublicNetPolicy, Reconfigure,
+        RetentionPolicy, StreamReconfiguration, TimestampingMode, TimestampingReconfiguration,
     },
 };
 
@@ -221,7 +221,7 @@ async fn spec_t2d_definite_only_retries_for_token_and_network_policy() {
     let token_input = || {
         IssueAccessTokenInput::new(
             "tok-1".parse::<AccessTokenId>().unwrap(),
-            AccessTokenScope::from_op_group_perms(OperationGroupPermissions::read_write_all()),
+            AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write()),
         )
     };
     let policy_input = || {
@@ -462,7 +462,7 @@ async fn spec_m4_delete_idempotency_and_error_discrimination() {
     ));
 }
 
-// spec: r1 C12, M7
+// spec: r1 C12, E7, M7
 #[tokio::test]
 async fn spec_c12_m7_list_all_after_client_close() {
     // 1. Lazy iterators created before or after `S2::close()` fail with `ClientClosedError` on
@@ -484,6 +484,7 @@ async fn spec_c12_m7_list_all_after_client_close() {
         .expect("must yield ClientClosedError")
         .unwrap_err();
     assert!(matches!(err, RequestError::ClientClosed(_)), "{err:?}");
+    assert!(err.to_string().contains("list_all_basins"), "{err}");
     assert!(err.has_no_side_effects());
     assert!(!err.is_retryable());
     assert!(
@@ -497,6 +498,7 @@ async fn spec_c12_m7_list_all_after_client_close() {
         .expect("must yield ClientClosedError")
         .unwrap_err();
     assert!(matches!(err, RequestError::ClientClosed(_)), "{err:?}");
+    assert!(err.to_string().contains("list_all_streams"), "{err}");
     assert!(streams_before.next().await.is_none());
 
     let mut basins_after = s2.list_all_basins(ListAllBasinsInput::new());
@@ -608,4 +610,474 @@ async fn spec_c12_m7_list_all_after_client_close() {
     assert!(matches!(err, RequestError::Aborted(_)), "{err:?}");
     assert!(!err.is_retryable());
     assert!(second.is_none(), "M7: stream terminates after aborted page");
+}
+
+// spec: r1 M7, M8
+#[tokio::test]
+async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
+    let (basin_name, _) = test_basin_and_stream();
+
+    // 1. Stuck page on page 2 (`last_key == sent_start_after`) with `has_more = true` fails with
+    //    `ProtocolError` before yielding any items from page 2, then terminates.
+    let basin_stuck = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [
+                    {"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"basin-0002","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [
+                    {"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"basin-0002","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = basin_stuck.client(no_retry_config());
+    let mut iter = s2.list_all_basins(ListAllBasinsInput::new());
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0001"
+    );
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0002"
+    );
+    let err = iter
+        .next()
+        .await
+        .expect("stuck page 2 must yield ProtocolError before yielding duplicates")
+        .unwrap_err();
+    assert!(
+        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_basins")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+    assert!(iter.next().await.is_none());
+    assert_eq!(basin_stuck.request_count(), 2);
+
+    // 2. Stuck final page (`has_more = false`) on `list_all_streams` fails before yielding, with
+    //    basin E7 context, and `has_no_side_effects() == true`.
+    let stream_stuck_final = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-a","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-a","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = stream_stuck_final.client(no_retry_config());
+    let mut iter = s2
+        .basin(basin_name.clone())
+        .list_all_streams(ListAllStreamsInput::new());
+    assert_eq!(iter.next().await.unwrap().unwrap().name.as_ref(), "s-a");
+    assert_eq!(iter.next().await.unwrap().unwrap().name.as_ref(), "s-b");
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RequestError::Protocol(ref e)
+                if e.to_string().contains("list_all_streams")
+                    && e.to_string().contains(basin_name.as_ref())
+        ),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+    assert!(iter.next().await.is_none());
+
+    // 3. Regressing page (`last_key < sent_start_after`) on `list_all_access_tokens` and
+    //    `list_all_network_policies` fails before yielding any item from the regressing page.
+    let token_regress = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "access_tokens": [
+                    {"id":"tok-b","auto_prefix_streams":false,"scope":{}}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "access_tokens": [
+                    {"id":"tok-a","auto_prefix_streams":false,"scope":{}}
+                ],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = token_regress.client(no_retry_config());
+    let mut iter = s2.list_all_access_tokens(ListAllAccessTokensInput::new());
+    assert_eq!(iter.next().await.unwrap().unwrap().id.as_ref(), "tok-b");
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_access_tokens")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(iter.next().await.is_none());
+
+    let policy_regress = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "network_policies": [
+                    {"id":"pol-b.11111111","slug":"pol-b","created_at":"2026-01-01T00:00:00Z","policy":{}}
+                ],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "network_policies": [
+                    {"id":"pol-a.22222222","slug":"pol-a","created_at":"2026-01-01T00:00:00Z","policy":{}}
+                ],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let s2 = policy_regress.client(no_retry_config());
+    let mut iter = s2.list_all_network_policies(ListAllNetworkPoliciesInput::new());
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().id.slug().as_ref(),
+        "pol-b"
+    );
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_network_policies")),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(iter.next().await.is_none());
+
+    // 4. Caller-supplied non-empty initial `start_after` is checked on page 1 (even with `has_more
+    //    = false`), while an empty page with `has_more = true` terminates cleanly.
+    let initial_cursor_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [
+                    {"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"basin-0002","created_at":"2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            }"#,
+        ),
+        CannedResponse::new(200, r#"{"streams":[],"has_more":true}"#),
+    ])
+    .await;
+    let s2 = initial_cursor_server.client(no_retry_config());
+    let mut iter = s2.list_all_basins(ListAllBasinsInput::new().with_start_after("basin-0002"));
+    let err = iter
+        .next()
+        .await
+        .expect("page 1 violating non-empty initial start_after must fail before yielding")
+        .unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(iter.next().await.is_none());
+
+    let mut empty_iter = s2
+        .basin(basin_name.clone())
+        .list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    assert!(empty_iter.next().await.is_none());
+
+    // 5. M8 interaction: the check uses the unfiltered server page's last key, so a non-advancing
+    //    page whose last item is deleting still fails before yielding earlier active items (and an
+    //    all-deleting stuck page fails rather than looping).
+    let m8_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-a","created_at":"2026-01-01T00:00:00Z"},
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z","deleted_at":"2026-01-02T00:00:00Z"}
+                ],
+                "has_more": false
+            }"#,
+        ),
+        CannedResponse::new(
+            200,
+            r#"{
+                "streams": [
+                    {"name":"s-b","created_at":"2026-01-01T00:00:00Z","deleted_at":"2026-01-02T00:00:00Z"}
+                ],
+                "has_more": true
+            }"#,
+        ),
+    ])
+    .await;
+    let basin = m8_server
+        .client(no_retry_config())
+        .basin(basin_name.clone());
+    let mut iter = basin.list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(iter.next().await.is_none());
+
+    let mut iter = basin.list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(iter.next().await.is_none());
+
+    // 6. UTF-8 byte (Unicode code-point) order: U+10000 > U+E000 (the reverse of UTF-16 code-unit
+    //    order). Advancing from U+E000 to U+10000 succeeds; regressing from U+10000 to U+E000
+    //    fails.
+    let utf8_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            serde_json::json!({
+                "streams": [
+                    {"name": "\u{10000}", "created_at": "2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        CannedResponse::new(
+            200,
+            serde_json::json!({
+                "streams": [
+                    {"name": "\u{E000}", "created_at": "2026-01-01T00:00:00Z"}
+                ],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+    ])
+    .await;
+    let basin = utf8_server.client(no_retry_config()).basin(basin_name);
+
+    let forward: Vec<String> = basin
+        .list_all_streams(ListAllStreamsInput::new().with_start_after("\u{E000}"))
+        .map(|r| r.unwrap().name.to_string())
+        .collect()
+        .await;
+    assert_eq!(forward, vec!["\u{10000}"]);
+
+    let mut backward =
+        basin.list_all_streams(ListAllStreamsInput::new().with_start_after("\u{10000}"));
+    let err = backward.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, RequestError::Protocol(_)), "{err:?}");
+    assert!(backward.next().await.is_none());
+
+    // 7. E7: If a page fetch retries (e.g., after 503) and then receives a non-advancing 200, the
+    //    surfaced ProtocolError includes the actual attempt count (`after 2 attempts`).
+    let retry_then_stuck = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [{"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"}],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"retry me"}"#),
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [{"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"}],
+                "has_more": false
+            }"#,
+        ),
+    ])
+    .await;
+    let retry_cfg = s2_sdk::types::RetryConfig::new()
+        .with_max_attempts(3)
+        .with_min_base_delay(Duration::ZERO)
+        .with_max_base_delay(Duration::ZERO);
+    let s2 = retry_then_stuck.client(retry_cfg);
+    let mut iter = s2.list_all_basins(ListAllBasinsInput::new());
+    assert_eq!(
+        iter.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0001"
+    );
+    let err = iter.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RequestError::Protocol(ref e)
+                if e.to_string().contains("list_all_basins")
+                    && e.to_string().contains("after 2 attempts")
+        ),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
+    assert!(iter.next().await.is_none());
+    assert_eq!(retry_then_stuck.request_count(), 3);
+}
+
+// spec: r1 C4, C12, E7, F2
+#[tokio::test]
+async fn basin_and_stream_get_metrics_route_to_account_origin_and_honor_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use s2_sdk::{
+        S2,
+        types::{
+            BasinMetricSet, EncryptionKey, RetentionPolicy, S2Config, S2Endpoints, StreamConfig,
+            StreamMetricSet, Timestamp,
+        },
+    };
+
+    let account_reqs = Arc::new(Mutex::new(Vec::<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>::new()));
+    let account_attempt = Arc::new(AtomicUsize::new(0));
+    let account_server = MockH2Server::start({
+        let account_reqs = account_reqs.clone();
+        let account_attempt = account_attempt.clone();
+        move |_conn_id, req, respond| {
+            let account_reqs = account_reqs.clone();
+            let account_attempt = account_attempt.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                let basin_hdr = header_str(&req, "s2-basin").map(str::to_owned);
+                let enc_hdr = header_str(&req, "s2-encryption-key").map(str::to_owned);
+                let cfg_hdr = header_str(&req, "s2-stream-config").map(str::to_owned);
+                account_reqs
+                    .lock()
+                    .unwrap()
+                    .push((path, basin_hdr, enc_hdr, cfg_hdr));
+                let _ = drain_body(&mut req.into_body()).await;
+                let n = account_attempt.fetch_add(1, Ordering::SeqCst);
+                // Fail requests 0 and 2 with retryable 503 to verify handle `with_retry`.
+                if n == 0 || n == 2 {
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#);
+                } else {
+                    send_json(respond, 200, r#"{"values":[]}"#);
+                }
+            }
+        }
+    })
+    .await;
+
+    let basin_server = MockH2Server::from_responses([]).await;
+    let endpoints =
+        S2Endpoints::new(account_server.endpoint_url(), basin_server.endpoint_url()).unwrap();
+    let s2 = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(endpoints)
+            .with_retry(no_retry_config()),
+    )
+    .unwrap();
+    let (basin_name, stream_name) = test_basin_and_stream();
+
+    let start = Timestamp::from_second(1_700_000_000).unwrap();
+    let end = Timestamp::from_second(1_700_003_600).unwrap();
+    let basin_set = BasinMetricSet::AppendOps(start..end, None);
+    let stream_set = StreamMetricSet::Storage(start..end);
+
+    // 1. With handle-level `with_retry`, transient 503 is retried on both basin and stream handles.
+    let retry_basin = s2
+        .basin(basin_name.clone())
+        .with_retry(fast_retry_config(2))
+        .unwrap();
+    assert!(
+        retry_basin
+            .get_metrics(basin_set.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let retry_stream = retry_basin
+        .stream(stream_name.clone())
+        .with_encryption_key(EncryptionKey::from_bytes(&[3u8; 32]).unwrap())
+        .with_stream_config(
+            StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(3600)),
+        )
+        .unwrap();
+    assert!(
+        retry_stream
+            .get_metrics(stream_set.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert_eq!(
+        basin_server.request_count(),
+        0,
+        "metrics must hit the account origin, never the basin origin"
+    );
+    let seen = account_reqs.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "expected 2 attempts each: {seen:?}");
+    assert_eq!(seen[0].0, "/v1/metrics/test-basin");
+    assert_eq!(seen[1].0, "/v1/metrics/test-basin");
+    assert_eq!(seen[2].0, "/v1/metrics/test-basin/test-stream");
+    assert_eq!(seen[3].0, "/v1/metrics/test-basin/test-stream");
+    for (idx, (path, basin_hdr, enc_hdr, cfg_hdr)) in seen.iter().enumerate() {
+        assert_eq!(basin_hdr, &None, "req {idx} ({path}) must omit s2-basin");
+        assert_eq!(
+            enc_hdr, &None,
+            "req {idx} ({path}) must omit s2-encryption-key"
+        );
+        assert_eq!(
+            cfg_hdr, &None,
+            "req {idx} ({path}) must omit s2-stream-config"
+        );
+    }
+
+    // 2. C12: validation precedes ClientClosedError, and closed client fails with E7 context.
+    s2.close();
+    let bad_ts = Timestamp::from_second(-1).unwrap();
+    let invalid_basin = retry_basin
+        .get_metrics(BasinMetricSet::Storage(bad_ts..end))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid_basin, RequestError::Validation(ref e) if e.message.contains("get_basin_metrics")),
+        "{invalid_basin:?}"
+    );
+    let invalid_stream = retry_stream
+        .get_metrics(StreamMetricSet::Storage(bad_ts..end))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(invalid_stream, RequestError::Validation(ref e) if e.message.contains("get_stream_metrics")),
+        "{invalid_stream:?}"
+    );
+    let closed_basin = retry_basin.get_metrics(basin_set).await.unwrap_err();
+    assert!(
+        matches!(closed_basin, RequestError::ClientClosed(ref e) if e.to_string().contains("get_basin_metrics")),
+        "{closed_basin:?}"
+    );
+    let closed_stream = retry_stream.get_metrics(stream_set).await.unwrap_err();
+    assert!(
+        matches!(closed_stream, RequestError::ClientClosed(ref e) if e.to_string().contains("get_stream_metrics")),
+        "{closed_stream:?}"
+    );
 }

@@ -1,11 +1,12 @@
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use futures::{Stream, StreamExt, TryStreamExt, stream::FuturesOrdered};
+use s2_common::stream::StreamNamePrefix;
 use s2_sdk::{
     self as sdk, S2, S2Stream,
     error::{ErrorCode, StatusCode},
     producer::{ProducerConfig, RecordAck},
-    read_session::{ReadBatchSession, ReadSessionConfig},
+    session::ReadBatchSession,
     types::{
         AccessTokenId, AccessTokenInfo, AccessTokenScope, AccountMetricSet, AppendAck, AppendInput,
         AppendRecord, AwsPrivateNetPolicy, BasinInfo, BasinMetricSet, BasinName,
@@ -15,8 +16,8 @@ use s2_sdk::{
         ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput,
         ListNetworkPoliciesInput, ListStreamsInput, LocationInfo, LocationName, Metric,
         NetworkPolicy, NetworkPolicyInfo, NetworkPolicySelector, PublicNetPolicy, ReadInput,
-        ReadStart, SequencedRecord, StreamInfo, StreamMetricSet, StreamNamePrefix, StreamPosition,
-        StreamReconfiguration, TimeRangeAndInterval, TimeseriesInterval, Timestamp,
+        ReadStart, ResourceSet, SequencedRecord, StreamInfo, StreamMetricSet, StreamPosition,
+        StreamReconfiguration, TimeseriesInterval, Timestamp,
     },
 };
 
@@ -207,7 +208,7 @@ pub async fn get_access_token(s2: &S2, id: AccessTokenId) -> Result<AccessTokenI
     let page = s2
         .list_access_tokens(
             ListAccessTokensInput::new()
-                .with_prefix(id.clone().into())
+                .with_prefix(id.to_string())
                 .with_limit(1),
         )
         .await
@@ -236,28 +237,28 @@ fn access_token_scope(args: &IssueAccessTokenArgs) -> Result<AccessTokenScope, C
 
     let mut scope = AccessTokenScope::from_ops(args.ops.iter().cloned().map(|op| op.into()));
     if let Some(v) = args.basins_exact.clone() {
-        scope = scope.with_basins(sdk::types::BasinMatcher::Exact(v));
+        scope = scope.with_basins(ResourceSet::Exact(v));
     } else if let Some(v) = args.basins_prefix.clone() {
-        scope = scope.with_basins(sdk::types::BasinMatcher::Prefix(v));
+        scope = scope.with_basins(ResourceSet::prefix(v));
     } else if all {
-        scope = scope.with_basins(sdk::types::BasinMatcher::all());
+        scope = scope.with_basins(ResourceSet::all());
     }
     if let Some(v) = args.streams_exact.clone() {
-        scope = scope.with_streams(sdk::types::StreamMatcher::Exact(v));
+        scope = scope.with_streams(ResourceSet::Exact(v));
     } else if let Some(v) = args.streams_prefix.clone() {
-        scope = scope.with_streams(sdk::types::StreamMatcher::Prefix(v));
+        scope = scope.with_streams(ResourceSet::prefix(v));
     } else if all {
-        scope = scope.with_streams(sdk::types::StreamMatcher::all());
+        scope = scope.with_streams(ResourceSet::all());
     }
     if let Some(v) = args.access_tokens_exact.clone() {
-        scope = scope.with_access_tokens(sdk::types::AccessTokenMatcher::Exact(v));
+        scope = scope.with_access_tokens(ResourceSet::Exact(v));
     } else if let Some(v) = args.access_tokens_prefix.clone() {
-        scope = scope.with_access_tokens(sdk::types::AccessTokenMatcher::Prefix(v));
+        scope = scope.with_access_tokens(ResourceSet::prefix(v));
     } else if all {
-        scope = scope.with_access_tokens(sdk::types::AccessTokenMatcher::all());
+        scope = scope.with_access_tokens(ResourceSet::all());
     }
     if let Some(op_group_perms) = op_group_perms {
-        scope = scope.with_op_group_perms(op_group_perms.into());
+        scope = scope.with_op_groups(op_group_perms.into());
     }
     Ok(scope)
 }
@@ -270,9 +271,7 @@ pub async fn issue_access_token(s2: &S2, args: IssueAccessTokenArgs) -> Result<S
         let dt = Timestamp::now()
             .checked_add(*expires_in)
             .map_err(|e| CliError::InvalidArgs(miette::miette!("Invalid expiration time: {e}")))?;
-        input = input
-            .with_expires_at(dt)
-            .map_err(|e| CliError::InvalidArgs(miette::miette!("Invalid expiration time: {e}")))?;
+        input = input.with_expires_at(dt);
     } else if let Some(expires_at) = args.expires_at {
         let dt: Timestamp = expires_at.parse().map_err(|e| {
             CliError::InvalidArgs(miette::miette!(
@@ -280,9 +279,7 @@ pub async fn issue_access_token(s2: &S2, args: IssueAccessTokenArgs) -> Result<S
                 e
             ))
         })?;
-        input = input
-            .with_expires_at(dt)
-            .map_err(|e| CliError::InvalidArgs(miette::miette!("Invalid expires_at: {e}")))?;
+        input = input.with_expires_at(dt);
     }
     if args.auto_prefix_streams {
         input = input.with_auto_prefix_streams(true);
@@ -406,7 +403,7 @@ pub async fn get_default_location(s2: &S2) -> Result<LocationInfo, CliError> {
 fn is_discovery_unavailable(error: &s2_sdk::error::RequestError) -> bool {
     error.server_error().is_some_and(|error| {
         matches!(
-            error.known_code(),
+            error.error_code(),
             Some(ErrorCode::NotImplemented | ErrorCode::PermissionDenied)
         ) || error.status == StatusCode::NOT_FOUND
     })
@@ -416,7 +413,7 @@ fn is_discovery_unavailable(error: &s2_sdk::error::RequestError) -> bool {
 /// `s2-lite`), does not appear in the listing, or basin listing is unavailable for this token.
 pub async fn basin_location(s2: &S2, basin: &BasinName) -> Result<Option<LocationName>, CliError> {
     let input = ListBasinsInput::new()
-        .with_prefix(basin.clone().into())
+        .with_prefix(basin.to_string())
         .with_limit(1);
     match s2.list_basins(input).await {
         Ok(page) => Ok(page
@@ -466,8 +463,34 @@ pub async fn set_default_location(
         .map_err(|e| CliError::op(OpKind::SetDefaultLocation, e))
 }
 
+/// The time range and optional interval requested for a metrics query.
+#[derive(Debug, Clone)]
+pub struct MetricsRange {
+    pub span: Range<Timestamp>,
+    pub interval: Option<TimeseriesInterval>,
+}
+
 /// The time range and interval asked for, alongside the metrics, for a metric set that takes them.
-pub type MetricsInRange = (Option<TimeRangeAndInterval>, Vec<Metric>);
+pub type MetricsInRange = (Option<MetricsRange>, Vec<Metric>);
+
+fn ranged_span<S>(
+    args: &TimeRangeArgs,
+    make: impl FnOnce(Range<Timestamp>) -> S,
+) -> (MetricsRange, S) {
+    let range = resolve_time_range(args, None::<Interval>);
+    let set = make(range.span.clone());
+    (range, set)
+}
+
+fn ranged<S>(
+    args: &TimeRangeArgs,
+    interval: Option<impl Into<TimeseriesInterval>>,
+    make: impl FnOnce(Range<Timestamp>, Option<TimeseriesInterval>) -> S,
+) -> (MetricsRange, S) {
+    let range = resolve_time_range(args, interval);
+    let set = make(range.span.clone(), range.interval.clone());
+    (range, set)
+}
 
 pub async fn get_account_metrics(
     s2: &S2,
@@ -477,18 +500,20 @@ pub async fn get_account_metrics(
 
     let (range, set) = match args.metric {
         AccountMetricCommand::ActiveBasins(t) => {
-            let range = resolve_time_range(&t, None::<Interval>);
-            let set = AccountMetricSet::ActiveBasins(range.range());
-            (Some(range), set)
+            let (r, s) = ranged_span(&t, AccountMetricSet::ActiveBasins);
+            (Some(r), s)
         }
         AccountMetricCommand::AccountOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            (Some(range.clone()), AccountMetricSet::AccountOps(range))
+            let (r, s) = ranged(&t.time_range, t.interval, AccountMetricSet::AccountOps);
+            (Some(r), s)
         }
         AccountMetricCommand::EstimatedBillableUsage(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            let set = AccountMetricSet::EstimatedBillableUsage(range.clone());
-            (Some(range), set)
+            let (r, s) = ranged(
+                &t.time_range,
+                t.interval,
+                AccountMetricSet::EstimatedBillableUsage,
+            );
+            (Some(r), s)
         }
         AccountMetricCommand::TokenActivity(t) => {
             (None, AccountMetricSet::TokenActivity(t.token_ids))
@@ -509,30 +534,21 @@ pub async fn get_basin_metrics(
     use crate::cli::BasinMetricCommand;
 
     let (range, set) = match args.metric {
-        BasinMetricCommand::Storage(t) => {
-            let range = resolve_time_range(&t, None::<Interval>);
-            let set = BasinMetricSet::Storage(range.range());
-            (range, set)
-        }
+        BasinMetricCommand::Storage(t) => ranged_span(&t, BasinMetricSet::Storage),
         BasinMetricCommand::AppendOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::AppendOps(range))
+            ranged(&t.time_range, t.interval, BasinMetricSet::AppendOps)
         }
         BasinMetricCommand::ReadOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::ReadOps(range))
+            ranged(&t.time_range, t.interval, BasinMetricSet::ReadOps)
         }
         BasinMetricCommand::ReadThroughput(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::ReadThroughput(range))
+            ranged(&t.time_range, t.interval, BasinMetricSet::ReadThroughput)
         }
         BasinMetricCommand::AppendThroughput(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::AppendThroughput(range))
+            ranged(&t.time_range, t.interval, BasinMetricSet::AppendThroughput)
         }
         BasinMetricCommand::BasinOps(t) => {
-            let range = resolve_time_range(&t.time_range, t.interval);
-            (range.clone(), BasinMetricSet::BasinOps(range))
+            ranged(&t.time_range, t.interval, BasinMetricSet::BasinOps)
         }
     };
 
@@ -550,11 +566,7 @@ pub async fn get_stream_metrics(
     use crate::cli::StreamMetricCommand;
 
     let (range, set) = match args.metric {
-        StreamMetricCommand::Storage(t) => {
-            let range = resolve_time_range(&t, None::<Interval>);
-            let set = StreamMetricSet::Storage(range.range());
-            (range, set)
-        }
+        StreamMetricCommand::Storage(t) => ranged_span(&t, StreamMetricSet::Storage),
     };
 
     let metrics = s2
@@ -709,7 +721,7 @@ pub fn read(
     args: &ReadArgs,
     encryption_key: Option<&EncryptionKey>,
 ) -> Result<ReadBatchSession, CliError> {
-    let stream = stream_with_encryption(s2, args.uri.clone(), encryption_key);
+    let mut stream = stream_with_encryption(s2, args.uri.clone(), encryption_key);
 
     let from = match (args.seq_num, args.timestamp, args.tail_offset, args.ago) {
         (Some(seq), None, None, None) => ReadStart::SeqNum(seq),
@@ -735,11 +747,13 @@ pub fn read(
         input = input.with_until(until);
     }
     if !args.stream_config.is_empty() {
-        input = input.with_stream_config(args.stream_config.clone().into());
+        stream = stream
+            .with_stream_config(args.stream_config.clone().into())
+            .map_err(|e| CliError::op(OpKind::Read, e))?;
     }
 
     stream
-        .read_batch_session(input, ReadSessionConfig::default())
+        .read_batch_session(input)
         .map_err(|e| CliError::op(OpKind::Read, e))
 }
 
@@ -750,6 +764,28 @@ pub struct AppendOptions {
     pub linger: Duration,
     /// Stream configuration to apply if the stream is created on append.
     pub stream_config: Option<sdk::types::StreamConfig>,
+}
+
+fn open_producer(
+    s2: &S2,
+    uri: S2BasinAndStreamUri,
+    encryption_key: Option<&EncryptionKey>,
+    options: AppendOptions,
+) -> Result<sdk::producer::Producer, sdk::error::AppendError> {
+    let mut stream = stream_with_encryption(s2, uri, encryption_key);
+    if let Some(config) = options.stream_config {
+        stream = stream.with_stream_config(config)?;
+    }
+
+    let mut producer_config = ProducerConfig::new().with_linger(options.linger);
+    if let Some(ft) = options.fencing_token {
+        producer_config = producer_config.with_fencing_token(ft);
+    }
+    if let Some(seq) = options.match_seq_num {
+        producer_config = producer_config.with_match_seq_num(seq);
+    }
+
+    stream.producer(producer_config)
 }
 
 pub fn append<'a, S, E>(
@@ -763,20 +799,7 @@ where
     S: Stream<Item = Result<AppendRecord, E>> + Send + Unpin + 'a,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let stream = stream_with_encryption(s2, uri, encryption_key);
-
-    let mut producer_config = ProducerConfig::new().with_linger(options.linger);
-    if let Some(config) = options.stream_config {
-        producer_config = producer_config.with_stream_config(config);
-    }
-    if let Some(ft) = options.fencing_token {
-        producer_config = producer_config.with_fencing_token(ft);
-    }
-    if let Some(seq) = options.match_seq_num {
-        producer_config = producer_config.with_match_seq_num(seq);
-    }
-
-    let producer = stream.producer(producer_config);
+    let producer = open_producer(s2, uri, encryption_key, options);
 
     async_stream::stream! {
         let producer = match producer {
@@ -815,6 +838,10 @@ where
                 res = records.next(), if stashed_record.is_none() => {
                     match res {
                         Some(Ok(record)) => {
+                            if let Err(err) = record.validate() {
+                                yield Err(CliError::op(OpKind::Append, err));
+                                return;
+                            }
                             stashed_bytes = record.metered_bytes();
                             stashed_record = Some(record);
                         }
@@ -864,20 +891,36 @@ pub fn tail(
     encryption_key: Option<&EncryptionKey>,
 ) -> Result<impl Stream<Item = Result<SequencedRecord, CliError>> + Send + Unpin, CliError> {
     let stream = stream_with_encryption(s2, args.uri.clone(), encryption_key);
+    let records = if !args.follow && args.lines == 0 {
+        None
+    } else {
+        // Use clamp to handle empty streams gracefully - if we ask for
+        // TailOffset(10) but there are fewer records, clamp to the actual start.
+        let mut input = ReadInput::new(ReadStart::TailOffset(args.lines)).with_clamp(true);
+        if !args.follow {
+            input = input.with_count(args.lines);
+        }
 
-    // Use clamp to handle empty streams gracefully - if we ask for
-    // TailOffset(10) but there are fewer records, clamp to the actual start.
-    let mut input = ReadInput::new(ReadStart::TailOffset(args.lines)).with_clamp(true);
-    if !args.follow {
-        input = input.with_count(args.lines);
-    }
-
-    let mut records = stream
-        .read_session(input, ReadSessionConfig::default())
-        .map_err(|e| CliError::op(OpKind::Tail, e))?;
+        Some(
+            stream
+                .read_session(input)
+                .map_err(|e| CliError::op(OpKind::Tail, e))?,
+        )
+    };
 
     let follow = args.follow;
     Ok(Box::pin(async_stream::stream! {
+        let Some(mut records) = records else {
+            // Use a unary `count = 0` read rather than `check_tail()` so `-n 0` requires the
+            // same `read` permission and validates encryption keys and stream existence
+            // (matching GNU `tail -n 0`).
+            let input = ReadInput::new(ReadStart::TAIL).with_count(0);
+            match stream.read(input).await {
+                Ok(_) | Err(sdk::error::ReadError::ReadUnwritten(_)) => {}
+                Err(e) => yield Err(CliError::op(OpKind::Tail, e)),
+            }
+            return;
+        };
         let mut seen_any = false;
         while let Some(item) = records.next().await {
             match item {
@@ -885,9 +928,10 @@ pub fn tail(
                     seen_any = true;
                     yield Ok(record);
                 }
-                // Non-follow tail on an empty or fully-trimmed stream returns initial 416;
-                // treat that as clean 0-record EOF.
-                Err(sdk::error::ReadSessionError::ReadUnwritten(_)) if !follow && !seen_any => {
+                // Compatibility with older servers that still return an initial 416 instead of
+                // a tail heartbeat for non-follow tail when starting at the tail (e.g. an empty
+                // stream).
+                Err(sdk::error::ReadError::ReadUnwritten(_)) if !follow && !seen_any => {
                     break;
                 }
                 Err(e) => {
@@ -906,7 +950,7 @@ async fn append_command(
     match_seq_num: Option<u64>,
     op_error: OpKind,
 ) -> Result<AppendAck, CliError> {
-    let mut input = AppendInput::new(command);
+    let mut input = AppendInput::from(command);
     if let Some(ft) = fencing_token {
         input = input.with_fencing_token(ft);
     }
@@ -936,7 +980,7 @@ fn resolve_time(timestamp: Option<u32>, ago: Option<humantime::Duration>, now: u
 fn resolve_time_range(
     args: &TimeRangeArgs,
     interval: Option<impl Into<TimeseriesInterval>>,
-) -> TimeRangeAndInterval {
+) -> MetricsRange {
     const DEFAULT_SPAN_SECS: u32 = 30 * 24 * 60 * 60;
     let now = u32::try_from(Timestamp::now().as_second().max(0)).unwrap_or(u32::MAX);
     let end = resolve_time(args.end_timestamp, args.end_ago, now).unwrap_or(now);
@@ -944,10 +988,9 @@ fn resolve_time_range(
         .unwrap_or_else(|| end.saturating_sub(DEFAULT_SPAN_SECS));
     let start = Timestamp::from_second(i64::from(start)).expect("u32 fits in Timestamp");
     let end = Timestamp::from_second(i64::from(end)).expect("u32 fits in Timestamp");
-    let range = TimeRangeAndInterval::new(start, end).expect("u32 seconds in range");
-    match interval {
-        Some(interval) => range.with_interval(interval.into()),
-        None => range,
+    MetricsRange {
+        span: start..end,
+        interval: interval.map(Into::into),
     }
 }
 

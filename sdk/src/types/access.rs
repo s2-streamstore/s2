@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use s2_api::v1::{self as api, MaybeKnown};
@@ -9,15 +9,15 @@ use s2_common::{
     stream::{StreamName, StreamNamePrefix},
 };
 
-use super::{Page, validate_rfc3339_timestamp};
+use super::{Page, impl_open_string_enum_traits, validate_rfc3339_timestamp};
 use crate::error::ValidationError;
 
 /// Input for [`list_access_tokens`](crate::S2::list_access_tokens) operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAccessTokensInput {
-    prefix: AccessTokenIdPrefix,
-    start_after: AccessTokenIdStartAfter,
+    prefix: String,
+    start_after: String,
     limit: Option<usize>,
 }
 
@@ -29,13 +29,13 @@ impl ListAccessTokensInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &AccessTokenIdPrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &AccessTokenIdStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -46,15 +46,22 @@ impl ListAccessTokensInput {
     }
 
     /// Set the prefix used to filter access tokens whose IDs begin with this value.
-    pub fn with_prefix(self, prefix: AccessTokenIdPrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated when passed to [`S2::list_access_tokens`](crate::S2::list_access_tokens).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter access tokens whose IDs are lexicographically greater than this
     /// value.
-    pub fn with_start_after(self, start_after: AccessTokenIdStartAfter) -> Self {
+    ///
+    /// Validated when passed to [`S2::list_access_tokens`](crate::S2::list_access_tokens).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -67,16 +74,44 @@ impl ListAccessTokensInput {
         }
     }
 
-    pub(crate) fn set_start_after(&mut self, start_after: AccessTokenIdStartAfter) {
+    pub(crate) fn set_start_after(&mut self, start_after: String) {
         self.start_after = start_after;
     }
 
-    pub(crate) fn into_api(self) -> api::access::ListAccessTokensRequest {
-        api::access::ListAccessTokensRequest {
-            prefix: (!self.prefix.is_empty()).then_some(self.prefix),
-            start_after: (!self.start_after.is_empty()).then_some(self.start_after),
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2::list_access_tokens`](crate::S2::list_access_tokens). Calling `validate()` directly
+    /// lets callers reject invalid filters eagerly.
+    ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID
+    /// prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<AccessTokenIdPrefix, AccessTokenIdStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
+    }
+
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::access::ListAccessTokensRequest, ValidationError> {
+        let prefix = (!self.prefix.is_empty())
+            .then(|| AccessTokenIdPrefix::try_from(self.prefix))
+            .transpose()?;
+        let start_after = (!self.start_after.is_empty())
+            .then(|| AccessTokenIdStartAfter::try_from(self.start_after))
+            .transpose()?;
+        Ok(api::access::ListAccessTokensRequest {
+            prefix,
+            start_after,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -84,8 +119,8 @@ impl ListAccessTokensInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAllAccessTokensInput {
-    prefix: AccessTokenIdPrefix,
-    start_after: AccessTokenIdStartAfter,
+    prefix: String,
+    start_after: String,
 }
 
 impl ListAllAccessTokensInput {
@@ -96,28 +131,55 @@ impl ListAllAccessTokensInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &AccessTokenIdPrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &AccessTokenIdStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
     /// Set the prefix used to filter access tokens whose IDs begin with this value.
-    pub fn with_prefix(self, prefix: AccessTokenIdPrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_access_tokens`](crate::S2::list_all_access_tokens).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter access tokens whose IDs are lexicographically greater than
     /// this value.
-    pub fn with_start_after(self, start_after: AccessTokenIdStartAfter) -> Self {
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_access_tokens`](crate::S2::list_all_access_tokens).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2::list_all_access_tokens`](crate::S2::list_all_access_tokens), which validates lazily
+    /// on the first page fetch. Calling `validate()` directly lets callers reject invalid filters
+    /// eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid access token ID
+    /// prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<AccessTokenIdPrefix, AccessTokenIdStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn into_list_input(self) -> ListAccessTokensInput {
@@ -128,7 +190,7 @@ impl ListAllAccessTokensInput {
 }
 
 /// Access token information.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct AccessTokenInfo {
     /// Access token ID.
@@ -150,9 +212,9 @@ impl Page<AccessTokenInfo> {
     /// Returns `None` when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is
     /// empty.
     #[must_use]
-    pub fn next_start_after(&self) -> Option<AccessTokenIdStartAfter> {
+    pub fn next_start_after(&self) -> Option<String> {
         self.has_more
-            .then(|| self.values.last().map(|info| info.id.clone().into()))
+            .then(|| self.values.last().map(|info| info.id.to_string()))
             .flatten()
     }
 }
@@ -204,78 +266,74 @@ impl AccessTokenInfo {
     }
 }
 
-/// Pattern for matching basins.
+/// Pattern for matching resources of type `T`.
 ///
-/// See [`AccessTokenScope::basins`].
+/// See [`AccessTokenScope::basins`], [`AccessTokenScope::streams`], and
+/// [`AccessTokenScope::access_tokens`].
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum BasinMatcher {
-    /// Match no basins.
+pub enum ResourceSet<T> {
+    /// Match no resources.
     #[default]
     None,
-    /// Match exactly this basin.
-    Exact(BasinName),
-    /// Match all basins with this prefix.
-    Prefix(BasinNamePrefix),
+    /// Match exactly this resource.
+    Exact(T),
+    /// Match all resources with this prefix.
+    ///
+    /// Validated when passed to [`S2::issue_access_token`](crate::S2::issue_access_token).
+    Prefix(String),
     /// A kind of pattern this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
-impl BasinMatcher {
-    /// Match all basins (equivalent to an empty prefix).
+type ApiResourceSet<T, P> = MaybeKnown<api::access::ResourceSet<api::access::MaybeEmpty<T>, P>>;
+
+impl<T> ResourceSet<T> {
+    /// Match all resources (equivalent to an empty prefix).
     #[must_use]
     pub fn all() -> Self {
-        Self::Prefix(BasinNamePrefix::default())
+        Self::Prefix(String::new())
     }
-}
 
-/// Pattern for matching streams.
-///
-/// See [`AccessTokenScope::streams`].
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum StreamMatcher {
-    /// Match no streams.
-    #[default]
-    None,
-    /// Match exactly this stream.
-    Exact(StreamName),
-    /// Match all streams with this prefix.
-    Prefix(StreamNamePrefix),
-    /// A kind of pattern this version of the SDK does not recognize, by its wire name.
-    Unknown(String),
-}
-
-impl StreamMatcher {
-    /// Match all streams (equivalent to an empty prefix).
+    /// Match exactly this resource.
     #[must_use]
-    pub fn all() -> Self {
-        Self::Prefix(StreamNamePrefix::default())
+    pub fn exact(value: T) -> Self {
+        Self::Exact(value)
     }
-}
 
-/// Pattern for matching access tokens.
-///
-/// See [`AccessTokenScope::access_tokens`].
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum AccessTokenMatcher {
-    /// Match no access tokens.
-    #[default]
-    None,
-    /// Match exactly this access token.
-    Exact(AccessTokenId),
-    /// Match all access tokens with this prefix.
-    Prefix(AccessTokenIdPrefix),
-    /// A kind of pattern this version of the SDK does not recognize, by its wire name.
-    Unknown(String),
-}
-
-impl AccessTokenMatcher {
-    /// Match all access tokens (equivalent to an empty prefix).
+    /// Match all resources with the given prefix.
     #[must_use]
-    pub fn all() -> Self {
-        Self::Prefix(AccessTokenIdPrefix::default())
+    pub fn prefix(prefix: impl Into<String>) -> Self {
+        Self::Prefix(prefix.into())
+    }
+
+    pub(crate) fn from_api<P: Into<String>>(value: ApiResourceSet<T, P>) -> Self {
+        use api::access::{MaybeEmpty, ResourceSet as WireResourceSet};
+        match value {
+            MaybeKnown::Known(WireResourceSet::Exact(MaybeEmpty::NonEmpty(e))) => Self::Exact(e),
+            MaybeKnown::Known(WireResourceSet::Exact(MaybeEmpty::Empty)) => Self::None,
+            MaybeKnown::Known(WireResourceSet::Prefix(p)) => Self::Prefix(p.into()),
+            MaybeKnown::Unknown(name) => Self::Unknown(name),
+        }
+    }
+
+    pub(crate) fn try_into_api<P>(self) -> Result<Option<ApiResourceSet<T, P>>, ValidationError>
+    where
+        P: TryFrom<String, Error = ValidationError>,
+    {
+        use api::access::{MaybeEmpty, ResourceSet as WireResourceSet};
+        Ok(match self {
+            Self::None => None,
+            Self::Exact(e) => Some(WireResourceSet::Exact(MaybeEmpty::NonEmpty(e)).into()),
+            Self::Prefix(p) => Some(WireResourceSet::Prefix(P::try_from(p)?).into()),
+            Self::Unknown(name) => {
+                return Err(ValidationError::new(format!(
+                    "unrecognized resource set variant {name:?} cannot be sent"
+                )));
+            }
+        })
     }
 }
 
@@ -356,7 +414,7 @@ impl ReadWritePermissions {
 
 /// Permissions at the operation group level.
 ///
-/// See [`AccessTokenScope::op_group_perms`].
+/// See [`AccessTokenScope::op_groups`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct OperationGroupPermissions {
@@ -372,7 +430,7 @@ impl OperationGroupPermissions {
     }
 
     /// Create read-only permissions for all groups.
-    pub fn read_only_all() -> Self {
+    pub fn all_read_only() -> Self {
         Self {
             account: Some(ReadWritePermissions::read_only()),
             basin: Some(ReadWritePermissions::read_only()),
@@ -381,7 +439,7 @@ impl OperationGroupPermissions {
     }
 
     /// Create write-only permissions for all groups.
-    pub fn write_only_all() -> Self {
+    pub fn all_write_only() -> Self {
         Self {
             account: Some(ReadWritePermissions::write_only()),
             basin: Some(ReadWritePermissions::write_only()),
@@ -390,7 +448,7 @@ impl OperationGroupPermissions {
     }
 
     /// Create read-write permissions for all groups.
-    pub fn read_write_all() -> Self {
+    pub fn all_read_write() -> Self {
         Self {
             account: Some(ReadWritePermissions::read_write()),
             basin: Some(ReadWritePermissions::read_write()),
@@ -460,7 +518,7 @@ impl OperationGroupPermissions {
 /// Individual operation that can be permitted.
 ///
 /// See [`AccessTokenScope::ops`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Operation {
     /// List basins.
@@ -535,6 +593,13 @@ macro_rules! map_operations {
                 }
             }
 
+            fn from_known_str(s: &str) -> Option<Self> {
+                match s {
+                    $($wire => Some(Self::$sdk),)*
+                    _ => None,
+                }
+            }
+
             pub(crate) fn from_api(value: MaybeKnown<api::access::Operation>) -> Self {
                 match value {
                     MaybeKnown::Known(op) => match op {
@@ -585,76 +650,23 @@ map_operations! {
     DeleteNetworkPolicy => (DeleteNetworkPolicy, "delete-network-policy"),
 }
 
-impl AsRef<str> for Operation {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for Operation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-macro_rules! impl_resource_matcher_conversions {
-    ($($matcher:ident($exact:ty, $prefix:ty)),* $(,)?) => {
-        $(
-            impl $matcher {
-                pub(crate) fn from_api(
-                    value: MaybeKnown<
-                        api::access::ResourceSet<api::access::MaybeEmpty<$exact>, $prefix>,
-                    >,
-                ) -> Self {
-                    use api::access::{MaybeEmpty, ResourceSet};
-                    match value {
-                        MaybeKnown::Known(ResourceSet::Exact(MaybeEmpty::NonEmpty(e))) => {
-                            Self::Exact(e)
-                        }
-                        MaybeKnown::Known(ResourceSet::Exact(MaybeEmpty::Empty)) => Self::None,
-                        MaybeKnown::Known(ResourceSet::Prefix(p)) => Self::Prefix(p),
-                        MaybeKnown::Unknown(name) => Self::Unknown(name),
-                    }
-                }
-
-                pub(crate) fn into_api(
-                    self,
-                ) -> MaybeKnown<api::access::ResourceSet<api::access::MaybeEmpty<$exact>, $prefix>>
-                {
-                    use api::access::{MaybeEmpty, ResourceSet};
-                    match self {
-                        Self::None => ResourceSet::Exact(MaybeEmpty::Empty).into(),
-                        Self::Exact(e) => ResourceSet::Exact(MaybeEmpty::NonEmpty(e)).into(),
-                        Self::Prefix(p) => ResourceSet::Prefix(p).into(),
-                        Self::Unknown(name) => MaybeKnown::Unknown(name),
-                    }
-                }
-            }
-        )*
-    };
-}
-
-impl_resource_matcher_conversions! {
-    BasinMatcher(BasinName, BasinNamePrefix),
-    StreamMatcher(StreamName, StreamNamePrefix),
-    AccessTokenMatcher(AccessTokenId, AccessTokenIdPrefix),
-}
+impl_open_string_enum_traits!(Operation);
 
 /// Scope of an access token.
 ///
 /// **Note:** When issuing a token, the final set of permitted operations is the union of
-/// [`ops`](Self::ops) and the operations permitted by [`op_group_perms`](Self::op_group_perms),
+/// [`ops`](Self::ops) and the operations permitted by [`op_groups`](Self::op_groups),
 /// and must not be empty.
 ///
 /// See [`IssueAccessTokenInput::scope`] and [`AccessTokenInfo::scope`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct AccessTokenScope {
-    basins: BasinMatcher,
-    streams: StreamMatcher,
-    access_tokens: AccessTokenMatcher,
-    op_group_perms: Option<OperationGroupPermissions>,
-    ops: HashSet<Operation>,
+    basins: ResourceSet<BasinName>,
+    streams: ResourceSet<StreamName>,
+    access_tokens: ResourceSet<AccessTokenId>,
+    op_groups: Option<OperationGroupPermissions>,
+    ops: BTreeSet<Operation>,
 }
 
 impl AccessTokenScope {
@@ -669,37 +681,37 @@ impl AccessTokenScope {
     }
 
     /// Create a new [`AccessTokenScope`] with the given operation group permissions.
-    pub fn from_op_group_perms(op_group_perms: OperationGroupPermissions) -> Self {
-        Self::new().with_op_group_perms(op_group_perms)
+    pub fn from_op_groups(op_groups: OperationGroupPermissions) -> Self {
+        Self::new().with_op_groups(op_groups)
     }
 
-    /// Return the permitted basins matcher (defaults to [`BasinMatcher::None`]).
+    /// Return the permitted basins resource set (defaults to [`ResourceSet::None`]).
     #[must_use]
-    pub fn basins(&self) -> &BasinMatcher {
+    pub fn basins(&self) -> &ResourceSet<BasinName> {
         &self.basins
     }
 
-    /// Return the permitted streams matcher (defaults to [`StreamMatcher::None`]).
+    /// Return the permitted streams resource set (defaults to [`ResourceSet::None`]).
     #[must_use]
-    pub fn streams(&self) -> &StreamMatcher {
+    pub fn streams(&self) -> &ResourceSet<StreamName> {
         &self.streams
     }
 
-    /// Return the permitted access tokens matcher (defaults to [`AccessTokenMatcher::None`]).
+    /// Return the permitted access tokens resource set (defaults to [`ResourceSet::None`]).
     #[must_use]
-    pub fn access_tokens(&self) -> &AccessTokenMatcher {
+    pub fn access_tokens(&self) -> &ResourceSet<AccessTokenId> {
         &self.access_tokens
     }
 
     /// Return the operation group permissions, if any.
     #[must_use]
-    pub fn op_group_perms(&self) -> Option<OperationGroupPermissions> {
-        self.op_group_perms
+    pub fn op_groups(&self) -> Option<OperationGroupPermissions> {
+        self.op_groups
     }
 
     /// Return the individually permitted operations.
     #[must_use]
-    pub fn ops(&self) -> &HashSet<Operation> {
+    pub fn ops(&self) -> &BTreeSet<Operation> {
         &self.ops
     }
 
@@ -712,31 +724,31 @@ impl AccessTokenScope {
     }
 
     /// Set the access permissions at the operation group level.
-    pub fn with_op_group_perms(self, op_group_perms: OperationGroupPermissions) -> Self {
+    pub fn with_op_groups(self, op_groups: OperationGroupPermissions) -> Self {
         Self {
-            op_group_perms: Some(op_group_perms),
+            op_groups: Some(op_groups),
             ..self
         }
     }
 
     /// Set the permitted basins.
     ///
-    /// Defaults to [`BasinMatcher::None`].
-    pub fn with_basins(self, basins: BasinMatcher) -> Self {
+    /// Defaults to [`ResourceSet::None`].
+    pub fn with_basins(self, basins: ResourceSet<BasinName>) -> Self {
         Self { basins, ..self }
     }
 
     /// Set the permitted streams.
     ///
-    /// Defaults to [`StreamMatcher::None`].
-    pub fn with_streams(self, streams: StreamMatcher) -> Self {
+    /// Defaults to [`ResourceSet::None`].
+    pub fn with_streams(self, streams: ResourceSet<StreamName>) -> Self {
         Self { streams, ..self }
     }
 
     /// Set the permitted access tokens.
     ///
-    /// Defaults to [`AccessTokenMatcher::None`].
-    pub fn with_access_tokens(self, access_tokens: AccessTokenMatcher) -> Self {
+    /// Defaults to [`ResourceSet::None`].
+    pub fn with_access_tokens(self, access_tokens: ResourceSet<AccessTokenId>) -> Self {
         Self {
             access_tokens,
             ..self
@@ -745,16 +757,13 @@ impl AccessTokenScope {
 
     pub(crate) fn from_api(value: api::access::AccessTokenScope) -> Self {
         Self {
-            basins: value.basins.map(BasinMatcher::from_api).unwrap_or_default(),
-            streams: value
-                .streams
-                .map(StreamMatcher::from_api)
-                .unwrap_or_default(),
+            basins: value.basins.map(ResourceSet::from_api).unwrap_or_default(),
+            streams: value.streams.map(ResourceSet::from_api).unwrap_or_default(),
             access_tokens: value
                 .access_tokens
-                .map(AccessTokenMatcher::from_api)
+                .map(ResourceSet::from_api)
                 .unwrap_or_default(),
-            op_group_perms: value.op_groups.map(OperationGroupPermissions::from_api),
+            op_groups: value.op_groups.map(OperationGroupPermissions::from_api),
             ops: value
                 .ops
                 .map(|ops| ops.into_iter().map(Operation::from_api).collect())
@@ -762,25 +771,23 @@ impl AccessTokenScope {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::access::AccessTokenScope {
-        api::access::AccessTokenScope {
-            basins: (!matches!(self.basins, BasinMatcher::None)).then(|| self.basins.into_api()),
-            streams: (!matches!(self.streams, StreamMatcher::None))
-                .then(|| self.streams.into_api()),
-            access_tokens: (!matches!(self.access_tokens, AccessTokenMatcher::None))
-                .then(|| self.access_tokens.into_api()),
-            op_groups: self.op_group_perms.map(OperationGroupPermissions::into_api),
+    pub(crate) fn try_into_api(self) -> Result<api::access::AccessTokenScope, ValidationError> {
+        Ok(api::access::AccessTokenScope {
+            basins: self.basins.try_into_api::<BasinNamePrefix>()?,
+            streams: self.streams.try_into_api::<StreamNamePrefix>()?,
+            access_tokens: self.access_tokens.try_into_api::<AccessTokenIdPrefix>()?,
+            op_groups: self.op_groups.map(OperationGroupPermissions::into_api),
             ops: if self.ops.is_empty() {
                 None
             } else {
                 Some(self.ops.into_iter().map(Operation::into_api).collect())
             },
-        }
+        })
     }
 }
 
 /// Input for [`issue_access_token`](crate::S2::issue_access_token).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct IssueAccessTokenInput {
     id: AccessTokenId,
@@ -851,18 +858,14 @@ impl IssueAccessTokenInput {
     /// [`S2Config::new`](crate::S2Config::new).
     ///
     /// Accepts timestamps from `0000-01-01T00:00:00Z` through [`Timestamp::MAX`]
-    /// (`9999-12-30T22:00:00.999999999Z`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `expires_at` precedes year `0000` (outside the RFC 3339
-    /// year range).
-    pub fn with_expires_at(self, expires_at: Timestamp) -> Result<Self, ValidationError> {
-        let expires_at = validate_rfc3339_timestamp(expires_at)?;
-        Ok(Self {
+    /// (`9999-12-30T22:00:00.999999999Z`); timestamps preceding year `0000` (outside the RFC 3339
+    /// year range) fail with [`ValidationError`] in
+    /// [`S2::issue_access_token`](crate::S2::issue_access_token).
+    pub fn with_expires_at(self, expires_at: Timestamp) -> Self {
+        Self {
             expires_at: Some(expires_at),
             ..self
-        })
+        }
     }
 
     /// Set whether to automatically prefix stream names during creation and strip the prefix during
@@ -876,13 +879,18 @@ impl IssueAccessTokenInput {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::access::IssueAccessTokenRequest {
-        api::access::IssueAccessTokenRequest {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::access::IssueAccessTokenRequest, ValidationError> {
+        if let Some(expires_at) = self.expires_at {
+            validate_rfc3339_timestamp(expires_at)?;
+        }
+        Ok(api::access::IssueAccessTokenRequest {
             id: self.id,
             expires_at: self.expires_at,
             auto_prefix_streams: self.auto_prefix_streams.then_some(true),
-            scope: self.scope.into_api(),
+            scope: self.scope.try_into_api()?,
             network_policy: self.network_policy,
-        }
+        })
     }
 }

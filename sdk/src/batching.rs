@@ -1,9 +1,14 @@
 //! Utilities for batching [`AppendRecord`]s into [`AppendInput`]s.
+//!
+//! - [`BatchAccumulator`] — imperative, push-based accumulation of suitably-sized batches (single
+//!   batch or reusable across [`take`](BatchAccumulator::take) calls).
+//! - [`BatchIter`] / [`TryBatchIter`] — lazy [`Iterator`] adapters over sync record iterators.
+//! - [`Batcher`] / [`TryBatcher`] — async [`Stream`] adapters with `linger` support.
 
 use std::{
     convert::Infallible,
     fmt,
-    future::Future,
+    iter::FusedIterator,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -11,119 +16,46 @@ use std::{
 
 use futures_core::{FusedStream, Stream};
 use pin_project_lite::pin_project;
-use s2_common::read_extent::CountOrBytes;
-use tokio::time::{Instant, Sleep};
 
+pub use crate::types::BatchLimits;
 use crate::{
     error::ValidationError,
-    types::{AppendInput, AppendRecord, AppendRecordBatch, FencingToken, RECORD_BATCH_MAX},
+    limits::{validate_max_batch_bytes, validate_max_batch_records, validate_record_size},
+    timer::Linger,
+    types::{AppendInput, AppendRecord, FencingToken},
 };
 
-pub(crate) const RECORD_BATCH_MIN: CountOrBytes = CountOrBytes { count: 1, bytes: 8 };
-
-pub(crate) fn validate_max_batch_bytes(max_batch_bytes: usize) -> Result<usize, ValidationError> {
-    if max_batch_bytes < RECORD_BATCH_MIN.bytes {
-        return Err(ValidationError(format!(
-            "max_batch_bytes ({max_batch_bytes}) must be at least {}",
-            RECORD_BATCH_MIN.bytes
-        )));
-    }
-    if max_batch_bytes > RECORD_BATCH_MAX.bytes {
-        return Err(ValidationError(format!(
-            "max_batch_bytes ({max_batch_bytes}) must not exceed {}",
-            RECORD_BATCH_MAX.bytes
-        )));
-    }
-    Ok(max_batch_bytes)
-}
-
-pub(crate) fn validate_max_batch_records(
-    max_batch_records: usize,
-) -> Result<usize, ValidationError> {
-    if max_batch_records < RECORD_BATCH_MIN.count {
-        return Err(ValidationError(format!(
-            "max_batch_records ({max_batch_records}) must be at least {}",
-            RECORD_BATCH_MIN.count
-        )));
-    }
-    if max_batch_records > RECORD_BATCH_MAX.count {
-        return Err(ValidationError(format!(
-            "max_batch_records ({max_batch_records}) must not exceed {}",
-            RECORD_BATCH_MAX.count
-        )));
-    }
-    Ok(max_batch_records)
-}
-
-pub(crate) fn validate_record_size(
-    metered_bytes: usize,
-    max_batch_bytes: usize,
-) -> Result<(), ValidationError> {
-    if metered_bytes > max_batch_bytes {
-        return Err(ValidationError(format!(
-            "record size in metered bytes ({metered_bytes}) exceeds max_batch_bytes ({max_batch_bytes})",
-        )));
-    }
-    Ok(())
+fn match_seq_overflow_error() -> ValidationError {
+    ValidationError::new("match_seq_num overflow: batch end sequence number exceeds u64::MAX")
 }
 
 /// Tracks automatic `match_seq_num` advancement across records and batches (`A5`).
 ///
 /// Accepting a record at `seq_num = n` produces a batch whose `end` sequence number is at least
-/// `n + 1`, so `n` must be strictly less than `u64::MAX` (`A5`, `D5`).
+/// `n + 1`, so `n` must be strictly less than `u64::MAX` (`A5`, `D5`). `None` disables chaining
+/// and `Some(u64::MAX)` represents exhaustion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MatchSeqState {
-    Unset,
-    Next(u64),
-    Exhausted,
-}
+pub(crate) struct MatchSeqState(pub(crate) Option<u64>);
 
 impl MatchSeqState {
-    pub(crate) fn from_option(seq: Option<u64>) -> Self {
-        match seq {
-            Some(u64::MAX) => Self::Exhausted,
-            Some(n) => Self::Next(n),
-            None => Self::Unset,
-        }
-    }
-
-    pub(crate) fn is_exhausted(self) -> bool {
-        matches!(self, Self::Exhausted)
-    }
-
-    pub(crate) fn check_available(self) -> Result<(), ValidationError> {
-        if self.is_exhausted() {
-            Err(ValidationError(
-                "match_seq_num overflow: batch end sequence number exceeds u64::MAX".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
     /// Claim the sequence number for the next record and advance state (`A5`).
     pub(crate) fn claim_next(&mut self) -> Result<Option<u64>, ValidationError> {
-        self.check_available()?;
-        match *self {
-            Self::Unset => Ok(None),
-            Self::Next(n) => {
-                let end = n + 1;
-                *self = if end == u64::MAX {
-                    Self::Exhausted
-                } else {
-                    Self::Next(end)
-                };
-                Ok(Some(n))
-            }
-            Self::Exhausted => unreachable!("checked above"),
-        }
+        let Some(n) = self.0 else {
+            return Ok(None);
+        };
+        let Some(next) = n.checked_add(1) else {
+            return Err(match_seq_overflow_error());
+        };
+        self.0 = Some(next);
+        Ok(Some(n))
     }
 }
 
-/// Configuration for [`Batcher`], [`TryBatcher`], [`batch_iter`], and [`try_batch_iter`].
+/// Configuration for [`Batcher`], [`TryBatcher`], [`BatchIter`], [`TryBatchIter`], and
+/// [`BatchAccumulator::from_config`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
-pub struct BatcherConfig {
+pub struct BatchingConfig {
     linger: Duration,
     max_batch_records: usize,
     max_batch_bytes: usize,
@@ -131,20 +63,20 @@ pub struct BatcherConfig {
     match_seq_num: Option<u64>,
 }
 
-impl Default for BatcherConfig {
+impl Default for BatchingConfig {
     fn default() -> Self {
         Self {
             linger: Duration::from_millis(5),
-            max_batch_records: RECORD_BATCH_MAX.count,
-            max_batch_bytes: RECORD_BATCH_MAX.bytes,
+            max_batch_records: BatchLimits::MAX.records,
+            max_batch_bytes: BatchLimits::MAX.bytes,
             fencing_token: None,
             match_seq_num: None,
         }
     }
 }
 
-impl BatcherConfig {
-    /// Create a new [`BatcherConfig`] with default settings.
+impl BatchingConfig {
+    /// Create a new [`BatchingConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()
     }
@@ -181,39 +113,36 @@ impl BatcherConfig {
 
     /// Set how long to wait after the first record in a batch arrives before flushing it.
     ///
-    /// Defaults to `5ms`. Ignored by [`batch_iter`] and [`try_batch_iter`].
+    /// Defaults to `5ms`. Ignored by [`BatchAccumulator::from_config`], [`BatchIter`], and
+    /// [`TryBatchIter`].
     pub fn with_linger(self, linger: Duration) -> Self {
         Self { linger, ..self }
     }
 
     /// Set the maximum number of records per batch.
     ///
+    /// Must be within `1..=1000`; out-of-range values fail with [`ValidationError`] when
+    /// constructing a batcher or [`BatchAccumulator`].
+    ///
     /// Defaults to `1000`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `max_batch_records` is outside `1..=1000`.
-    pub fn with_max_batch_records(self, max_batch_records: usize) -> Result<Self, ValidationError> {
-        let max_batch_records = validate_max_batch_records(max_batch_records)?;
-        Ok(Self {
+    pub fn with_max_batch_records(self, max_batch_records: usize) -> Self {
+        Self {
             max_batch_records,
             ..self
-        })
+        }
     }
 
     /// Set the maximum metered bytes per batch.
     ///
+    /// Must be within `8..=1 MiB`; out-of-range values fail with [`ValidationError`] when
+    /// constructing a batcher or [`BatchAccumulator`].
+    ///
     /// Defaults to `1 MiB`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] if `max_batch_bytes` is outside `8..=1_048_576`.
-    pub fn with_max_batch_bytes(self, max_batch_bytes: usize) -> Result<Self, ValidationError> {
-        let max_batch_bytes = validate_max_batch_bytes(max_batch_bytes)?;
-        Ok(Self {
+    pub fn with_max_batch_bytes(self, max_batch_bytes: usize) -> Self {
+        Self {
             max_batch_bytes,
             ..self
-        })
+        }
     }
 
     /// Set the fencing token attached to every emitted [`AppendInput`].
@@ -233,13 +162,404 @@ impl BatcherConfig {
             ..self
         }
     }
+
+    /// Validate this batcher configuration.
+    ///
+    /// Called automatically when constructing any batcher or [`BatchAccumulator::from_config`].
+    /// Calling `validate()` directly lets callers check parsed configuration eagerly at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `max_batch_records` is outside `1..=1000`,
+    /// `max_batch_bytes` is outside `8..=1 MiB`, or `fencing_token` exceeds 36 bytes.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_max_batch_records(self.max_batch_records)?;
+        validate_max_batch_bytes(self.max_batch_bytes)?;
+        if let Some(ref token) = self.fencing_token {
+            token.validate()?;
+        }
+        Ok(())
+    }
 }
 
-/// Error yielded by [`TryBatcher`] or [`try_batch_iter`] when either the input fails or batch
+/// Outcome of attempting to add a record to a [`BatchAccumulator`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+#[must_use = "handle `BatchPush::Full(record)` so the overflowed record is not dropped"]
+pub enum BatchPush {
+    /// The record was pushed into the current batch.
+    Pushed,
+    /// The record is valid on its own, but pushing it would exceed the accumulator's record count
+    /// or metered byte limit.
+    ///
+    /// The original record is returned untouched so the caller can [`take`](BatchAccumulator::take)
+    /// the current batch and push this record into the next one.
+    Full(AppendRecord),
+}
+
+impl fmt::Debug for BatchPush {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pushed => f.write_str("Pushed"),
+            Self::Full(record) => f
+                .debug_struct("Full")
+                .field("metered_bytes", &record.metered_bytes())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Imperative accumulator for building suitably-sized [`AppendInput`] batches.
+///
+/// Enforces record count (`1..=1000`) and metered byte (`8..=1 MiB`) limits, validates each
+/// pushed record up front, and optionally stamps a [`FencingToken`] and auto-incrementing
+/// `match_seq_num` across [`take`](Self::take) calls (configured via
+/// [`from_config`](Self::from_config)).
+///
+/// Batches produced by [`take`](Self::take) or [`finish`](Self::finish) are already sized within
+/// the configured limits and carry cached `metered_bytes`.
+///
+/// # Examples
+///
+/// ```rust
+/// # use s2_sdk::batching::{BatchAccumulator, BatchLimits, BatchPush};
+/// # use s2_sdk::types::AppendRecord;
+/// let mut acc = BatchAccumulator::from_limits(BatchLimits {
+///     records: 2,
+///     ..BatchLimits::MAX
+/// })?;
+/// let mut ready = Vec::new();
+/// for payload in ["one", "two", "three"] {
+///     if let BatchPush::Full(overflow) = acc.try_push(AppendRecord::new(payload))? {
+///         ready.extend(acc.take());
+///         let _ = acc.try_push(overflow)?;
+///     }
+/// }
+/// ready.extend(acc.finish());
+/// assert_eq!(ready.len(), 2);
+/// assert_eq!(ready[0].records().len(), 2);
+/// assert_eq!(ready[1].records().len(), 1);
+/// # Ok::<(), s2_sdk::error::ValidationError>(())
+/// ```
+#[derive(Clone)]
+#[must_use = "accumulated batches do nothing until taken or finished"]
+pub struct BatchAccumulator {
+    limits: BatchLimits,
+    fencing_token: Option<FencingToken>,
+    next_match_seq: Option<u64>,
+    records: Vec<AppendRecord>,
+    next_cap: usize,
+    metered_bytes: usize,
+}
+
+impl Default for BatchAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for BatchAccumulator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BatchAccumulator")
+            .field("limits", &self.limits)
+            .field("fencing_token", &self.fencing_token)
+            .field("match_seq_num", &self.next_match_seq)
+            .field("len", &self.records.len())
+            .field("metered_bytes", &self.metered_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BatchAccumulator {
+    /// Create a new [`BatchAccumulator`] using [`BatchLimits::MAX`] (`1000` records, `1 MiB`
+    /// metered bytes).
+    pub fn new() -> Self {
+        Self::from_parts(BatchLimits::MAX, None, None)
+    }
+
+    /// Create a new [`BatchAccumulator`] with custom record count and metered byte limits.
+    ///
+    /// Use struct update syntax with [`BatchLimits::MAX`] to tighten just one limit, e.g.
+    /// `BatchLimits { bytes: 256 * 1024, ..BatchLimits::MAX }`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `limits.records` is outside `1..=1000` or `limits.bytes` is
+    /// outside `8..=1 MiB`.
+    pub fn from_limits(limits: BatchLimits) -> Result<Self, ValidationError> {
+        validate_max_batch_records(limits.records)
+            .and_then(|()| validate_max_batch_bytes(limits.bytes))
+            .map_err(|e| batch_validation_error("batch_accumulator", e))?;
+        Ok(Self::from_parts(limits, None, None))
+    }
+
+    pub(crate) fn from_parts(
+        limits: BatchLimits,
+        fencing_token: Option<FencingToken>,
+        next_match_seq: Option<u64>,
+    ) -> Self {
+        debug_assert!(validate_max_batch_records(limits.records).is_ok());
+        debug_assert!(validate_max_batch_bytes(limits.bytes).is_ok());
+        debug_assert!(fencing_token.as_ref().is_none_or(|t| t.validate().is_ok()));
+        Self {
+            limits,
+            fencing_token,
+            next_match_seq,
+            records: Vec::new(),
+            next_cap: 0,
+            metered_bytes: 0,
+        }
+    }
+
+    fn from_validated_config(config: BatchingConfig) -> Self {
+        Self::from_parts(
+            BatchLimits {
+                records: config.max_batch_records,
+                bytes: config.max_batch_bytes,
+            },
+            config.fencing_token,
+            config.match_seq_num,
+        )
+    }
+
+    /// Create a new [`BatchAccumulator`] from a [`BatchingConfig`].
+    ///
+    /// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
+    /// `match_seq_num`. `linger` is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `config` is invalid.
+    pub fn from_config(config: BatchingConfig) -> Result<Self, ValidationError> {
+        config
+            .validate()
+            .map_err(|e| batch_validation_error("batch_accumulator", e))?;
+        Ok(Self::from_validated_config(config))
+    }
+
+    /// Return the configured batch limits.
+    #[must_use]
+    pub fn limits(&self) -> BatchLimits {
+        self.limits
+    }
+
+    /// Return the configured fencing token, if any.
+    #[must_use]
+    pub fn fencing_token(&self) -> Option<&FencingToken> {
+        self.fencing_token.as_ref()
+    }
+
+    /// Return the `match_seq_num` that will be stamped on the current (or next) batch returned by
+    /// [`take`](Self::take), if sequence-number chaining is enabled.
+    ///
+    /// Advances by each taken batch's record count; [`clear`](Self::clear) leaves it unchanged.
+    #[must_use]
+    pub fn match_seq_num(&self) -> Option<u64> {
+        self.next_match_seq
+    }
+
+    /// Return the records currently buffered in this accumulator.
+    #[must_use]
+    pub fn records(&self) -> &[AppendRecord] {
+        &self.records
+    }
+
+    /// Return the number of records currently buffered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Return whether no records are currently buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Return the total metered bytes of the currently buffered records.
+    #[must_use]
+    pub fn metered_bytes(&self) -> usize {
+        self.metered_bytes
+    }
+
+    /// Return how many more records can fit before reaching `limits().records`.
+    #[must_use]
+    pub fn remaining_records(&self) -> usize {
+        self.limits.records.saturating_sub(self.records.len())
+    }
+
+    /// Return how many more metered bytes can fit before reaching `limits().bytes`.
+    #[must_use]
+    pub fn remaining_bytes(&self) -> usize {
+        self.limits.bytes.saturating_sub(self.metered_bytes)
+    }
+
+    /// Return whether no further record can fit in the current batch.
+    ///
+    /// True once `records().len() == limits().records` or fewer than `8` metered bytes remain
+    /// (since every record is at least `8` metered bytes, `D3`/`A5`).
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.records.len() >= self.limits.records || self.remaining_bytes() < BatchLimits::MIN.bytes
+    }
+
+    /// Return whether a record of `metered_bytes` fits in the remaining count and byte budget.
+    ///
+    /// Pure capacity check; does not validate fence command bodies or `match_seq_num` overflow.
+    #[must_use]
+    pub(crate) fn can_fit_bytes(&self, metered_bytes: usize) -> bool {
+        self.records.len() < self.limits.records && metered_bytes <= self.remaining_bytes()
+    }
+
+    /// Return whether `record` fits in the remaining count and byte budget.
+    ///
+    /// Pure capacity check; does not validate fence command bodies or `match_seq_num` overflow.
+    #[must_use]
+    pub fn can_fit(&self, record: &AppendRecord) -> bool {
+        self.can_fit_bytes(record.metered_bytes())
+    }
+
+    /// Validate `record` and add it to the current batch if it fits.
+    ///
+    /// Record validity is checked *before* checking remaining batch capacity; on error or
+    /// [`BatchPush::Full`], the buffered batch is left untouched:
+    ///
+    /// - Returns `Ok(BatchPush::Pushed)` once the record has been appended to the current batch.
+    /// - Returns `Ok(BatchPush::Full(record))` if `record` is valid on its own but does not fit in
+    ///   the current non-empty batch; `record` is returned untouched so the caller can
+    ///   [`take`](Self::take) the current batch and push it into the next one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `record` exceeds `limits().bytes`, is a fence command with
+    /// a body exceeding `36` bytes, or would overflow `match_seq_num` past `u64::MAX`.
+    pub fn try_push(
+        &mut self,
+        record: impl Into<AppendRecord>,
+    ) -> Result<BatchPush, ValidationError> {
+        match self
+            .try_push_metered(record.into())
+            .map_err(|e| batch_validation_error("batch_accumulator", e))?
+        {
+            InternalPush::Pushed => Ok(BatchPush::Pushed),
+            InternalPush::Full(record, _) => Ok(BatchPush::Full(record)),
+        }
+    }
+
+    fn try_push_metered(&mut self, record: AppendRecord) -> Result<InternalPush, ValidationError> {
+        let record_bytes = record.validate_for_write()?;
+        validate_record_size(record_bytes, self.limits.bytes)?;
+        self.try_push_validated_bytes(record, record_bytes)
+    }
+
+    fn try_push_validated_bytes(
+        &mut self,
+        record: AppendRecord,
+        record_bytes: usize,
+    ) -> Result<InternalPush, ValidationError> {
+        if !self.records.is_empty() && !self.can_fit_bytes(record_bytes) {
+            return Ok(InternalPush::Full(record, record_bytes));
+        }
+
+        if let Some(start) = self.next_match_seq
+            && start.checked_add(self.records.len() as u64 + 1).is_none()
+        {
+            return Err(match_seq_overflow_error());
+        }
+
+        self.push_inner(record, record_bytes);
+        Ok(InternalPush::Pushed)
+    }
+
+    fn push_inner(&mut self, record: AppendRecord, record_bytes: usize) {
+        if self.records.is_empty() && self.next_cap > 0 {
+            self.records.reserve_exact(self.next_cap);
+        }
+        self.metered_bytes += record_bytes;
+        self.records.push(record);
+    }
+
+    /// Push a record whose size, fence command, and `match_seq_num` were already validated
+    /// (used by `ProducerBatcher` after `Producer::submit` acceptance).
+    pub(crate) fn push_validated(
+        &mut self,
+        record: AppendRecord,
+        record_bytes: usize,
+        match_seq_num: Option<u64>,
+    ) {
+        debug_assert!(self.can_fit_bytes(record_bytes));
+        if self.records.is_empty() {
+            self.next_match_seq = match_seq_num;
+        } else {
+            debug_assert_eq!(
+                self.next_match_seq.map(|s| s + self.records.len() as u64),
+                match_seq_num
+            );
+        }
+        self.push_inner(record, record_bytes);
+    }
+
+    /// Take the buffered records as an [`AppendInput`] and reset the accumulator for reuse.
+    ///
+    /// Returns `None` if no records are buffered. When `match_seq_num` chaining is enabled,
+    /// advances [`match_seq_num`](Self::match_seq_num) by the taken batch's record count.
+    #[must_use]
+    pub fn take(&mut self) -> Option<AppendInput> {
+        if self.records.is_empty() {
+            return None;
+        }
+        let len = self.records.len();
+        self.next_cap = len;
+        let records = std::mem::take(&mut self.records);
+        let metered_bytes = std::mem::take(&mut self.metered_bytes);
+        let mut input = AppendInput::from_parts(records, metered_bytes);
+        if let Some(seq) = self.next_match_seq {
+            debug_assert!(seq.checked_add(len as u64).is_some());
+            input = input.with_match_seq_num(seq);
+            self.next_match_seq = Some(seq + len as u64);
+        }
+        if let Some(ref token) = self.fencing_token {
+            input = input.with_fencing_token(token.clone());
+        }
+        Some(input)
+    }
+
+    /// Take the buffered records as an [`AppendInput`] if the batch is full
+    /// ([`is_full`](Self::is_full)), resetting the accumulator for reuse.
+    ///
+    /// Useful in eager-flushing loops after [`try_push`](Self::try_push) returns
+    /// [`BatchPush::Pushed`].
+    #[must_use]
+    pub fn take_if_full(&mut self) -> Option<AppendInput> {
+        if self.is_full() { self.take() } else { None }
+    }
+
+    /// Consume the accumulator and return the buffered records as an [`AppendInput`], or `None`
+    /// if empty.
+    #[must_use]
+    pub fn finish(mut self) -> Option<AppendInput> {
+        self.take()
+    }
+
+    /// Discard all buffered records and release the backing buffer without advancing
+    /// [`match_seq_num`](Self::match_seq_num).
+    pub fn clear(&mut self) {
+        self.records = Vec::new();
+        self.next_cap = 0;
+        self.metered_bytes = 0;
+    }
+}
+
+enum InternalPush {
+    Pushed,
+    Full(AppendRecord, usize),
+}
+
+/// Error yielded by [`TryBatcher`] or [`TryBatchIter`] when either the input fails or batch
 /// validation fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TryBatchError<E> {
-    /// A record exceeded `max_batch_bytes` or advancing `match_seq_num` overflowed `u64`.
+    /// A record exceeded `max_batch_bytes`, was a fence command with a body exceeding `36` bytes,
+    /// or would overflow `match_seq_num` past `u64::MAX`.
     #[error(transparent)]
     Validation(#[from] ValidationError),
     /// The underlying record source yielded an error.
@@ -247,88 +567,249 @@ pub enum TryBatchError<E> {
     Input(E),
 }
 
-/// Eagerly batch an in-memory iterator of records into [`AppendInput`]s.
-///
-/// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
-/// `match_seq_num` from `config` (`linger` does not apply to an already-materialized iterator).
-///
-/// # Errors
-///
-/// Returns [`ValidationError`] if any record exceeds `max_batch_bytes` or if advancing
-/// `match_seq_num` overflows `u64`.
-///
-/// ```rust
-/// # use s2_sdk::batching::{BatcherConfig, batch_iter};
-/// # use s2_sdk::types::AppendRecord;
-/// let records = [AppendRecord::new("one")?, AppendRecord::new("two")?];
-/// let inputs = batch_iter(records, BatcherConfig::new())?;
-/// assert_eq!(inputs.len(), 1);
-/// # Ok::<(), s2_sdk::error::ValidationError>(())
-/// ```
-pub fn batch_iter(
-    records: impl IntoIterator<Item = impl Into<AppendRecord>>,
-    config: BatcherConfig,
-) -> Result<Vec<AppendInput>, ValidationError> {
-    match try_batch_iter(records.into_iter().map(Ok::<_, Infallible>), config) {
-        Ok(inputs) => Ok(inputs),
-        Err(TryBatchError::Validation(err)) => Err(err),
-        Err(TryBatchError::Input(never)) => match never {},
+impl TryBatchError<Infallible> {
+    fn into_validation(self) -> ValidationError {
+        match self {
+            Self::Validation(err) => err,
+            Self::Input(never) => match never {},
+        }
     }
 }
 
-/// Eagerly batch a fallible in-memory iterator of records into [`AppendInput`]s.
+struct BatchIterCore {
+    op: &'static str,
+    acc: BatchAccumulator,
+    overflowed_record: Option<(AppendRecord, usize)>,
+    exhausted: bool,
+}
+
+impl BatchIterCore {
+    fn from_validated(op: &'static str, config: BatchingConfig) -> Self {
+        Self {
+            op,
+            acc: BatchAccumulator::from_validated_config(config),
+            overflowed_record: None,
+            exhausted: false,
+        }
+    }
+
+    fn fail<E>(&mut self, err: TryBatchError<E>) -> Option<Result<AppendInput, TryBatchError<E>>> {
+        self.acc.clear();
+        self.overflowed_record = None;
+        self.exhausted = true;
+        Some(Err(err))
+    }
+
+    fn fail_validation<E>(
+        &mut self,
+        err: ValidationError,
+    ) -> Option<Result<AppendInput, TryBatchError<E>>> {
+        let err = batch_validation_error(self.op, err);
+        self.fail(TryBatchError::Validation(err))
+    }
+
+    fn next_with<E>(
+        &mut self,
+        mut next_input: impl FnMut() -> Option<Result<AppendRecord, E>>,
+    ) -> Option<Result<AppendInput, TryBatchError<E>>> {
+        if self.exhausted {
+            return None;
+        }
+
+        if self.acc.is_empty()
+            && let Some((record, record_bytes)) = self.overflowed_record.take()
+        {
+            match self.acc.try_push_validated_bytes(record, record_bytes) {
+                Ok(InternalPush::Pushed) => {
+                    if let Some(batch) = self.acc.take_if_full() {
+                        return Some(Ok(batch));
+                    }
+                }
+                Ok(InternalPush::Full(_, _)) => {
+                    unreachable!("validated overflow record must fit in empty accumulator");
+                }
+                Err(err) => return self.fail_validation(err),
+            }
+        }
+
+        loop {
+            match next_input() {
+                Some(Ok(record)) => match self.acc.try_push_metered(record) {
+                    Ok(InternalPush::Pushed) => {
+                        if let Some(batch) = self.acc.take_if_full() {
+                            return Some(Ok(batch));
+                        }
+                    }
+                    Ok(InternalPush::Full(overflow, record_bytes)) => {
+                        self.overflowed_record = Some((overflow, record_bytes));
+                        return Some(Ok(self.acc.take().expect("non-empty batch overflowed")));
+                    }
+                    Err(err) => return self.fail_validation(err),
+                },
+                Some(Err(err)) => return self.fail(TryBatchError::Input(err)),
+                None => {
+                    self.exhausted = true;
+                    return self.acc.take().map(Ok);
+                }
+            }
+        }
+    }
+}
+
+/// A lazy [`Iterator`] that batches [`AppendRecord`]s from an infallible iterator into
+/// [`AppendInput`]s.
 ///
 /// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
-/// `match_seq_num` from `config` (`linger` does not apply to an already-materialized iterator).
+/// `match_seq_num` from [`BatchingConfig`] (`linger` is ignored). Pulls from the input iterator
+/// only as batches are requested.
 ///
-/// # Errors
+/// On a validation error (such as a record exceeding `max_batch_bytes` or `match_seq_num`
+/// overflowing `u64`), any partial batch is dropped, the error is yielded once, and the iterator
+/// terminates.
 ///
-/// Returns [`TryBatchError::Input`] on the first input error, or [`TryBatchError::Validation`] if
-/// any record exceeds `max_batch_bytes` or advancing `match_seq_num` overflows `u64`.
-pub fn try_batch_iter<R, E>(
-    records: impl IntoIterator<Item = Result<R, E>>,
-    config: BatcherConfig,
-) -> Result<Vec<AppendInput>, TryBatchError<E>>
+/// # Examples
+///
+/// ```rust
+/// # use s2_sdk::batching::{BatchIter, BatchingConfig};
+/// # use s2_sdk::types::AppendRecord;
+/// let records = [AppendRecord::new("one"), AppendRecord::new("two")];
+/// let batches: Vec<_> = BatchIter::new(records, BatchingConfig::new().with_max_batch_records(1))?
+///     .collect::<Result<_, _>>()?;
+/// assert_eq!(batches.len(), 2);
+/// # Ok::<(), s2_sdk::error::ValidationError>(())
+/// ```
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct BatchIter<I> {
+    records: I,
+    core: BatchIterCore,
+}
+
+impl<I> BatchIter<I> {
+    /// Create a new [`BatchIter`] over an infallible iterator of records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `config` is invalid (such as `max_batch_records`,
+    /// `max_batch_bytes`, or `fencing_token` out of range).
+    pub fn new<R>(
+        records: impl IntoIterator<IntoIter = I, Item = R>,
+        config: BatchingConfig,
+    ) -> Result<Self, ValidationError>
+    where
+        I: Iterator<Item = R>,
+        R: Into<AppendRecord>,
+    {
+        config
+            .validate()
+            .map_err(|e| batch_validation_error("batch_iter", e))?;
+        Ok(Self {
+            records: records.into_iter(),
+            core: BatchIterCore::from_validated("batch_iter", config),
+        })
+    }
+}
+
+impl<I, R> Iterator for BatchIter<I>
 where
+    I: Iterator<Item = R>,
     R: Into<AppendRecord>,
 {
-    if let Some(ref token) = config.fencing_token {
-        token.validate()?;
+    type Item = Result<AppendInput, ValidationError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.core
+            .next_with(|| self.records.next().map(|r| Ok::<_, Infallible>(r.into())))
+            .map(|res| res.map_err(TryBatchError::into_validation))
     }
-    let iter = records.into_iter();
-    let initial_cap = iter.size_hint().0.min(config.max_batch_records);
-    let mut inputs = Vec::new();
-    let mut match_seq = MatchSeqState::from_option(config.match_seq_num);
-    let mut acc = BatchAccumulator::with_capacity(
-        config.max_batch_records,
-        config.max_batch_bytes,
-        config.fencing_token,
-        initial_cap,
-    );
+}
 
-    for item in iter {
-        let record = item.map_err(TryBatchError::Input)?.into();
-        record.validate_for_write()?;
-        let record_bytes = record.metered_bytes();
-        validate_record_size(record_bytes, config.max_batch_bytes)?;
+impl<I, R> FusedIterator for BatchIter<I>
+where
+    I: Iterator<Item = R>,
+    R: Into<AppendRecord>,
+{
+}
 
-        if !acc.is_empty() && acc.would_overflow(record_bytes) {
-            inputs.push(acc.take());
-        }
-
-        let seq = match_seq.claim_next()?;
-        acc.push(record, record_bytes, seq);
-
-        if acc.is_full() {
-            inputs.push(acc.take());
-        }
+impl<I> fmt::Debug for BatchIter<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BatchIter")
+            .field("accumulator", &self.core.acc)
+            .field("exhausted", &self.core.exhausted)
+            .finish_non_exhaustive()
     }
+}
 
-    if !acc.is_empty() {
-        inputs.push(acc.take());
+/// A lazy [`Iterator`] that batches records from a fallible iterator (`Result<R, E>`) into
+/// [`AppendInput`]s.
+///
+/// Respects `max_batch_records`, `max_batch_bytes`, `fencing_token`, and auto-incrementing
+/// `match_seq_num` from [`BatchingConfig`] (`linger` is ignored). Pulls from the input iterator
+/// only as batches are requested.
+///
+/// If the input iterator yields an error or a record fails validation, any partial batch is
+/// dropped, the error is yielded once, and the iterator terminates.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct TryBatchIter<I> {
+    records: I,
+    core: BatchIterCore,
+}
+
+impl<I> TryBatchIter<I> {
+    /// Create a new [`TryBatchIter`] over a fallible iterator of records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `config` is invalid (such as `max_batch_records`,
+    /// `max_batch_bytes`, or `fencing_token` out of range).
+    pub fn new<R, E>(
+        records: impl IntoIterator<IntoIter = I, Item = Result<R, E>>,
+        config: BatchingConfig,
+    ) -> Result<Self, ValidationError>
+    where
+        I: Iterator<Item = Result<R, E>>,
+        R: Into<AppendRecord>,
+    {
+        config
+            .validate()
+            .map_err(|e| batch_validation_error("try_batch_iter", e))?;
+        Ok(Self {
+            records: records.into_iter(),
+            core: BatchIterCore::from_validated("try_batch_iter", config),
+        })
     }
+}
 
-    Ok(inputs)
+impl<I, R, E> Iterator for TryBatchIter<I>
+where
+    I: Iterator<Item = Result<R, E>>,
+    R: Into<AppendRecord>,
+{
+    type Item = Result<AppendInput, TryBatchError<E>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.core
+            .next_with(|| self.records.next().map(|res| res.map(Into::into)))
+    }
+}
+
+impl<I, R, E> FusedIterator for TryBatchIter<I>
+where
+    I: Iterator<Item = Result<R, E>>,
+    R: Into<AppendRecord>,
+{
+}
+
+impl<I> fmt::Debug for TryBatchIter<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TryBatchIter")
+            .field("accumulator", &self.core.acc)
+            .field("exhausted", &self.core.exhausted)
+            .finish_non_exhaustive()
+    }
+}
+
+fn batch_validation_error(op: &'static str, err: ValidationError) -> ValidationError {
+    ValidationError::new(format!("{op}: {err}"))
 }
 
 pin_project! {
@@ -351,15 +832,20 @@ pin_project! {
 
 impl<S> Batcher<S> {
     /// Create a new [`Batcher`] over an infallible stream of records.
-    pub fn new<R>(records: S, config: BatcherConfig) -> Self
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `config` is invalid (such as `max_batch_records`,
+    /// `max_batch_bytes`, or `fencing_token` out of range).
+    pub fn new<R>(records: S, config: BatchingConfig) -> Result<Self, ValidationError>
     where
         S: Stream<Item = R>,
         R: Into<AppendRecord>,
     {
-        Self {
+        Ok(Self {
             records,
-            core: BatcherCore::new(config),
-        }
+            core: BatcherCore::new("batcher", config)?,
+        })
     }
 
     /// Return the next completed batch, or `None` when the input stream ends.
@@ -367,6 +853,11 @@ impl<S> Batcher<S> {
     /// # Cancel safety
     ///
     /// This method is cancel safe and can be used inside [`tokio::select!`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if polling needs to wait on a non-zero `linger` timer outside a Tokio runtime with
+    /// time enabled.
     pub async fn next<R>(&mut self) -> Option<Result<AppendInput, ValidationError>>
     where
         S: Stream<Item = R> + Unpin,
@@ -376,6 +867,8 @@ impl<S> Batcher<S> {
     }
 }
 
+/// Polling [`Stream`] directly requires an active Tokio runtime with time enabled when waiting on
+/// a non-zero `linger` timer, and behaves identically to [`Batcher::next`].
 impl<S, R> Stream for Batcher<S>
 where
     S: Stream<Item = R>,
@@ -385,19 +878,13 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
-        match this
-            .core
+        this.core
             .poll_next_with(cx, |cx| match this.records.as_mut().poll_next(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Ready(Some(record)) => Poll::Ready(Some(Ok::<_, Infallible>(record.into()))),
-            }) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok(input))) => Poll::Ready(Some(Ok(input))),
-            Poll::Ready(Some(Err(TryBatchError::Validation(err)))) => Poll::Ready(Some(Err(err))),
-            Poll::Ready(Some(Err(TryBatchError::Input(never)))) => match never {},
-        }
+            })
+            .map(|opt| opt.map(|res| res.map_err(TryBatchError::into_validation)))
     }
 }
 
@@ -430,15 +917,20 @@ pin_project! {
 
 impl<S> TryBatcher<S> {
     /// Create a new [`TryBatcher`] over a fallible stream of records.
-    pub fn new<R, E>(records: S, config: BatcherConfig) -> Self
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `config` is invalid (such as `max_batch_records`,
+    /// `max_batch_bytes`, or `fencing_token` out of range).
+    pub fn new<R, E>(records: S, config: BatchingConfig) -> Result<Self, ValidationError>
     where
         S: Stream<Item = Result<R, E>>,
         R: Into<AppendRecord>,
     {
-        Self {
+        Ok(Self {
             records,
-            core: BatcherCore::new(config),
-        }
+            core: BatcherCore::new("try_batcher", config)?,
+        })
     }
 
     /// Return the next completed batch, or `None` when the input stream ends.
@@ -446,6 +938,11 @@ impl<S> TryBatcher<S> {
     /// # Cancel safety
     ///
     /// This method is cancel safe and can be used inside [`tokio::select!`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if polling needs to wait on a non-zero `linger` timer outside a Tokio runtime with
+    /// time enabled.
     pub async fn next<R, E>(&mut self) -> Option<Result<AppendInput, TryBatchError<E>>>
     where
         S: Stream<Item = Result<R, E>> + Unpin,
@@ -455,6 +952,8 @@ impl<S> TryBatcher<S> {
     }
 }
 
+/// Polling [`Stream`] directly requires an active Tokio runtime with time enabled when waiting on
+/// a non-zero `linger` timer, and behaves identically to [`TryBatcher::next`].
 impl<S, R, E> Stream for TryBatcher<S>
 where
     S: Stream<Item = Result<R, E>>,
@@ -487,8 +986,8 @@ where
 impl<S> fmt::Debug for Batcher<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Batcher")
-            .field("config", &self.core.config)
-            .field("buffered_records", &self.core.acc.len())
+            .field("accumulator", &self.core.acc)
+            .field("linger", &self.core.linger.duration())
             .field("terminated", &self.core.terminated)
             .finish_non_exhaustive()
     }
@@ -497,215 +996,42 @@ impl<S> fmt::Debug for Batcher<S> {
 impl<S> fmt::Debug for TryBatcher<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TryBatcher")
-            .field("config", &self.core.config)
-            .field("buffered_records", &self.core.acc.len())
+            .field("accumulator", &self.core.acc)
+            .field("linger", &self.core.linger.duration())
             .field("terminated", &self.core.terminated)
             .finish_non_exhaustive()
     }
 }
 
-pub(crate) struct BatchAccumulator {
-    max_batch_records: usize,
-    max_batch_bytes: usize,
-    fencing_token: Option<FencingToken>,
-    records: Vec<AppendRecord>,
-    next_cap: usize,
-    metered_bytes: usize,
-    batch_match_seq: Option<u64>,
-}
-
-impl BatchAccumulator {
-    pub(crate) fn with_capacity(
-        max_batch_records: usize,
-        max_batch_bytes: usize,
-        fencing_token: Option<FencingToken>,
-        cap: usize,
-    ) -> Self {
-        Self {
-            max_batch_records,
-            max_batch_bytes,
-            fencing_token,
-            records: Vec::with_capacity(cap),
-            next_cap: 0,
-            metered_bytes: 0,
-            batch_match_seq: None,
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
-    pub(crate) fn is_full(&self) -> bool {
-        self.records.len() >= self.max_batch_records || self.metered_bytes >= self.max_batch_bytes
-    }
-
-    pub(crate) fn would_overflow(&self, record_bytes: usize) -> bool {
-        self.records.len() + 1 > self.max_batch_records
-            || self.metered_bytes + record_bytes > self.max_batch_bytes
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        record: AppendRecord,
-        record_bytes: usize,
-        match_seq_num: Option<u64>,
-    ) {
-        if self.records.is_empty() {
-            if self.next_cap > 0 {
-                self.records.reserve_exact(self.next_cap);
-            }
-            self.batch_match_seq = match_seq_num;
-        }
-        self.metered_bytes += record_bytes;
-        self.records.push(record);
-    }
-
-    pub(crate) fn take(&mut self) -> AppendInput {
-        self.next_cap = self.records.len().min(self.max_batch_records);
-        let records = std::mem::take(&mut self.records);
-        let metered_bytes = std::mem::take(&mut self.metered_bytes);
-        let mut input = AppendInput::new(AppendRecordBatch::from_parts(records, metered_bytes));
-        if let Some(seq) = self.batch_match_seq.take() {
-            input = input.with_match_seq_num(seq);
-        }
-        if let Some(ref token) = self.fencing_token {
-            input = input.with_fencing_token(token.clone());
-        }
-        input
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.records = Vec::new();
-        self.next_cap = 0;
-        self.metered_bytes = 0;
-        self.batch_match_seq = None;
-    }
-}
-
-/// Reusable linger timer shared by [`BatcherCore`] and [`Producer`](crate::producer::Producer).
-///
-/// Tracks the logical deadline separately from the Tokio timer wheel so records arriving before
-/// the deadline never reset a `Sleep` unnecessarily.
-pub(crate) struct Linger {
-    duration: Duration,
-    deadline: Option<Instant>,
-    sleep: Option<Pin<Box<Sleep>>>,
-}
-
-impl Linger {
-    pub(crate) fn new(duration: Duration) -> Self {
-        Self {
-            duration,
-            deadline: None,
-            sleep: None,
-        }
-    }
-
-    pub(crate) fn is_zero(&self) -> bool {
-        self.duration.is_zero()
-    }
-
-    pub(crate) fn arm_from(&mut self, started_at: Instant) {
-        if !self.duration.is_zero() {
-            self.deadline = started_at.checked_add(self.duration);
-        }
-    }
-
-    pub(crate) fn arm_now(&mut self) {
-        self.arm_from(Instant::now());
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.deadline = None;
-    }
-
-    pub(crate) fn elapsed(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
-    }
-
-    fn ensure_sleep(&mut self) -> Option<Pin<&mut Sleep>> {
-        let deadline = self.deadline?;
-        let sleep = self
-            .sleep
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-        if sleep.deadline() != deadline {
-            sleep.as_mut().reset(deadline);
-        }
-        Some(sleep.as_mut())
-    }
-
-    pub(crate) fn poll_sleep(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(deadline) = self.deadline else {
-            return false;
-        };
-        if Instant::now() >= deadline {
-            return true;
-        }
-        self.ensure_sleep()
-            .is_some_and(|sleep| sleep.poll(cx).is_ready())
-    }
-
-    pub(crate) fn is_armed(&self) -> bool {
-        self.deadline.is_some()
-    }
-
-    pub(crate) async fn wait(&mut self) {
-        match self.ensure_sleep() {
-            Some(sleep) => sleep.await,
-            None => std::future::pending().await,
-        }
-    }
-}
-
 struct BatcherCore {
-    config: BatcherConfig,
+    op: &'static str,
     acc: BatchAccumulator,
-    match_seq: MatchSeqState,
-    overflowed_record: Option<(AppendRecord, usize, Instant)>,
+    overflowed_record: Option<(AppendRecord, usize)>,
     linger: Linger,
     exhausted: bool,
     terminated: bool,
 }
 
 impl BatcherCore {
-    fn new(config: BatcherConfig) -> Self {
-        let match_seq = MatchSeqState::from_option(config.match_seq_num);
-        let acc = BatchAccumulator::with_capacity(
-            config.max_batch_records,
-            config.max_batch_bytes,
-            config.fencing_token.clone(),
-            0,
-        );
+    fn new(op: &'static str, config: BatchingConfig) -> Result<Self, ValidationError> {
+        config
+            .validate()
+            .map_err(|e| batch_validation_error(op, e))?;
         let linger = Linger::new(config.linger);
-        Self {
-            config,
+        let acc = BatchAccumulator::from_validated_config(config);
+        Ok(Self {
+            op,
             acc,
-            match_seq,
             overflowed_record: None,
             linger,
             exhausted: false,
             terminated: false,
-        }
-    }
-
-    fn push_record(
-        &mut self,
-        record: AppendRecord,
-        record_bytes: usize,
-    ) -> Result<(), ValidationError> {
-        let seq = self.match_seq.claim_next()?;
-        self.acc.push(record, record_bytes, seq);
-        Ok(())
+        })
     }
 
     fn take_batch(&mut self) -> AppendInput {
         self.linger.disarm();
-        self.acc.take()
+        self.acc.take().expect("take_batch called on empty batch")
     }
 
     fn fail<E>(
@@ -719,6 +1045,14 @@ impl BatcherCore {
         Poll::Ready(Some(Err(err)))
     }
 
+    fn fail_validation<E>(
+        &mut self,
+        err: ValidationError,
+    ) -> Poll<Option<Result<AppendInput, TryBatchError<E>>>> {
+        let err = batch_validation_error(self.op, err);
+        self.fail(TryBatchError::Validation(err))
+    }
+
     fn poll_next_with<E>(
         &mut self,
         cx: &mut Context<'_>,
@@ -728,23 +1062,23 @@ impl BatcherCore {
             self.terminated = true;
             return Poll::Ready(None);
         }
-        if let Some(ref token) = self.config.fencing_token
-            && let Err(err) = token.validate()
-        {
-            return self.fail(TryBatchError::Validation(err));
-        }
 
         // Seed from a previously overflowed record before polling the input again.
+        // Its linger starts now, once the emitted batch has been consumed (`A5b`).
         if self.acc.is_empty()
-            && let Some((record, record_bytes, arrived_at)) = self.overflowed_record.take()
+            && let Some((record, record_bytes)) = self.overflowed_record.take()
         {
-            if let Err(err) = self.push_record(record, record_bytes) {
-                return self.fail(TryBatchError::Validation(err));
+            match self.acc.try_push_validated_bytes(record, record_bytes) {
+                Ok(InternalPush::Pushed) => {}
+                Ok(InternalPush::Full(_, _)) => {
+                    unreachable!("validated overflow record must fit in empty accumulator");
+                }
+                Err(err) => return self.fail_validation(err),
             }
             if self.acc.is_full() {
                 return Poll::Ready(Some(Ok(self.take_batch())));
             }
-            self.linger.arm_from(arrived_at);
+            self.linger.arm_now();
         }
 
         loop {
@@ -752,42 +1086,27 @@ impl BatcherCore {
             // before pulling another input record (without touching the timer wheel per record).
             // For zero linger, poll ready input records first so burst submissions coalesce into a
             // single batch within the same tick.
-            if !self.acc.is_empty() && !self.linger.is_zero() && self.linger.elapsed() {
+            if !self.acc.is_empty() && self.linger.elapsed() {
                 return Poll::Ready(Some(Ok(self.take_batch())));
             }
 
             match poll_input(cx) {
                 Poll::Ready(Some(Ok(record))) => {
-                    if let Err(err) = record.validate_for_write() {
-                        return self.fail(TryBatchError::Validation(err));
-                    }
-                    let record_bytes = record.metered_bytes();
-                    if let Err(err) =
-                        validate_record_size(record_bytes, self.config.max_batch_bytes)
-                    {
-                        return self.fail(TryBatchError::Validation(err));
-                    }
-
-                    // Flush any valid pending batch before either overflowing batch limits or
-                    // triggering a `match_seq_num` overflow error (`A5b`).
-                    if !self.acc.is_empty()
-                        && (self.acc.would_overflow(record_bytes) || self.match_seq.is_exhausted())
-                    {
-                        self.overflowed_record = Some((record, record_bytes, Instant::now()));
-                        return Poll::Ready(Some(Ok(self.take_batch())));
-                    }
-
                     let was_empty = self.acc.is_empty();
-                    if let Err(err) = self.push_record(record, record_bytes) {
-                        return self.fail(TryBatchError::Validation(err));
-                    }
-
-                    if self.acc.is_full() {
-                        return Poll::Ready(Some(Ok(self.take_batch())));
-                    }
-
-                    if was_empty {
-                        self.linger.arm_now();
+                    match self.acc.try_push_metered(record) {
+                        Ok(InternalPush::Pushed) => {
+                            if self.acc.is_full() {
+                                return Poll::Ready(Some(Ok(self.take_batch())));
+                            }
+                            if was_empty {
+                                self.linger.arm_now();
+                            }
+                        }
+                        Ok(InternalPush::Full(overflow, record_bytes)) => {
+                            self.overflowed_record = Some((overflow, record_bytes));
+                            return Poll::Ready(Some(Ok(self.take_batch())));
+                        }
+                        Err(err) => return self.fail_validation(err),
                     }
                 }
                 Poll::Ready(Some(Err(err))) => {
@@ -822,79 +1141,19 @@ mod tests {
     };
 
     use assert_matches::assert_matches;
-    use futures_util::{StreamExt, TryStreamExt};
+    use futures_util::StreamExt;
 
     use super::*;
-
-    // spec: r1 A5, A5b
-    #[tokio::test]
-    async fn batches_respect_count_limit_and_advance_match_seq_num() -> Result<(), ValidationError>
-    {
-        let empty: Vec<_> = Batcher::new(
-            futures_util::stream::iter(Vec::<AppendRecord>::new()),
-            BatcherConfig::new(),
-        )
-        .collect()
-        .await;
-        assert!(empty.is_empty());
-
-        let records: Vec<_> = (0..10)
-            .map(|i| AppendRecord::new(format!("record{i}")))
-            .collect::<Result<_, _>>()?;
-        let token: FencingToken = "tok".parse()?;
-        let config = BatcherConfig::new()
-            .with_max_batch_records(3)?
-            .with_fencing_token(token.clone())
-            .with_match_seq_num(10);
-        let inputs: Vec<_> = Batcher::new(futures_util::stream::iter(records), config)
-            .try_collect()
-            .await?;
-
-        assert_eq!(inputs.len(), 4);
-        assert_eq!(inputs[0].records().len(), 3);
-        assert_eq!(inputs[0].match_seq_num(), Some(10));
-        assert_eq!(inputs[0].fencing_token(), Some(&token));
-        assert_eq!(inputs[1].records().len(), 3);
-        assert_eq!(inputs[1].match_seq_num(), Some(13));
-        assert_eq!(inputs[2].records().len(), 3);
-        assert_eq!(inputs[2].match_seq_num(), Some(16));
-        assert_eq!(inputs[3].records().len(), 1);
-        assert_eq!(inputs[3].match_seq_num(), Some(19));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn batches_respect_bytes_limit() -> Result<(), ValidationError> {
-        let records: Vec<_> = (0..10)
-            .map(|i| AppendRecord::new(format!("record{i}")))
-            .collect::<Result<_, _>>()?;
-        let single_record_bytes = records[0].metered_bytes();
-        let max_batch_bytes = single_record_bytes * 3;
-
-        let config = BatcherConfig::new().with_max_batch_bytes(max_batch_bytes)?;
-        let inputs: Vec<_> = Batcher::new(futures_util::stream::iter(records), config)
-            .try_collect()
-            .await?;
-
-        assert_eq!(inputs.len(), 4);
-        assert_eq!(inputs[0].metered_bytes(), max_batch_bytes);
-        assert_eq!(inputs[1].metered_bytes(), max_batch_bytes);
-        assert_eq!(inputs[2].metered_bytes(), max_batch_bytes);
-        assert_eq!(inputs[3].metered_bytes(), single_record_bytes);
-
-        Ok(())
-    }
 
     // spec: r1 A5, A5b
     #[tokio::test(start_paused = true)]
     async fn batches_flush_after_linger_when_stream_remains_open() -> Result<(), ValidationError> {
         let records: Vec<_> = (0..2)
             .map(|i| AppendRecord::new(format!("record{i}")))
-            .collect::<Result<_, _>>()?;
+            .collect();
         let records = futures_util::stream::iter(records).chain(futures_util::stream::pending());
-        let config = BatcherConfig::new().with_linger(Duration::from_millis(5));
-        let mut batcher = Batcher::new(records, config);
+        let config = BatchingConfig::new().with_linger(Duration::from_millis(5));
+        let mut batcher = Batcher::new(records, config)?;
         let next_batch = tokio::spawn(async move { batcher.next().await });
 
         tokio::task::yield_now().await;
@@ -907,43 +1166,17 @@ mod tests {
 
     // spec: r1 A5b
     #[tokio::test]
-    async fn oversized_record_drops_partial_batch_and_errors_immediately()
-    -> Result<(), ValidationError> {
-        let small = AppendRecord::new("ok")?; // 10 metered bytes
-        let oversized = AppendRecord::new("hello-world-too-big")?;
-        let record_bytes = oversized.metered_bytes();
-        let max_batch_bytes = 20;
-
-        let config = BatcherConfig::new().with_max_batch_bytes(max_batch_bytes)?;
-        let results: Vec<_> =
-            Batcher::new(futures_util::stream::iter(vec![small, oversized]), config)
-                .collect()
-                .await;
-
-        // Partial batch containing `small` MUST be dropped and error surfaced immediately (A5b).
-        assert_eq!(results.len(), 1);
-        assert_matches!(&results[0], Err(err) => {
-            assert_eq!(
-                err.to_string(),
-                format!("record size in metered bytes ({record_bytes}) exceeds max_batch_bytes ({max_batch_bytes})")
-            );
-        });
-        Ok(())
-    }
-
-    // spec: r1 A5b
-    #[tokio::test]
     async fn batcher_does_not_read_input_while_completed_batch_waits() -> Result<(), ValidationError>
     {
         let polls = Arc::new(AtomicUsize::new(0));
         let polls_clone = polls.clone();
         let source = futures_util::stream::iter(0..5).map(move |i| {
             polls_clone.fetch_add(1, Ordering::SeqCst);
-            AppendRecord::new(format!("r{i}")).unwrap()
+            AppendRecord::new(format!("r{i}"))
         });
 
-        let config = BatcherConfig::new().with_max_batch_records(2)?;
-        let mut batcher = Batcher::new(source, config);
+        let config = BatchingConfig::new().with_max_batch_records(2);
+        let mut batcher = Batcher::new(source, config)?;
 
         let first = batcher.next().await.unwrap()?;
         assert_eq!(first.records().len(), 2);
@@ -962,80 +1195,413 @@ mod tests {
     }
 
     // spec: r1 A5, A5b
-    #[tokio::test]
-    async fn match_seq_num_overflow_flushes_valid_batch_then_errors() -> Result<(), ValidationError>
-    {
-        let records: Vec<_> = (0..3)
-            .map(|i| AppendRecord::new(format!("r{i}")))
-            .collect::<Result<_, _>>()?;
-        let config = BatcherConfig::new()
-            .with_max_batch_records(5)?
-            .with_match_seq_num(u64::MAX - 2);
-        let results: Vec<_> = Batcher::new(futures_util::stream::iter(records), config)
-            .collect()
-            .await;
-
-        // First two records have seq_num u64::MAX - 2 and u64::MAX - 1 (end = u64::MAX), valid.
-        // The third record would push end past u64::MAX, so the valid 2-record batch is
-        // emitted first and the third record yields a ValidationError (`A5`, `A5b`).
-        assert_eq!(results.len(), 2);
-        assert_matches!(&results[0], Ok(input) => {
-            assert_eq!(input.records().len(), 2);
-            assert_eq!(input.match_seq_num(), Some(u64::MAX - 2));
-        });
-        assert_matches!(&results[1], Err(err) => {
-            assert!(err.to_string().contains("match_seq_num"));
-        });
-
-        // Starting directly at u64::MAX overflows on the first record.
-        let overflow_first: Vec<_> = Batcher::new(
-            futures_util::stream::iter([AppendRecord::new("x")?]),
-            BatcherConfig::new().with_match_seq_num(u64::MAX),
-        )
-        .collect()
-        .await;
-        assert_eq!(overflow_first.len(), 1);
-        assert!(overflow_first[0].is_err());
+    #[tokio::test(start_paused = true)]
+    async fn batcher_emits_immediately_when_fewer_than_8_bytes_remain()
+    -> Result<(), ValidationError> {
+        // Fewer than 8 bytes remaining in max_batch_bytes -> full immediately without linger.
+        let r1 = AppendRecord::new("abcdef"); // 14 metered bytes
+        let stream = futures_util::stream::iter([r1]).chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            stream,
+            BatchingConfig::new()
+                .with_max_batch_bytes(21) // 21 - 14 = 7 < 8
+                .with_linger(Duration::from_secs(60)),
+        )?;
+        let batch = tokio::time::timeout(Duration::from_millis(1), batcher.next())
+            .await
+            .expect("must emit immediately without waiting for linger")
+            .unwrap()?;
+        assert_eq!(batch.records().len(), 1);
         Ok(())
     }
 
     // spec: r1 A5b
-    #[tokio::test]
-    async fn try_batcher_drops_partial_batch_on_input_error() -> Result<(), ValidationError> {
-        let items: Vec<Result<AppendRecord, &'static str>> =
-            vec![Ok(AppendRecord::new("ok")?), Err("boom")];
-        let mut batcher = TryBatcher::new(futures_util::stream::iter(items), BatcherConfig::new());
+    #[tokio::test(start_paused = true)]
+    async fn batcher_overflow_record_starts_fresh_linger_after_emitted_batch_consumed()
+    -> Result<(), ValidationError> {
+        // Each record is 14 bytes; max_batch_bytes = 25 leaves 11 >= 8 bytes after one record
+        // (not full on its own), while r2 (14 bytes) overflows r1 (14 + 14 = 28 > 25).
+        let r1 = AppendRecord::new("abcdef");
+        let r2 = AppendRecord::new("ghijkl");
+        let stream = futures_util::stream::iter([r1, r2]).chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            stream,
+            BatchingConfig::new()
+                .with_max_batch_bytes(25)
+                .with_linger(Duration::from_millis(50)),
+        )?;
 
-        assert!(!batcher.is_terminated());
-        assert_matches!(
-            batcher.next().await,
-            Some(Err(TryBatchError::Input("boom")))
-        );
-        assert!(!batcher.is_terminated());
-        assert!(batcher.next().await.is_none());
-        assert!(batcher.is_terminated());
+        let first = batcher.next().await.unwrap()?;
+        assert_eq!(first.records().len(), 1);
+
+        // Wait 100ms BEFORE polling for the next batch: r2's linger must NOT start until the
+        // consumer polls again after consuming `first` (`A5b`).
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let next_fut = batcher.next();
+        tokio::pin!(next_fut);
+        assert!(futures_util::poll!(next_fut.as_mut()).is_pending());
+
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(futures_util::poll!(next_fut.as_mut()).is_pending());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let second = next_fut.await.unwrap()?;
+        assert_eq!(second.records().len(), 1);
         Ok(())
     }
 
     #[test]
-    fn batch_iter_and_try_batch_iter_batch_in_memory() -> Result<(), ValidationError> {
-        let records: Vec<_> = (0..5)
-            .map(|i| AppendRecord::new(format!("r{i}")))
-            .collect::<Result<_, _>>()?;
-        let inputs = batch_iter(
-            records.clone(),
-            BatcherConfig::new()
-                .with_max_batch_records(2)?
-                .with_match_seq_num(100),
-        )?;
-        assert_eq!(inputs.len(), 3);
-        assert_eq!(inputs[0].match_seq_num(), Some(100));
-        assert_eq!(inputs[1].match_seq_num(), Some(102));
-        assert_eq!(inputs[2].match_seq_num(), Some(104));
+    fn batcher_linger_rebinds_across_tokio_runtimes() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input = futures_util::stream::once(std::future::ready(AppendRecord::new("a")))
+            .chain(futures_util::stream::pending());
+        let mut batcher = Batcher::new(
+            input,
+            BatchingConfig::new().with_linger(Duration::from_millis(40)),
+        )
+        .unwrap();
 
-        let err = try_batch_iter([Ok(records[0].clone()), Err("boom")], BatcherConfig::new())
+        rt1.block_on(async {
+            let next = batcher.next();
+            tokio::pin!(next);
+            assert!(futures_util::poll!(next.as_mut()).is_pending());
+        });
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt2.block_on(async {
+            let batch = tokio::time::timeout(Duration::from_secs(1), batcher.next())
+                .await
+                .expect("linger timer must rebind to the new Tokio runtime")
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.records().len(), 1);
+        });
+    }
+
+    // spec: r1 C2, A2a, A2c, A5
+    #[test]
+    fn batch_accumulator_limits_budget_validation_and_reuse() {
+        let mut acc = BatchAccumulator::new();
+        assert_eq!(acc.limits(), BatchLimits::MAX);
+        assert!(acc.is_empty());
+        assert_eq!(acc.len(), 0);
+        assert_eq!(acc.metered_bytes(), 0);
+        assert_eq!(acc.remaining_records(), BatchLimits::MAX.records);
+        assert_eq!(acc.remaining_bytes(), BatchLimits::MAX.bytes);
+        assert!(!acc.is_full());
+        assert!(!acc.can_fit_bytes(usize::MAX));
+        assert!(acc.take().is_none());
+        assert!(BatchAccumulator::default().finish().is_none());
+
+        // Out-of-range limits and configs fail eagerly with operation context (`E7`).
+        let err = BatchAccumulator::from_limits(BatchLimits {
+            records: 0,
+            ..BatchLimits::MAX
+        })
+        .unwrap_err();
+        assert!(err.message.starts_with("batch_accumulator: "), "{err}");
+        assert!(
+            BatchAccumulator::from_limits(BatchLimits {
+                records: BatchLimits::MAX.records + 1,
+                ..BatchLimits::MAX
+            })
+            .is_err()
+        );
+        assert!(
+            BatchAccumulator::from_limits(BatchLimits {
+                bytes: 7,
+                ..BatchLimits::MAX
+            })
+            .is_err()
+        );
+        assert!(
+            BatchAccumulator::from_limits(BatchLimits {
+                bytes: BatchLimits::MAX.bytes + 1,
+                ..BatchLimits::MAX
+            })
+            .is_err()
+        );
+        let cfg_err = BatchAccumulator::from_config(BatchingConfig::new().with_max_batch_bytes(7))
             .unwrap_err();
-        assert_eq!(err, TryBatchError::Input("boom"));
+        assert!(
+            cfg_err.message.starts_with("batch_accumulator: "),
+            "{cfg_err}"
+        );
+        // Batcher / BatchIter keep their own single E7 prefix (not double-prefixed).
+        let batcher_err = Batcher::new(
+            futures_util::stream::empty::<AppendRecord>(),
+            BatchingConfig::new().with_max_batch_records(0),
+        )
+        .unwrap_err();
+        assert!(
+            batcher_err.message.starts_with("batcher: ")
+                && !batcher_err.message.contains("batch_accumulator:"),
+            "{batcher_err}"
+        );
+
+        // Exact boundary limits succeed.
+        assert!(BatchAccumulator::from_limits(BatchLimits::MIN).is_ok());
+        assert!(BatchAccumulator::from_limits(BatchLimits::MAX).is_ok());
+
+        // Byte-limited accumulator: 25 bytes fits one 14-byte record (11 >= 8 left -> not full),
+        // rejects a second 14-byte record with Full(record), and validates oversized/invalid
+        // records *before* checking remaining capacity without disturbing buffered state.
+        let mut acc = BatchAccumulator::from_limits(BatchLimits {
+            records: 3,
+            bytes: 25,
+        })
+        .unwrap();
+        let r1 = AppendRecord::new("abcdef"); // 14 bytes
+        let r2 = AppendRecord::new("ghijkl"); // 14 bytes
+        let r_small = AppendRecord::new("xy"); // 10 bytes (14 + 10 = 24 -> 1 byte left < 8 -> full)
+        assert!(acc.can_fit(&r1));
+        assert_eq!(acc.try_push(r1.clone()).unwrap(), BatchPush::Pushed);
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc.records(), std::slice::from_ref(&r1));
+        assert_eq!(acc.metered_bytes(), 14);
+        assert_eq!(acc.remaining_records(), 2);
+        assert_eq!(acc.remaining_bytes(), 11);
+        assert!(!acc.is_full());
+        assert!(!acc.can_fit(&r2));
+        assert!(acc.can_fit(&r_small));
+
+        // Invalid record (> limits.bytes) fails with ValidationError (`E7`), NOT Full, leaving r1
+        // intact.
+        let too_big = AppendRecord::new(vec![0u8; 18]); // 26 > 25 bytes
+        let err = acc.try_push(too_big).unwrap_err();
+        assert!(err.message.starts_with("batch_accumulator: "), "{err}");
+        assert_eq!(acc.len(), 1);
+
+        // Invalid fence command fails with ValidationError (`E7`), leaving r1 intact.
+        let bad_fence = AppendRecord::new(vec![b'z'; 37])
+            .with_headers([crate::types::Header::new("", "fence")]);
+        let err = BatchAccumulator::new().try_push(bad_fence).unwrap_err();
+        assert!(err.message.starts_with("batch_accumulator: "), "{err}");
+
+        // Valid overflowing record returns Full(r2), leaving r1 intact.
+        assert_eq!(
+            acc.try_push(r2.clone()).unwrap(),
+            BatchPush::Full(r2.clone())
+        );
+        assert_eq!(acc.len(), 1);
+
+        // Smaller record fits and makes remaining_bytes = 1 (< 8) -> is_full() == true.
+        assert!(acc.take_if_full().is_none());
+        assert_eq!(acc.try_push(r_small.clone()).unwrap(), BatchPush::Pushed);
+        assert_eq!(acc.remaining_bytes(), 1);
+        assert!(acc.is_full());
+
+        let first = acc.take_if_full().unwrap();
+        assert_eq!(first.records(), &[r1, r_small]);
+        assert_eq!(first.metered_bytes(), 24);
+        assert!(acc.is_empty());
+        assert!(acc.take_if_full().is_none());
+
+        // Returned overflow record now fits into the reset accumulator.
+        assert_eq!(acc.try_push(r2.clone()).unwrap(), BatchPush::Pushed);
+        let second = acc.finish().unwrap();
+        assert_eq!(second.records(), &[r2]);
+        assert_eq!(second.metered_bytes(), 14);
+    }
+
+    // spec: r1 A5
+    #[test]
+    fn batch_accumulator_fencing_match_seq_chaining_clear_and_overflow() {
+        let token: FencingToken = "tok-1".parse().unwrap();
+        let mut acc = BatchAccumulator::from_config(
+            BatchingConfig::new()
+                .with_max_batch_records(2)
+                .with_max_batch_bytes(25)
+                .with_fencing_token(token.clone())
+                .with_match_seq_num(10),
+        )
+        .unwrap();
+
+        assert_eq!(acc.fencing_token(), Some(&token));
+        assert_eq!(acc.match_seq_num(), Some(10));
+
+        assert_eq!(
+            acc.try_push(AppendRecord::new("a")).unwrap(),
+            BatchPush::Pushed
+        );
+        assert_eq!(acc.match_seq_num(), Some(10));
+
+        // clear() discards buffered records without advancing match_seq_num.
+        acc.clear();
+        assert!(acc.is_empty());
+        assert_eq!(acc.match_seq_num(), Some(10));
+
+        // Two records fit, take() stamps seq 10 and advances to 12.
+        assert_eq!(
+            acc.try_push(AppendRecord::new("a")).unwrap(),
+            BatchPush::Pushed
+        );
+        assert_eq!(
+            acc.try_push(AppendRecord::new("b")).unwrap(),
+            BatchPush::Pushed
+        );
+        assert!(acc.is_full());
+        let b1 = acc.take().unwrap();
+        assert_eq!(b1.match_seq_num(), Some(10));
+        assert_eq!(b1.fencing_token(), Some(&token));
+        assert_eq!(acc.match_seq_num(), Some(12));
+
+        // Overflow near u64::MAX:
+        // Case 1: record fits in partial batch -> fails without mutating partial batch.
+        let mut acc = BatchAccumulator::from_config(
+            BatchingConfig::new()
+                .with_max_batch_records(2)
+                .with_max_batch_bytes(64)
+                .with_match_seq_num(u64::MAX - 1),
+        )
+        .unwrap();
+        assert_eq!(
+            acc.try_push(AppendRecord::new("a")).unwrap(),
+            BatchPush::Pushed
+        );
+        assert!(acc.try_push(AppendRecord::new("b")).is_err());
+        assert_eq!(acc.len(), 1);
+        let emitted = acc.take().unwrap();
+        assert_eq!(emitted.match_seq_num(), Some(u64::MAX - 1));
+        assert_eq!(acc.match_seq_num(), Some(u64::MAX));
+        assert!(acc.try_push(AppendRecord::new("c")).is_err());
+
+        // Case 2: record does NOT fit in partial batch -> returns Full(record) first so partial
+        // batch with end == u64::MAX can be taken, then next push fails with overflow.
+        let mut acc = BatchAccumulator::from_config(
+            BatchingConfig::new()
+                .with_max_batch_records(2)
+                .with_max_batch_bytes(20)
+                .with_match_seq_num(u64::MAX - 1),
+        )
+        .unwrap();
+        assert_eq!(
+            acc.try_push(AppendRecord::new("aa")).unwrap(),
+            BatchPush::Pushed
+        ); // 10 bytes
+        let overflow_rec = AppendRecord::new("bbbbbbb"); // 15 bytes (> 10 remaining, <= 20 limit)
+        assert_eq!(
+            acc.try_push(overflow_rec.clone()).unwrap(),
+            BatchPush::Full(overflow_rec.clone())
+        );
+        let b_last = acc.take().unwrap();
+        assert_eq!(b_last.match_seq_num(), Some(u64::MAX - 1));
+        assert_eq!(b_last.records().len(), 1);
+        assert!(acc.try_push(overflow_rec).is_err());
+
+        // Case 3: starting at u64::MAX rejects the very first record with E7 operation context.
+        let mut acc =
+            BatchAccumulator::from_config(BatchingConfig::new().with_match_seq_num(u64::MAX))
+                .unwrap();
+        let err = acc.try_push(AppendRecord::new("a")).unwrap_err();
+        assert!(err.message.starts_with("batch_accumulator: "), "{err}");
+        assert!(acc.is_empty());
+
+        // Debug does not leak record bodies on BatchAccumulator or BatchPush::Full (L3).
+        let mut acc = BatchAccumulator::from_limits(BatchLimits {
+            records: 1,
+            ..BatchLimits::MAX
+        })
+        .unwrap();
+        let _ = acc
+            .try_push(AppendRecord::new("super-secret-body"))
+            .unwrap();
+        let dbg = format!("{acc:?}");
+        assert!(!dbg.contains("super-secret-body"), "{dbg}");
+
+        let full = acc
+            .try_push(AppendRecord::new("another-secret-body"))
+            .unwrap();
+        let full_dbg = format!("{full:?}");
+        assert!(!full_dbg.contains("another-secret-body"), "{full_dbg}");
+        assert!(full_dbg.contains("Full"), "{full_dbg}");
+    }
+
+    // spec: r1 C2, A5, A5b
+    #[test]
+    fn batch_iter_is_lazy_fused_and_respects_config() -> Result<(), ValidationError> {
+        // Invalid config fails before calling IntoIterator::into_iter() on either lazy constructor.
+        struct PanicIntoIter<T>(std::marker::PhantomData<T>);
+        impl<T> IntoIterator for PanicIntoIter<T> {
+            type Item = T;
+            type IntoIter = std::iter::Empty<T>;
+            fn into_iter(self) -> Self::IntoIter {
+                panic!("into_iter() must not be called when BatchingConfig is invalid");
+            }
+        }
+        assert!(
+            BatchIter::new(
+                PanicIntoIter::<AppendRecord>(std::marker::PhantomData),
+                BatchingConfig::new().with_max_batch_records(0),
+            )
+            .is_err()
+        );
+        assert!(
+            TryBatchIter::new(
+                PanicIntoIter::<Result<AppendRecord, &'static str>>(std::marker::PhantomData),
+                BatchingConfig::new().with_max_batch_records(0),
+            )
+            .is_err()
+        );
+
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let pulled_clone = pulled.clone();
+        let source = (0..5).map(move |i| {
+            pulled_clone.fetch_add(1, Ordering::SeqCst);
+            AppendRecord::new(format!("r{i}"))
+        });
+
+        let mut iter = BatchIter::new(source, BatchingConfig::new().with_max_batch_records(2))?;
+        assert_eq!(pulled.load(Ordering::SeqCst), 0);
+
+        let first = iter.next().unwrap()?;
+        assert_eq!(first.records().len(), 2);
+        assert_eq!(pulled.load(Ordering::SeqCst), 2);
+
+        let second = iter.next().unwrap()?;
+        assert_eq!(second.records().len(), 2);
+        assert_eq!(pulled.load(Ordering::SeqCst), 4);
+
+        let third = iter.next().unwrap()?;
+        assert_eq!(third.records().len(), 1);
+        assert_eq!(pulled.load(Ordering::SeqCst), 5);
+
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
+
+        // TryBatchIter validates config eagerly before polling the input iterator, and stays fused
+        // even over a non-fused iterator that yields again after None or Err.
+        let mut called = false;
+        let bad = TryBatchIter::new(
+            std::iter::from_fn(|| {
+                called = true;
+                Some(Err::<AppendRecord, _>("boom"))
+            }),
+            BatchingConfig::new().with_max_batch_records(0),
+        );
+        assert!(bad.is_err());
+        assert!(!called);
+
+        let mut step = 0usize;
+        let non_fused = std::iter::from_fn(move || {
+            step += 1;
+            match step {
+                1 => Some(Ok(AppendRecord::new("a"))),
+                2 => Some(Err("upstream")),
+                _ => Some(Ok(AppendRecord::new("should-never-be-polled"))),
+            }
+        });
+        let mut try_iter = TryBatchIter::new(non_fused, BatchingConfig::new())?;
+        assert_matches!(try_iter.next(), Some(Err(TryBatchError::Input("upstream"))));
+        assert!(try_iter.next().is_none());
+        assert!(try_iter.next().is_none());
         Ok(())
     }
 }

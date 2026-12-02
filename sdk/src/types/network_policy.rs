@@ -6,13 +6,14 @@ use s2_common::network_policy::{
 };
 
 use super::Page;
+use crate::error::ValidationError;
 
 /// Input for [`list_network_policies`](crate::S2::list_network_policies) operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListNetworkPoliciesInput {
-    prefix: NetworkPolicySlugPrefix,
-    start_after: NetworkPolicySlugStartAfter,
+    prefix: String,
+    start_after: String,
     limit: Option<usize>,
 }
 
@@ -24,13 +25,13 @@ impl ListNetworkPoliciesInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &NetworkPolicySlugPrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &NetworkPolicySlugStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
@@ -41,15 +42,24 @@ impl ListNetworkPoliciesInput {
     }
 
     /// Set the prefix used to filter network policies whose slugs begin with this value.
-    pub fn with_prefix(self, prefix: NetworkPolicySlugPrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated when passed to
+    /// [`S2::list_network_policies`](crate::S2::list_network_policies).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter network policies whose slugs are lexicographically greater
     /// than this value.
-    pub fn with_start_after(self, start_after: NetworkPolicySlugStartAfter) -> Self {
+    ///
+    /// Validated when passed to
+    /// [`S2::list_network_policies`](crate::S2::list_network_policies).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
     }
@@ -62,16 +72,44 @@ impl ListNetworkPoliciesInput {
         }
     }
 
-    pub(crate) fn set_start_after(&mut self, start_after: NetworkPolicySlugStartAfter) {
+    pub(crate) fn set_start_after(&mut self, start_after: String) {
         self.start_after = start_after;
     }
 
-    pub(crate) fn into_api(self) -> api::network_policy::ListNetworkPoliciesRequest {
-        api::network_policy::ListNetworkPoliciesRequest {
-            prefix: (!self.prefix.is_empty()).then_some(self.prefix),
-            start_after: (!self.start_after.is_empty()).then_some(self.start_after),
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2::list_network_policies`](crate::S2::list_network_policies). Calling `validate()`
+    /// directly lets callers reject invalid filters eagerly.
+    ///
+    /// `limit` is not validated client-side; values of `0` or above `1000` default to `1000` on
+    /// the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid network policy
+    /// slug prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<NetworkPolicySlugPrefix, NetworkPolicySlugStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
+    }
+
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::network_policy::ListNetworkPoliciesRequest, ValidationError> {
+        let prefix = (!self.prefix.is_empty())
+            .then(|| NetworkPolicySlugPrefix::try_from(self.prefix))
+            .transpose()?;
+        let start_after = (!self.start_after.is_empty())
+            .then(|| NetworkPolicySlugStartAfter::try_from(self.start_after))
+            .transpose()?;
+        Ok(api::network_policy::ListNetworkPoliciesRequest {
+            prefix,
+            start_after,
             limit: self.limit,
-        }
+        })
     }
 }
 
@@ -79,8 +117,8 @@ impl ListNetworkPoliciesInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct ListAllNetworkPoliciesInput {
-    prefix: NetworkPolicySlugPrefix,
-    start_after: NetworkPolicySlugStartAfter,
+    prefix: String,
+    start_after: String,
 }
 
 impl ListAllNetworkPoliciesInput {
@@ -91,28 +129,55 @@ impl ListAllNetworkPoliciesInput {
 
     /// Return the prefix filter.
     #[must_use]
-    pub fn prefix(&self) -> &NetworkPolicySlugPrefix {
+    pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
     /// Return the pagination cursor (`start_after`).
     #[must_use]
-    pub fn start_after(&self) -> &NetworkPolicySlugStartAfter {
+    pub fn start_after(&self) -> &str {
         &self.start_after
     }
 
     /// Set the prefix used to filter network policies whose slugs begin with this value.
-    pub fn with_prefix(self, prefix: NetworkPolicySlugPrefix) -> Self {
-        Self { prefix, ..self }
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_network_policies`](crate::S2::list_all_network_policies).
+    pub fn with_prefix(self, prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            ..self
+        }
     }
 
     /// Set the value used to filter network policies whose slugs are lexicographically greater
     /// than this value.
-    pub fn with_start_after(self, start_after: NetworkPolicySlugStartAfter) -> Self {
+    ///
+    /// Validated lazily on the first page fetch of
+    /// [`S2::list_all_network_policies`](crate::S2::list_all_network_policies).
+    pub fn with_start_after(self, start_after: impl Into<String>) -> Self {
         Self {
-            start_after,
+            start_after: start_after.into(),
             ..self
         }
+    }
+
+    /// Validate `prefix` and `start_after` for this list request.
+    ///
+    /// Enforces the same filter checks as
+    /// [`S2::list_all_network_policies`](crate::S2::list_all_network_policies), which validates
+    /// lazily on the first page fetch. Calling `validate()` directly lets callers reject invalid
+    /// filters eagerly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `prefix` or `start_after` is not a valid network policy
+    /// slug prefix or cursor.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        super::validate_list_filters::<NetworkPolicySlugPrefix, NetworkPolicySlugStartAfter>(
+            &self.prefix,
+            &self.start_after,
+        )
     }
 
     pub(crate) fn into_list_input(self) -> ListNetworkPoliciesInput {
@@ -148,11 +213,13 @@ impl CreateNetworkPolicyInput {
         &self.policy
     }
 
-    pub(crate) fn into_api(self) -> api::network_policy::CreateNetworkPolicyRequest {
-        api::network_policy::CreateNetworkPolicyRequest {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::network_policy::CreateNetworkPolicyRequest, ValidationError> {
+        Ok(api::network_policy::CreateNetworkPolicyRequest {
             slug: self.slug,
-            policy: self.policy.into_api(),
-        }
+            policy: self.policy.try_into_api()?,
+        })
     }
 }
 
@@ -163,6 +230,8 @@ pub enum PublicNetPolicy {
     /// Source addresses, between 1 and 32.
     Cidrs(Vec<Cidr>),
     /// A policy this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
@@ -182,12 +251,16 @@ impl PublicNetPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> MaybeKnown<api::network_policy::PublicNetPolicy> {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<MaybeKnown<api::network_policy::PublicNetPolicy>, ValidationError> {
         match self {
-            Self::Cidrs(cidrs) => {
-                MaybeKnown::Known(api::network_policy::PublicNetPolicy::Cidrs(cidrs))
-            }
-            Self::Unknown(name) => MaybeKnown::Unknown(name),
+            Self::Cidrs(cidrs) => Ok(MaybeKnown::Known(
+                api::network_policy::PublicNetPolicy::Cidrs(cidrs),
+            )),
+            Self::Unknown(name) => Err(ValidationError::new(format!(
+                "unrecognized public network policy variant {name:?} cannot be sent"
+            ))),
         }
     }
 }
@@ -223,6 +296,8 @@ pub enum PrivateNetPolicy {
     /// AWS PrivateLink.
     Aws(AwsPrivateNetPolicy),
     /// A policy this version of the SDK does not recognize, by its wire name.
+    ///
+    /// Sending an unrecognized variant as input fails with [`ValidationError`].
     Unknown(String),
 }
 
@@ -244,14 +319,20 @@ impl PrivateNetPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> MaybeKnown<api::network_policy::PrivateNetPolicy> {
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<MaybeKnown<api::network_policy::PrivateNetPolicy>, ValidationError> {
         match self {
-            Self::Aws(aws) => MaybeKnown::Known(api::network_policy::PrivateNetPolicy::Aws(
-                api::network_policy::AwsPrivateNetPolicy {
-                    vpce_ids: aws.vpce_ids,
-                },
+            Self::Aws(aws) => Ok(MaybeKnown::Known(
+                api::network_policy::PrivateNetPolicy::Aws(
+                    api::network_policy::AwsPrivateNetPolicy {
+                        vpce_ids: aws.vpce_ids,
+                    },
+                ),
             )),
-            Self::Unknown(name) => MaybeKnown::Unknown(name),
+            Self::Unknown(name) => Err(ValidationError::new(format!(
+                "unrecognized private network policy variant {name:?} cannot be sent"
+            ))),
         }
     }
 }
@@ -307,11 +388,19 @@ impl NetworkPolicy {
         }
     }
 
-    pub(crate) fn into_api(self) -> api::network_policy::NetworkPolicy {
-        api::network_policy::NetworkPolicy {
-            public_net: self.public_net.map(PublicNetPolicy::into_api),
-            private_net: self.private_net.map(PrivateNetPolicy::into_api),
-        }
+    pub(crate) fn try_into_api(
+        self,
+    ) -> Result<api::network_policy::NetworkPolicy, ValidationError> {
+        Ok(api::network_policy::NetworkPolicy {
+            public_net: self
+                .public_net
+                .map(PublicNetPolicy::try_into_api)
+                .transpose()?,
+            private_net: self
+                .private_net
+                .map(PrivateNetPolicy::try_into_api)
+                .transpose()?,
+        })
     }
 }
 
@@ -333,9 +422,9 @@ impl Page<NetworkPolicyInfo> {
     /// Returns `None` when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is
     /// empty.
     #[must_use]
-    pub fn next_start_after(&self) -> Option<NetworkPolicySlugStartAfter> {
+    pub fn next_start_after(&self) -> Option<String> {
         self.has_more
-            .then(|| self.values.last().map(|info| info.id.slug().clone().into()))
+            .then(|| self.values.last().map(|info| info.id.slug().to_string()))
             .flatten()
     }
 }

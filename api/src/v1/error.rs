@@ -94,19 +94,6 @@ impl ErrorCode {
         self.into()
     }
 
-    /// Whether this code represents an authentication, authorization, or missing/restricted token
-    /// error (`authn`, `permission_denied`, `access_token_not_found`, or `network_policy_denied`).
-    #[must_use]
-    pub fn is_auth_error(self) -> bool {
-        matches!(
-            self,
-            Self::Authn
-                | Self::PermissionDenied
-                | Self::AccessTokenNotFound
-                | Self::NetworkPolicyDenied
-        )
-    }
-
     /// HTTP status associated with this error code.
     #[must_use]
     pub fn status(self) -> http::StatusCode {
@@ -228,7 +215,7 @@ impl std::str::FromStr for ErrorCode {
             .iter()
             .copied()
             .find(|code| code.as_str() == s)
-            .ok_or_else(|| s2_common::ValidationError(format!("unknown error code: {s}")))
+            .ok_or_else(|| s2_common::ValidationError::new(format!("unknown error code: {s}")))
     }
 }
 

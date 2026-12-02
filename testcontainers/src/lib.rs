@@ -129,7 +129,7 @@ pub fn s2_config_for_endpoint(
     endpoint: impl AsRef<str>,
     access_token: impl Into<String>,
 ) -> Result<S2Config> {
-    let endpoints = S2Endpoints::for_endpoint(endpoint.as_ref())?;
+    let endpoints = S2Endpoints::single(endpoint.as_ref())?;
     Ok(S2Config::new(access_token).with_endpoints(endpoints))
 }
 
@@ -166,7 +166,7 @@ async fn wait_until_healthy(endpoint: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use s2_sdk::types::{BasinName, EnsureBasinInput, EnsureStreamInput, StreamName};
+    use s2_sdk::types::{BasinName, StreamName};
     use testcontainers::Image;
 
     use super::*;
@@ -203,10 +203,7 @@ mod tests {
 
         let client = s2.client().unwrap();
         let basin_name = "test-basin".parse::<BasinName>().unwrap();
-        let basin_out = client
-            .ensure_basin(EnsureBasinInput::new(basin_name.clone()))
-            .await
-            .unwrap();
+        let basin_out = client.ensure_basin(basin_name.clone()).await.unwrap();
         assert!(matches!(
             basin_out,
             s2_sdk::types::EnsureOutput::Created(info) if info.name == basin_name
@@ -214,10 +211,7 @@ mod tests {
 
         let basin = client.basin(basin_name.clone());
         let stream_name = "test-stream".parse::<StreamName>().unwrap();
-        let stream_out = basin
-            .ensure_stream(EnsureStreamInput::new(stream_name.clone()))
-            .await
-            .unwrap();
+        let stream_out = basin.ensure_stream(stream_name.clone()).await.unwrap();
         assert!(matches!(
             stream_out,
             s2_sdk::types::EnsureOutput::Created(info) if info.name == stream_name

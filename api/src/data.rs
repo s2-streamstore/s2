@@ -65,7 +65,7 @@ impl Format {
         Ok(match self {
             Format::Raw => s.into_bytes().into(),
             Format::Base64 => Base64::decode_vec(&s)
-                .map_err(|_| ValidationError("invalid Base64 encoding".to_owned()))?
+                .map_err(|_| ValidationError::new("invalid Base64 encoding"))?
                 .into(),
         })
     }
@@ -78,7 +78,7 @@ impl FromStr for Format {
         match s.trim() {
             "raw" | "json" => Ok(Self::Raw),
             "base64" | "json-binsafe" => Ok(Self::Base64),
-            _ => Err(ValidationError(s.to_string())),
+            _ => Err(ValidationError::new(s)),
         }
     }
 }

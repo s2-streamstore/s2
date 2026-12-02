@@ -60,7 +60,11 @@ impl TryFrom<AppendInput> for s2_common::stream::AppendInput {
         Ok(Self {
             records: s2_common::stream::AppendRecordBatch::try_from(records)?,
             match_seq_num,
-            fencing_token: fencing_token.map(TryInto::try_into).transpose()?,
+            fencing_token: fencing_token.map(TryInto::try_into).transpose().map_err(
+                |e: s2_common::record::FencingTokenTooLongError| {
+                    s2_common::ValidationError::new(e.to_string())
+                },
+            )?,
         })
     }
 }

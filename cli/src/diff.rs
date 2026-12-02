@@ -2,8 +2,8 @@
 
 use colored::Colorize;
 use s2_sdk::types::{
-    AccessTokenId, AccessTokenInfo, AccessTokenMatcher, AccessTokenScope, BasinConfig,
-    BasinMatcher, ReadWritePermissions, StreamConfig, StreamMatcher, Timestamp,
+    AccessTokenId, AccessTokenInfo, AccessTokenScope, BasinConfig, ReadWritePermissions,
+    ResourceSet, StreamConfig, Timestamp,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -351,7 +351,7 @@ impl From<crate::types::ResolvedStreamConfig> for StreamConfigView {
         Self {
             storage_class,
             retention_policy: match retention_policy {
-                s2_sdk::types::RetentionPolicy::Age(secs) => {
+                s2_sdk::types::RetentionPolicy::AgeSecs(secs) => {
                     compact_duration(std::time::Duration::from_secs(secs))
                 }
                 s2_sdk::types::RetentionPolicy::Infinite => "infinite".to_owned(),
@@ -428,7 +428,7 @@ struct OperationGroupsView {
 
 impl From<&AccessTokenScope> for AccessTokenScopeView {
     fn from(scope: &AccessTokenScope) -> Self {
-        let op_groups = scope.op_group_perms().unwrap_or_default();
+        let op_groups = scope.op_groups().unwrap_or_default();
         let mut ops = scope
             .ops()
             .iter()
@@ -436,28 +436,20 @@ impl From<&AccessTokenScope> for AccessTokenScopeView {
             .collect::<Vec<_>>();
         ops.sort();
 
+        fn resource_set_view<T: std::fmt::Display>(set: &ResourceSet<T>) -> String {
+            match set {
+                ResourceSet::None => "none".to_owned(),
+                ResourceSet::Exact(exact) => format!("exact: \"{exact}\""),
+                ResourceSet::Prefix(prefix) => format!("prefix: \"{prefix}\""),
+                ResourceSet::Unknown(kind) => kind.clone(),
+                _ => "unknown".to_owned(),
+            }
+        }
+
         Self {
-            basins: match scope.basins() {
-                BasinMatcher::None => "none".to_owned(),
-                BasinMatcher::Exact(exact) => format!("exact: \"{exact}\""),
-                BasinMatcher::Prefix(prefix) => format!("prefix: \"{prefix}\""),
-                BasinMatcher::Unknown(kind) => kind.clone(),
-                _ => "unknown".to_owned(),
-            },
-            streams: match scope.streams() {
-                StreamMatcher::None => "none".to_owned(),
-                StreamMatcher::Exact(exact) => format!("exact: \"{exact}\""),
-                StreamMatcher::Prefix(prefix) => format!("prefix: \"{prefix}\""),
-                StreamMatcher::Unknown(kind) => kind.clone(),
-                _ => "unknown".to_owned(),
-            },
-            access_tokens: match scope.access_tokens() {
-                AccessTokenMatcher::None => "none".to_owned(),
-                AccessTokenMatcher::Exact(exact) => format!("exact: \"{exact}\""),
-                AccessTokenMatcher::Prefix(prefix) => format!("prefix: \"{prefix}\""),
-                AccessTokenMatcher::Unknown(kind) => kind.clone(),
-                _ => "unknown".to_owned(),
-            },
+            basins: resource_set_view(scope.basins()),
+            streams: resource_set_view(scope.streams()),
+            access_tokens: resource_set_view(scope.access_tokens()),
             op_groups: OperationGroupsView {
                 account: permissions_view(op_groups.account()),
                 basin: permissions_view(op_groups.basin()),
@@ -809,7 +801,7 @@ mod tests {
     #[test]
     fn stream_views_resolve_defaults_and_format_durations() {
         let config = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(172_800))
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(172_800))
             .with_delete_on_empty(
                 s2_sdk::types::DeleteOnEmptyConfig::new().with_min_age_secs(3600),
             );
@@ -852,7 +844,7 @@ mod tests {
     fn omitted_and_explicit_defaults_render_identically() {
         let omitted = s2_sdk::types::StreamConfig::new();
         let explicit = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(604_800))
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(604_800))
             .with_timestamping(
                 s2_sdk::types::TimestampingConfig::new()
                     .with_mode(s2_sdk::types::TimestampingMode::ClientPrefer)
@@ -894,10 +886,10 @@ mod tests {
     fn basin_defaults_view_matches_equivalent_stream_view() {
         let basin = s2_sdk::types::BasinConfig::new().with_default_stream_config(
             s2_sdk::types::StreamConfig::new()
-                .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(259_200)),
+                .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(259_200)),
         );
         let stream = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(259_200));
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(259_200));
 
         assert_eq!(
             basin_stream_defaults_view(basin).expect("defaults view renders"),
@@ -910,7 +902,7 @@ mod tests {
         let infinite = s2_sdk::types::StreamConfig::new()
             .with_retention_policy(s2_sdk::types::RetentionPolicy::Infinite);
         let finite = s2_sdk::types::StreamConfig::new()
-            .with_retention_policy(s2_sdk::types::RetentionPolicy::Age(604_800));
+            .with_retention_policy(s2_sdk::types::RetentionPolicy::AgeSecs(604_800));
 
         let diffs = field_diffs(
             &stream_view(infinite).expect("infinite view renders"),
@@ -926,15 +918,15 @@ mod tests {
     #[test]
     fn access_token_views_canonicalize_ops_and_drop_identity() {
         use s2_sdk::types::{
-            AccessTokenInfo, AccessTokenScope, BasinMatcher, Operation, OperationGroupPermissions,
-            ReadWritePermissions,
+            AccessTokenInfo, AccessTokenScope, Operation, OperationGroupPermissions,
+            ReadWritePermissions, ResourceSet,
         };
 
         let left = AccessTokenInfo::new(
             "left-token".parse().unwrap(),
             AccessTokenScope::new()
-                .with_basins(BasinMatcher::Prefix("prod-".parse().unwrap()))
-                .with_op_group_perms(
+                .with_basins(ResourceSet::prefix("prod-"))
+                .with_op_groups(
                     OperationGroupPermissions::new()
                         .with_account(ReadWritePermissions::read_only()),
                 )
@@ -948,8 +940,8 @@ mod tests {
         let right = AccessTokenInfo::new(
             "right-token".parse().unwrap(),
             AccessTokenScope::new()
-                .with_basins(BasinMatcher::Prefix("prod-".parse().unwrap()))
-                .with_op_group_perms(
+                .with_basins(ResourceSet::prefix("prod-"))
+                .with_op_groups(
                     OperationGroupPermissions::new()
                         .with_account(ReadWritePermissions::read_only()),
                 )
@@ -985,17 +977,14 @@ mod tests {
 
     #[test]
     fn access_token_views_preserve_unknown_resource_matchers() {
-        use s2_sdk::types::{
-            AccessTokenInfo, AccessTokenMatcher, AccessTokenScope, BasinMatcher, Operation,
-            StreamMatcher,
-        };
+        use s2_sdk::types::{AccessTokenInfo, AccessTokenScope, Operation, ResourceSet};
 
         let info = AccessTokenInfo::new(
             "future-token".parse().unwrap(),
             AccessTokenScope::from_ops([Operation::Read])
-                .with_basins(BasinMatcher::Unknown("regex".to_owned()))
-                .with_streams(StreamMatcher::Unknown("glob".to_owned()))
-                .with_access_tokens(AccessTokenMatcher::Unknown("tag".to_owned())),
+                .with_basins(ResourceSet::Unknown("regex".to_owned()))
+                .with_streams(ResourceSet::Unknown("glob".to_owned()))
+                .with_access_tokens(ResourceSet::Unknown("tag".to_owned())),
         );
 
         let view =

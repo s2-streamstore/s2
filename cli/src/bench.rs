@@ -21,10 +21,9 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rand::{Rng, SeedableRng};
 use s2_sdk::{
     S2Stream,
-    error::AppendSessionError,
+    error::AppendError,
     producer::{ProducerConfig, RecordAck},
-    read_session::ReadSessionConfig,
-    types::{AppendRecord, Header, RECORD_BATCH_MAX, ReadInput, ReadStart, SequencedRecord},
+    types::{AppendRecord, BatchLimits, Header, ReadInput, ReadStart, SequencedRecord},
 };
 use tokio::{
     sync::mpsc,
@@ -61,8 +60,7 @@ pub fn default_linger(target_mibps: NonZeroU64, record_size: u32) -> Duration {
     }
 }
 
-type PendingAck =
-    Pin<Box<dyn Future<Output = (Instant, Result<RecordAck, AppendSessionError>)> + Send>>;
+type PendingAck = Pin<Box<dyn Future<Output = (Instant, Result<RecordAck, AppendError>)> + Send>>;
 
 pub struct BenchWriteSample {
     pub bytes: u64,
@@ -380,10 +378,7 @@ fn record_body(record_size: usize, rng: &mut rand::rngs::StdRng) -> Bytes {
 
 fn new_record(body: Bytes, timestamp: u64, hash: u64) -> AppendRecord {
     AppendRecord::new(body)
-        .and_then(|record| {
-            record.with_headers([Header::new(HASH_HEADER_NAME, hash.to_be_bytes().to_vec())])
-        })
-        .expect("valid")
+        .with_headers([Header::new(HASH_HEADER_NAME, hash.to_be_bytes().to_vec())])
         .with_timestamp(timestamp)
 }
 
@@ -600,7 +595,7 @@ fn bench_read_inner(
 ) -> impl Stream<Item = Result<BenchReadSample, CliError>> + Send {
     async_stream::stream! {
         let mut read_session = stream
-            .read_batch_session(read_input, ReadSessionConfig::default())
+            .read_batch_session(read_input)
             .map_err(|e| CliError::op(OpKind::Bench, e))?;
 
         let collect_latencies = write_done_records.is_some();
@@ -715,7 +710,9 @@ fn bench_read_inner(
                         break;
                     }
                 }
-                Some(Err(s2_sdk::error::ReadSessionError::ReadUnwritten(_)))
+                // Compatibility with older servers that still return an initial 416 instead of
+                // a tail heartbeat for no-wait reads at the tail.
+                Some(Err(s2_sdk::error::ReadError::ReadUnwritten(_)))
                     if total_records == 0 =>
                 {
                     break;
@@ -746,7 +743,7 @@ pub async fn run(
     duration: Duration,
     catchup_delay: Duration,
 ) -> Result<(), CliError> {
-    assert!(record_size <= RECORD_BATCH_MAX.bytes);
+    assert!(record_size <= BatchLimits::MAX.bytes);
 
     let bench_start = Instant::now();
 
