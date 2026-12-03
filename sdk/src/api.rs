@@ -530,6 +530,100 @@ impl BaseClient {
             self.invalidate_access_token(access_token);
         }
     }
+
+    fn decode_s2s_stream<T, E, S>(
+        &self,
+        bytes_stream: S,
+        retire_handle: client::RetireHandle,
+        access_token: Option<String>,
+        ctx: ErrorContext,
+    ) -> Streaming<T, E>
+    where
+        T: Message + Default + 'static,
+        E: TransportError + Send + 'static,
+        S: Stream<Item = Result<Bytes, client::HttpError>> + Send + 'static,
+    {
+        let chunks_received = Arc::new(AtomicU64::new(0));
+        let stream_retire = retire_handle.clone();
+        let stream_chunks = chunks_received.clone();
+        let client = self.clone();
+        let stream = Box::pin(try_stream! {
+            let mut bytes_stream = pin!(bytes_stream);
+            let mut decoder = ChunkFrameDecoder::new().with_pre_reserve(true);
+
+            while let Some(chunk) = bytes_stream.next().await {
+                let mut chunk = chunk.map_err(|e| E::from_http(e, ctx.clone()))?;
+                if chunk.is_empty() {
+                    continue;
+                }
+                stream_chunks.fetch_add(1, Ordering::Relaxed);
+
+                while let Some(msg) = decoder.decode_next(&mut chunk).map_err(|err| {
+                    E::from(ProtocolError::new_with_context(
+                        format!("s2s frame decode: {err}"),
+                        ctx.clone(),
+                    ))
+                })? {
+                    yield client.decode_s2s_message::<T, E>(
+                        msg,
+                        &stream_retire,
+                        access_token.as_deref(),
+                        &ctx,
+                    )?;
+                }
+            }
+            decoder.finish().map_err(|err| {
+                E::from(ConnectionLostError::new_with_context(
+                    err.to_string(),
+                    ctx.clone(),
+                ))
+            })?;
+        });
+        Streaming {
+            stream,
+            retire_handle,
+            chunks_received,
+        }
+    }
+
+    fn decode_s2s_message<T, E>(
+        &self,
+        msg: SessionMessage,
+        retire_handle: &client::RetireHandle,
+        access_token: Option<&str>,
+        ctx: &ErrorContext,
+    ) -> Result<S2sFrame<T>, E>
+    where
+        T: Message + Default,
+        E: TransportError,
+    {
+        match msg {
+            SessionMessage::Regular(data) => {
+                let reconnect_advised = data.reconnect_advised();
+                if reconnect_advised {
+                    retire_handle.retire();
+                }
+                let decoded = data.try_into_proto_zero_copy().map_err(|e| {
+                    E::from(ProtocolError::new_with_context(
+                        format!("protobuf decode: {e}"),
+                        ctx.clone(),
+                    ))
+                })?;
+                Ok(S2sFrame {
+                    msg: decoded,
+                    reconnect_advised,
+                })
+            }
+            SessionMessage::Terminal(terminal) => {
+                let error = E::from_terminal_message(terminal, ctx.clone());
+                if error.should_retire_connection() {
+                    retire_handle.retire();
+                }
+                self.invalidate_access_token_if_rejected(&error, access_token);
+                Err(error)
+            }
+        }
+    }
 }
 
 struct PreparedTokenProvider {
@@ -998,34 +1092,6 @@ impl BasinClient {
         Ok((response, access_token))
     }
 
-    fn decode_s2s_stream<T, E, S>(
-        &self,
-        bytes_stream: S,
-        retire_handle: client::RetireHandle,
-        access_token: Option<String>,
-        ctx: ErrorContext,
-    ) -> Streaming<T, E>
-    where
-        T: Message + Default + 'static,
-        E: TransportError + Send + 'static,
-        S: Stream<Item = Result<Bytes, client::HttpError>> + Send + 'static,
-    {
-        let chunks_received = Arc::new(AtomicU64::new(0));
-        let stream = s2s_frame_stream(
-            bytes_stream,
-            retire_handle.clone(),
-            chunks_received.clone(),
-            self.base.clone(),
-            access_token,
-            ctx,
-        );
-        Streaming {
-            stream,
-            retire_handle,
-            chunks_received,
-        }
-    }
-
     pub(crate) async fn append_session(
         &self,
         op: &'static str,
@@ -1044,7 +1110,9 @@ impl BasinClient {
             .init_s2s_response::<AppendError>(builder, true, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, send_stream, retire_handle) = response.into_bidi_stream();
-        let streaming = self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx);
+        let streaming = self
+            .base
+            .decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx);
         Ok((streaming, send_stream))
     }
 
@@ -1066,7 +1134,9 @@ impl BasinClient {
             .init_s2s_response::<ReadError>(builder, false, headers, attempt, ctx.clone())
             .await?;
         let (bytes_stream, retire_handle) = response.into_stream();
-        Ok(self.decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx))
+        Ok(self
+            .base
+            .decode_s2s_stream(bytes_stream, retire_handle, access_token, ctx))
     }
 }
 
@@ -1082,93 +1152,6 @@ impl<E> SessionOpenError<E> {
         Self {
             error,
             retry_after: None,
-        }
-    }
-}
-
-fn s2s_frame_stream<T, E, S>(
-    bytes_stream: S,
-    retire_handle: client::RetireHandle,
-    chunks_received: Arc<AtomicU64>,
-    auth_client: BaseClient,
-    access_token: Option<String>,
-    ctx: ErrorContext,
-) -> Pin<Box<dyn Send + Stream<Item = Result<S2sFrame<T>, E>>>>
-where
-    T: Message + Default + 'static,
-    E: TransportError + Send + 'static,
-    S: Stream<Item = Result<Bytes, client::HttpError>> + Send + 'static,
-{
-    Box::pin(try_stream! {
-        let mut bytes_stream = pin!(bytes_stream);
-        let mut decoder = ChunkFrameDecoder::new().with_pre_reserve(true);
-
-        while let Some(chunk) = bytes_stream.next().await {
-            let mut chunk = chunk.map_err(|e| E::from_http(e, ctx.clone()))?;
-            if chunk.is_empty() {
-                continue;
-            }
-            chunks_received.fetch_add(1, Ordering::Relaxed);
-
-            while let Some(msg) = decoder.decode_next(&mut chunk).map_err(|err| {
-                E::from(ProtocolError::new_with_context(
-                    format!("s2s frame decode: {err}"),
-                    ctx.clone(),
-                ))
-            })? {
-                yield decode_s2s_message::<T, E>(
-                    msg,
-                    &retire_handle,
-                    &auth_client,
-                    access_token.as_deref(),
-                    &ctx,
-                )?;
-            }
-        }
-        decoder.finish().map_err(|err| {
-            E::from(ConnectionLostError::new_with_context(
-                err.to_string(),
-                ctx.clone(),
-            ))
-        })?;
-    })
-}
-
-fn decode_s2s_message<T, E>(
-    msg: SessionMessage,
-    retire_handle: &client::RetireHandle,
-    auth_client: &BaseClient,
-    access_token: Option<&str>,
-    ctx: &ErrorContext,
-) -> Result<S2sFrame<T>, E>
-where
-    T: Message + Default,
-    E: TransportError,
-{
-    match msg {
-        SessionMessage::Regular(data) => {
-            let reconnect_advised = data.reconnect_advised();
-            if reconnect_advised {
-                retire_handle.retire();
-            }
-            let decoded = data.try_into_proto_zero_copy().map_err(|e| {
-                E::from(ProtocolError::new_with_context(
-                    format!("protobuf decode: {e}"),
-                    ctx.clone(),
-                ))
-            })?;
-            Ok(S2sFrame {
-                msg: decoded,
-                reconnect_advised,
-            })
-        }
-        SessionMessage::Terminal(terminal) => {
-            let error = E::from_terminal_message(terminal, ctx.clone());
-            if error.should_retire_connection() {
-                retire_handle.retire();
-            }
-            auth_client.invalidate_access_token_if_rejected(&error, access_token);
-            Err(error)
         }
     }
 }
@@ -1890,7 +1873,7 @@ mod tests {
 
     // spec: r1 T9
     #[tokio::test]
-    async fn s2s_frame_stream_handles_prefix_straddle_and_zero_copy_decode() {
+    async fn decode_s2s_stream_handles_prefix_straddle_and_zero_copy_decode() {
         use bytes::Bytes;
         use s2_api::v1::stream::{
             proto::{ReadBatch, SequencedRecord, StreamPosition},
@@ -1930,15 +1913,12 @@ mod tests {
 
         let config = S2Config::new("test-token")
             .with_endpoints(crate::types::S2Endpoints::single("http://localhost:8080").unwrap());
-        let auth_client = BaseClient::init(&config).unwrap();
+        let client = BaseClient::init(&config).unwrap();
         let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
-        let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>,
-                           chunks_received: Arc<AtomicU64>| {
-            s2s_frame_stream::<ReadBatch, ReadError, _>(
+        let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>| {
+            client.decode_s2s_stream::<ReadBatch, ReadError, _>(
                 futures_util::stream::iter(chunks),
                 client::RetireHandle::noop(),
-                chunks_received,
-                auth_client.clone(),
                 None,
                 ctx.clone(),
             )
@@ -1960,15 +1940,14 @@ mod tests {
             Ok(combined_bytes),
             Ok(Bytes::copy_from_slice(&f2[2..])),
         ];
-        let chunks_received = Arc::new(AtomicU64::new(0));
-        let mut stream = open_stream(chunks, chunks_received.clone());
+        let mut stream = open_stream(chunks);
         let mut decoded = Vec::new();
         while let Some(item) = stream.next().await {
             decoded.push(item.unwrap().msg);
         }
         assert_eq!(decoded, vec![b0.clone(), b1.clone(), b2.clone()]);
         // Empty chunk must not increment chunks_received (4 non-empty chunks).
-        assert_eq!(chunks_received.load(Ordering::Relaxed), 4);
+        assert_eq!(stream.chunks_received(), 4);
         // Verify f1 decoded zero-copy directly out of the `combined` chunk.
         let b1_body = &decoded[1].records[0].body;
         let body_start = b1_body.as_ptr() as usize;
@@ -1988,13 +1967,13 @@ mod tests {
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect();
         assert!(large_chunks.len() > 10);
-        let mut stream = open_stream(large_chunks, Arc::new(AtomicU64::new(0)));
+        let mut stream = open_stream(large_chunks);
         assert_eq!(stream.next().await.unwrap().unwrap().msg, large_batch);
         assert!(stream.next().await.is_none());
 
         // 3. Truncated trailing bytes must report ConnectionLost with the exact remaining count.
         let truncated = vec![Ok(Bytes::copy_from_slice(&wire[..wire.len() - 3]))];
-        let mut stream = open_stream(truncated, Arc::new(AtomicU64::new(0)));
+        let mut stream = open_stream(truncated);
         assert_eq!(stream.next().await.unwrap().unwrap().msg, b0);
         assert_eq!(stream.next().await.unwrap().unwrap().msg, b1);
         let err = stream.next().await.unwrap().err().unwrap();

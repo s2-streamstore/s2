@@ -516,6 +516,10 @@ fn parse_frame_length(src: &[u8]) -> std::io::Result<usize> {
     Ok(length)
 }
 
+/// `tokio_util::codec::Decoder` adapter for `BytesMut`-buffered S2S streams.
+///
+/// For chunked `Bytes` streams, prefer [`ChunkFrameDecoder`], which decodes single-chunk frames
+/// zero-copy and drops per-frame reassembly buffers between frames.
 pub struct FrameDecoder;
 
 impl tokio_util::codec::Decoder for FrameDecoder {
@@ -539,11 +543,22 @@ impl tokio_util::codec::Decoder for FrameDecoder {
     }
 }
 
+// Replace exhausted chunks with `Bytes::new()` instead of leaving a zero-length slice, because
+// `Bytes::advance` / `Bytes::split_to` at the exact end still retains a refcount on the backing
+// transport buffer.
 fn advance_or_release(chunk: &mut Bytes, n: usize) {
     if n >= chunk.len() {
         *chunk = Bytes::new();
     } else {
         chunk.advance(n);
+    }
+}
+
+fn split_or_release(chunk: &mut Bytes, n: usize) -> Bytes {
+    if n >= chunk.len() {
+        std::mem::take(chunk)
+    } else {
+        chunk.split_to(n)
     }
 }
 
@@ -638,6 +653,7 @@ impl ChunkFrameDecoder {
 
     fn decode_buffered(&mut self, chunk: &mut Bytes) -> std::io::Result<Option<SessionMessage>> {
         if self.buffer.len() < LENGTH_PREFIX_SIZE {
+            self.try_reserve_capacity(LENGTH_PREFIX_SIZE)?;
             let prefix_needed = (LENGTH_PREFIX_SIZE - self.buffer.len()).min(chunk.len());
             self.buffer.extend_from_slice(&chunk[..prefix_needed]);
             advance_or_release(chunk, prefix_needed);
@@ -682,25 +698,15 @@ impl ChunkFrameDecoder {
             *chunk = Bytes::new();
             return Ok(None);
         }
-        if !self.buffer.is_empty() {
+        if !self.buffer.is_empty() || chunk.len() < LENGTH_PREFIX_SIZE {
             return self.decode_buffered(chunk);
-        }
-        if chunk.len() < LENGTH_PREFIX_SIZE {
-            self.try_reserve_capacity(LENGTH_PREFIX_SIZE)?;
-            self.buffer.extend_from_slice(chunk);
-            *chunk = Bytes::new();
-            return Ok(None);
         }
 
         let length = parse_frame_length(chunk)?;
         let total_size = LENGTH_PREFIX_SIZE + length;
         if chunk.len() >= total_size {
             chunk.advance(LENGTH_PREFIX_SIZE);
-            let frame_bytes = if chunk.len() == length {
-                std::mem::take(chunk)
-            } else {
-                chunk.split_to(length)
-            };
+            let frame_bytes = split_or_release(chunk, length);
             return Ok(Some(SessionMessage::decode_message(frame_bytes)?));
         }
 
@@ -1587,9 +1593,9 @@ mod test {
     }
 
     #[test]
-    fn chunk_frame_decoder_bounds_stalled_prefixes_and_pre_reserves_without_realloc() {
-        // 1. Server mode (`new()`): stalled 3-byte prefix claiming 2 MiB (intact or split 1 + 2)
-        //    must not pre-allocate beyond the 2x bound.
+    fn chunk_frame_decoder_bounds_server_growth_without_pre_allocating() {
+        // Stalled 3-byte prefix claiming 2 MiB (intact or split 1 + 2) must not pre-allocate
+        // beyond the 2x bound.
         let mut server = ChunkFrameDecoder::new();
         let mut stalled = Bytes::from_static(&[0x20, 0x00, 0x00]); // 2 MiB frame
         assert!(server.decode_next(&mut stalled).unwrap().is_none());
@@ -1612,8 +1618,8 @@ mod test {
             split_server.buffer.capacity()
         );
 
-        // Server mode bounds intermediate growth to <= 2x received bytes, converges to exact
-        // capacity across multi-chunk frames, and drops idle slab on completion.
+        // Multi-chunk server frames stay within <= 2x received bytes (clamped to total size) and
+        // drop idle capacity to 0 on completion.
         for payload_len in [307 * 1024, 1024 * 1024 + 5] {
             let proto = TestProto::new(vec![0xAB; payload_len]);
             let frame = SessionMessage::regular(CompressionAlgorithm::None, &proto)
@@ -1644,10 +1650,14 @@ mod test {
             };
             assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
         }
+        ChunkFrameDecoder::new().finish().unwrap();
+    }
 
-        // 2. Client mode (`with_pre_reserve(true)`): split 3-byte prefix + 512 KiB frame whose
-        //    final 16 KiB chunk crosses into small Frame 2 + partial Frame 3 pre-reserves once with
-        //    zero reallocation and drops the large buffer immediately on Frame 1 completion.
+    #[test]
+    fn chunk_frame_decoder_pre_reserves_once_without_reallocation() {
+        // 1. Split 3-byte prefix + 512 KiB frame whose final 16 KiB chunk crosses into small Frame
+        //    2 + partial Frame 3 pre-reserves once with zero reallocation and drops the large
+        //    buffer immediately on Frame 1 completion.
         let f1 = SessionMessage::regular(
             CompressionAlgorithm::None,
             &TestProto::new(vec![0xEE; 512 * 1024]),
@@ -1691,7 +1701,7 @@ mod test {
                     );
                 }
             }
-            if decoded_count == 0 && client.buffered_len() >= 3 {
+            if decoded_count == 0 && client.buffered_len() >= LENGTH_PREFIX_SIZE {
                 assert!(client.buffer.capacity() >= f1.len());
                 match reserved_ptr {
                     None => reserved_ptr = Some(client.buffer.as_ptr()),
@@ -1713,11 +1723,10 @@ mod test {
         let err = client.finish().expect_err("truncated trailing frame");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert!(err.to_string().contains("10 bytes remaining"));
-        ChunkFrameDecoder::new().finish().unwrap();
 
-        // 3. Client mode when a complete small Frame A and the prefix of a 512 KiB Frame B arrive
-        //    in the same first chunk while Frame A is still held alive: Frame B still pre-reserves
-        //    once without reallocating across subsequent chunks.
+        // 2. Complete small Frame A + prefix of a 512 KiB Frame B arriving in the same first chunk
+        //    while Frame A is held alive: Frame B still pre-reserves once without reallocating
+        //    across subsequent chunks.
         let small_a =
             SessionMessage::regular(CompressionAlgorithm::None, &TestProto::new(vec![0x11; 64]))
                 .unwrap()
