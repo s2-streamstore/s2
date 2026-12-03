@@ -1019,12 +1019,11 @@ impl ReadInput {
 
 /// Record that is durably sequenced on a stream.
 ///
-/// Note: `body` and header `Bytes` slices may share the backing allocation of the decoded batch
-/// or transport buffer they arrived in (for streaming reads, up to the ~2.5 MiB S2S frame limit
-/// or incoming transport chunk; for unary [`read`](crate::S2Stream::read), the HTTP response
-/// body). Copy into an independent allocation (for example via `.to_vec()` or
-/// `Bytes::copy_from_slice`) if retaining small records long-term independently of their batch
-/// (`Bytes::clone` still shares the underlying buffer).
+/// Note: `body` and header `Bytes` slices may share the backing allocation they arrived in (for
+/// streaming reads, the decoded S2S frame up to ~2.5 MiB or incoming transport buffer; for unary
+/// [`read`](crate::S2Stream::read), the HTTP response body). Copy into an independent allocation
+/// (for example via `.to_vec()` or `Bytes::copy_from_slice`) if retaining small records long-term
+/// independently of their batch (`Bytes::clone` still shares the underlying buffer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct SequencedRecord {
@@ -1107,8 +1106,8 @@ impl SequencedRecord {
 /// [`read_batch_session`](crate::S2Stream::read_batch_session).
 ///
 /// Note: record `body` and header `Bytes` slices may share the backing allocation of the decoded
-/// S2S frame (up to ~2.5 MiB), transport chunk, or unary response body; see [`SequencedRecord`]
-/// if retaining individual records long-term.
+/// S2S frame (up to ~2.5 MiB), incoming transport buffer, or unary response body; see
+/// [`SequencedRecord`] if retaining individual records long-term.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ReadBatch {

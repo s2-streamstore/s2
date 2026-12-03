@@ -1088,8 +1088,8 @@ impl<E> SessionOpenError<E> {
 
 fn s2s_frame_stream<T, E, S>(
     bytes_stream: S,
-    stream_retire: client::RetireHandle,
-    stream_chunks: Arc<AtomicU64>,
+    retire_handle: client::RetireHandle,
+    chunks_received: Arc<AtomicU64>,
     auth_client: BaseClient,
     access_token: Option<String>,
     ctx: ErrorContext,
@@ -1101,14 +1101,14 @@ where
 {
     Box::pin(try_stream! {
         let mut bytes_stream = pin!(bytes_stream);
-        let mut decoder = ChunkFrameDecoder::with_full_pre_reserve();
+        let mut decoder = ChunkFrameDecoder::new().with_pre_reserve(true);
 
         while let Some(chunk) = bytes_stream.next().await {
             let mut chunk = chunk.map_err(|e| E::from_http(e, ctx.clone()))?;
             if chunk.is_empty() {
                 continue;
             }
-            stream_chunks.fetch_add(1, Ordering::Relaxed);
+            chunks_received.fetch_add(1, Ordering::Relaxed);
 
             while let Some(msg) = decoder.decode_next(&mut chunk).map_err(|err| {
                 E::from(ProtocolError::new_with_context(
@@ -1118,7 +1118,7 @@ where
             })? {
                 yield decode_s2s_message::<T, E>(
                     msg,
-                    &stream_retire,
+                    &retire_handle,
                     &auth_client,
                     access_token.as_deref(),
                     &ctx,
@@ -1136,7 +1136,7 @@ where
 
 fn decode_s2s_message<T, E>(
     msg: SessionMessage,
-    stream_retire: &client::RetireHandle,
+    retire_handle: &client::RetireHandle,
     auth_client: &BaseClient,
     access_token: Option<&str>,
     ctx: &ErrorContext,
@@ -1146,12 +1146,12 @@ where
     E: TransportError,
 {
     match msg {
-        SessionMessage::Regular(msg) => {
-            let reconnect_advised = msg.reconnect_advised();
+        SessionMessage::Regular(data) => {
+            let reconnect_advised = data.reconnect_advised();
             if reconnect_advised {
-                stream_retire.retire();
+                retire_handle.retire();
             }
-            let decoded = msg.try_into_proto_zero_copy().map_err(|e| {
+            let decoded = data.try_into_proto_zero_copy().map_err(|e| {
                 E::from(ProtocolError::new_with_context(
                     format!("protobuf decode: {e}"),
                     ctx.clone(),
@@ -1162,10 +1162,10 @@ where
                 reconnect_advised,
             })
         }
-        SessionMessage::Terminal(msg) => {
-            let error = E::from_terminal_message(msg, ctx.clone());
+        SessionMessage::Terminal(terminal) => {
+            let error = E::from_terminal_message(terminal, ctx.clone());
             if error.should_retire_connection() {
-                stream_retire.retire();
+                retire_handle.retire();
             }
             auth_client.invalidate_access_token_if_rejected(&error, access_token);
             Err(error)
@@ -1890,7 +1890,7 @@ mod tests {
 
     // spec: r1 T9
     #[tokio::test]
-    async fn decode_s2s_stream_handles_prefix_straddle_and_handoff_to_zero_copy() {
+    async fn s2s_frame_stream_handles_prefix_straddle_and_zero_copy_decode() {
         use bytes::Bytes;
         use s2_api::v1::stream::{
             proto::{ReadBatch, SequencedRecord, StreamPosition},

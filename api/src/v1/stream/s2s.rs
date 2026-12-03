@@ -516,6 +516,29 @@ fn parse_frame_length(src: &[u8]) -> std::io::Result<usize> {
     Ok(length)
 }
 
+pub struct FrameDecoder;
+
+impl tokio_util::codec::Decoder for FrameDecoder {
+    type Item = SessionMessage;
+    type Error = std::io::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if src.len() < LENGTH_PREFIX_SIZE {
+            return Ok(None);
+        }
+
+        let length = parse_frame_length(src)?;
+        let total_size = LENGTH_PREFIX_SIZE + length;
+        if src.len() < total_size {
+            return Ok(None);
+        }
+
+        src.advance(LENGTH_PREFIX_SIZE);
+        let frame_bytes = src.split_to(length).freeze();
+        Ok(Some(SessionMessage::decode_message(frame_bytes)?))
+    }
+}
+
 fn advance_or_release(chunk: &mut Bytes, n: usize) {
     if n >= chunk.len() {
         *chunk = Bytes::new();
@@ -523,8 +546,6 @@ fn advance_or_release(chunk: &mut Bytes, n: usize) {
         chunk.advance(n);
     }
 }
-
-pub struct FrameDecoder;
 
 /// Incremental S2S frame decoder for chunked [`Bytes`] streams.
 ///
@@ -535,12 +556,12 @@ pub struct FrameDecoder;
 ///
 /// By default ([`Self::new`]), once the 3-byte length prefix is available, partial-frame buffer
 /// reservations grow geometrically capped at `2x` bytes received so far (safe for untrusted
-/// server inputs). Trusted client streams may opt into [`Self::with_full_pre_reserve`] to make
-/// one exact-size reservation once the 3-byte length prefix arrives.
+/// server inputs). Trusted client streams may enable [`Self::with_pre_reserve`] to make one
+/// exact-size reservation once the 3-byte length prefix arrives.
 #[derive(Default)]
 pub struct ChunkFrameDecoder {
     buffer: Vec<u8>,
-    pre_reserve_full: bool,
+    pre_reserve: bool,
 }
 
 impl fmt::Debug for ChunkFrameDecoder {
@@ -548,14 +569,9 @@ impl fmt::Debug for ChunkFrameDecoder {
         f.debug_struct("ChunkFrameDecoder")
             .field("buffered_len", &self.buffer.len())
             .field("buffered_capacity", &self.buffer.capacity())
-            .field("pre_reserve_full", &self.pre_reserve_full)
+            .field("pre_reserve", &self.pre_reserve)
             .finish()
     }
-}
-
-fn try_reserve_exact(buf: &mut Vec<u8>, additional: usize) -> std::io::Result<()> {
-    buf.try_reserve_exact(additional)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))
 }
 
 impl ChunkFrameDecoder {
@@ -563,19 +579,18 @@ impl ChunkFrameDecoder {
     /// known) partial-frame reservation, suitable for untrusted peers such as server-side append
     /// extractors.
     pub fn new() -> Self {
-        Self {
-            buffer: Vec::new(),
-            pre_reserve_full: false,
-        }
+        Self::default()
     }
 
-    /// Create a decoder that makes one exact-size reservation for the validated frame length once
-    /// the 3-byte prefix arrives, suitable for trusted streams such as the SDK client.
-    pub fn with_full_pre_reserve() -> Self {
-        Self {
-            buffer: Vec::new(),
-            pre_reserve_full: true,
-        }
+    /// Enable or disable pre-reserving the full validated frame length once the 3-byte prefix
+    /// arrives.
+    ///
+    /// Disabled by default (bounded geometric growth) for untrusted peers; enable for trusted
+    /// streams such as the SDK client to avoid intermediate reallocations on large multi-chunk
+    /// frames.
+    pub fn with_pre_reserve(mut self, pre_reserve: bool) -> Self {
+        self.pre_reserve = pre_reserve;
+        self
     }
 
     /// Number of buffered bytes belonging to an incomplete trailing frame.
@@ -597,23 +612,61 @@ impl ChunkFrameDecoder {
         Ok(())
     }
 
+    fn try_reserve_capacity(&mut self, capacity: usize) -> std::io::Result<()> {
+        if capacity > self.buffer.capacity() {
+            self.buffer
+                .try_reserve_exact(capacity - self.buffer.len())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        }
+        Ok(())
+    }
+
     fn reserve_partial(&mut self, total_size: usize, incoming_len: usize) -> std::io::Result<()> {
-        if self.pre_reserve_full {
-            if self.buffer.capacity() < total_size {
-                let needed = total_size.saturating_sub(self.buffer.len());
-                try_reserve_exact(&mut self.buffer, needed)?;
-            }
+        let target = if self.pre_reserve {
+            total_size
         } else {
             // Grow geometrically capped at 2x received bytes, clamping to exact `total_size` once
             // reached, so a stalled 3-byte prefix cannot trigger a 2.5 MiB pre-allocation.
-            let next_len = self.buffer.len().saturating_add(incoming_len);
-            if next_len > self.buffer.capacity() {
-                let target = total_size.min(next_len.saturating_mul(2)).max(next_len);
-                let needed = target.saturating_sub(self.buffer.len());
-                try_reserve_exact(&mut self.buffer, needed)?;
+            let next_len = self.buffer.len() + incoming_len;
+            if next_len <= self.buffer.capacity() {
+                return Ok(());
+            }
+            total_size.min(next_len.saturating_mul(2))
+        };
+        self.try_reserve_capacity(target)
+    }
+
+    fn decode_buffered(&mut self, chunk: &mut Bytes) -> std::io::Result<Option<SessionMessage>> {
+        if self.buffer.len() < LENGTH_PREFIX_SIZE {
+            let prefix_needed = (LENGTH_PREFIX_SIZE - self.buffer.len()).min(chunk.len());
+            self.buffer.extend_from_slice(&chunk[..prefix_needed]);
+            advance_or_release(chunk, prefix_needed);
+            if self.buffer.len() < LENGTH_PREFIX_SIZE {
+                return Ok(None);
             }
         }
-        Ok(())
+
+        let length = parse_frame_length(&self.buffer)?;
+        let total_size = LENGTH_PREFIX_SIZE + length;
+        let needed = total_size - self.buffer.len();
+        if chunk.len() < needed {
+            self.reserve_partial(total_size, chunk.len())?;
+            if !chunk.is_empty() {
+                self.buffer.extend_from_slice(chunk);
+                *chunk = Bytes::new();
+            }
+            return Ok(None);
+        }
+
+        if needed > 0 {
+            self.try_reserve_capacity(total_size)?;
+            self.buffer.extend_from_slice(&chunk[..needed]);
+            advance_or_release(chunk, needed);
+        }
+        let mut frame_bytes = Bytes::from(std::mem::take(&mut self.buffer));
+        frame_bytes.advance(LENGTH_PREFIX_SIZE);
+        debug_assert_eq!(frame_bytes.len(), length);
+        Ok(Some(SessionMessage::decode_message(frame_bytes)?))
     }
 
     /// Decode the next complete S2S frame from `chunk` (and any previously buffered straddled
@@ -625,86 +678,36 @@ impl ChunkFrameDecoder {
     /// Discard the decoder after an `Err` is returned; framing errors do not guarantee a
     /// recoverable stream position.
     pub fn decode_next(&mut self, chunk: &mut Bytes) -> std::io::Result<Option<SessionMessage>> {
-        if !self.buffer.is_empty() {
-            if chunk.is_empty() {
-                *chunk = Bytes::new();
-                return Ok(None);
-            }
-            if self.buffer.len() < LENGTH_PREFIX_SIZE {
-                let header_needed = (LENGTH_PREFIX_SIZE - self.buffer.len()).min(chunk.len());
-                self.buffer.extend_from_slice(&chunk[..header_needed]);
-                advance_or_release(chunk, header_needed);
-                if self.buffer.len() < LENGTH_PREFIX_SIZE {
-                    return Ok(None);
-                }
-            }
-            let length = parse_frame_length(&self.buffer)?;
-            let total_size = LENGTH_PREFIX_SIZE + length;
-            let needed = total_size.saturating_sub(self.buffer.len());
-            if chunk.len() < needed {
-                self.reserve_partial(total_size, chunk.len())?;
-                if !chunk.is_empty() {
-                    self.buffer.extend_from_slice(chunk);
-                    *chunk = Bytes::new();
-                }
-                return Ok(None);
-            }
-            if needed > 0 {
-                try_reserve_exact(&mut self.buffer, needed)?;
-                self.buffer.extend_from_slice(&chunk[..needed]);
-                advance_or_release(chunk, needed);
-            }
-            let frame = std::mem::take(&mut self.buffer);
-            let mut frame_bytes = Bytes::from(frame);
-            frame_bytes.advance(LENGTH_PREFIX_SIZE);
-            debug_assert_eq!(frame_bytes.len(), length);
-            return Ok(Some(SessionMessage::decode_message(frame_bytes)?));
-        }
-
         if chunk.is_empty() {
             *chunk = Bytes::new();
             return Ok(None);
         }
-        if chunk.len() >= LENGTH_PREFIX_SIZE {
-            let length = parse_frame_length(chunk)?;
-            let total_size = LENGTH_PREFIX_SIZE + length;
-            if chunk.len() >= total_size {
-                chunk.advance(LENGTH_PREFIX_SIZE);
-                let frame_bytes = if chunk.len() == length {
-                    std::mem::take(chunk)
-                } else {
-                    chunk.split_to(length)
-                };
-                return Ok(Some(SessionMessage::decode_message(frame_bytes)?));
-            }
-            self.reserve_partial(total_size, chunk.len())?;
-        } else {
-            try_reserve_exact(&mut self.buffer, LENGTH_PREFIX_SIZE)?;
+        if !self.buffer.is_empty() {
+            return self.decode_buffered(chunk);
         }
+        if chunk.len() < LENGTH_PREFIX_SIZE {
+            self.try_reserve_capacity(LENGTH_PREFIX_SIZE)?;
+            self.buffer.extend_from_slice(chunk);
+            *chunk = Bytes::new();
+            return Ok(None);
+        }
+
+        let length = parse_frame_length(chunk)?;
+        let total_size = LENGTH_PREFIX_SIZE + length;
+        if chunk.len() >= total_size {
+            chunk.advance(LENGTH_PREFIX_SIZE);
+            let frame_bytes = if chunk.len() == length {
+                std::mem::take(chunk)
+            } else {
+                chunk.split_to(length)
+            };
+            return Ok(Some(SessionMessage::decode_message(frame_bytes)?));
+        }
+
+        self.reserve_partial(total_size, chunk.len())?;
         self.buffer.extend_from_slice(chunk);
         *chunk = Bytes::new();
         Ok(None)
-    }
-}
-
-impl tokio_util::codec::Decoder for FrameDecoder {
-    type Item = SessionMessage;
-    type Error = std::io::Error;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < LENGTH_PREFIX_SIZE {
-            return Ok(None);
-        }
-
-        let length = parse_frame_length(src)?;
-        let total_size = LENGTH_PREFIX_SIZE + length;
-        if src.len() < total_size {
-            return Ok(None);
-        }
-
-        src.advance(LENGTH_PREFIX_SIZE);
-        let frame_bytes = src.split_to(length).freeze();
-        Ok(Some(SessionMessage::decode_message(frame_bytes)?))
     }
 }
 
@@ -1441,10 +1444,8 @@ mod test {
                 }
             }
 
-            for mut dec in [
-                ChunkFrameDecoder::new(),
-                ChunkFrameDecoder::with_full_pre_reserve(),
-            ] {
+            for pre_reserve in [false, true] {
+                let mut dec = ChunkFrameDecoder::new().with_pre_reserve(pre_reserve);
                 let mut msgs = Vec::new();
                 let mut err = None;
                 'dec_loop: for chunk in &chunks {
@@ -1644,7 +1645,7 @@ mod test {
             assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
         }
 
-        // 2. Client mode (`with_full_pre_reserve()`): split 3-byte prefix + 512 KiB frame whose
+        // 2. Client mode (`with_pre_reserve(true)`): split 3-byte prefix + 512 KiB frame whose
         //    final 16 KiB chunk crosses into small Frame 2 + partial Frame 3 pre-reserves once with
         //    zero reallocation and drops the large buffer immediately on Frame 1 completion.
         let f1 = SessionMessage::regular(
@@ -1671,7 +1672,7 @@ mod test {
             chunks.push(Bytes::copy_from_slice(slice));
         }
 
-        let mut client = ChunkFrameDecoder::with_full_pre_reserve();
+        let mut client = ChunkFrameDecoder::new().with_pre_reserve(true);
         let mut reserved_ptr: Option<*const u8> = None;
         let mut decoded_count = 0usize;
         for mut chunk in chunks {
@@ -1731,7 +1732,7 @@ mod test {
         wire2.extend_from_slice(&small_a);
         wire2.extend_from_slice(&large_b);
 
-        let mut client2 = ChunkFrameDecoder::with_full_pre_reserve();
+        let mut client2 = ChunkFrameDecoder::new().with_pre_reserve(true);
         let mut held_a = None;
         let mut large_b_ptr: Option<*const u8> = None;
         let mut decoded2 = 0usize;
@@ -1813,7 +1814,7 @@ mod test {
 
         // 2. Straddled frame (split 1 B prefix, middle body, exact-end tail): each consumed chunk
         //    must drop its backing allocation immediately, even while `msg` is still alive.
-        let mut dec = ChunkFrameDecoder::with_full_pre_reserve();
+        let mut dec = ChunkFrameDecoder::new().with_pre_reserve(true);
         let (mut c0, d0) = tracked(&frame[..1]);
         assert!(dec.decode_next(&mut c0).unwrap().is_none());
         assert!(d0.load(Ordering::SeqCst), "1-byte prefix chunk must drop");
