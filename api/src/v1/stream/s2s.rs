@@ -86,16 +86,21 @@ fn check_decode_payload_len(len: usize) -> std::io::Result<()> {
 ///
 /// Returns `Ok(Some(out))` with excess pre-allocated capacity trimmed when compression strictly
 /// shrinks the payload, or `Ok(None)` when the caller should fall back to sending `raw`
-/// uncompressed (`C6`).
+/// uncompressed (`C6`, including if allocating the compression buffer runs out of memory).
 fn compress_if_smaller(
-    compression: CompressionAlgorithm,
+    algorithm: CompressionAlgorithm,
     raw: &[u8],
     prefix: &[u8],
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut out = match compression {
-        CompressionAlgorithm::Gzip => compression::gzip_if_smaller(raw, prefix)?,
-        CompressionAlgorithm::Zstd => compression::zstd_if_smaller(raw, prefix)?,
+    let result = match algorithm {
+        CompressionAlgorithm::Gzip => compression::gzip_if_smaller(raw, prefix),
+        CompressionAlgorithm::Zstd => compression::zstd_if_smaller(raw, prefix),
         CompressionAlgorithm::None => unreachable!("caller handles uncompressed payloads"),
+    };
+    let mut out = match result {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => return Ok(None),
+        Err(err) => return Err(err),
     };
     if let Some(buf) = out.as_mut() {
         debug_assert!(buf.len() - prefix.len() <= MAX_FRAME_PAYLOAD_BYTES);
@@ -1332,6 +1337,7 @@ mod test {
 
     #[test]
     fn decompressed_enforces_zstd_window_log_max() {
+        assert_eq!(ZSTD_MAX_WINDOW_LOG, 24);
         let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
             let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
             encoder.window_log(window_log).unwrap();
@@ -1360,9 +1366,9 @@ mod test {
     #[test]
     fn decompressed_zstd_presizes_exact_capacity_and_handles_oversized_and_multiframe() {
         // 1. Choose a size (240 KiB) where doubling from `1 KiB` would land at `256 KiB` (16 KiB
-        //    slack <= 30 KiB `len / 8`, so `shrink_if_excess_slack` would NOT shrink it). Seeing
-        //    exact `cap == len` directly from `decompressed()` proves pre-sizing took effect and
-        //    that `Read::read_to_end`'s EOF probe did not reallocate.
+        //    slack <= 30 KiB `len / 8`, so `compression::trim_excess_capacity` would NOT shrink
+        //    it). Seeing exact `cap == len` directly from `decompressed()` proves pre-sizing took
+        //    effect and that `Read::read_to_end`'s EOF probe did not reallocate.
         let proto = TestProto::new(vec![0x5Au8; 240 * 1024]);
         let compressed = CompressedData::for_proto(CompressionAlgorithm::Zstd, &proto).unwrap();
         assert_eq!(compressed.compression, CompressionAlgorithm::Zstd);
@@ -1378,21 +1384,23 @@ mod test {
             "expected exact pre-sized capacity from zstd frame content size"
         );
 
-        // 2. A zstd frame whose header declares `content_size > MAX_DECOMPRESSED_PAYLOAD_BYTES` is
-        //    rejected immediately with `InvalidData`.
+        // 2. A truncated header-only zstd frame declaring `content_size >
+        //    MAX_DECOMPRESSED_PAYLOAD_BYTES` must fail with the decompressed-limit error (not
+        //    EOF/corruption), proving upfront header rejection before allocating or decompressing.
         let oversized_zstd =
             zstd::bulk::compress(&vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES + 1], 1).unwrap();
+        let header_only = &oversized_zstd[..14];
         assert_eq!(
-            zstd::zstd_safe::get_frame_content_size(&oversized_zstd).unwrap(),
+            zstd::zstd_safe::get_frame_content_size(header_only).unwrap(),
             Some((MAX_DECOMPRESSED_PAYLOAD_BYTES + 1) as u64)
         );
         let err = CompressedData {
             compression: CompressionAlgorithm::Zstd,
             reconnect_advised: false,
-            payload: Bytes::from(oversized_zstd),
+            payload: Bytes::copy_from_slice(header_only),
         }
         .decompressed()
-        .expect_err("oversized pledged zstd frame should fail");
+        .expect_err("oversized pledged zstd header should fail before decode");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(
             err.to_string()

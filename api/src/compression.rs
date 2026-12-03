@@ -1,4 +1,6 @@
 //! Internal compression and buffer helpers shared across workspace crates.
+//!
+//! No semver guarantees are provided outside lockstep workspace releases (`s2-sdk`).
 
 use std::io::{self, Write as _};
 
@@ -33,18 +35,17 @@ pub fn trim_excess_capacity(buf: &mut Vec<u8>, min_slack: usize) {
 }
 
 /// `Write` adapter backed by a pre-allocated `Vec<u8>` that aborts writes once total length would
-/// exceed `cap`, preventing growth reallocations and wasted compression work on incompressible
-/// inputs.
-struct CappedWriter<'a> {
+/// exceed `cap`, preventing growth reallocations on incompressible inputs.
+struct CappedWriter {
     buf: Vec<u8>,
     cap: usize,
-    exceeded: &'a mut bool,
+    exceeded: bool,
 }
 
-impl io::Write for CappedWriter<'_> {
+impl io::Write for CappedWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if *self.exceeded || self.buf.len().saturating_add(data.len()) > self.cap {
-            *self.exceeded = true;
+        if self.exceeded || self.buf.len().saturating_add(data.len()) > self.cap {
+            self.exceeded = true;
             return Err(io::Error::from(io::ErrorKind::WriteZero));
         }
         self.buf.extend_from_slice(data);
@@ -59,8 +60,8 @@ impl io::Write for CappedWriter<'_> {
 /// Compress `raw` with gzip (`Compression::fast()`) immediately after `prefix` in a single
 /// fallibly-allocated bounded buffer.
 ///
-/// Aborts compression early and returns `Ok(None)` if the compressed payload cannot be strictly
-/// smaller than `raw.len()`.
+/// Aborts writes and returns `Ok(None)` if the compressed payload cannot be strictly smaller than
+/// `raw.len()`.
 pub fn gzip_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let Some(max_payload_len) = raw.len().checked_sub(1) else {
         return Ok(None);
@@ -72,24 +73,17 @@ pub fn gzip_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>>
     let mut buf = try_vec_with_capacity(cap)?;
     buf.extend_from_slice(prefix);
 
-    let mut exceeded = false;
-    let result = {
-        let mut encoder = GzEncoder::new(
-            CappedWriter {
-                buf,
-                cap,
-                exceeded: &mut exceeded,
-            },
-            Compression::fast(),
-        );
-        encoder
-            .write_all(raw)
-            .and_then(|()| encoder.finish())
-            .map(|writer| writer.buf)
-    };
-    match result {
-        Ok(buf) => Ok(Some(buf)),
-        Err(_) if exceeded => Ok(None),
+    let mut encoder = GzEncoder::new(
+        CappedWriter {
+            buf,
+            cap,
+            exceeded: false,
+        },
+        Compression::fast(),
+    );
+    match encoder.write_all(raw).and_then(|()| encoder.try_finish()) {
+        Ok(()) => Ok(Some(encoder.finish()?.buf)),
+        Err(_) if encoder.get_ref().exceeded => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -162,20 +156,26 @@ mod tests {
         trim_excess_capacity(&mut within_floor, 4096);
         assert_eq!(within_floor.capacity(), before);
 
-        // Slack above min_slack (4096) but within len / 8 (8192) is preserved.
-        let mut within_ratio = Vec::with_capacity(64 * 1024 + 6000);
-        within_ratio.resize(64 * 1024, 0xEF);
-        let before = within_ratio.capacity();
-        trim_excess_capacity(&mut within_ratio, 4096);
-        assert_eq!(within_ratio.capacity(), before);
+        // Exact boundary: slack == max_slack (8192 for len = 64 KiB) is preserved, while
+        // max_slack + 1 triggers shrinking.
+        let mut at_boundary = Vec::with_capacity(64 * 1024 + 8192);
+        at_boundary.resize(64 * 1024, 0xEF);
+        let before = at_boundary.capacity();
+        trim_excess_capacity(&mut at_boundary, 4096);
+        assert_eq!(at_boundary.capacity(), before);
+
+        let mut over_boundary = Vec::with_capacity(64 * 1024 + 8193);
+        over_boundary.resize(64 * 1024, 0xEF);
+        trim_excess_capacity(&mut over_boundary, 4096);
+        assert_eq!(over_boundary.capacity(), 64 * 1024);
     }
 
     #[test]
-    fn gzip_if_smaller_aborts_on_incompressible_and_bounds_compressible_capacity() {
+    fn gzip_if_smaller_aborts_on_incompressible_and_matches_direct_encoder() {
         assert!(gzip_if_smaller(&[], &[1, 2, 3, 4]).unwrap().is_none());
 
         // `zlib-rs` level 1 emits fixed Huffman codes that expand incompressible inputs by
-        // ~5.5–7.5%; the capped writer must abort early and return `None` without reallocating.
+        // ~5.5–7.5%; the capped writer must abort and return `None`.
         for len in [THRESHOLD_BYTES, 64 * 1024] {
             let random = incompressible_bytes(len);
             assert!(
@@ -186,18 +186,23 @@ mod tests {
             );
         }
 
-        // Compressible input preserves prefix, stays strictly smaller, never grows past its
-        // initial cap, and round-trips through `MultiGzDecoder`.
+        // Compressible input preserves prefix, matches raw `GzEncoder` byte-for-byte, stays within
+        // its exact pre-allocated cap, and round-trips through `MultiGzDecoder`.
         let prefix = [0xAA, 0xBB, 0xCC, 0x40];
         let raw = vec![b'a'; 64 * 1024];
         let out = gzip_if_smaller(&raw, &prefix)
             .unwrap()
             .expect("compressible input should shrink");
+        let mut reference = GzEncoder::new(Vec::new(), Compression::fast());
+        reference.write_all(&raw).unwrap();
+        let expected_payload = reference.finish().unwrap();
+
         assert_eq!(&out[..prefix.len()], &prefix);
+        assert_eq!(&out[prefix.len()..], expected_payload.as_slice());
         assert!(out.len() - prefix.len() < raw.len());
         assert!(
-            out.capacity() < prefix.len() + raw.len() + 4096,
-            "expected no doubling reallocation, got capacity {}",
+            out.capacity() < prefix.len() + raw.len(),
+            "expected capacity bounded by cap, got {}",
             out.capacity()
         );
 
@@ -271,7 +276,9 @@ mod tests {
         let out = zstd_if_smaller(&raw, &prefix)
             .unwrap()
             .expect("compressible input should shrink");
+        let expected_payload = zstd::bulk::compress(&raw, ZSTD_LEVEL).unwrap();
         assert_eq!(&out[..prefix.len()], &prefix);
+        assert_eq!(&out[prefix.len()..], expected_payload.as_slice());
         assert!(out.len() - prefix.len() < raw.len());
         assert_eq!(
             zstd::zstd_safe::get_frame_content_size(&out[prefix.len()..]).unwrap(),

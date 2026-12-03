@@ -1168,12 +1168,12 @@ fn with_origin_key<R>(uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
 
 fn compress_body(
     body: Bytes,
-    compression: Compression,
+    algorithm: Compression,
 ) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
-    if body.len() < compression::THRESHOLD_BYTES || matches!(compression, Compression::None) {
+    if body.len() < compression::THRESHOLD_BYTES || matches!(algorithm, Compression::None) {
         return Ok((body, None));
     }
-    let (compressed, encoding) = match compression {
+    let (compressed, encoding) = match algorithm {
         Compression::None => unreachable!(),
         Compression::Gzip => (
             compression::gzip_if_smaller(&body, &[]),
@@ -3155,6 +3155,7 @@ mod tests {
 
     #[test]
     fn decompress_zstd_enforces_window_log_max() {
+        assert_eq!(compression::ZSTD_MAX_WINDOW_LOG, 24);
         let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
             let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
             encoder.window_log(window_log).unwrap();
