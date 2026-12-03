@@ -700,7 +700,7 @@ impl ChunkFrameDecoder {
 }
 
 #[cfg(test)]
-pub(super) mod test_util {
+pub(crate) mod test_util {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
