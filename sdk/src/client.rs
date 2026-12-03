@@ -25,10 +25,7 @@ use http::{
 use hyper::rt::{Read as HyperRead, Write as HyperWrite};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
-use s2_api::compression::{
-    COMPRESSION_THRESHOLD_BYTES, ZSTD_COMPRESSION_LEVEL, ZSTD_MAX_WINDOW_LOG,
-    gzip_compress_if_smaller, shrink_if_excess_slack,
-};
+use s2_api::compression;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -691,7 +688,7 @@ where
 
         Ok(match buf {
             Some(mut buf) => {
-                shrink_if_excess_slack(&mut buf, HTTP_BODY_MIN_SLACK_BYTES);
+                compression::trim_excess_capacity(&mut buf, HTTP_BODY_MIN_SLACK_BYTES);
                 Bytes::from(buf)
             }
             None => first.unwrap_or_default(),
@@ -1173,30 +1170,26 @@ fn compress_body(
     body: Bytes,
     compression: Compression,
 ) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
-    if body.len() < COMPRESSION_THRESHOLD_BYTES || matches!(compression, Compression::None) {
+    if body.len() < compression::THRESHOLD_BYTES || matches!(compression, Compression::None) {
         return Ok((body, None));
     }
-    let data = body.as_ref();
-    let (mut compressed, encoding) = match compression {
+    let (compressed, encoding) = match compression {
         Compression::None => unreachable!(),
-        Compression::Gzip => {
-            let Some(compressed) = gzip_compress_if_smaller(data, &[])
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?
-            else {
-                return Ok((body, None));
-            };
-            (compressed, HeaderValue::from_static("gzip"))
-        }
-        Compression::Zstd => {
-            let compressed = zstd::bulk::compress(data, ZSTD_COMPRESSION_LEVEL)
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            (compressed, HeaderValue::from_static("zstd"))
-        }
+        Compression::Gzip => (
+            compression::gzip_if_smaller(&body, &[]),
+            HeaderValue::from_static("gzip"),
+        ),
+        Compression::Zstd => (
+            compression::zstd_if_smaller(&body, &[]),
+            HeaderValue::from_static("zstd"),
+        ),
     };
-    if compressed.len() >= data.len() {
+    let Some(mut compressed) =
+        compressed.map_err(|e| HttpError::RequestCompression(e.to_string()))?
+    else {
         return Ok((body, None));
-    }
-    shrink_if_excess_slack(&mut compressed, HTTP_BODY_MIN_SLACK_BYTES);
+    };
+    compression::trim_excess_capacity(&mut compressed, HTTP_BODY_MIN_SLACK_BYTES);
     Ok((Bytes::from(compressed), Some(encoding)))
 }
 
@@ -1214,7 +1207,7 @@ fn read_bounded(
     if decompressed.len() > max_bytes {
         return Err(HttpError::ResponseTooLarge(max_bytes));
     }
-    shrink_if_excess_slack(&mut decompressed, HTTP_BODY_MIN_SLACK_BYTES);
+    compression::trim_excess_capacity(&mut decompressed, HTTP_BODY_MIN_SLACK_BYTES);
     Ok(Bytes::from(decompressed))
 }
 
@@ -1231,7 +1224,7 @@ fn decompress_single(encoding: &str, bytes: Bytes, max_bytes: usize) -> Result<B
             let mut decoder = zstd::stream::Decoder::with_buffer(bytes.as_ref())
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             decoder
-                .window_log_max(ZSTD_MAX_WINDOW_LOG)
+                .window_log_max(compression::ZSTD_MAX_WINDOW_LOG)
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             read_bounded(decoder, initial_capacity, max_bytes)
         }
@@ -3110,7 +3103,7 @@ mod tests {
     #[test]
     fn compress_body_skips_empty_small_and_incompressible_and_roundtrips_large() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let incompressible: Vec<u8> = (0..COMPRESSION_THRESHOLD_BYTES * 2)
+        let incompressible: Vec<u8> = (0..compression::THRESHOLD_BYTES * 2)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -3119,7 +3112,7 @@ mod tests {
             })
             .collect();
         let compressible = b"hello world ".repeat(128);
-        assert!(compressible.len() >= COMPRESSION_THRESHOLD_BYTES);
+        assert!(compressible.len() >= compression::THRESHOLD_BYTES);
 
         for compression in [Compression::Gzip, Compression::Zstd] {
             let (body, enc) = compress_body(Bytes::new(), compression).unwrap();
@@ -3173,11 +3166,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
 
-        let within_limit = encode_with_window_log(ZSTD_MAX_WINDOW_LOG, payload);
+        let within_limit = encode_with_window_log(compression::ZSTD_MAX_WINDOW_LOG, payload);
         let decoded = decompress_body(&headers, within_limit, MAX_RESPONSE_BYTES).unwrap();
         assert_eq!(decoded.as_ref(), payload);
 
-        let exceeds_limit = encode_with_window_log(ZSTD_MAX_WINDOW_LOG + 1, payload);
+        let exceeds_limit = encode_with_window_log(compression::ZSTD_MAX_WINDOW_LOG + 1, payload);
         let err = decompress_body(&headers, exceeds_limit, MAX_RESPONSE_BYTES).unwrap_err();
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),

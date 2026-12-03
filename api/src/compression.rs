@@ -1,14 +1,11 @@
-//! Internal compression and buffer sizing helpers shared across workspace crates.
+//! Internal compression and buffer helpers shared across workspace crates.
 
-use std::io::Write as _;
+use std::io::{self, Write as _};
 
 use flate2::{Compression, write::GzEncoder};
 
 /// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
-pub const COMPRESSION_THRESHOLD_BYTES: usize = 1024;
-
-/// Zstd compression level shared across S2S frames and unary HTTP bodies.
-pub const ZSTD_COMPRESSION_LEVEL: i32 = 1;
+pub const THRESHOLD_BYTES: usize = 1024;
 
 /// Maximum zstd decoder window log (2^24 = 16 MiB).
 ///
@@ -16,17 +13,19 @@ pub const ZSTD_COMPRESSION_LEVEL: i32 = 1;
 /// decoder memory well below libzstd's 128 MiB default.
 pub const ZSTD_MAX_WINDOW_LOG: u32 = 24;
 
+const ZSTD_LEVEL: i32 = 1;
+
 /// Fallibly allocate a `Vec<u8>` with at least `capacity` bytes, returning
-/// [`std::io::ErrorKind::OutOfMemory`] instead of aborting on allocation failure.
-pub(crate) fn try_vec_with_capacity(capacity: usize) -> std::io::Result<Vec<u8>> {
+/// [`io::ErrorKind::OutOfMemory`] instead of aborting on allocation failure.
+pub(crate) fn try_vec_with_capacity(capacity: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(capacity)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     Ok(buf)
 }
 
 /// Trim unused trailing capacity from `buf` when it exceeds `max(buf.len() / 8, min_slack)` bytes.
-pub fn shrink_if_excess_slack(buf: &mut Vec<u8>, min_slack: usize) {
+pub fn trim_excess_capacity(buf: &mut Vec<u8>, min_slack: usize) {
     let max_slack = (buf.len() / 8).max(min_slack);
     if buf.capacity().saturating_sub(buf.len()) > max_slack {
         buf.shrink_to_fit();
@@ -34,25 +33,25 @@ pub fn shrink_if_excess_slack(buf: &mut Vec<u8>, min_slack: usize) {
 }
 
 /// `Write` adapter backed by a pre-allocated `Vec<u8>` that aborts writes once total length would
-/// exceed `max_len`, preventing growth reallocations and wasted compression work on incompressible
+/// exceed `cap`, preventing growth reallocations and wasted compression work on incompressible
 /// inputs.
-struct CappedVecWriter<'a> {
+struct CappedWriter<'a> {
     buf: Vec<u8>,
-    max_len: usize,
+    cap: usize,
     exceeded: &'a mut bool,
 }
 
-impl std::io::Write for CappedVecWriter<'_> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if *self.exceeded || self.buf.len().saturating_add(data.len()) > self.max_len {
+impl io::Write for CappedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if *self.exceeded || self.buf.len().saturating_add(data.len()) > self.cap {
             *self.exceeded = true;
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -62,23 +61,23 @@ impl std::io::Write for CappedVecWriter<'_> {
 ///
 /// Aborts compression early and returns `Ok(None)` if the compressed payload cannot be strictly
 /// smaller than `raw.len()`.
-pub fn gzip_compress_if_smaller(raw: &[u8], prefix: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+pub fn gzip_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let Some(max_payload_len) = raw.len().checked_sub(1) else {
         return Ok(None);
     };
-    let max_len = prefix
+    let cap = prefix
         .len()
         .checked_add(max_payload_len)
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-    let mut buf = try_vec_with_capacity(max_len)?;
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    let mut buf = try_vec_with_capacity(cap)?;
     buf.extend_from_slice(prefix);
 
     let mut exceeded = false;
     let result = {
         let mut encoder = GzEncoder::new(
-            CappedVecWriter {
+            CappedWriter {
                 buf,
-                max_len,
+                cap,
                 exceeded: &mut exceeded,
             },
             Compression::fast(),
@@ -93,6 +92,30 @@ pub fn gzip_compress_if_smaller(raw: &[u8], prefix: &[u8]) -> std::io::Result<Op
         Err(_) if exceeded => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+/// Compress `raw` with single-shot zstd (`level = 1`) immediately after `prefix` in a single
+/// fallibly-allocated output buffer.
+///
+/// Returns `Ok(None)` if the compressed payload is not strictly smaller than `raw.len()`.
+pub fn zstd_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let cap = prefix
+        .len()
+        .checked_add(zstd::zstd_safe::compress_bound(raw.len()))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    let mut buf = try_vec_with_capacity(cap)?;
+    buf.extend_from_slice(prefix);
+    let mut cursor = io::Cursor::new(buf);
+    cursor.set_position(prefix.len() as u64);
+    zstd::bulk::Compressor::new(ZSTD_LEVEL)?.compress_to_buffer(raw, &mut cursor)?;
+    let out = cursor.into_inner();
+    if out.len() - prefix.len() >= raw.len() {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -118,15 +141,15 @@ mod tests {
     #[test]
     fn try_vec_with_capacity_reports_out_of_memory() {
         let err = try_vec_with_capacity(usize::MAX).expect_err("should fail");
-        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     }
 
     #[test]
-    fn shrink_if_excess_slack_reduces_only_when_above_threshold() {
+    fn trim_excess_capacity_reduces_only_when_above_threshold() {
         let mut oversized = Vec::with_capacity(64 * 1024);
         oversized.extend_from_slice(&[0xAB; 512]);
         assert!(oversized.capacity() >= 64 * 1024);
-        shrink_if_excess_slack(&mut oversized, 4096);
+        trim_excess_capacity(&mut oversized, 4096);
         assert!(
             oversized.capacity() < 4096,
             "expected capacity to shrink, got {}",
@@ -136,31 +159,27 @@ mod tests {
         let mut within_floor = Vec::with_capacity(4096);
         within_floor.extend_from_slice(&[0xCD; 2048]);
         let before = within_floor.capacity();
-        shrink_if_excess_slack(&mut within_floor, 4096);
+        trim_excess_capacity(&mut within_floor, 4096);
         assert_eq!(within_floor.capacity(), before);
 
         // Slack above min_slack (4096) but within len / 8 (8192) is preserved.
         let mut within_ratio = Vec::with_capacity(64 * 1024 + 6000);
         within_ratio.resize(64 * 1024, 0xEF);
         let before = within_ratio.capacity();
-        shrink_if_excess_slack(&mut within_ratio, 4096);
+        trim_excess_capacity(&mut within_ratio, 4096);
         assert_eq!(within_ratio.capacity(), before);
     }
 
     #[test]
-    fn gzip_compress_if_smaller_aborts_on_incompressible_and_bounds_compressible_capacity() {
-        assert!(
-            gzip_compress_if_smaller(&[], &[1, 2, 3, 4])
-                .unwrap()
-                .is_none()
-        );
+    fn gzip_if_smaller_aborts_on_incompressible_and_bounds_compressible_capacity() {
+        assert!(gzip_if_smaller(&[], &[1, 2, 3, 4]).unwrap().is_none());
 
         // `zlib-rs` level 1 emits fixed Huffman codes that expand incompressible inputs by
         // ~5.5–7.5%; the capped writer must abort early and return `None` without reallocating.
-        for len in [COMPRESSION_THRESHOLD_BYTES, 64 * 1024] {
+        for len in [THRESHOLD_BYTES, 64 * 1024] {
             let random = incompressible_bytes(len);
             assert!(
-                gzip_compress_if_smaller(&random, &[0, 0, 0, 0x40])
+                gzip_if_smaller(&random, &[0, 0, 0, 0x40])
                     .unwrap()
                     .is_none(),
                 "expected incompressible {len}-byte input to fall back"
@@ -171,7 +190,7 @@ mod tests {
         // initial cap, and round-trips through `MultiGzDecoder`.
         let prefix = [0xAA, 0xBB, 0xCC, 0x40];
         let raw = vec![b'a'; 64 * 1024];
-        let out = gzip_compress_if_smaller(&raw, &prefix)
+        let out = gzip_if_smaller(&raw, &prefix)
             .unwrap()
             .expect("compressible input should shrink");
         assert_eq!(&out[..prefix.len()], &prefix);
@@ -190,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn gzip_compress_if_smaller_respects_exact_cap_boundary() {
+    fn gzip_if_smaller_respects_exact_cap_boundary() {
         let gzip_len = |raw: &[u8]| -> usize {
             let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(raw).unwrap();
@@ -218,7 +237,7 @@ mod tests {
 
         let prefix = [1u8, 2, 3, 4];
         let smaller = exact_smaller.expect("should find input with gzip len == raw.len() - 1");
-        let compressed = gzip_compress_if_smaller(&smaller, &prefix)
+        let compressed = gzip_if_smaller(&smaller, &prefix)
             .unwrap()
             .expect("gzip len == raw.len() - 1 must succeed");
         assert_eq!(&compressed[..prefix.len()], &prefix);
@@ -231,8 +250,34 @@ mod tests {
 
         let equal = exact_equal.expect("should find input with gzip len == raw.len()");
         assert!(
-            gzip_compress_if_smaller(&equal, &prefix).unwrap().is_none(),
+            gzip_if_smaller(&equal, &prefix).unwrap().is_none(),
             "gzip len == raw.len() must fall back to None"
         );
+    }
+
+    #[test]
+    fn zstd_if_smaller_preserves_prefix_and_falls_back_on_incompressible() {
+        assert!(zstd_if_smaller(&[], &[1, 2, 3, 4]).unwrap().is_none());
+
+        let random = incompressible_bytes(4096);
+        assert!(
+            zstd_if_smaller(&random, &[0, 0, 0, 0x20])
+                .unwrap()
+                .is_none()
+        );
+
+        let prefix = [0x11, 0x22, 0x33, 0x20];
+        let raw = vec![b'z'; 64 * 1024];
+        let out = zstd_if_smaller(&raw, &prefix)
+            .unwrap()
+            .expect("compressible input should shrink");
+        assert_eq!(&out[..prefix.len()], &prefix);
+        assert!(out.len() - prefix.len() < raw.len());
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&out[prefix.len()..]).unwrap(),
+            Some(raw.len() as u64)
+        );
+        let decoded = zstd::bulk::decompress(&out[prefix.len()..], raw.len()).unwrap();
+        assert_eq!(decoded, raw);
     }
 }
