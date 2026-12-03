@@ -1872,15 +1872,10 @@ mod tests {
         assert!(valid.is_sensitive());
     }
 
-    // spec: r1 T9
-    #[tokio::test]
-    async fn decode_s2s_stream_handles_splits_large_frames_and_eof_truncation() {
-        use s2_api::v1::stream::{
-            proto::{SequencedRecord, StreamPosition},
-            s2s::CompressionAlgorithm,
-        };
+    fn make_read_batch(seq: u64, body: &[u8]) -> ReadBatch {
+        use s2_api::v1::stream::proto::{SequencedRecord, StreamPosition};
 
-        let make_batch = |seq: u64, body: &[u8]| ReadBatch {
+        ReadBatch {
             records: vec![SequencedRecord {
                 seq_num: seq,
                 timestamp: seq + 10,
@@ -1891,29 +1886,35 @@ mod tests {
                 seq_num: seq + 1,
                 timestamp: seq + 10,
             }),
-        };
+        }
+    }
 
-        let b0 = make_batch(0, b"first-frame");
-        let b1 = make_batch(1, b"second-frame-direct");
-        let b2 = make_batch(2, b"third-frame-straddled");
-        let f0 = SessionMessage::regular(CompressionAlgorithm::None, &b0)
-            .unwrap()
-            .encode();
-        let f1 = SessionMessage::regular(CompressionAlgorithm::None, &b1)
-            .unwrap()
-            .encode();
-        let f2 = SessionMessage::regular(CompressionAlgorithm::None, &b2)
-            .unwrap()
-            .encode();
+    fn encode_read_batch(batch: &ReadBatch) -> Bytes {
+        use s2_api::v1::stream::s2s::CompressionAlgorithm;
 
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&f0);
-        wire.extend_from_slice(&f1);
-        wire.extend_from_slice(&f2);
+        SessionMessage::regular(CompressionAlgorithm::None, batch)
+            .unwrap()
+            .encode()
+    }
 
+    fn test_base_client() -> BaseClient {
         let config = S2Config::new("test-token")
             .with_endpoints(crate::types::S2Endpoints::single("http://localhost:8080").unwrap());
-        let client = BaseClient::init(&config).unwrap();
+        BaseClient::init(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn decode_s2s_stream_handles_splits_zero_copy_and_large_frames() {
+        let b0 = make_read_batch(0, b"first-frame");
+        let b1 = make_read_batch(1, b"second-frame-direct");
+        let b2 = make_read_batch(2, b"third-frame-straddled");
+        let (f0, f1, f2) = (
+            encode_read_batch(&b0),
+            encode_read_batch(&b1),
+            encode_read_batch(&b2),
+        );
+
+        let client = test_base_client();
         let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
         let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>| {
             client.decode_s2s_stream::<ReadBatch, ReadError, _>(
@@ -1945,7 +1946,7 @@ mod tests {
         while let Some(item) = stream.next().await {
             decoded.push(item.unwrap().msg);
         }
-        assert_eq!(decoded, vec![b0.clone(), b1.clone(), b2.clone()]);
+        assert_eq!(decoded, vec![b0, b1, b2]);
         // Empty chunk must not increment chunks_received (4 non-empty chunks).
         assert_eq!(stream.chunks_received(), 4);
         // Verify f1 decoded zero-copy directly out of the `combined` chunk.
@@ -1958,10 +1959,8 @@ mod tests {
         );
 
         // 2. Large multi-chunk straddled frame (exercises pre-reserved multi-chunk reassembly).
-        let large_batch = make_batch(99, &vec![0x5Au8; 300 * 1024]);
-        let large_frame = SessionMessage::regular(CompressionAlgorithm::None, &large_batch)
-            .unwrap()
-            .encode();
+        let large_batch = make_read_batch(99, &vec![0x5Au8; 300 * 1024]);
+        let large_frame = encode_read_batch(&large_batch);
         let large_chunks: Vec<_> = large_frame
             .chunks(16 * 1024)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
@@ -1970,10 +1969,33 @@ mod tests {
         let mut stream = open_stream(large_chunks);
         assert_eq!(stream.next().await.unwrap().unwrap().msg, large_batch);
         assert!(stream.next().await.is_none());
+    }
 
-        // 3. Truncated trailing bytes must report ConnectionLost with the exact remaining count.
+    // spec: r1 T9
+    #[tokio::test]
+    async fn decode_s2s_stream_reports_connection_lost_on_truncated_eof() {
+        let b0 = make_read_batch(0, b"first-frame");
+        let b1 = make_read_batch(1, b"second-frame");
+        let b2 = make_read_batch(2, b"truncated-trailing-frame");
+        let (f0, f1, f2) = (
+            encode_read_batch(&b0),
+            encode_read_batch(&b1),
+            encode_read_batch(&b2),
+        );
+        let mut wire = Vec::with_capacity(f0.len() + f1.len() + f2.len());
+        wire.extend_from_slice(&f0);
+        wire.extend_from_slice(&f1);
+        wire.extend_from_slice(&f2);
+
+        let client = test_base_client();
+        let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
         let truncated = vec![Ok(Bytes::copy_from_slice(&wire[..wire.len() - 3]))];
-        let mut stream = open_stream(truncated);
+        let mut stream = client.decode_s2s_stream::<ReadBatch, ReadError, _>(
+            futures_util::stream::iter(truncated),
+            client::RetireHandle::noop(),
+            None,
+            ctx,
+        );
         assert_eq!(stream.next().await.unwrap().unwrap().msg, b0);
         assert_eq!(stream.next().await.unwrap().unwrap().msg, b1);
         let err = stream.next().await.unwrap().err().unwrap();

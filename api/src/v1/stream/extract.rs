@@ -221,12 +221,9 @@ mod tests {
 
     async fn s2s_append_stream(
         chunks: Vec<Result<Bytes, std::io::Error>>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn futures_core::Stream<
-                    Item = Result<s2_common::stream::AppendInput, AppendInputStreamError>,
-                > + Send,
-        >,
+    ) -> futures_core::stream::BoxStream<
+        'static,
+        Result<s2_common::stream::AppendInput, AppendInputStreamError>,
     > {
         let req = Request::builder()
             .method("POST")
@@ -352,9 +349,9 @@ mod tests {
         futures::executor::block_on(async {
             let f0 = make_append_frame(b"single-chunk");
             let f1 = make_append_frame(b"straddled-frame");
-            let (c0, d0) = s2s::tracked_bytes(&f0);
-            let (c1, d1) = s2s::tracked_bytes(&f1[..5]);
-            let (c2, d2) = s2s::tracked_bytes(&f1[5..]);
+            let (c0, d0) = s2s::test_util::tracked_bytes(&f0);
+            let (c1, d1) = s2s::test_util::tracked_bytes(&f1[..5]);
+            let (c2, d2) = s2s::test_util::tracked_bytes(&f1[5..]);
 
             let mut inputs = s2s_append_stream(vec![Ok(c0), Ok(c1), Ok(c2)]).await;
 
