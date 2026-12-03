@@ -2,13 +2,13 @@ use axum::{
     extract::{FromRequest, FromRequestParts, Request},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use futures_util::StreamExt as _;
 use http::{StatusCode, request::Parts};
 use s2_common::{
     encryption::EncryptionKey,
     http::{ParseableHeader, extract::HeaderRejection},
 };
-use tokio_util::{codec::FramedRead, io::StreamReader};
 
 use super::{AppendInput, AppendInputStreamError, AppendRequest, ReadRequest, proto, s2s};
 use crate::{
@@ -62,32 +62,38 @@ where
             let response_compression =
                 s2s::CompressionAlgorithm::from_accept_encoding(req.headers());
 
-            let body_reader = StreamReader::new(
-                req.into_body()
-                    .into_data_stream()
-                    .map(|result| result.map_err(std::io::Error::other)),
+            let body_stream = req.into_body().into_data_stream();
+
+            let inputs = futures_util::stream::try_unfold(
+                (body_stream, s2s::ChunkFrameDecoder::new(), Bytes::new()),
+                |(mut body_stream, mut decoder, mut chunk)| async move {
+                    let data = loop {
+                        match decoder.decode_next(&mut chunk)? {
+                            Some(s2s::SessionMessage::Regular(data)) => break data,
+                            Some(s2s::SessionMessage::Terminal(_)) => {
+                                return Err(AppendInputStreamError::FrameDecode(
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "Unexpected terminal frame as input",
+                                    ),
+                                ));
+                            }
+                            None => match body_stream.next().await {
+                                // `io::Error::other` preserves the `axum::Error` / `hyper::Error`
+                                // source chain for callers that classify body read disconnects.
+                                Some(next) => chunk = next.map_err(std::io::Error::other)?,
+                                None => {
+                                    decoder.finish()?;
+                                    return Ok(None);
+                                }
+                            },
+                        }
+                    };
+                    let input = data.try_into_proto::<proto::AppendInput>()?;
+                    let input = s2_common::stream::AppendInput::try_from(input)?;
+                    Ok(Some((input, (body_stream, decoder, chunk))))
+                },
             );
-
-            let framed = FramedRead::new(body_reader, s2s::FrameDecoder);
-
-            let inputs = futures_util::stream::try_unfold(framed, |mut framed| async move {
-                let Some(msg) = framed.next().await else {
-                    return Ok(None);
-                };
-                match msg? {
-                    s2s::SessionMessage::Regular(data) => {
-                        let input = data.try_into_proto::<proto::AppendInput>()?;
-                        let input = s2_common::stream::AppendInput::try_from(input)?;
-                        Ok(Some((input, framed)))
-                    }
-                    s2s::SessionMessage::Terminal(_) => {
-                        Err(AppendInputStreamError::FrameDecode(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "Unexpected terminal frame as input",
-                        )))
-                    }
-                }
-            });
 
             return Ok(Self::S2s {
                 encryption_key,
@@ -188,5 +194,188 @@ where
         Ok(value) => Ok(Some(value)),
         Err(HeaderRejection::MissingHeader(_)) => Ok(None),
         Err(e) => Err(e)?,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use futures_util::stream;
+
+    use super::*;
+
+    fn make_append_frame(body: &[u8]) -> Bytes {
+        let input = proto::AppendInput {
+            records: vec![proto::AppendRecord {
+                timestamp: None,
+                headers: vec![],
+                body: Bytes::copy_from_slice(body),
+            }],
+            match_seq_num: None,
+            fencing_token: None,
+        };
+        s2s::SessionMessage::regular(s2s::CompressionAlgorithm::None, &input)
+            .unwrap()
+            .encode()
+    }
+
+    async fn s2s_append_stream(
+        chunks: Vec<Result<Bytes, std::io::Error>>,
+    ) -> futures_core::stream::BoxStream<
+        'static,
+        Result<s2_common::stream::AppendInput, AppendInputStreamError>,
+    > {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/streams/test/records")
+            .header(http::header::CONTENT_TYPE, "s2s/proto")
+            .body(Body::from_stream(stream::iter(chunks)))
+            .unwrap();
+        let AppendRequest::S2s { inputs, .. } =
+            AppendRequest::from_request(req, &()).await.unwrap()
+        else {
+            panic!("expected s2s append request");
+        };
+        inputs
+    }
+
+    async fn extract_s2s_inputs(
+        chunks: Vec<Result<Bytes, std::io::Error>>,
+    ) -> Vec<Result<Vec<u8>, AppendInputStreamError>> {
+        let mut inputs = s2s_append_stream(chunks).await;
+        let mut out = Vec::new();
+        while let Some(item) = inputs.next().await {
+            out.push(item.map(|input| {
+                let record = input.records.into_iter().next().unwrap();
+                let (_, body) = record.into_parts().record.into_inner().into_parts();
+                body.to_vec()
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn s2s_append_extractor_decodes_straddled_multi_frame_stream() {
+        futures::executor::block_on(async {
+            let f0 = make_append_frame(b"first");
+            let f1 = make_append_frame(b"second");
+            let f2 = make_append_frame(b"third");
+
+            // Split 3-byte prefix of f0, empty chunk, combined rest of f0 + full f1 + prefix of f2,
+            // then rest of f2.
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&f0[2..]);
+            combined.extend_from_slice(&f1);
+            combined.extend_from_slice(&f2[..2]);
+            let results = extract_s2s_inputs(vec![
+                Ok(Bytes::copy_from_slice(&f0[..1])),
+                Ok(Bytes::copy_from_slice(&f0[1..2])),
+                Ok(Bytes::new()),
+                Ok(Bytes::from(combined)),
+                Ok(Bytes::copy_from_slice(&f2[2..])),
+            ])
+            .await;
+            assert_eq!(results.len(), 3);
+            assert_eq!(results[0].as_ref().unwrap(), b"first");
+            assert_eq!(results[1].as_ref().unwrap(), b"second");
+            assert_eq!(results[2].as_ref().unwrap(), b"third");
+        });
+    }
+
+    #[test]
+    fn s2s_append_extractor_rejects_truncated_eof() {
+        futures::executor::block_on(async {
+            let f0 = make_append_frame(b"first");
+            let f1 = make_append_frame(b"second");
+            let truncated = extract_s2s_inputs(vec![
+                Ok(f0),
+                Ok(Bytes::copy_from_slice(&f1[..f1.len() - 2])),
+            ])
+            .await;
+            assert_eq!(truncated.len(), 2);
+            assert_eq!(truncated[0].as_ref().unwrap(), b"first");
+            assert!(matches!(
+                truncated[1],
+                Err(AppendInputStreamError::FrameDecode(ref e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+            ));
+        });
+    }
+
+    #[test]
+    fn s2s_append_extractor_rejects_terminal_frame() {
+        futures::executor::block_on(async {
+            let terminal = s2s::SessionMessage::Terminal(s2s::TerminalMessage {
+                status: 400,
+                body: Bytes::from_static(b"{}"),
+            })
+            .encode();
+            let results = extract_s2s_inputs(vec![Ok(terminal)]).await;
+            assert_eq!(results.len(), 1);
+            assert!(matches!(
+                results[0],
+                Err(AppendInputStreamError::FrameDecode(ref e))
+                    if e.kind() == std::io::ErrorKind::InvalidData
+            ));
+        });
+    }
+
+    #[test]
+    fn s2s_append_extractor_preserves_axum_transport_error() {
+        futures::executor::block_on(async {
+            let results = extract_s2s_inputs(vec![Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "peer reset",
+            ))])
+            .await;
+            assert_eq!(results.len(), 1);
+            let Err(AppendInputStreamError::FrameDecode(ref err)) = results[0] else {
+                panic!("expected FrameDecode");
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            assert!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<axum::Error>())
+                    .is_some(),
+                "expected FrameDecode error to wrap axum::Error"
+            );
+        });
+    }
+
+    #[test]
+    fn s2s_append_extractor_releases_exact_end_chunk_while_append_input_is_held() {
+        use std::sync::atomic::Ordering;
+
+        futures::executor::block_on(async {
+            let f0 = make_append_frame(b"single-chunk");
+            let f1 = make_append_frame(b"straddled-frame");
+            let (c0, d0) = s2s::test_util::tracked_bytes(&f0);
+            let (c1, d1) = s2s::test_util::tracked_bytes(&f1[..5]);
+            let (c2, d2) = s2s::test_util::tracked_bytes(&f1[5..]);
+
+            let mut inputs = s2s_append_stream(vec![Ok(c0), Ok(c1), Ok(c2)]).await;
+
+            // Hold yielded `AppendInput` alive and verify the exact-end transport chunk has
+            // already dropped before polling the stream again (proves both copying proto decode
+            // and immediate chunk release across the yield boundary).
+            let held0 = inputs.next().await.unwrap().unwrap();
+            assert!(
+                d0.load(Ordering::SeqCst),
+                "exact-end single-chunk transport buffer must drop before next poll while AppendInput is held"
+            );
+
+            let held1 = inputs.next().await.unwrap().unwrap();
+            assert!(
+                d1.load(Ordering::SeqCst),
+                "straddled prefix chunk must drop"
+            );
+            assert!(
+                d2.load(Ordering::SeqCst),
+                "exact-end straddled tail chunk must drop before next poll while AppendInput is held"
+            );
+
+            assert!(inputs.next().await.is_none());
+            drop((held0, held1));
+        });
     }
 }

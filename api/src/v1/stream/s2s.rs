@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     io::Read,
     pin::Pin,
     task::{Context, Poll},
@@ -309,10 +310,23 @@ impl CompressedData {
         }
     }
 
+    /// Decode the protobuf payload, copying `Bytes` fields into independent allocations so
+    /// decoded fields do not pin the full frame or transport buffer in memory.
     pub fn try_into_proto<P: prost::Message + Default>(self) -> std::io::Result<P> {
         let payload = self.decompressed()?;
         P::decode(payload.as_ref())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Decode the protobuf payload zero-copy, slicing `Bytes` fields directly from the
+    /// (decompressed) payload, which may share the backing frame or transport buffer it came from.
+    ///
+    /// Intended for trusted response frames (such as SDK read streams) where avoiding per-field
+    /// copies is desirable and callers understand decoded `Bytes` slices share the underlying
+    /// buffer.
+    pub fn try_into_proto_zero_copy<P: prost::Message + Default>(self) -> std::io::Result<P> {
+        let payload = self.decompressed()?;
+        P::decode(payload).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -489,6 +503,21 @@ where
     }
 }
 
+fn parse_frame_length(src: &[u8]) -> std::io::Result<usize> {
+    let length = ((src[0] as usize) << 16) | ((src[1] as usize) << 8) | (src[2] as usize);
+    if length > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "frame exceeds decode limit",
+        ));
+    }
+    Ok(length)
+}
+
+/// `tokio_util::codec::Decoder` adapter for `BytesMut`-buffered S2S streams.
+///
+/// For chunked `Bytes` streams, prefer [`ChunkFrameDecoder`], which decodes single-chunk frames
+/// zero-copy and drops per-frame reassembly buffers between frames.
 pub struct FrameDecoder;
 
 impl tokio_util::codec::Decoder for FrameDecoder {
@@ -500,15 +529,7 @@ impl tokio_util::codec::Decoder for FrameDecoder {
             return Ok(None);
         }
 
-        let length = ((src[0] as usize) << 16) | ((src[1] as usize) << 8) | (src[2] as usize);
-
-        if length > MAX_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "frame exceeds decode limit",
-            ));
-        }
-
+        let length = parse_frame_length(src)?;
         let total_size = LENGTH_PREFIX_SIZE + length;
         if src.len() < total_size {
             return Ok(None);
@@ -517,6 +538,200 @@ impl tokio_util::codec::Decoder for FrameDecoder {
         src.advance(LENGTH_PREFIX_SIZE);
         let frame_bytes = src.split_to(length).freeze();
         Ok(Some(SessionMessage::decode_message(frame_bytes)?))
+    }
+}
+
+// Guarantee exhausted chunks release ownership of their backing transport buffer before a stream
+// parks (for example, `Bytes::advance(chunk.len())` leaves a zero-length slice retaining the
+// backing refcount).
+fn advance_or_release(chunk: &mut Bytes, n: usize) {
+    if n >= chunk.len() {
+        *chunk = Bytes::new();
+    } else {
+        chunk.advance(n);
+    }
+}
+
+fn split_or_release(chunk: &mut Bytes, n: usize) -> Bytes {
+    if n >= chunk.len() {
+        std::mem::take(chunk)
+    } else {
+        chunk.split_to(n)
+    }
+}
+
+/// Incremental S2S frame decoder for chunked [`Bytes`] streams.
+///
+/// Complete frames inside an incoming `Bytes` chunk are decoded zero-copy directly from that
+/// chunk. Only frames straddling chunk boundaries are reassembled into an isolated per-frame
+/// buffer (taken on completion so idle decoders retain no buffer capacity). Exhausted chunks are
+/// replaced with an empty [`Bytes::new`] so parked streams do not retain transport buffers.
+///
+/// By default ([`Self::new`]), once the 3-byte length prefix is available, partial-frame buffer
+/// reservations grow geometrically capped at `2x` bytes received so far (safe for untrusted
+/// peers, e.g. server-side request bodies). Trusted streams (such as the SDK client) may enable
+/// [`Self::with_pre_reserve`] to make one exact-size reservation once the 3-byte length prefix
+/// arrives.
+#[derive(Default)]
+pub struct ChunkFrameDecoder {
+    buffer: Vec<u8>,
+    pre_reserve: bool,
+}
+
+impl fmt::Debug for ChunkFrameDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkFrameDecoder")
+            .field("buffered_len", &self.buffer.len())
+            .field("buffered_capacity", &self.buffer.capacity())
+            .field("pre_reserve", &self.pre_reserve)
+            .finish()
+    }
+}
+
+impl ChunkFrameDecoder {
+    /// Create a decoder with bounded geometric partial-frame growth (the default).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable or disable pre-reserving the full validated frame length once the 3-byte prefix
+    /// arrives.
+    pub fn with_pre_reserve(mut self, pre_reserve: bool) -> Self {
+        self.pre_reserve = pre_reserve;
+        self
+    }
+
+    /// Validate that no incomplete trailing frame remains at end of stream.
+    pub fn finish(self) -> std::io::Result<()> {
+        if !self.buffer.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated s2s frame at end of stream ({} bytes remaining)",
+                    self.buffer.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_capacity(&mut self, capacity: usize) -> std::io::Result<()> {
+        if capacity > self.buffer.capacity() {
+            self.buffer
+                .try_reserve_exact(capacity - self.buffer.len())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+        }
+        Ok(())
+    }
+
+    fn buffer_partial(&mut self, total_size: usize, chunk: &mut Bytes) -> std::io::Result<()> {
+        if self.pre_reserve {
+            self.ensure_capacity(total_size)?;
+        } else {
+            // Grow geometrically capped at 2x received bytes, clamping to exact `total_size` once
+            // reached, so a stalled 3-byte prefix cannot trigger a 2.5 MiB pre-allocation.
+            let next_len = self.buffer.len() + chunk.len();
+            if next_len > self.buffer.capacity() {
+                self.ensure_capacity(total_size.min(next_len * 2))?;
+            }
+        }
+        self.buffer.extend_from_slice(chunk);
+        *chunk = Bytes::new();
+        Ok(())
+    }
+
+    fn decode_buffered(&mut self, chunk: &mut Bytes) -> std::io::Result<Option<SessionMessage>> {
+        if self.buffer.len() < LENGTH_PREFIX_SIZE {
+            self.ensure_capacity(LENGTH_PREFIX_SIZE)?;
+            let prefix_needed = (LENGTH_PREFIX_SIZE - self.buffer.len()).min(chunk.len());
+            self.buffer.extend_from_slice(&chunk[..prefix_needed]);
+            advance_or_release(chunk, prefix_needed);
+            if self.buffer.len() < LENGTH_PREFIX_SIZE {
+                return Ok(None);
+            }
+        }
+
+        let length = parse_frame_length(&self.buffer)?;
+        let total_size = LENGTH_PREFIX_SIZE + length;
+        let needed = total_size - self.buffer.len();
+        if chunk.len() < needed {
+            self.buffer_partial(total_size, chunk)?;
+            return Ok(None);
+        }
+
+        self.ensure_capacity(total_size)?;
+        self.buffer.extend_from_slice(&chunk[..needed]);
+        advance_or_release(chunk, needed);
+
+        let mut frame_bytes = Bytes::from(std::mem::take(&mut self.buffer));
+        frame_bytes.advance(LENGTH_PREFIX_SIZE);
+        debug_assert_eq!(frame_bytes.len(), length);
+        Ok(Some(SessionMessage::decode_message(frame_bytes)?))
+    }
+
+    /// Decode the next complete S2S frame from `chunk` (and any partial frame buffered from
+    /// earlier chunks).
+    ///
+    /// Call in a loop until `Ok(None)` is returned; once `Ok(None)` is returned, `chunk` has been
+    /// completely consumed and released (with any trailing partial frame buffered internally).
+    ///
+    /// Discard the decoder after an `Err` is returned; framing errors do not guarantee a
+    /// recoverable stream position.
+    pub fn decode_next(&mut self, chunk: &mut Bytes) -> std::io::Result<Option<SessionMessage>> {
+        if chunk.is_empty() {
+            *chunk = Bytes::new();
+            return Ok(None);
+        }
+        if !self.buffer.is_empty() || chunk.len() < LENGTH_PREFIX_SIZE {
+            return self.decode_buffered(chunk);
+        }
+
+        let length = parse_frame_length(chunk)?;
+        let total_size = LENGTH_PREFIX_SIZE + length;
+        if chunk.len() >= total_size {
+            chunk.advance(LENGTH_PREFIX_SIZE);
+            let frame_bytes = split_or_release(chunk, length);
+            return Ok(Some(SessionMessage::decode_message(frame_bytes)?));
+        }
+
+        self.buffer_partial(total_size, chunk)?;
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use bytes::Bytes;
+
+    struct TrackedOwner {
+        data: Vec<u8>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for TrackedOwner {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for TrackedOwner {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn tracked_bytes(slice: &[u8]) -> (Bytes, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let bytes = Bytes::from_owner(TrackedOwner {
+            data: slice.to_vec(),
+            dropped: dropped.clone(),
+        });
+        (bytes, dropped)
     }
 }
 
@@ -1141,6 +1356,160 @@ mod test {
         }
     }
 
+    fn wire_frame_strategy() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        let regular = (
+            compression_strategy(),
+            vec(any::<u8>(), 0..=COMPRESSION_THRESHOLD_BYTES * 2),
+        )
+            .prop_map(|(algo, payload)| {
+                SessionMessage::regular(algo, &TestProto::new(payload))
+                    .unwrap()
+                    .encode()
+                    .to_vec()
+            });
+        let terminal = (any::<u16>(), vec(any::<u8>(), 0..=64)).prop_map(|(status, body)| {
+            SessionMessage::Terminal(TerminalMessage {
+                status,
+                body: Bytes::from(body),
+            })
+            .encode()
+            .to_vec()
+        });
+        let oversized_len = MAX_FRAME_BYTES + 1;
+        let error_frame = prop_oneof![
+            // Zero-length frame (empty payload).
+            Just(vec![0, 0, 0]),
+            // Oversized length prefix (> MAX_FRAME_BYTES).
+            Just(vec![
+                ((oversized_len >> 16) & 0xFF) as u8,
+                ((oversized_len >> 8) & 0xFF) as u8,
+                (oversized_len & 0xFF) as u8,
+                0x00,
+            ]),
+            // Unknown compression bits (0b11).
+            Just(vec![0, 0, 1, 0x60]),
+            // Terminal frame missing 2-byte status code.
+            Just(vec![0, 0, 1, FLAG_TERMINAL]),
+        ];
+        prop_oneof![
+            4 => regular,
+            2 => terminal,
+            1 => error_frame,
+        ]
+    }
+
+    fn regular_frame(fill: u8, len: usize) -> Bytes {
+        SessionMessage::regular(CompressionAlgorithm::None, &TestProto::new(vec![fill; len]))
+            .unwrap()
+            .encode()
+    }
+
+    fn split_wire_with_empties(wire: &[u8], hints: &[usize]) -> Vec<Bytes> {
+        if hints.iter().all(|&h| h == 0) {
+            let mut chunks: Vec<Bytes> = hints.iter().map(|_| Bytes::new()).collect();
+            if !wire.is_empty() {
+                chunks.push(Bytes::copy_from_slice(wire));
+            }
+            return chunks;
+        }
+        let mut chunks = Vec::new();
+        let mut offset = 0;
+        for &hint in hints.iter().cycle() {
+            if offset >= wire.len() {
+                break;
+            }
+            if hint == 0 {
+                chunks.push(Bytes::new());
+                continue;
+            }
+            let remaining = wire.len() - offset;
+            let take = hint.min(remaining);
+            chunks.push(Bytes::copy_from_slice(&wire[offset..offset + take]));
+            offset += take;
+        }
+        chunks
+    }
+
+    proptest! {
+        #[test]
+        fn chunk_frame_decoder_matches_frame_decoder_across_splits_and_errors(
+            frames in vec(wire_frame_strategy(), 1..=5),
+            trailing_truncation in proptest::option::of(1usize..=8),
+            split_hints in vec(0usize..=64, 0..=24),
+        ) {
+            let mut wire = Vec::new();
+            for frame in &frames {
+                wire.extend_from_slice(frame);
+            }
+            if let Some(trim) = trailing_truncation {
+                // Append a valid regular frame prefix missing its last bytes.
+                let partial = SessionMessage::regular(
+                    CompressionAlgorithm::None,
+                    &TestProto::new(vec![0x55; 16]),
+                )
+                .unwrap()
+                .encode();
+                let keep = partial.len().saturating_sub(trim).max(1);
+                wire.extend_from_slice(&partial[..keep]);
+            }
+
+            let chunks = split_wire_with_empties(&wire, &split_hints);
+
+            // Reference: tokio_util::codec::Decoder (FrameDecoder + BytesMut).
+            let mut ref_dec = FrameDecoder;
+            let mut ref_buf = BytesMut::new();
+            let mut ref_msgs = Vec::new();
+            let mut ref_err = None;
+            'ref_loop: for chunk in &chunks {
+                ref_buf.extend_from_slice(chunk);
+                loop {
+                    match ref_dec.decode(&mut ref_buf) {
+                        Ok(Some(msg)) => ref_msgs.push(msg),
+                        Ok(None) => break,
+                        Err(e) => {
+                            ref_err = Some(e.kind());
+                            break 'ref_loop;
+                        }
+                    }
+                }
+            }
+
+            for pre_reserve in [false, true] {
+                let mut dec = ChunkFrameDecoder::new().with_pre_reserve(pre_reserve);
+                let mut msgs = Vec::new();
+                let mut err = None;
+                'dec_loop: for chunk in &chunks {
+                    let mut c = chunk.clone();
+                    loop {
+                        match dec.decode_next(&mut c) {
+                            Ok(Some(msg)) => msgs.push(msg),
+                            Ok(None) => {
+                                prop_assert!(c.is_empty());
+                                break;
+                            }
+                            Err(e) => {
+                                err = Some(e.kind());
+                                break 'dec_loop;
+                            }
+                        }
+                    }
+                }
+                prop_assert_eq!(&msgs, &ref_msgs);
+                prop_assert_eq!(err, ref_err);
+                if ref_err.is_none() {
+                    prop_assert_eq!(dec.buffer.len(), ref_buf.len());
+                    if dec.buffer.is_empty() {
+                        prop_assert_eq!(dec.buffer.capacity(), 0);
+                        prop_assert!(dec.finish().is_ok());
+                    } else {
+                        let eof = dec.finish().expect_err("trailing partial bytes must error");
+                        prop_assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
+                    }
+                }
+            }
+        }
+    }
+
     // spec: r1 C6
     #[test]
     fn encode_regular_frame_matches_legacy_and_threshold_boundary() {
@@ -1185,6 +1554,276 @@ mod test {
                 assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
             }
         }
+    }
+
+    #[test]
+    fn try_into_proto_copies_while_zero_copy_aliases_frame_buffer() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct BytesProto {
+            #[prost(bytes = "bytes", tag = "1")]
+            payload: Bytes,
+        }
+
+        let proto = BytesProto {
+            payload: Bytes::from_static(b"small-record-body"),
+        };
+        let frame = SessionMessage::regular(CompressionAlgorithm::None, &proto)
+            .unwrap()
+            .encode();
+        let frame_start = frame.as_ptr() as usize;
+        let frame_end = frame_start + frame.len();
+
+        let mut wire = frame.clone();
+        let mut decoder = ChunkFrameDecoder::new();
+        let SessionMessage::Regular(data) = decoder.decode_next(&mut wire).unwrap().unwrap() else {
+            panic!("expected regular frame");
+        };
+        assert!(wire.is_empty());
+
+        let copied = data.clone().try_into_proto::<BytesProto>().unwrap();
+        assert_eq!(copied, proto);
+        let copied_ptr = copied.payload.as_ptr() as usize;
+        assert!(
+            copied_ptr < frame_start || copied_ptr >= frame_end,
+            "try_into_proto must copy out of the frame buffer"
+        );
+
+        let zero_copy = data.try_into_proto_zero_copy::<BytesProto>().unwrap();
+        assert_eq!(zero_copy, proto);
+        let zc_start = zero_copy.payload.as_ptr() as usize;
+        let zc_end = zc_start + zero_copy.payload.len();
+        assert!(
+            zc_start >= frame_start && zc_end <= frame_end,
+            "try_into_proto_zero_copy must alias the frame buffer"
+        );
+
+        // Compressed frames also round-trip cleanly through `try_into_proto_zero_copy`.
+        let large = BytesProto {
+            payload: Bytes::from(vec![b'a'; 8192]),
+        };
+        for algo in [CompressionAlgorithm::Gzip, CompressionAlgorithm::Zstd] {
+            let mut compressed_wire = SessionMessage::regular(algo, &large).unwrap().encode();
+            let SessionMessage::Regular(data) =
+                decoder.decode_next(&mut compressed_wire).unwrap().unwrap()
+            else {
+                panic!("expected regular frame");
+            };
+            assert_eq!(data.compression, algo);
+            assert_eq!(
+                data.try_into_proto_zero_copy::<BytesProto>().unwrap(),
+                large
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_frame_decoder_bounds_default_growth_without_pre_allocating() {
+        // Stalled 3-byte prefix claiming 2 MiB (intact or split 1 + 2) must not pre-allocate
+        // beyond the 2x bound.
+        let mut dec = ChunkFrameDecoder::new();
+        let mut stalled = Bytes::from_static(&[0x20, 0x00, 0x00]); // 2 MiB frame
+        assert!(dec.decode_next(&mut stalled).unwrap().is_none());
+        assert_eq!(dec.buffer.len(), 3);
+        assert!(
+            dec.buffer.capacity() <= 6,
+            "unexpected pre-allocation on 3-byte prefix: {}",
+            dec.buffer.capacity()
+        );
+
+        let mut split_dec = ChunkFrameDecoder::new();
+        let mut p1 = Bytes::from_static(&[0x20]);
+        let mut p2 = Bytes::from_static(&[0x00, 0x00]);
+        assert!(split_dec.decode_next(&mut p1).unwrap().is_none());
+        assert!(split_dec.decode_next(&mut p2).unwrap().is_none());
+        assert_eq!(split_dec.buffer.len(), 3);
+        assert!(
+            split_dec.buffer.capacity() <= 6,
+            "unexpected pre-allocation on 1+2 split prefix: {}",
+            split_dec.buffer.capacity()
+        );
+
+        // Multi-chunk frames stay within <= 2x received bytes (clamped to total size) and drop
+        // idle capacity to 0 on completion.
+        for payload_len in [307 * 1024, 1024 * 1024 + 5] {
+            let proto = TestProto::new(vec![0xAB; payload_len]);
+            let frame = SessionMessage::regular(CompressionAlgorithm::None, &proto)
+                .unwrap()
+                .encode();
+            let mut dec = ChunkFrameDecoder::new();
+            let mut decoded = None;
+            for piece in frame.chunks(16 * 1024) {
+                let mut chunk = Bytes::copy_from_slice(piece);
+                while let Some(msg) = dec.decode_next(&mut chunk).unwrap() {
+                    decoded = Some(msg);
+                }
+                if dec.buffer.len() >= LENGTH_PREFIX_SIZE {
+                    let bound = frame.len().min(dec.buffer.len().saturating_mul(2));
+                    assert!(
+                        dec.buffer.capacity() <= bound,
+                        "buffer capacity {} exceeded 2x/total bound {} (buffered {})",
+                        dec.buffer.capacity(),
+                        bound,
+                        dec.buffer.len()
+                    );
+                }
+            }
+            assert!(dec.buffer.is_empty());
+            assert_eq!(dec.buffer.capacity(), 0);
+            let SessionMessage::Regular(data) = decoded.expect("frame decoded") else {
+                panic!("expected regular frame");
+            };
+            assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
+        }
+    }
+
+    #[test]
+    fn chunk_frame_decoder_pre_reserves_once_without_reallocation() {
+        // 1. Split 3-byte prefix + 512 KiB frame whose final 16 KiB chunk crosses into small Frame
+        //    2 + partial Frame 3 pre-reserves once with zero reallocation and drops the large
+        //    buffer immediately on Frame 1 completion.
+        let f1 = regular_frame(0xEE, 512 * 1024);
+        let f2 = regular_frame(0x42, 64);
+        let f3 = regular_frame(0x77, 128);
+        let mut wire = Vec::with_capacity(f1.len() + f2.len() + 10);
+        wire.extend_from_slice(&f1);
+        wire.extend_from_slice(&f2);
+        wire.extend_from_slice(&f3[..10]);
+
+        let mut chunks = vec![Bytes::copy_from_slice(&wire[..1])];
+        for slice in wire[1..].chunks(16 * 1024) {
+            chunks.push(Bytes::copy_from_slice(slice));
+        }
+
+        let mut dec = ChunkFrameDecoder::new().with_pre_reserve(true);
+        let mut reserved_ptr: Option<usize> = None;
+        let mut decoded_count = 0usize;
+        for mut chunk in chunks {
+            while let Some(msg) = dec.decode_next(&mut chunk).unwrap() {
+                let SessionMessage::Regular(data) = msg else {
+                    panic!("expected regular frame");
+                };
+                decoded_count += 1;
+                if decoded_count == 1 {
+                    assert_eq!(
+                        data.payload.as_ptr() as usize,
+                        reserved_ptr.expect("pre-reserved before completion") + REGULAR_HEADER_SIZE,
+                        "Frame 1 completion must transfer the pre-reserved buffer without copying"
+                    );
+                    assert_eq!(
+                        dec.buffer.capacity(),
+                        0,
+                        "large Frame 1 buffer must be taken immediately"
+                    );
+                    assert!(
+                        !chunk.is_empty(),
+                        "Frame 2 and partial Frame 3 must remain in chunk for zero-copy decode"
+                    );
+                }
+            }
+            if decoded_count == 0 && dec.buffer.len() >= LENGTH_PREFIX_SIZE {
+                assert_eq!(dec.buffer.capacity(), f1.len());
+                let ptr = dec.buffer.as_ptr() as usize;
+                match reserved_ptr {
+                    None => reserved_ptr = Some(ptr),
+                    Some(prev) => assert_eq!(
+                        ptr, prev,
+                        "pre-reserved frame must not reallocate on subsequent chunks"
+                    ),
+                }
+            }
+        }
+        assert_eq!(decoded_count, 2);
+        assert_eq!(dec.buffer.len(), 10);
+        assert_eq!(
+            dec.buffer.capacity(),
+            f3.len(),
+            "partial Frame 3 must reserve exact Frame 3 length"
+        );
+        let err = dec.finish().expect_err("truncated trailing frame");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("10 bytes remaining"));
+
+        // 2. Complete small Frame A followed by the intact prefix + partial body of a 512 KiB Frame
+        //    B in the same first chunk: Frame B starts via the `decode_next` partial path and still
+        //    pre-reserves once without reallocating across subsequent chunks.
+        let small_a = regular_frame(0x11, 64);
+        let large_b = regular_frame(0x22, 512 * 1024);
+        let mut wire2 = Vec::with_capacity(small_a.len() + large_b.len());
+        wire2.extend_from_slice(&small_a);
+        wire2.extend_from_slice(&large_b);
+
+        let mut dec2 = ChunkFrameDecoder::new().with_pre_reserve(true);
+        let mut large_b_ptr: Option<usize> = None;
+        let mut decoded2 = 0usize;
+        for slice in wire2.chunks(16 * 1024) {
+            let mut chunk = Bytes::copy_from_slice(slice);
+            while let Some(msg) = dec2.decode_next(&mut chunk).unwrap() {
+                decoded2 += 1;
+                if decoded2 == 2 {
+                    let SessionMessage::Regular(data) = msg else {
+                        panic!("expected regular frame");
+                    };
+                    assert_eq!(
+                        data.payload.as_ptr() as usize,
+                        large_b_ptr.expect("pre-reserved before completion") + REGULAR_HEADER_SIZE,
+                        "Frame B completion must transfer the pre-reserved buffer without copying"
+                    );
+                }
+            }
+            if decoded2 == 1 && dec2.buffer.len() >= LENGTH_PREFIX_SIZE {
+                assert_eq!(dec2.buffer.capacity(), large_b.len());
+                let ptr = dec2.buffer.as_ptr() as usize;
+                match large_b_ptr {
+                    None => large_b_ptr = Some(ptr),
+                    Some(prev) => assert_eq!(
+                        ptr, prev,
+                        "pre-reserved Frame B must not reallocate on subsequent chunks"
+                    ),
+                }
+            }
+        }
+        assert_eq!(decoded2, 2);
+        assert_eq!(dec2.buffer.capacity(), 0);
+        dec2.finish().unwrap();
+    }
+
+    #[test]
+    fn chunk_frame_decoder_releases_exhausted_chunks_immediately() {
+        use std::sync::atomic::Ordering;
+
+        let frame = regular_frame(0x5A, 64);
+
+        // 1. Exact-end single-chunk frame: `chunk` must not pin the backing buffer once `msg`
+        //    drops.
+        let mut dec = ChunkFrameDecoder::new();
+        let (mut chunk, dropped) = test_util::tracked_bytes(&frame);
+        let msg = dec.decode_next(&mut chunk).unwrap().expect("decoded frame");
+        assert!(chunk.is_empty());
+        drop(msg);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "exhausted single-frame chunk must not keep backing buffer alive while parked"
+        );
+
+        // 2. Straddled frame (split 1 B prefix, middle body, exact-end tail): each consumed chunk
+        //    must drop its backing allocation immediately, even while `msg` is still alive.
+        let mut dec = ChunkFrameDecoder::new().with_pre_reserve(true);
+        let (mut c0, d0) = test_util::tracked_bytes(&frame[..1]);
+        assert!(dec.decode_next(&mut c0).unwrap().is_none());
+        assert!(d0.load(Ordering::SeqCst), "1-byte prefix chunk must drop");
+
+        let (mut c1, d1) = test_util::tracked_bytes(&frame[1..10]);
+        assert!(dec.decode_next(&mut c1).unwrap().is_none());
+        assert!(d1.load(Ordering::SeqCst), "partial body chunk must drop");
+
+        let (mut c2, d2) = test_util::tracked_bytes(&frame[10..]);
+        let msg = dec.decode_next(&mut c2).unwrap().expect("decoded frame");
+        assert!(c2.is_empty());
+        assert!(
+            d2.load(Ordering::SeqCst),
+            "exact-end straddled tail chunk must drop before decoded message is consumed"
+        );
+        drop(msg);
     }
 
     // spec: r1 C6

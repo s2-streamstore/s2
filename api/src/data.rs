@@ -327,7 +327,9 @@ pub mod extract {
 
         async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
             let bytes = Bytes::from_request(req, state).await?;
-            Ok(super::Proto(T::decode(bytes)?))
+            // Decode from a slice so `Bytes` fields copy out instead of pinning the request body
+            // buffer (for example, if a request carries large skipped unknown fields).
+            Ok(super::Proto(T::decode(bytes.as_ref())?))
         }
     }
 
@@ -490,6 +492,61 @@ pub mod extract {
                 create_stream_on_append: Maybe::Specified(Some(true)),
                 create_stream_on_read: Maybe::Specified(None),
             });
+        }
+
+        #[test]
+        fn proto_extractor_releases_request_body_buffer() {
+            use std::sync::atomic::Ordering;
+
+            use axum::body::Body;
+            use prost::Message as _;
+
+            use crate::{
+                data::Proto,
+                v1::stream::{proto, s2s},
+            };
+
+            let input = proto::AppendInput {
+                records: vec![proto::AppendRecord {
+                    timestamp: None,
+                    headers: vec![proto::Header {
+                        name: Bytes::from_static(b"k"),
+                        value: Bytes::from_static(b"v"),
+                    }],
+                    body: Bytes::from_static(b"hello"),
+                }],
+                match_seq_num: None,
+                fencing_token: None,
+            };
+            let mut encoded = input.encode_to_vec();
+            // Append an unknown length-delimited protobuf field (tag 99, wire type 2) to ensure
+            // decoded `Bytes` fields do not pin an oversized request body buffer.
+            prost::encoding::encode_key(
+                99,
+                prost::encoding::WireType::LengthDelimited,
+                &mut encoded,
+            );
+            prost::encoding::encode_varint(4096, &mut encoded);
+            encoded.resize(encoded.len() + 4096, 0xAB);
+
+            let (body_bytes, dropped) = s2s::test_util::tracked_bytes(&encoded);
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/streams/test/records")
+                .header(http::header::CONTENT_TYPE, "application/protobuf")
+                .body(Body::from(body_bytes))
+                .unwrap();
+
+            let Proto(decoded) =
+                futures::executor::block_on(Proto::<proto::AppendInput>::from_request(req, &()))
+                    .unwrap();
+
+            assert_eq!(decoded, input);
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "request body buffer must drop before extracted Proto is dropped"
+            );
+            drop(decoded);
         }
     }
 }

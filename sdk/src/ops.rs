@@ -1190,6 +1190,10 @@ impl S2Stream {
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
     ///
+    /// Decoded record `body` and header `Bytes` slices may share their backing frame or transport
+    /// buffer; see [`SequencedRecord`](crate::types::SequencedRecord) if retaining small records
+    /// long-term.
+    ///
     /// # Errors
     ///
     /// Returns [`ReadError::Validation`] if `input.count() == Some(0)` or
@@ -1210,6 +1214,10 @@ impl S2Stream {
     /// Reading is on-demand (no session-level read-ahead): opening validates options and sends no
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
+    ///
+    /// Decoded record `body` and header `Bytes` slices may share their backing frame or transport
+    /// buffer; see [`SequencedRecord`](crate::types::SequencedRecord) if retaining small records
+    /// long-term.
     ///
     /// # Errors
     ///
