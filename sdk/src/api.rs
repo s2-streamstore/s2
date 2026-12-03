@@ -551,6 +551,12 @@ impl BaseClient {
             let mut bytes_stream = pin!(bytes_stream);
             let mut decoder = ChunkFrameDecoder::new().with_pre_reserve(true);
 
+            let frame_decode_err = |err| {
+                E::from(ProtocolError::new_with_context(
+                    format!("s2s frame decode: {err}"),
+                    ctx.clone(),
+                ))
+            };
             while let Some(chunk) = bytes_stream.next().await {
                 let mut chunk = chunk.map_err(|e| E::from_http(e, ctx.clone()))?;
                 if chunk.is_empty() {
@@ -558,13 +564,8 @@ impl BaseClient {
                 }
                 stream_chunks.fetch_add(1, Ordering::Relaxed);
 
-                while let Some(msg) = decoder.decode_next(&mut chunk).map_err(|err| {
-                    E::from(ProtocolError::new_with_context(
-                        format!("s2s frame decode: {err}"),
-                        ctx.clone(),
-                    ))
-                })? {
-                    yield client.decode_s2s_message::<T, E>(
+                while let Some(msg) = decoder.decode_next(&mut chunk).map_err(&frame_decode_err)? {
+                    yield client.handle_s2s_message::<T, E>(
                         msg,
                         &stream_retire,
                         access_token.as_deref(),
@@ -586,7 +587,7 @@ impl BaseClient {
         }
     }
 
-    fn decode_s2s_message<T, E>(
+    fn handle_s2s_message<T, E>(
         &self,
         msg: SessionMessage,
         retire_handle: &client::RetireHandle,
@@ -1873,11 +1874,10 @@ mod tests {
 
     // spec: r1 T9
     #[tokio::test]
-    async fn decode_s2s_stream_handles_prefix_straddle_and_zero_copy_decode() {
-        use bytes::Bytes;
+    async fn decode_s2s_stream_handles_splits_large_frames_and_eof_truncation() {
         use s2_api::v1::stream::{
-            proto::{ReadBatch, SequencedRecord, StreamPosition},
-            s2s::{CompressionAlgorithm, SessionMessage},
+            proto::{SequencedRecord, StreamPosition},
+            s2s::CompressionAlgorithm,
         };
 
         let make_batch = |seq: u64, body: &[u8]| ReadBatch {

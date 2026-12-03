@@ -1190,9 +1190,9 @@ impl S2Stream {
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
     ///
-    /// Decoded record `body` and header `Bytes` slices may share the backing allocation of their
-    /// decoded S2S frame (up to ~2.5 MiB) or incoming transport buffer; copy them (e.g.
-    /// `.to_vec()`) if retaining small records long-term independently of their batch.
+    /// Decoded record `body` and header `Bytes` slices may share their backing frame or transport
+    /// buffer; see [`SequencedRecord`](crate::types::SequencedRecord) if retaining small records
+    /// long-term.
     ///
     /// # Errors
     ///
@@ -1215,9 +1215,9 @@ impl S2Stream {
     /// request, and the first request initiates on the first pull. Request errors surface through
     /// iteration.
     ///
-    /// Decoded record `body` and header `Bytes` slices may share the backing allocation of their
-    /// decoded S2S frame (up to ~2.5 MiB) or incoming transport buffer; copy them (e.g.
-    /// `.to_vec()`) if retaining small records long-term independently of their batch.
+    /// Decoded record `body` and header `Bytes` slices may share their backing frame or transport
+    /// buffer; see [`SequencedRecord`](crate::types::SequencedRecord) if retaining small records
+    /// long-term.
     ///
     /// # Errors
     ///

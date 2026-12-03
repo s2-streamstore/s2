@@ -66,41 +66,32 @@ where
 
             let inputs = futures_util::stream::try_unfold(
                 (body_stream, s2s::ChunkFrameDecoder::new(), Bytes::new()),
-                |(mut body_stream, mut decoder, mut current_chunk)| async move {
-                    loop {
-                        if let Some(msg) = decoder.decode_next(&mut current_chunk)? {
-                            return match msg {
-                                s2s::SessionMessage::Regular(data) => {
-                                    let input = data.try_into_proto::<proto::AppendInput>()?;
-                                    let input = s2_common::stream::AppendInput::try_from(input)?;
-                                    Ok(Some((input, (body_stream, decoder, current_chunk))))
-                                }
-                                s2s::SessionMessage::Terminal(_) => {
-                                    Err(AppendInputStreamError::FrameDecode(std::io::Error::new(
+                |(mut body_stream, mut decoder, mut chunk)| async move {
+                    let data = loop {
+                        match decoder.decode_next(&mut chunk)? {
+                            Some(s2s::SessionMessage::Regular(data)) => break data,
+                            Some(s2s::SessionMessage::Terminal(_)) => {
+                                return Err(AppendInputStreamError::FrameDecode(
+                                    std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
                                         "Unexpected terminal frame as input",
-                                    )))
-                                }
-                            };
-                        }
-                        match body_stream.next().await {
-                            Some(Ok(chunk)) => {
-                                current_chunk = chunk;
-                            }
-                            Some(Err(err)) => {
-                                // Wrap with `io::Error::other` to preserve the underlying
-                                // `axum::Error` / `hyper::Error` source chain for callers that
-                                // classify transport body read disconnects.
-                                return Err(AppendInputStreamError::FrameDecode(
-                                    std::io::Error::other(err),
+                                    ),
                                 ));
                             }
-                            None => {
-                                decoder.finish()?;
-                                return Ok(None);
-                            }
+                            None => match body_stream.next().await {
+                                // `io::Error::other` preserves the `axum::Error` / `hyper::Error`
+                                // source chain for callers that classify body read disconnects.
+                                Some(next) => chunk = next.map_err(std::io::Error::other)?,
+                                None => {
+                                    decoder.finish()?;
+                                    return Ok(None);
+                                }
+                            },
                         }
-                    }
+                    };
+                    let input = data.try_into_proto::<proto::AppendInput>()?;
+                    let input = s2_common::stream::AppendInput::try_from(input)?;
+                    Ok(Some((input, (body_stream, decoder, chunk))))
                 },
             );
 
@@ -228,20 +219,33 @@ mod tests {
             .encode()
     }
 
-    async fn extract_s2s_inputs(
+    async fn s2s_append_stream(
         chunks: Vec<Result<Bytes, std::io::Error>>,
-    ) -> Vec<Result<Vec<u8>, AppendInputStreamError>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures_core::Stream<
+                    Item = Result<s2_common::stream::AppendInput, AppendInputStreamError>,
+                > + Send,
+        >,
+    > {
         let req = Request::builder()
             .method("POST")
             .uri("/v1/streams/test/records")
             .header(http::header::CONTENT_TYPE, "s2s/proto")
             .body(Body::from_stream(stream::iter(chunks)))
             .unwrap();
-        let AppendRequest::S2s { mut inputs, .. } =
+        let AppendRequest::S2s { inputs, .. } =
             AppendRequest::from_request(req, &()).await.unwrap()
         else {
             panic!("expected s2s append request");
         };
+        inputs
+    }
+
+    async fn extract_s2s_inputs(
+        chunks: Vec<Result<Bytes, std::io::Error>>,
+    ) -> Vec<Result<Vec<u8>, AppendInputStreamError>> {
+        let mut inputs = s2s_append_stream(chunks).await;
         let mut out = Vec::new();
         while let Some(item) = inputs.next().await {
             out.push(item.map(|input| {
@@ -254,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn s2s_append_extractor_handles_straddled_multi_frame_and_eof_truncation() {
+    fn s2s_append_extractor_decodes_straddled_multi_frame_stream() {
         futures::executor::block_on(async {
             let f0 = make_append_frame(b"first");
             let f1 = make_append_frame(b"second");
@@ -278,10 +282,16 @@ mod tests {
             assert_eq!(results[0].as_ref().unwrap(), b"first");
             assert_eq!(results[1].as_ref().unwrap(), b"second");
             assert_eq!(results[2].as_ref().unwrap(), b"third");
+        });
+    }
 
-            // Truncated trailing bytes at EOF must return FrameDecode(UnexpectedEof).
+    #[test]
+    fn s2s_append_extractor_rejects_truncated_eof() {
+        futures::executor::block_on(async {
+            let f0 = make_append_frame(b"first");
+            let f1 = make_append_frame(b"second");
             let truncated = extract_s2s_inputs(vec![
-                Ok(f0.clone()),
+                Ok(f0),
                 Ok(Bytes::copy_from_slice(&f1[..f1.len() - 2])),
             ])
             .await;
@@ -292,30 +302,37 @@ mod tests {
                 Err(AppendInputStreamError::FrameDecode(ref e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof
             ));
+        });
+    }
 
-            // Terminal frame on input stream must be rejected as FrameDecode(InvalidData).
+    #[test]
+    fn s2s_append_extractor_rejects_terminal_frame() {
+        futures::executor::block_on(async {
             let terminal = s2s::SessionMessage::Terminal(s2s::TerminalMessage {
                 status: 400,
                 body: Bytes::from_static(b"{}"),
             })
             .encode();
-            let term_res = extract_s2s_inputs(vec![Ok(terminal)]).await;
-            assert_eq!(term_res.len(), 1);
+            let results = extract_s2s_inputs(vec![Ok(terminal)]).await;
+            assert_eq!(results.len(), 1);
             assert!(matches!(
-                term_res[0],
+                results[0],
                 Err(AppendInputStreamError::FrameDecode(ref e))
                     if e.kind() == std::io::ErrorKind::InvalidData
             ));
+        });
+    }
 
-            // Underlying body transport error must preserve `ErrorKind::Other` wrapping
-            // `axum::Error` so callers can classify transport body disconnects.
-            let err_res = extract_s2s_inputs(vec![Err(std::io::Error::new(
+    #[test]
+    fn s2s_append_extractor_preserves_axum_transport_error() {
+        futures::executor::block_on(async {
+            let results = extract_s2s_inputs(vec![Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "peer reset",
             ))])
             .await;
-            assert_eq!(err_res.len(), 1);
-            let Err(AppendInputStreamError::FrameDecode(ref err)) = err_res[0] else {
+            assert_eq!(results.len(), 1);
+            let Err(AppendInputStreamError::FrameDecode(ref err)) = results[0] else {
                 panic!("expected FrameDecode");
             };
             assert_eq!(err.kind(), std::io::ErrorKind::Other);
@@ -330,57 +347,16 @@ mod tests {
 
     #[test]
     fn s2s_append_extractor_releases_exact_end_chunk_while_append_input_is_held() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        struct DropTracked {
-            data: Vec<u8>,
-            dropped: Arc<AtomicBool>,
-        }
-        impl AsRef<[u8]> for DropTracked {
-            fn as_ref(&self) -> &[u8] {
-                &self.data
-            }
-        }
-        impl Drop for DropTracked {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let tracked = |slice: &[u8]| -> (Bytes, Arc<AtomicBool>) {
-            let dropped = Arc::new(AtomicBool::new(false));
-            let bytes = Bytes::from_owner(DropTracked {
-                data: slice.to_vec(),
-                dropped: dropped.clone(),
-            });
-            (bytes, dropped)
-        };
+        use std::sync::atomic::Ordering;
 
         futures::executor::block_on(async {
             let f0 = make_append_frame(b"single-chunk");
             let f1 = make_append_frame(b"straddled-frame");
-            let (c0, d0) = tracked(&f0);
-            let (c1, d1) = tracked(&f1[..5]);
-            let (c2, d2) = tracked(&f1[5..]);
+            let (c0, d0) = s2s::tracked_bytes(&f0);
+            let (c1, d1) = s2s::tracked_bytes(&f1[..5]);
+            let (c2, d2) = s2s::tracked_bytes(&f1[5..]);
 
-            let req = Request::builder()
-                .method("POST")
-                .uri("/v1/streams/test/records")
-                .header(http::header::CONTENT_TYPE, "s2s/proto")
-                .body(Body::from_stream(stream::iter(vec![
-                    Ok::<_, std::io::Error>(c0),
-                    Ok(c1),
-                    Ok(c2),
-                ])))
-                .unwrap();
-            let AppendRequest::S2s { mut inputs, .. } =
-                AppendRequest::from_request(req, &()).await.unwrap()
-            else {
-                panic!("expected s2s append request");
-            };
+            let mut inputs = s2s_append_stream(vec![Ok(c0), Ok(c1), Ok(c2)]).await;
 
             // Hold yielded `AppendInput` alive and verify the exact-end transport chunk has
             // already dropped before polling the stream again (proves both copying proto decode
