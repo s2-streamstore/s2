@@ -18,7 +18,7 @@ pub const ZSTD_MAX_WINDOW_LOG: u32 = 24;
 
 /// Fallibly allocate a `Vec<u8>` with at least `capacity` bytes, returning
 /// [`std::io::ErrorKind::OutOfMemory`] instead of aborting on allocation failure.
-pub fn try_vec_with_capacity(capacity: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn try_vec_with_capacity(capacity: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(capacity)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
@@ -46,10 +46,7 @@ impl std::io::Write for CappedVecWriter<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if *self.exceeded || self.buf.len().saturating_add(data.len()) > self.max_len {
             *self.exceeded = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "compressed output exceeded cap",
-            ));
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -190,5 +187,52 @@ mod tests {
             .read_to_end(&mut decoded)
             .unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn gzip_compress_if_smaller_respects_exact_cap_boundary() {
+        let gzip_len = |raw: &[u8]| -> usize {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap().len()
+        };
+
+        // Sweep prefix-of-incompressible + repeating-tail lengths to hit both exact boundaries:
+        // `gz_len == raw.len() - 1` (must compress) and `gz_len == raw.len()` (must fall back).
+        let base = incompressible_bytes(2048);
+        let mut exact_smaller = None;
+        let mut exact_equal = None;
+        for rand_len in 800..=1024 {
+            let mut candidate = base[..rand_len].to_vec();
+            candidate.resize(1024, b'a');
+            let gz = gzip_len(&candidate);
+            if gz == candidate.len() - 1 && exact_smaller.is_none() {
+                exact_smaller = Some(candidate);
+            } else if gz == candidate.len() && exact_equal.is_none() {
+                exact_equal = Some(candidate);
+            }
+            if exact_smaller.is_some() && exact_equal.is_some() {
+                break;
+            }
+        }
+
+        let prefix = [1u8, 2, 3, 4];
+        let smaller = exact_smaller.expect("should find input with gzip len == raw.len() - 1");
+        let compressed = gzip_compress_if_smaller(&smaller, &prefix)
+            .unwrap()
+            .expect("gzip len == raw.len() - 1 must succeed");
+        assert_eq!(&compressed[..prefix.len()], &prefix);
+        assert_eq!(compressed.len(), prefix.len() + smaller.len() - 1);
+        let mut decoded = Vec::new();
+        MultiGzDecoder::new(&compressed[prefix.len()..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, smaller);
+
+        let equal = exact_equal.expect("should find input with gzip len == raw.len()");
+        assert!(
+            gzip_compress_if_smaller(&equal, &prefix).unwrap().is_none(),
+            "gzip len == raw.len() must fall back to None"
+        );
     }
 }

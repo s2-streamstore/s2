@@ -3173,11 +3173,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
 
-        let within_limit = encode_with_window_log(24, payload);
+        let within_limit = encode_with_window_log(ZSTD_MAX_WINDOW_LOG, payload);
         let decoded = decompress_body(&headers, within_limit, MAX_RESPONSE_BYTES).unwrap();
         assert_eq!(decoded.as_ref(), payload);
 
-        let exceeds_limit = encode_with_window_log(25, payload);
+        let exceeds_limit = encode_with_window_log(ZSTD_MAX_WINDOW_LOG + 1, payload);
         let err = decompress_body(&headers, exceeds_limit, MAX_RESPONSE_BYTES).unwrap_err();
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),
