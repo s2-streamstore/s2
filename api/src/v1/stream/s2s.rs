@@ -1,13 +1,15 @@
 use std::{
-    io::{Read, Write},
+    io::Read,
     pin::Pin,
     task::{Context, Poll},
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+use flate2::bufread::MultiGzDecoder;
 use futures_core::Stream;
 use strum::FromRepr;
+
+use crate::compression;
 
 /*
   REGULAR MESSAGE:
@@ -32,7 +34,6 @@ use strum::FromRepr;
 
 const LENGTH_PREFIX_SIZE: usize = 3;
 const STATUS_CODE_SIZE: usize = 2;
-const COMPRESSION_THRESHOLD_BYTES: usize = 1024; // 1 KiB
 const MAX_FRAME_BYTES: usize = 5 * 512 * 1024; // 2.5 MiB
 
 /*
@@ -49,6 +50,7 @@ Flag byte layout:
 */
 
 const FLAG_TOTAL_SIZE: usize = 1;
+const REGULAR_HEADER_SIZE: usize = LENGTH_PREFIX_SIZE + FLAG_TOTAL_SIZE;
 // The frame length budget includes one flag byte, so payload bytes are capped at budget - flag.
 const MAX_FRAME_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - FLAG_TOTAL_SIZE;
 /// Maximum body bytes allowed in a terminal S2S frame (`MAX_FRAME_BYTES - 1 flag - 2 status`).
@@ -58,6 +60,126 @@ const FLAG_TERMINAL: u8 = 0b1000_0000;
 const FLAG_COMPRESSION_MASK: u8 = 0b0110_0000;
 const FLAG_COMPRESSION_SHIFT: u8 = 5;
 const FLAG_RECONNECT_ADVISED: u8 = 0b0001_0000;
+const FRAME_MIN_SLACK_BYTES: usize = 64;
+
+fn check_encode_payload_len(len: usize) -> std::io::Result<()> {
+    if len > MAX_DECOMPRESSED_PAYLOAD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "payload exceeds decompressed limit",
+        ));
+    }
+    Ok(())
+}
+
+fn check_decode_payload_len(len: usize) -> std::io::Result<()> {
+    if len > MAX_DECOMPRESSED_PAYLOAD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed payload exceeds limit",
+        ));
+    }
+    Ok(())
+}
+
+/// Compress `raw` immediately after `prefix` in a single fallibly-allocated output buffer.
+///
+/// Returns `Ok(Some(out))` with excess pre-allocated capacity trimmed when compression strictly
+/// shrinks the payload, or `Ok(None)` when the caller should fall back to sending `raw`
+/// uncompressed (`C6`, including if allocating the compression buffer runs out of memory).
+fn compress_if_smaller(
+    algorithm: CompressionAlgorithm,
+    raw: &[u8],
+    prefix: &[u8],
+) -> std::io::Result<Option<Vec<u8>>> {
+    let result = match algorithm {
+        CompressionAlgorithm::Gzip => compression::gzip_if_smaller(raw, prefix),
+        CompressionAlgorithm::Zstd => compression::zstd_if_smaller(raw, prefix),
+        CompressionAlgorithm::None => unreachable!("caller handles uncompressed payloads"),
+    };
+    let mut out = match result {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if let Some(buf) = out.as_mut() {
+        debug_assert!(buf.len() - prefix.len() <= MAX_FRAME_PAYLOAD_BYTES);
+        // Trim excess pre-allocated capacity when compression ratio is high so inflight frames
+        // don't pin an uncompressed-sized allocation while awaiting acknowledgement.
+        compression::trim_excess_capacity(buf, FRAME_MIN_SLACK_BYTES);
+    }
+    Ok(out)
+}
+
+fn read_to_end_limited(reader: impl Read, initial_capacity: usize) -> std::io::Result<Bytes> {
+    let mut limited = reader.take((MAX_DECOMPRESSED_PAYLOAD_BYTES + 1) as u64);
+    let mut buf = compression::try_vec_with_capacity(initial_capacity)?;
+    limited.read_to_end(&mut buf)?;
+    check_decode_payload_len(buf.len())?;
+    compression::trim_excess_capacity(&mut buf, FRAME_MIN_SLACK_BYTES);
+    Ok(Bytes::from(buf))
+}
+
+fn regular_flag(compression: CompressionAlgorithm, reconnect_advised: bool) -> u8 {
+    let mut flag = ((compression as u8) << FLAG_COMPRESSION_SHIFT) & FLAG_COMPRESSION_MASK;
+    if reconnect_advised {
+        flag |= FLAG_RECONNECT_ADVISED;
+    }
+    flag
+}
+
+fn finalize_frame(mut frame: Vec<u8>) -> Bytes {
+    let frame_len = frame.len() - LENGTH_PREFIX_SIZE;
+    debug_assert!(frame_len <= MAX_FRAME_BYTES);
+    frame[0] = ((frame_len >> 16) & 0xFF) as u8;
+    frame[1] = ((frame_len >> 8) & 0xFF) as u8;
+    frame[2] = (frame_len & 0xFF) as u8;
+    Bytes::from(frame)
+}
+
+/// Encode `proto` into `dst` using prost's `#[doc(hidden)]` `encode_raw` (avoiding a second
+/// `encoded_len()` walk) and verify the written byte count matches `expected_len`.
+fn encode_proto_into(
+    proto: &impl prost::Message,
+    expected_len: usize,
+    dst: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let start_len = dst.len();
+    proto.encode_raw(dst);
+    if dst.len() - start_len != expected_len {
+        return Err(std::io::Error::other(
+            "protobuf encoder wrote unexpected payload length",
+        ));
+    }
+    Ok(())
+}
+
+/// Encode a protobuf message directly into a wire-ready S2S regular frame.
+///
+/// Output bytes, uncompressed fallback (`< 1 KiB` or when compression does not shrink the
+/// payload), and error kinds/messages match [`SessionMessage::regular`] followed by
+/// [`SessionMessage::encode`].
+pub fn encode_regular_frame(
+    compression: CompressionAlgorithm,
+    proto: &impl prost::Message,
+) -> std::io::Result<Bytes> {
+    let encoded_len = proto.encoded_len();
+    check_encode_payload_len(encoded_len)?;
+
+    let mut raw = Vec::with_capacity(REGULAR_HEADER_SIZE + encoded_len);
+    raw.extend_from_slice(&[0, 0, 0, regular_flag(CompressionAlgorithm::None, false)]);
+    encode_proto_into(proto, encoded_len, &mut raw)?;
+
+    let effective = compression.effective_for(encoded_len);
+    if effective != CompressionAlgorithm::None {
+        let prefix = [0, 0, 0, regular_flag(effective, false)];
+        if let Some(out) = compress_if_smaller(effective, &raw[REGULAR_HEADER_SIZE..], &prefix)? {
+            return Ok(finalize_frame(out));
+        }
+    }
+
+    Ok(finalize_frame(raw))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRepr)]
 #[repr(u8)]
@@ -68,6 +190,14 @@ pub enum CompressionAlgorithm {
 }
 
 impl CompressionAlgorithm {
+    fn effective_for(self, raw_len: usize) -> Self {
+        if raw_len < compression::THRESHOLD_BYTES {
+            Self::None
+        } else {
+            self
+        }
+    }
+
     pub fn from_accept_encoding(headers: &http::HeaderMap) -> Self {
         let mut gzip = false;
         for header_value in headers.get_all(http::header::ACCEPT_ENCODING) {
@@ -111,7 +241,11 @@ impl CompressedData {
         compression: CompressionAlgorithm,
         proto: &impl prost::Message,
     ) -> std::io::Result<Self> {
-        Self::compress(compression, proto.encode_to_vec())
+        let encoded_len = proto.encoded_len();
+        check_encode_payload_len(encoded_len)?;
+        let mut raw = Vec::with_capacity(encoded_len);
+        encode_proto_into(proto, encoded_len, &mut raw)?;
+        Self::compress(compression, raw)
     }
 
     /// Whether this frame carried the reconnect-advised flag.
@@ -123,90 +257,54 @@ impl CompressedData {
     }
 
     fn compress(compression: CompressionAlgorithm, data: Vec<u8>) -> std::io::Result<Self> {
-        if data.len() > MAX_DECOMPRESSED_PAYLOAD_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "payload exceeds decompressed limit",
-            ));
-        }
+        check_encode_payload_len(data.len())?;
 
-        if compression == CompressionAlgorithm::None || data.len() < COMPRESSION_THRESHOLD_BYTES {
+        let effective = compression.effective_for(data.len());
+        if effective != CompressionAlgorithm::None
+            && let Some(buf) = compress_if_smaller(effective, &data, &[])?
+        {
             return Ok(Self {
-                compression: CompressionAlgorithm::None,
+                compression: effective,
                 reconnect_advised: false,
-                payload: data.into(),
-            });
-        }
-        let buf = match compression {
-            CompressionAlgorithm::Gzip => {
-                let mut encoder =
-                    GzEncoder::new(Vec::with_capacity(data.len()), Compression::fast());
-                encoder.write_all(data.as_slice())?;
-                encoder.finish()?
-            }
-            CompressionAlgorithm::Zstd => zstd::bulk::compress(data.as_slice(), 1)?,
-            CompressionAlgorithm::None => unreachable!("handled above"),
-        };
-        if buf.len() >= data.len() || buf.len() > MAX_FRAME_PAYLOAD_BYTES {
-            return Ok(Self {
-                compression: CompressionAlgorithm::None,
-                reconnect_advised: false,
-                payload: data.into(),
+                payload: Bytes::from(buf),
             });
         }
         Ok(Self {
-            compression,
+            compression: CompressionAlgorithm::None,
             reconnect_advised: false,
-            payload: Bytes::from(buf.into_boxed_slice()),
+            payload: data.into(),
         })
     }
 
     pub fn decompressed(self) -> std::io::Result<Bytes> {
-        let initial_capacity = self
-            .payload
-            .len()
-            .saturating_mul(2)
-            .clamp(COMPRESSION_THRESHOLD_BYTES, MAX_DECOMPRESSED_PAYLOAD_BYTES);
-
-        // Decode at most `MAX_DECOMPRESSED_PAYLOAD_BYTES + 1` bytes
-        fn read_to_end_limited(
-            mut reader: impl Read,
-            initial_capacity: usize,
-        ) -> std::io::Result<Bytes> {
-            let mut limited = reader
-                .by_ref()
-                .take((MAX_DECOMPRESSED_PAYLOAD_BYTES + 1) as u64);
-            let mut buf = Vec::with_capacity(initial_capacity);
-            limited.read_to_end(&mut buf)?;
-            if buf.len() > MAX_DECOMPRESSED_PAYLOAD_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "decompressed payload exceeds limit",
-                ));
-            }
-            Ok(Bytes::from(buf.into_boxed_slice()))
-        }
+        let fallback_capacity = || {
+            self.payload
+                .len()
+                .saturating_mul(2)
+                .clamp(compression::THRESHOLD_BYTES, MAX_DECOMPRESSED_PAYLOAD_BYTES)
+        };
 
         match self.compression {
             CompressionAlgorithm::None => {
-                if self.payload.len() > MAX_DECOMPRESSED_PAYLOAD_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "decompressed payload exceeds limit",
-                    ));
-                }
+                check_decode_payload_len(self.payload.len())?;
                 Ok(self.payload)
             }
             CompressionAlgorithm::Gzip => {
                 let mut decoder = MultiGzDecoder::new(&self.payload[..]);
-                read_to_end_limited(&mut decoder, initial_capacity)
+                read_to_end_limited(&mut decoder, fallback_capacity())
             }
             CompressionAlgorithm::Zstd => {
-                let mut decoder = zstd::stream::Decoder::new(&self.payload[..])?;
-                // 16 MiB max window covers standard streaming zstd encoders (e.g. 8 MiB default
-                // windowLog=23) while bounding decoder memory well below libzstd's 128 MiB default.
-                decoder.window_log_max(24)?;
-                read_to_end_limited(&mut decoder, initial_capacity)
+                let capacity = match zstd::zstd_safe::get_frame_content_size(&self.payload[..]) {
+                    Ok(Some(content_size)) => {
+                        let size = usize::try_from(content_size).unwrap_or(usize::MAX);
+                        check_decode_payload_len(size)?;
+                        size
+                    }
+                    _ => fallback_capacity(),
+                };
+                let mut decoder = zstd::stream::Decoder::with_buffer(&self.payload[..])?;
+                decoder.window_log_max(compression::ZSTD_MAX_WINDOW_LOG)?;
+                read_to_end_limited(&mut decoder, capacity)
             }
         }
     }
@@ -263,12 +361,7 @@ impl SessionMessage {
                 );
                 let mut buf = BytesMut::with_capacity(LENGTH_PREFIX_SIZE + encoded_size);
                 buf.put_uint(encoded_size as u64, 3);
-                let mut flag =
-                    ((msg.compression as u8) << FLAG_COMPRESSION_SHIFT) & FLAG_COMPRESSION_MASK;
-                if msg.reconnect_advised {
-                    flag |= FLAG_RECONNECT_ADVISED;
-                }
-                buf.put_u8(flag);
+                buf.put_u8(regular_flag(msg.compression, msg.reconnect_advised));
                 buf.extend_from_slice(&msg.payload);
                 buf.freeze()
             }
@@ -375,8 +468,8 @@ where
         }
 
         match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Ready(Some(Ok(item))) => match SessionMessage::regular(self.compression, &item) {
-                Ok(msg) => Poll::Ready(Some(Ok(msg.encode()))),
+            Poll::Ready(Some(Ok(item))) => match encode_regular_frame(self.compression, &item) {
+                Ok(frame) => Poll::Ready(Some(Ok(frame))),
                 Err(err) => {
                     self.terminated = true;
                     Poll::Ready(Some(Err(err)))
@@ -430,19 +523,23 @@ impl tokio_util::codec::Decoder for FrameDecoder {
 #[cfg(test)]
 mod test {
     use std::{
-        io,
+        io::{self, Write as _},
         pin::Pin,
         task::{Context, Poll},
     };
 
     use bytes::BytesMut;
+    use flate2::{Compression, write::GzEncoder};
     use futures::StreamExt;
     use http::HeaderValue;
     use proptest::{collection::vec, prelude::*};
     use prost::Message;
     use tokio_util::codec::Decoder;
 
-    use super::*;
+    use super::{
+        compression::{THRESHOLD_BYTES as COMPRESSION_THRESHOLD_BYTES, ZSTD_MAX_WINDOW_LOG},
+        *,
+    };
 
     #[derive(Clone, PartialEq, prost::Message)]
     struct TestProto {
@@ -512,11 +609,15 @@ mod test {
         #[test]
         fn regular_session_message_round_trips_proptest(
             algo in compression_strategy(),
-            payload in vec(any::<u8>(), 0..=COMPRESSION_THRESHOLD_BYTES * 4)
+            payload in prop_oneof![
+                vec(any::<u8>(), 0..=COMPRESSION_THRESHOLD_BYTES * 4),
+                vec(0u8..4, 0..=COMPRESSION_THRESHOLD_BYTES * 4),
+            ]
         ) {
             let proto = TestProto::new(payload.clone());
             let msg = SessionMessage::regular(algo, &proto).unwrap();
             let encoded = msg.encode();
+            prop_assert_eq!(encode_regular_frame(algo, &proto).unwrap(), encoded.clone());
             let decoded = decode_once(&encoded).unwrap();
 
             prop_assert!(matches!(decoded, SessionMessage::Regular(_)));
@@ -546,8 +647,7 @@ mod test {
             chunk_pattern in vec(0usize..=16, 0..=16)
         ) {
             let proto = TestProto::new(payload);
-            let msg = SessionMessage::regular(algo, &proto).unwrap();
-            let encoded = msg.encode();
+            let encoded = encode_regular_frame(algo, &proto).unwrap();
             let expected = decode_once(&encoded).unwrap();
 
             let chunks = chunk_bytes(&encoded, &chunk_pattern);
@@ -676,7 +776,9 @@ mod test {
             .collect();
         let proto = TestProto::new(payload);
         let msg = SessionMessage::regular(algo, &proto).unwrap();
-        let decoded = decode_once(&msg.encode()).unwrap();
+        let encoded = msg.encode();
+        assert_eq!(encode_regular_frame(algo, &proto).unwrap(), encoded);
+        let decoded = decode_once(&encoded).unwrap();
 
         match decoded {
             SessionMessage::Regular(data) => {
@@ -884,9 +986,8 @@ mod test {
         assert_eq!(encoded.len(), LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
     }
 
-    #[test]
-    fn compress_falls_back_to_uncompressed_when_incompressible_payload_exceeds_frame_limit() {
-        let mut payload = vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES];
+    fn incompressible_bytes(len: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; len];
         let mut x = 0x1234_5678u32;
         for byte in &mut payload {
             x ^= x << 13;
@@ -894,6 +995,12 @@ mod test {
             x ^= x << 5;
             *byte = (x & 0xFF) as u8;
         }
+        payload
+    }
+
+    #[test]
+    fn compress_falls_back_to_uncompressed_when_incompressible_payload_exceeds_frame_limit() {
+        let payload = incompressible_bytes(MAX_DECOMPRESSED_PAYLOAD_BYTES);
 
         for algo in [CompressionAlgorithm::Gzip, CompressionAlgorithm::Zstd] {
             let compressed = CompressedData::compress(algo, payload.clone()).unwrap();
@@ -1032,5 +1139,305 @@ mod test {
             Poll::Ready(None) => {}
             other => panic!("expected stream to terminate after encoding error, got {other:?}"),
         }
+    }
+
+    // spec: r1 C6
+    #[test]
+    fn encode_regular_frame_matches_legacy_and_threshold_boundary() {
+        // TestProto wraps `bytes` field tag 1 (1 B tag + 2 B varint for lengths 128..=16383), so
+        // payload lengths 1020 and 1021 straddle the 1024-byte compression threshold at encoded
+        // lengths 1023 (uncompressed) and 1024 (compressed).
+        let below = TestProto::new(vec![0x5Au8; 1020]);
+        assert_eq!(below.encoded_len(), COMPRESSION_THRESHOLD_BYTES - 1);
+        let at_threshold = TestProto::new(vec![0x5Au8; 1021]);
+        assert_eq!(at_threshold.encoded_len(), COMPRESSION_THRESHOLD_BYTES);
+
+        for algo in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Gzip,
+            CompressionAlgorithm::Zstd,
+        ] {
+            for (proto, should_compress) in [
+                (TestProto::new(vec![]), false),
+                (TestProto::new(vec![0x5Au8; 16]), false),
+                (below.clone(), false),
+                (at_threshold.clone(), true),
+                (TestProto::new(vec![0x5Au8; 8192]), true),
+            ] {
+                let fused = encode_regular_frame(algo, &proto).unwrap();
+                let legacy = SessionMessage::regular(algo, &proto).unwrap().encode();
+                assert_eq!(fused, legacy);
+
+                let expected_compression = if should_compress {
+                    algo
+                } else {
+                    CompressionAlgorithm::None
+                };
+                assert_eq!(
+                    (fused[LENGTH_PREFIX_SIZE] & FLAG_COMPRESSION_MASK) >> FLAG_COMPRESSION_SHIFT,
+                    expected_compression as u8
+                );
+
+                let SessionMessage::Regular(data) = decode_once(&fused).unwrap() else {
+                    panic!("expected regular frame");
+                };
+                assert_eq!(data.compression, expected_compression);
+                assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
+            }
+        }
+    }
+
+    // spec: r1 C6
+    #[test]
+    fn encode_regular_frame_enforces_size_limits() {
+        // Exact MAX_DECOMPRESSED_PAYLOAD_BYTES encoded length (1 B tag + 4 B varint = 5 B
+        // overhead), tested for both uncompressed and compressed round-trips.
+        let exact_max = TestProto::new(vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES - 5]);
+        assert_eq!(exact_max.encoded_len(), MAX_DECOMPRESSED_PAYLOAD_BYTES);
+        for algo in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Gzip,
+            CompressionAlgorithm::Zstd,
+        ] {
+            let frame = encode_regular_frame(algo, &exact_max).unwrap();
+            if algo == CompressionAlgorithm::None {
+                assert_eq!(frame.len(), LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
+            } else {
+                assert!(frame.len() < LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
+            }
+            let SessionMessage::Regular(data) = decode_once(&frame).unwrap() else {
+                panic!("expected regular frame");
+            };
+            assert_eq!(data.compression, algo);
+            assert_eq!(data.try_into_proto::<TestProto>().unwrap(), exact_max);
+        }
+
+        // Over decompressed limit fails before compressing for all algorithms.
+        let over_max = TestProto::new(vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES - 4]);
+        assert_eq!(over_max.encoded_len(), MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
+        for algo in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Gzip,
+            CompressionAlgorithm::Zstd,
+        ] {
+            let err = encode_regular_frame(algo, &over_max).expect_err("should fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string()
+                    .contains("payload exceeds decompressed limit")
+            );
+        }
+
+        // Incompressible payload at exact decompressed limit falls back to uncompressed (`C6`)
+        // and still fits within the frame limit.
+        let incompressible_proto =
+            TestProto::new(incompressible_bytes(MAX_DECOMPRESSED_PAYLOAD_BYTES - 5));
+        assert_eq!(
+            incompressible_proto.encoded_len(),
+            MAX_DECOMPRESSED_PAYLOAD_BYTES
+        );
+        for algo in [CompressionAlgorithm::Gzip, CompressionAlgorithm::Zstd] {
+            let fused = encode_regular_frame(algo, &incompressible_proto).unwrap();
+            let legacy = SessionMessage::regular(algo, &incompressible_proto)
+                .unwrap()
+                .encode();
+            assert_eq!(fused, legacy);
+            assert_eq!(fused.len(), LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
+            let SessionMessage::Regular(data) = decode_once(&fused).unwrap() else {
+                panic!("expected regular frame");
+            };
+            assert_eq!(data.compression, CompressionAlgorithm::None);
+            assert_eq!(
+                data.try_into_proto::<TestProto>().unwrap(),
+                incompressible_proto
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_frames_trim_slack_for_small_and_large_compressible_payloads() {
+        for size in [2_000usize, 4_000, 256 * 1024] {
+            let proto = TestProto::new(vec![0u8; size]);
+            for alg in [CompressionAlgorithm::Gzip, CompressionAlgorithm::Zstd] {
+                let frame = encode_regular_frame(alg, &proto).unwrap();
+                let frame_len = frame.len();
+                let frame_cap = frame.try_into_mut().unwrap().capacity();
+                assert!(
+                    frame_cap <= frame_len + (frame_len / 8).max(FRAME_MIN_SLACK_BYTES),
+                    "encode_regular_frame({alg:?}, {size}): len={frame_len} retained cap={frame_cap}"
+                );
+
+                let compressed = CompressedData::for_proto(alg, &proto).unwrap();
+                let payload_len = compressed.payload.len();
+                let payload_cap = compressed.payload.try_into_mut().unwrap().capacity();
+                assert!(
+                    payload_cap <= payload_len + (payload_len / 8).max(FRAME_MIN_SLACK_BYTES),
+                    "CompressedData::for_proto({alg:?}, {size}): len={payload_len} retained cap={payload_cap}"
+                );
+
+                let decompressed = CompressedData::for_proto(alg, &proto)
+                    .unwrap()
+                    .decompressed()
+                    .unwrap();
+                let decomp_len = decompressed.len();
+                let decomp_cap = decompressed.try_into_mut().unwrap().capacity();
+                assert!(
+                    decomp_cap <= decomp_len + (decomp_len / 8).max(FRAME_MIN_SLACK_BYTES),
+                    "CompressedData::decompressed({alg:?}, {size}): len={decomp_len} retained cap={decomp_cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zstd_encoded_frames_record_content_size_and_bounded_window() {
+        for (size, window_log_max) in [(2_048usize, 12u32), (200 * 1024, 18)] {
+            let proto = TestProto::new(vec![0x5Au8; size]);
+            let frame = encode_regular_frame(CompressionAlgorithm::Zstd, &proto).unwrap();
+            let SessionMessage::Regular(data) = decode_once(&frame).unwrap() else {
+                panic!("expected regular frame");
+            };
+            assert_eq!(data.compression, CompressionAlgorithm::Zstd);
+            assert_eq!(
+                zstd::zstd_safe::get_frame_content_size(data.payload.as_ref()).unwrap(),
+                Some(proto.encoded_len() as u64),
+                "expected exact pledged content size for {size}-byte payload"
+            );
+
+            // Single-shot `zstd::bulk::Compressor` (`ZSTD_compress2`) writes the exact content
+            // size and clamps the frame window to the payload size across all payload sizes.
+            let mut decoder = zstd::stream::Decoder::with_buffer(data.payload.as_ref()).unwrap();
+            decoder.window_log_max(window_log_max).unwrap();
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).unwrap();
+            assert_eq!(TestProto::decode(out.as_slice()).unwrap(), proto);
+        }
+    }
+
+    #[test]
+    fn decompressed_decodes_legacy_zstd_frame_without_content_size() {
+        let proto = TestProto::new(vec![0x3Cu8; 4_096]);
+        let raw = proto.encode_to_vec();
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        encoder.write_all(raw.as_slice()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+            None,
+            "test fixture must omit zstd content size"
+        );
+
+        let data = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: Bytes::from(compressed),
+        };
+        assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
+    }
+
+    #[test]
+    fn decompressed_enforces_zstd_window_log_max() {
+        assert_eq!(ZSTD_MAX_WINDOW_LOG, 24);
+        let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.window_log(window_log).unwrap();
+            encoder.write_all(payload).unwrap();
+            Bytes::from(encoder.finish().unwrap())
+        };
+
+        let payload = b"bounded zstd window test payload";
+        let within_limit = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: encode_with_window_log(ZSTD_MAX_WINDOW_LOG, payload),
+        };
+        assert_eq!(within_limit.decompressed().unwrap().as_ref(), payload);
+
+        let exceeds_limit = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: encode_with_window_log(ZSTD_MAX_WINDOW_LOG + 1, payload),
+        };
+        exceeds_limit
+            .decompressed()
+            .expect_err("window_log above ZSTD_MAX_WINDOW_LOG should fail");
+    }
+
+    #[test]
+    fn decompressed_zstd_presizes_exact_capacity_and_handles_oversized_and_multiframe() {
+        // 1. Choose a size (240 KiB) where doubling from `1 KiB` would land at `256 KiB` (16 KiB
+        //    slack <= 30 KiB `len / 8`, so `compression::trim_excess_capacity` would NOT shrink
+        //    it). Seeing exact `cap == len` directly from `decompressed()` proves pre-sizing took
+        //    effect and that `Read::read_to_end`'s EOF probe did not reallocate.
+        let proto = TestProto::new(vec![0x5Au8; 240 * 1024]);
+        let compressed = CompressedData::for_proto(CompressionAlgorithm::Zstd, &proto).unwrap();
+        assert_eq!(compressed.compression, CompressionAlgorithm::Zstd);
+        assert!(compressed.payload.len() < 4096);
+
+        let decompressed = compressed.decompressed().unwrap();
+        assert_eq!(decompressed.len(), proto.encoded_len());
+        assert_eq!(TestProto::decode(decompressed.as_ref()).unwrap(), proto);
+        let cap = decompressed.try_into_mut().unwrap().capacity();
+        assert_eq!(
+            cap,
+            proto.encoded_len(),
+            "expected exact pre-sized capacity from zstd frame content size"
+        );
+
+        // 2. A truncated header-only zstd frame declaring `content_size >
+        //    MAX_DECOMPRESSED_PAYLOAD_BYTES` must fail with the decompressed-limit error (not
+        //    EOF/corruption), proving upfront header rejection before allocating or decompressing.
+        let oversized_zstd =
+            zstd::bulk::compress(&vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES + 1], 1).unwrap();
+        let header_only = &oversized_zstd[..14];
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(header_only).unwrap(),
+            Some((MAX_DECOMPRESSED_PAYLOAD_BYTES + 1) as u64)
+        );
+        let err = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: Bytes::copy_from_slice(header_only),
+        }
+        .decompressed()
+        .expect_err("oversized pledged zstd header should fail before decode");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains("decompressed payload exceeds limit")
+        );
+
+        // 3. Concatenated multi-frame zstd whose total output exceeds frame 1's pledged size still
+        //    decodes cleanly when within limit and rejects when exceeding the limit.
+        let part1 = vec![0x11u8; 4_096];
+        let part2 = vec![0x22u8; 8_192];
+        let mut combined = zstd::bulk::compress(&part1, 1).unwrap();
+        combined.extend_from_slice(&zstd::bulk::compress(&part2, 1).unwrap());
+        let decoded = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: Bytes::from(combined),
+        }
+        .decompressed()
+        .unwrap();
+        assert_eq!(&decoded[..part1.len()], part1.as_slice());
+        assert_eq!(&decoded[part1.len()..], part2.as_slice());
+
+        let half_plus = vec![0u8; (MAX_DECOMPRESSED_PAYLOAD_BYTES / 2) + 1];
+        let frame_half = zstd::bulk::compress(&half_plus, 1).unwrap();
+        let mut oversized_multi = frame_half.clone();
+        oversized_multi.extend_from_slice(&frame_half);
+        let err = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: Bytes::from(oversized_multi),
+        }
+        .decompressed()
+        .expect_err("multi-frame zstd exceeding limit should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains("decompressed payload exceeds limit")
+        );
     }
 }

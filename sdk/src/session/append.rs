@@ -1437,15 +1437,15 @@ fn encode_append_batch(
     input: AppendInput,
 ) -> (Bytes, BatchMeta) {
     // Every A2-validated batch (<= 1 MiB) fits well within the 2.5 MiB - 1 S2S frame ceiling, and
-    // compressing into a Vec (with C6 uncompressed fallback) is infallible.
+    // in-memory compression falls back to the already-encoded uncompressed frame on non-shrink or
+    // compression-buffer OOM (`C6`).
     let meta = BatchMeta {
         record_count: input.records().len() as u64,
         match_seq_num: input.match_seq_num(),
     };
     let api_input = input.into_proto();
-    let frame = s2s::SessionMessage::regular(compression, &api_input)
-        .expect("validated append batch fits within s2s frame limits")
-        .encode();
+    let frame = s2s::encode_regular_frame(compression, &api_input)
+        .expect("validated append batch fits within s2s frame limits");
     (frame, meta)
 }
 
