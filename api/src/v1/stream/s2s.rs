@@ -1,17 +1,17 @@
 use std::{
-    io::{Read, Write},
+    io::Read,
     pin::Pin,
     task::{Context, Poll},
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use flate2::{Compression, bufread::MultiGzDecoder, write::GzEncoder};
+use flate2::bufread::MultiGzDecoder;
 use futures_core::Stream;
 use strum::FromRepr;
 
 use crate::compression::{
     COMPRESSION_THRESHOLD_BYTES, ZSTD_COMPRESSION_LEVEL, ZSTD_MAX_WINDOW_LOG,
-    compressed_capacity_bound, shrink_if_excess_slack,
+    gzip_compress_if_smaller, shrink_if_excess_slack, try_vec_with_capacity,
 };
 
 /*
@@ -64,6 +64,9 @@ const FLAG_COMPRESSION_MASK: u8 = 0b0110_0000;
 const FLAG_COMPRESSION_SHIFT: u8 = 5;
 const FLAG_RECONNECT_ADVISED: u8 = 0b0001_0000;
 const FRAME_MIN_SLACK_BYTES: usize = 64;
+// Spare bytes added to exact content-size decode reservations so std `Read::read_to_end`'s
+// trailing 32-byte EOF probe does not trigger a 2x `Vec` reallocation.
+const READ_TO_END_EOF_PROBE_BYTES: usize = 32;
 
 fn validate_decompressed_len(len: usize) -> std::io::Result<()> {
     if len > MAX_DECOMPRESSED_PAYLOAD_BYTES {
@@ -85,7 +88,7 @@ fn validate_decoded_len(len: usize) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Compress `raw` immediately after `prefix` in a single output allocation.
+/// Compress `raw` immediately after `prefix` in a single fallibly-allocated output buffer.
 ///
 /// Returns `Ok(Some(out))` with excess pre-allocated slack trimmed when compression strictly
 /// shrinks the payload (and fits within `MAX_FRAME_PAYLOAD_BYTES`), or `Ok(None)` when the caller
@@ -98,28 +101,33 @@ fn compress_into(
     let prefix_len = prefix.len();
     let mut out = match compression {
         CompressionAlgorithm::Gzip => {
-            let mut buf = Vec::with_capacity(prefix_len + compressed_capacity_bound(raw.len()));
-            buf.extend_from_slice(prefix);
-            let mut encoder = GzEncoder::new(buf, Compression::fast());
-            encoder.write_all(raw)?;
-            encoder.finish()?
+            let Some(out) = gzip_compress_if_smaller(raw, prefix)? else {
+                return Ok(None);
+            };
+            if out.len() - prefix_len > MAX_FRAME_PAYLOAD_BYTES {
+                return Ok(None);
+            }
+            out
         }
         CompressionAlgorithm::Zstd => {
-            let mut buf =
-                Vec::with_capacity(prefix_len + zstd::zstd_safe::compress_bound(raw.len()));
+            let cap = prefix_len
+                .checked_add(zstd::zstd_safe::compress_bound(raw.len()))
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            let mut buf = try_vec_with_capacity(cap)?;
             buf.extend_from_slice(prefix);
             let mut cursor = std::io::Cursor::new(buf);
             cursor.set_position(prefix_len as u64);
             zstd::bulk::Compressor::new(ZSTD_COMPRESSION_LEVEL)?
                 .compress_to_buffer(raw, &mut cursor)?;
-            cursor.into_inner()
+            let out = cursor.into_inner();
+            let payload_len = out.len() - prefix_len;
+            if payload_len >= raw.len() || payload_len > MAX_FRAME_PAYLOAD_BYTES {
+                return Ok(None);
+            }
+            out
         }
         CompressionAlgorithm::None => unreachable!("caller handles uncompressed payloads"),
     };
-    let payload_len = out.len() - prefix_len;
-    if payload_len >= raw.len() || payload_len > MAX_FRAME_PAYLOAD_BYTES {
-        return Ok(None);
-    }
     // Trim excess pre-allocated slack when compression ratio is high so inflight frames
     // don't pin an uncompressed-sized allocation while awaiting acknowledgement.
     shrink_if_excess_slack(&mut out, FRAME_MIN_SLACK_BYTES);
@@ -128,7 +136,7 @@ fn compress_into(
 
 fn read_to_end_limited(reader: impl Read, initial_capacity: usize) -> std::io::Result<Bytes> {
     let mut limited = reader.take((MAX_DECOMPRESSED_PAYLOAD_BYTES + 1) as u64);
-    let mut buf = Vec::with_capacity(initial_capacity);
+    let mut buf = try_vec_with_capacity(initial_capacity)?;
     limited.read_to_end(&mut buf)?;
     validate_decoded_len(buf.len())?;
     shrink_if_excess_slack(&mut buf, FRAME_MIN_SLACK_BYTES);
@@ -180,7 +188,7 @@ pub fn encode_regular_frame(
     validate_decompressed_len(encoded_len)?;
 
     let mut raw = Vec::with_capacity(REGULAR_HEADER_SIZE + encoded_len);
-    raw.extend_from_slice(&[0u8; REGULAR_HEADER_SIZE]);
+    raw.extend_from_slice(&[0, 0, 0, regular_flag(CompressionAlgorithm::None, false)]);
     encode_proto_into(proto, encoded_len, &mut raw)?;
 
     let effective = compression.effective_for(encoded_len);
@@ -316,7 +324,15 @@ impl CompressedData {
             CompressionAlgorithm::Zstd => {
                 let mut decoder = zstd::stream::Decoder::with_buffer(&self.payload[..])?;
                 decoder.window_log_max(ZSTD_MAX_WINDOW_LOG)?;
-                read_to_end_limited(&mut decoder, initial_capacity)
+                let zstd_initial_capacity =
+                    match zstd::zstd_safe::get_frame_content_size(&self.payload[..]) {
+                        Ok(Some(content_size)) => usize::try_from(content_size)
+                            .unwrap_or(MAX_DECOMPRESSED_PAYLOAD_BYTES)
+                            .min(MAX_DECOMPRESSED_PAYLOAD_BYTES)
+                            .saturating_add(READ_TO_END_EOF_PROBE_BYTES),
+                        _ => initial_capacity,
+                    };
+                read_to_end_limited(&mut decoder, zstd_initial_capacity)
             }
         }
     }
@@ -535,12 +551,13 @@ impl tokio_util::codec::Decoder for FrameDecoder {
 #[cfg(test)]
 mod test {
     use std::{
-        io,
+        io::{self, Write as _},
         pin::Pin,
         task::{Context, Poll},
     };
 
     use bytes::BytesMut;
+    use flate2::{Compression, write::GzEncoder};
     use futures::StreamExt;
     use http::HeaderValue;
     use proptest::{collection::vec, prelude::*};
@@ -617,7 +634,10 @@ mod test {
         #[test]
         fn regular_session_message_round_trips_proptest(
             algo in compression_strategy(),
-            payload in vec(any::<u8>(), 0..=COMPRESSION_THRESHOLD_BYTES * 4)
+            payload in prop_oneof![
+                vec(any::<u8>(), 0..=COMPRESSION_THRESHOLD_BYTES * 4),
+                vec(0u8..4, 0..=COMPRESSION_THRESHOLD_BYTES * 4),
+            ]
         ) {
             let proto = TestProto::new(payload.clone());
             let msg = SessionMessage::regular(algo, &proto).unwrap();
@@ -1146,6 +1166,7 @@ mod test {
         }
     }
 
+    // spec: r1 C6
     #[test]
     fn encode_regular_frame_matches_legacy_and_threshold_boundary() {
         // TestProto wraps `bytes` field tag 1 (1 B tag + 2 B varint for lengths 128..=16383), so
@@ -1191,18 +1212,30 @@ mod test {
         }
     }
 
+    // spec: r1 C6
     #[test]
     fn encode_regular_frame_enforces_size_limits() {
         // Exact MAX_DECOMPRESSED_PAYLOAD_BYTES encoded length (1 B tag + 4 B varint = 5 B
-        // overhead).
+        // overhead), tested for both uncompressed and compressed round-trips.
         let exact_max = TestProto::new(vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES - 5]);
         assert_eq!(exact_max.encoded_len(), MAX_DECOMPRESSED_PAYLOAD_BYTES);
-        let frame = encode_regular_frame(CompressionAlgorithm::None, &exact_max).unwrap();
-        assert_eq!(frame.len(), LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
-        let SessionMessage::Regular(data) = decode_once(&frame).unwrap() else {
-            panic!("expected regular frame");
-        };
-        assert_eq!(data.try_into_proto::<TestProto>().unwrap(), exact_max);
+        for algo in [
+            CompressionAlgorithm::None,
+            CompressionAlgorithm::Gzip,
+            CompressionAlgorithm::Zstd,
+        ] {
+            let frame = encode_regular_frame(algo, &exact_max).unwrap();
+            if algo == CompressionAlgorithm::None {
+                assert_eq!(frame.len(), LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
+            } else {
+                assert!(frame.len() < LENGTH_PREFIX_SIZE + MAX_FRAME_BYTES);
+            }
+            let SessionMessage::Regular(data) = decode_once(&frame).unwrap() else {
+                panic!("expected regular frame");
+            };
+            assert_eq!(data.compression, algo);
+            assert_eq!(data.try_into_proto::<TestProto>().unwrap(), exact_max);
+        }
 
         // Over decompressed limit fails before compressing for all algorithms.
         let over_max = TestProto::new(vec![0u8; MAX_DECOMPRESSED_PAYLOAD_BYTES - 4]);
@@ -1326,5 +1359,64 @@ mod test {
             payload: Bytes::from(compressed),
         };
         assert_eq!(data.try_into_proto::<TestProto>().unwrap(), proto);
+    }
+
+    #[test]
+    fn decompressed_enforces_zstd_window_log_max() {
+        let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.window_log(window_log).unwrap();
+            encoder.write_all(payload).unwrap();
+            Bytes::from(encoder.finish().unwrap())
+        };
+
+        let payload = b"bounded zstd window test payload";
+        let within_limit = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: encode_with_window_log(ZSTD_MAX_WINDOW_LOG, payload),
+        };
+        assert_eq!(within_limit.decompressed().unwrap().as_ref(), payload);
+
+        let exceeds_limit = CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: encode_with_window_log(ZSTD_MAX_WINDOW_LOG + 1, payload),
+        };
+        exceeds_limit
+            .decompressed()
+            .expect_err("window_log above ZSTD_MAX_WINDOW_LOG should fail");
+    }
+
+    #[test]
+    fn decompressed_zstd_presizes_from_content_size_without_eof_reallocation() {
+        let proto = TestProto::new(vec![0x5Au8; 200 * 1024]);
+        let compressed = CompressedData::for_proto(CompressionAlgorithm::Zstd, &proto).unwrap();
+        assert_eq!(compressed.compression, CompressionAlgorithm::Zstd);
+        assert!(compressed.payload.len() < 4096);
+
+        let content_size = zstd::zstd_safe::get_frame_content_size(compressed.payload.as_ref())
+            .unwrap()
+            .expect("zstd frame should record content size") as usize;
+        assert_eq!(content_size, proto.encoded_len());
+
+        // Verify `content_size + READ_TO_END_EOF_PROBE_BYTES` prevents `Read::read_to_end` from
+        // reallocating on its trailing EOF probe before `shrink_if_excess_slack` ever runs.
+        let mut decoder = zstd::stream::Decoder::with_buffer(compressed.payload.as_ref()).unwrap();
+        decoder.window_log_max(ZSTD_MAX_WINDOW_LOG).unwrap();
+        let mut buf = try_vec_with_capacity(content_size + READ_TO_END_EOF_PROBE_BYTES).unwrap();
+        let initial_ptr = buf.as_ptr();
+        let initial_cap = buf.capacity();
+        decoder
+            .take((MAX_DECOMPRESSED_PAYLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .unwrap();
+        assert_eq!(buf.len(), content_size);
+        assert_eq!(buf.as_ptr(), initial_ptr, "read_to_end reallocated buffer");
+        assert_eq!(buf.capacity(), initial_cap);
+
+        let decompressed = compressed.decompressed().unwrap();
+        assert_eq!(decompressed.as_ref(), buf.as_slice());
+        assert_eq!(TestProto::decode(decompressed.as_ref()).unwrap(), proto);
     }
 }

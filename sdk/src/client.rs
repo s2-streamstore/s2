@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use flate2::{Compression as FlateCompression, bufread::MultiGzDecoder, write::GzEncoder};
+use flate2::bufread::MultiGzDecoder;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use http::{
@@ -27,7 +27,7 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use s2_api::compression::{
     COMPRESSION_THRESHOLD_BYTES, ZSTD_COMPRESSION_LEVEL, ZSTD_MAX_WINDOW_LOG,
-    compressed_capacity_bound, shrink_if_excess_slack,
+    gzip_compress_if_smaller, shrink_if_excess_slack,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -1180,16 +1180,11 @@ fn compress_body(
     let (mut compressed, encoding) = match compression {
         Compression::None => unreachable!(),
         Compression::Gzip => {
-            let mut encoder = GzEncoder::new(
-                Vec::with_capacity(compressed_capacity_bound(data.len())),
-                FlateCompression::fast(),
-            );
-            encoder
-                .write_all(data)
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
+            let Some(compressed) = gzip_compress_if_smaller(data, &[])
+                .map_err(|e| HttpError::RequestCompression(e.to_string()))?
+            else {
+                return Ok((body, None));
+            };
             (compressed, HeaderValue::from_static("gzip"))
         }
         Compression::Zstd => {
