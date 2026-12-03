@@ -8,6 +8,11 @@ on:
   repository_dispatch:
     types: [s2-specs-update]
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "api/specs"
 
 concurrency:
   group: ${{ github.workflow }}
@@ -19,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: main
           submodules: true
 
       - name: Update submodule
@@ -35,5 +41,6 @@ jobs:
           sign-commits: true
           title: "chore: sync specs submodule"
           branch: "specs/sync"
+          base: main
           delete-branch: true
           body: ${{ steps.submodules.outputs.prBody }}
