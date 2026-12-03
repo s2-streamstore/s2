@@ -1011,7 +1011,7 @@ impl BasinClient {
         S: Stream<Item = Result<Bytes, client::HttpError>> + Send + 'static,
     {
         let chunks_received = Arc::new(AtomicU64::new(0));
-        let stream = decode_s2s_stream(
+        let stream = s2s_frame_stream(
             bytes_stream,
             retire_handle.clone(),
             chunks_received.clone(),
@@ -1086,7 +1086,7 @@ impl<E> SessionOpenError<E> {
     }
 }
 
-fn decode_s2s_stream<T, E, S>(
+fn s2s_frame_stream<T, E, S>(
     bytes_stream: S,
     stream_retire: client::RetireHandle,
     stream_chunks: Arc<AtomicU64>,
@@ -1888,6 +1888,7 @@ mod tests {
         assert!(valid.is_sensitive());
     }
 
+    // spec: r1 T9
     #[tokio::test]
     async fn decode_s2s_stream_handles_prefix_straddle_and_handoff_to_zero_copy() {
         use bytes::Bytes;
@@ -1933,7 +1934,7 @@ mod tests {
         let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
         let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>,
                            chunks_received: Arc<AtomicU64>| {
-            decode_s2s_stream::<ReadBatch, ReadError, _>(
+            s2s_frame_stream::<ReadBatch, ReadError, _>(
                 futures_util::stream::iter(chunks),
                 client::RetireHandle::noop(),
                 chunks_received,

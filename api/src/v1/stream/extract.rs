@@ -327,4 +327,82 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn s2s_append_extractor_releases_exact_end_chunk_while_append_input_is_held() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct DropTracked {
+            data: Vec<u8>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl AsRef<[u8]> for DropTracked {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        impl Drop for DropTracked {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tracked = |slice: &[u8]| -> (Bytes, Arc<AtomicBool>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let bytes = Bytes::from_owner(DropTracked {
+                data: slice.to_vec(),
+                dropped: dropped.clone(),
+            });
+            (bytes, dropped)
+        };
+
+        futures::executor::block_on(async {
+            let f0 = make_append_frame(b"single-chunk");
+            let f1 = make_append_frame(b"straddled-frame");
+            let (c0, d0) = tracked(&f0);
+            let (c1, d1) = tracked(&f1[..5]);
+            let (c2, d2) = tracked(&f1[5..]);
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/streams/test/records")
+                .header(http::header::CONTENT_TYPE, "s2s/proto")
+                .body(Body::from_stream(stream::iter(vec![
+                    Ok::<_, std::io::Error>(c0),
+                    Ok(c1),
+                    Ok(c2),
+                ])))
+                .unwrap();
+            let AppendRequest::S2s { mut inputs, .. } =
+                AppendRequest::from_request(req, &()).await.unwrap()
+            else {
+                panic!("expected s2s append request");
+            };
+
+            // Hold yielded `AppendInput` alive and verify the exact-end transport chunk has
+            // already dropped before polling the stream again (proves both copying proto decode
+            // and immediate chunk release across the yield boundary).
+            let held0 = inputs.next().await.unwrap().unwrap();
+            assert!(
+                d0.load(Ordering::SeqCst),
+                "exact-end single-chunk transport buffer must drop before next poll while AppendInput is held"
+            );
+
+            let held1 = inputs.next().await.unwrap().unwrap();
+            assert!(
+                d1.load(Ordering::SeqCst),
+                "straddled prefix chunk must drop"
+            );
+            assert!(
+                d2.load(Ordering::SeqCst),
+                "exact-end straddled tail chunk must drop before next poll while AppendInput is held"
+            );
+
+            assert!(inputs.next().await.is_none());
+            drop((held0, held1));
+        });
+    }
 }

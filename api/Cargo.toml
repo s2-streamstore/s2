@@ -38,7 +38,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec", "io"] }
+tokio-util = { workspace = true, features = ["codec"] }
 utoipa = { workspace = true, optional = true }
 zstd = { workspace = true }
 

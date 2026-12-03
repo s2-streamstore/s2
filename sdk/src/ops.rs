@@ -1191,8 +1191,8 @@ impl S2Stream {
     /// iteration.
     ///
     /// Decoded record `body` and header `Bytes` slices may share the backing allocation of their
-    /// decoded S2S frame (up to ~2.5 MiB) or incoming transport chunk; copy them (e.g. `.to_vec()`)
-    /// if retaining small records long-term independently of their batch.
+    /// decoded S2S frame (up to ~2.5 MiB) or incoming transport buffer; copy them (e.g.
+    /// `.to_vec()`) if retaining small records long-term independently of their batch.
     ///
     /// # Errors
     ///
@@ -1216,8 +1216,8 @@ impl S2Stream {
     /// iteration.
     ///
     /// Decoded record `body` and header `Bytes` slices may share the backing allocation of their
-    /// decoded S2S frame (up to ~2.5 MiB) or incoming transport chunk; copy them (e.g. `.to_vec()`)
-    /// if retaining small records long-term independently of their batch.
+    /// decoded S2S frame (up to ~2.5 MiB) or incoming transport buffer; copy them (e.g.
+    /// `.to_vec()`) if retaining small records long-term independently of their batch.
     ///
     /// # Errors
     ///
