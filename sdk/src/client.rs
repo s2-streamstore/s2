@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use flate2::{Compression as FlateCompression, bufread::MultiGzDecoder, write::GzEncoder};
+use flate2::bufread::MultiGzDecoder;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use http::{
@@ -25,6 +25,7 @@ use http::{
 use hyper::rt::{Read as HyperRead, Write as HyperWrite};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
+use s2_api::compression;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -51,6 +52,7 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const H2_SEND_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
+const HTTP_BODY_MIN_SLACK_BYTES: usize = 4096;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -686,8 +688,7 @@ where
 
         Ok(match buf {
             Some(mut buf) => {
-                let max_slack = (buf.len() / 8).max(4096);
-                shrink_if_excess_slack(&mut buf, max_slack);
+                compression::trim_excess_capacity(&mut buf, HTTP_BODY_MIN_SLACK_BYTES);
                 Bytes::from(buf)
             }
             None => first.unwrap_or_default(),
@@ -1165,49 +1166,30 @@ fn with_origin_key<R>(uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
     f(&owned)
 }
 
-fn shrink_if_excess_slack(buf: &mut Vec<u8>, max_slack: usize) {
-    if buf.capacity().saturating_sub(buf.len()) > max_slack {
-        buf.shrink_to_fit();
-    }
-}
-
-const UNARY_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
-
 fn compress_body(
     body: Bytes,
-    compression: Compression,
+    algorithm: Compression,
 ) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
-    if body.len() < UNARY_COMPRESSION_THRESHOLD_BYTES || matches!(compression, Compression::None) {
+    if body.len() < compression::THRESHOLD_BYTES || matches!(algorithm, Compression::None) {
         return Ok((body, None));
     }
-    let data = body.as_ref();
-    let (mut compressed, encoding) = match compression {
+    let (compressed, encoding) = match algorithm {
         Compression::None => unreachable!(),
-        Compression::Gzip => {
-            let initial_capacity = data.len() + (data.len() >> 8) + 64;
-            let mut encoder = GzEncoder::new(
-                Vec::with_capacity(initial_capacity),
-                FlateCompression::fast(),
-            );
-            encoder
-                .write_all(data)
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            (compressed, HeaderValue::from_static("gzip"))
-        }
-        Compression::Zstd => {
-            let compressed = zstd::bulk::compress(data, 1)
-                .map_err(|e| HttpError::RequestCompression(e.to_string()))?;
-            (compressed, HeaderValue::from_static("zstd"))
-        }
+        Compression::Gzip => (
+            compression::gzip_if_smaller(&body, &[]),
+            HeaderValue::from_static("gzip"),
+        ),
+        Compression::Zstd => (
+            compression::zstd_if_smaller(&body, &[]),
+            HeaderValue::from_static("zstd"),
+        ),
     };
-    if compressed.len() >= data.len() {
+    let Some(mut compressed) =
+        compressed.map_err(|e| HttpError::RequestCompression(e.to_string()))?
+    else {
         return Ok((body, None));
-    }
-    let max_slack = (compressed.len() / 8).max(4096);
-    shrink_if_excess_slack(&mut compressed, max_slack);
+    };
+    compression::trim_excess_capacity(&mut compressed, HTTP_BODY_MIN_SLACK_BYTES);
     Ok((Bytes::from(compressed), Some(encoding)))
 }
 
@@ -1225,8 +1207,7 @@ fn read_bounded(
     if decompressed.len() > max_bytes {
         return Err(HttpError::ResponseTooLarge(max_bytes));
     }
-    let max_slack = (decompressed.len() / 8).max(4096);
-    shrink_if_excess_slack(&mut decompressed, max_slack);
+    compression::trim_excess_capacity(&mut decompressed, HTTP_BODY_MIN_SLACK_BYTES);
     Ok(Bytes::from(decompressed))
 }
 
@@ -1242,10 +1223,8 @@ fn decompress_single(encoding: &str, bytes: Bytes, max_bytes: usize) -> Result<B
         "zstd" => {
             let mut decoder = zstd::stream::Decoder::with_buffer(bytes.as_ref())
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
-            // 16 MiB max window covers standard streaming zstd encoders (e.g. 8 MiB default
-            // windowLog=23) while bounding decoder memory well below libzstd's 128 MiB default.
             decoder
-                .window_log_max(24)
+                .window_log_max(compression::ZSTD_MAX_WINDOW_LOG)
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             read_bounded(decoder, initial_capacity, max_bytes)
         }
@@ -3124,7 +3103,7 @@ mod tests {
     #[test]
     fn compress_body_skips_empty_small_and_incompressible_and_roundtrips_large() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let incompressible: Vec<u8> = (0..UNARY_COMPRESSION_THRESHOLD_BYTES * 2)
+        let incompressible: Vec<u8> = (0..compression::THRESHOLD_BYTES * 2)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -3133,7 +3112,7 @@ mod tests {
             })
             .collect();
         let compressible = b"hello world ".repeat(128);
-        assert!(compressible.len() >= UNARY_COMPRESSION_THRESHOLD_BYTES);
+        assert!(compressible.len() >= compression::THRESHOLD_BYTES);
 
         for compression in [Compression::Gzip, Compression::Zstd] {
             let (body, enc) = compress_body(Bytes::new(), compression).unwrap();
@@ -3176,6 +3155,7 @@ mod tests {
 
     #[test]
     fn decompress_zstd_enforces_window_log_max() {
+        assert_eq!(compression::ZSTD_MAX_WINDOW_LOG, 24);
         let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
             let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
             encoder.window_log(window_log).unwrap();
@@ -3187,11 +3167,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
 
-        let within_limit = encode_with_window_log(24, payload);
+        let within_limit = encode_with_window_log(compression::ZSTD_MAX_WINDOW_LOG, payload);
         let decoded = decompress_body(&headers, within_limit, MAX_RESPONSE_BYTES).unwrap();
         assert_eq!(decoded.as_ref(), payload);
 
-        let exceeds_limit = encode_with_window_log(25, payload);
+        let exceeds_limit = encode_with_window_log(compression::ZSTD_MAX_WINDOW_LOG + 1, payload);
         let err = decompress_body(&headers, exceeds_limit, MAX_RESPONSE_BYTES).unwrap_err();
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),
@@ -3600,25 +3580,6 @@ mod tests {
             req.uri,
             "https://example.com/v1/streams?limit=1&prefix=a%2Fb+c"
         );
-    }
-
-    #[test]
-    fn shrink_if_excess_slack_reduces_only_when_above_threshold() {
-        let mut oversized = Vec::with_capacity(64 * 1024);
-        oversized.extend_from_slice(&[0xAB; 512]);
-        assert!(oversized.capacity() >= 64 * 1024);
-        shrink_if_excess_slack(&mut oversized, 4096);
-        assert!(
-            oversized.capacity() < 4096,
-            "expected capacity to shrink, got {}",
-            oversized.capacity()
-        );
-
-        let mut within_budget = Vec::with_capacity(4096);
-        within_budget.extend_from_slice(&[0xCD; 2048]);
-        let before = within_budget.capacity();
-        shrink_if_excess_slack(&mut within_budget, 4096);
-        assert_eq!(within_budget.capacity(), before);
     }
 
     // spec: r1 C12
