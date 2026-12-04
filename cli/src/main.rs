@@ -1333,58 +1333,32 @@ fn print_metrics(
 
 const EXIT_CODE_SIGINT: u8 = 130;
 
+#[cfg(unix)]
+type PlatformInterrupt = tokio::signal::unix::Signal;
+#[cfg(windows)]
+type PlatformInterrupt = tokio::signal::windows::CtrlC;
+
 /// Persistent Ctrl+C / SIGINT listener that does not drop pending signals across `select!` polls
 /// and supports distinguishing the first (graceful) interrupt from a second (forced) interrupt.
-struct InterruptSignal {
-    #[cfg(unix)]
-    signal: Option<tokio::signal::unix::Signal>,
-    #[cfg(not(unix))]
-    fut: Option<Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>>,
-}
+struct InterruptSignal(Option<PlatformInterrupt>);
 
 impl InterruptSignal {
     fn new() -> Self {
         #[cfg(unix)]
-        {
-            Self {
-                signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .ok(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {
-                fut: Some(Box::pin(tokio::signal::ctrl_c())),
-            }
-        }
+        let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        #[cfg(windows)]
+        let signal = tokio::signal::windows::ctrl_c().ok();
+        Self(signal)
     }
 
     async fn recv(&mut self) {
-        #[cfg(unix)]
+        if let Some(signal) = self.0.as_mut()
+            && signal.recv().await.is_some()
         {
-            if let Some(signal) = self.signal.as_mut() {
-                if signal.recv().await.is_some() {
-                    return;
-                }
-                self.signal = None;
-            }
-            std::future::pending().await
+            return;
         }
-        #[cfg(not(unix))]
-        {
-            if let Some(fut) = self.fut.as_mut() {
-                match fut.await {
-                    Ok(()) => {
-                        self.fut = Some(Box::pin(tokio::signal::ctrl_c()));
-                        return;
-                    }
-                    Err(_) => {
-                        self.fut = None;
-                    }
-                }
-            }
-            std::future::pending().await
-        }
+        self.0 = None;
+        std::future::pending().await
     }
 }
 

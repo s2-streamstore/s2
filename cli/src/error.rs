@@ -474,43 +474,25 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn record_parse_error_reports_parse_and_io_distinctly_without_duplication() {
-        let parse_err = CliError::from(RecordParseError::Parse(
-            "expected value at line 1 column 1".to_owned(),
-        ));
-        let rendered_parse = format!("{:?}", miette::Report::new(parse_err));
-        assert!(
-            rendered_parse.contains("Failed to parse input record"),
-            "{rendered_parse}"
-        );
-        assert_eq!(
-            rendered_parse
-                .matches("expected value at line 1 column 1")
-                .count(),
-            1,
-            "{rendered_parse}"
-        );
-        assert!(
-            !rendered_parse.contains("Record Reader"),
-            "{rendered_parse}"
-        );
-
-        let io_err = CliError::from(RecordParseError::Io(std::io::Error::other(
-            "stream did not contain valid UTF-8",
-        )));
-        let rendered_io = format!("{:?}", miette::Report::new(io_err));
-        assert!(
-            rendered_io.contains("Failed to read input record"),
-            "{rendered_io}"
-        );
-        assert_eq!(
-            rendered_io
-                .matches("stream did not contain valid UTF-8")
-                .count(),
-            1,
-            "{rendered_io}"
-        );
-        assert!(!rendered_io.contains("Record Reader"), "{rendered_io}");
+    #[rstest]
+    #[case::parse(
+        RecordParseError::Parse("expected value at line 1 column 1".to_owned()),
+        "Failed to parse input record",
+        "expected value at line 1 column 1"
+    )]
+    #[case::io(
+        RecordParseError::Io(std::io::Error::other("stream did not contain valid UTF-8")),
+        "Failed to read input record",
+        "stream did not contain valid UTF-8"
+    )]
+    fn record_parse_error_reports_parse_and_io_distinctly_without_duplication(
+        #[case] err: RecordParseError,
+        #[case] heading: &str,
+        #[case] detail: &str,
+    ) {
+        let rendered = format!("{:?}", miette::Report::new(CliError::from(err)));
+        assert!(rendered.contains(heading), "{rendered}");
+        assert_eq!(rendered.matches(detail).count(), 1, "{rendered}");
+        assert!(!rendered.contains("Record Reader"), "{rendered}");
     }
 }
