@@ -182,11 +182,11 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
     /// Record count limit.
-    /// Non-streaming reads are capped by the default limit of 1000 records.
+    /// Unary reads are capped at 1000 records.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub count: Option<u64>,
     /// Metered bytes limit.
-    /// Non-streaming reads are capped by the default limit of 1 MiB.
+    /// Unary reads are capped at 1 MiB.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
@@ -467,7 +467,7 @@ pub enum AppendConditionFailed {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-    /// Empty only on a unary read (never on an SSE `batch` event), when no records match before reaching the tail or a `count`, `bytes`, or `until` bound.
+    /// Never empty on an SSE `batch` event. On a unary read, empty when no records match before reaching the tail or a `count`, `bytes`, or `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
     /// Present when reading recent records or upon reaching the tail.
