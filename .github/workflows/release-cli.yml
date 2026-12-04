@@ -5,6 +5,11 @@ on:
     tags:
       - 's2-cli-v*'
   workflow_dispatch:
+    inputs:
+      force_republish:
+        description: 'Allow overwriting assets on an already-published release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -15,10 +20,52 @@ env:
   IMAGE_NAME: s2-streamstore/s2
 
 jobs:
+  preflight:
+    name: Preflight release checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Get version
+        id: version
+        uses: SebRollen/toml-action@b1b3628f55fc3a28208d4203ada8b737e9687876 # v1.2.0
+        with:
+          file: cli/Cargo.toml
+          field: package.version
+      - name: Validate release target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
+          FORCE_REPUBLISH: ${{ inputs.force_republish || false }}
+        run: |
+          set -euo pipefail
+          TAG="s2-cli-v${VERSION}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "ERROR: Tag $GITHUB_REF_NAME does not match cli/Cargo.toml version $VERSION ($TAG)" >&2
+            exit 1
+          fi
+
+          err_file=$(mktemp)
+          trap 'rm -f "$err_file"' EXIT
+          if is_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err_file"); then
+            if [ "$is_draft" != "true" ] && [ "$FORCE_REPUBLISH" != "true" ]; then
+              echo "ERROR: Release $TAG is already published; pass force_republish=true via workflow_dispatch to overwrite assets" >&2
+              exit 1
+            fi
+          elif ! grep -qi "release not found" "$err_file"; then
+            echo "ERROR: Failed to query release $TAG: $(cat "$err_file")" >&2
+            exit 1
+          fi
+
   update_helm_chart:
-    needs: [create_manifest]
+    needs: [create_manifest, upload_release_artifacts]
+    if: needs.upload_release_artifacts.outputs.is_latest == 'true'
     runs-on: ubuntu-latest
     environment: release
+    concurrency:
+      group: release-cli-helm
+      cancel-in-progress: false
     steps:
       - name: Generate GitHub token
         uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
@@ -57,6 +104,13 @@ jobs:
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "unexpected version: $VERSION"; exit 1; }
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest: $DIGEST"; exit 1; }
+          CURRENT_APP_VERSION=$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' charts/s2-lite-helm/Chart.yaml | head -n1)
+          if [ -n "$CURRENT_APP_VERSION" ] && [ "$CURRENT_APP_VERSION" != "$VERSION" ] \
+            && [[ "${CURRENT_APP_VERSION%%+*}" != *-* ]] \
+            && [ "$(printf '%s\n%s\n' "$CURRENT_APP_VERSION" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            echo "Helm chart appVersion ($CURRENT_APP_VERSION) is already newer than $VERSION; skipping"
+            exit 0
+          fi
           # Get current chart version
           CURRENT_VERSION=$(grep '^version:' charts/s2-lite-helm/Chart.yaml | awk '{print $2}')
           if [ -z "$CURRENT_VERSION" ]; then
@@ -92,6 +146,7 @@ jobs:
 
   build_binaries:
     name: ${{ matrix.target }}
+    needs: preflight
     runs-on: ${{ matrix.os }}
     environment: release
     strategy:
@@ -254,7 +309,6 @@ jobs:
             S2_GIT_REV=${{ steps.source_revision.outputs.value }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.value }}-${{ matrix.arch }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest-${{ matrix.arch }}
 
       - name: Save image digest
         env:
@@ -318,7 +372,6 @@ jobs:
           done
           [ "${#sources[@]}" -eq 2 ] || { echo "expected 2 image digests, got ${#sources[@]}"; exit 1; }
           docker buildx imagetools create -t "$image:$VERSION" "${sources[@]}"
-          docker buildx imagetools create -t "$image:latest" "${sources[@]}"
 
       - name: Resolve manifest digest
         id: verify
@@ -344,6 +397,22 @@ jobs:
   upload_release_artifacts:
     needs: [build_binaries, create_manifest]
     runs-on: ubuntu-22.04
+    concurrency:
+      group: release-cli-upload
+      cancel-in-progress: false
+    outputs:
+      is_latest: ${{ steps.publish.outputs.is_latest }}
+    env:
+      # Must match the `build_binaries` matrix targets above.
+      EXPECTED_TARGETS: >-
+        aarch64-apple-darwin
+        aarch64-pc-windows-msvc
+        aarch64-unknown-linux-gnu
+        aarch64-unknown-linux-musl
+        x86_64-apple-darwin
+        x86_64-pc-windows-msvc
+        x86_64-unknown-linux-gnu
+        x86_64-unknown-linux-musl
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -357,26 +426,146 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: '*-*-*'
+          path: release-artifacts
       - name: Generate checksums
         # `s2 update` downloads this file to verify an artifact before
         # replacing the binary in place. Names are bare (no directory) to match
         # the uploaded asset names below.
+        shell: bash
         run: |
-          find . -name 's2-*.zip' -print0 | while IFS= read -r -d '' f; do
-            printf '%s  %s\n' "$(shasum -a 256 "$f" | cut -d' ' -f1)" "$(basename "$f")"
+          set -euo pipefail
+          read -r -a targets <<< "$EXPECTED_TARGETS"
+
+          expected_zips=$(printf 's2-%s.zip\n' "${targets[@]}" | sort)
+          actual_zips=$(find release-artifacts -mindepth 2 -maxdepth 2 -name 's2-*.zip' -exec basename {} \; | sort)
+          if [ "$actual_zips" != "$expected_zips" ]; then
+            echo "ERROR: Downloaded release archives do not match EXPECTED_TARGETS" >&2
+            diff -u <(printf '%s\n' "$expected_zips") <(printf '%s\n' "$actual_zips") >&2 || true
+            exit 1
+          fi
+
+          for target in "${targets[@]}"; do
+            asset="release-artifacts/${target}/s2-${target}.zip"
+            [ -s "$asset" ] || { echo "ERROR: Missing or empty release archive: $asset" >&2; exit 1; }
+            hash=$(shasum -a 256 "$asset" | cut -d' ' -f1)
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 for $asset: $hash" >&2; exit 1; }
+            printf '%s  s2-%s.zip\n' "$hash" "$target"
           done | sort -k2 > SHA256SUMS
           cat SHA256SUMS
-      - name: Upload to release
+      - name: Upload, verify, and publish release
+        id: publish
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
+          FORCE_REPUBLISH: ${{ inputs.force_republish || false }}
         run: |
-          TAG="s2-cli-v${{ steps.version.outputs.value }}"
-          gh release upload "$TAG" */s2-*.zip SHA256SUMS --clobber || gh release create "$TAG" */s2-*.zip SHA256SUMS --title "$TAG" --notes ""
+          set -euo pipefail
+          TAG="s2-cli-v${VERSION}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "ERROR: Tag $GITHUB_REF_NAME does not match cli/Cargo.toml version $VERSION ($TAG)" >&2
+            exit 1
+          fi
+
+          # Every file under release-artifacts/* was verified against EXPECTED_TARGETS above.
+          assets=(release-artifacts/*/s2-*.zip SHA256SUMS)
+          is_prerelease="false"
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          err_file=$(mktemp)
+          trap 'rm -f "$err_file"' EXIT
+          if release_json=$(gh release view "$TAG" --json isDraft,isPrerelease 2>"$err_file"); then
+            is_draft=$(jq -r '.isDraft' <<<"$release_json")
+            if [ "$(jq -r '.isPrerelease' <<<"$release_json")" = "true" ]; then
+              is_prerelease="true"
+            fi
+            if [ "$is_draft" != "true" ] && [ "$FORCE_REPUBLISH" != "true" ]; then
+              echo "ERROR: Release $TAG is already published; pass force_republish=true via workflow_dispatch to overwrite assets" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          elif grep -qi "release not found" "$err_file"; then
+            is_draft="true"
+            create_flags=(--draft --target "$GITHUB_SHA" --title "$TAG" --notes "")
+            if [ "$is_prerelease" = "true" ]; then
+              create_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "${assets[@]}" "${create_flags[@]}"
+          else
+            echo "ERROR: Failed to query release $TAG: $(cat "$err_file")" >&2
+            exit 1
+          fi
+
+          sums_hash=$(shasum -a 256 SHA256SUMS | cut -d' ' -f1)
+          [[ "$sums_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 for SHA256SUMS: $sums_hash" >&2; exit 1; }
+          expected=$({
+            printf 'SHA256SUMS sha256:%s\n' "$sums_hash"
+            awk '{ printf "%s sha256:%s\n", $2, $1 }' SHA256SUMS
+          } | sort)
+
+          uploaded=""
+          missing=""
+          for delay in 2 4 8 10 15 0; do
+            uploaded=$(gh release view "$TAG" --json assets \
+              --jq '.assets[] | select(.state == "uploaded" and .size > 0) | "\(.name) \(.digest // "")"' \
+              | sort || true)
+            missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$uploaded"))
+            if [ -z "$missing" ]; then break; fi
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "ERROR: Release $TAG is missing expected verified assets; aborting before publish" >&2
+            echo "Missing (name digest):" >&2
+            echo "$missing" >&2
+            echo "Actual (uploaded, non-empty):" >&2
+            echo "$uploaded" >&2
+            exit 1
+          fi
+
+          if [ "$is_prerelease" = "true" ]; then
+            is_latest="false"
+          else
+            published_tags=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
+              --json tagName --jq '.[].tagName | select(test("^s2-cli-v[0-9]+\\.[0-9]+\\.[0-9]+$"))')
+            highest=$(printf '%s\n%s\n' "$published_tags" "$TAG" | sed '/^$/d' | sort -V | tail -n 1)
+            is_latest=$([ "$highest" = "$TAG" ] && echo true || echo false)
+          fi
+
+          if [ "$is_draft" = "true" ]; then
+            gh release edit "$TAG" --draft=false --latest="$is_latest"
+          fi
+
+          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
+      - name: Log in to Container Registry
+        if: steps.publish.outputs.is_latest == 'true'
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        if: steps.publish.outputs.is_latest == 'true'
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - name: Promote Docker latest tag
+        if: steps.publish.outputs.is_latest == 'true'
+        shell: bash
+        env:
+          DIGEST: ${{ needs.create_manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest: $DIGEST" >&2; exit 1; }
+          docker buildx imagetools create -t "$REGISTRY/$IMAGE_NAME:latest" "$REGISTRY/$IMAGE_NAME@$DIGEST"
 
   update_homebrew:
     needs: upload_release_artifacts
+    if: needs.upload_release_artifacts.outputs.is_latest == 'true'
     runs-on: ubuntu-22.04
     environment: release
+    concurrency:
+      group: release-cli-homebrew
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -415,16 +604,31 @@ jobs:
           repository: 's2-streamstore/homebrew-s2'
           token: ${{ steps.generate-token.outputs.token }}
       - name: Update formula
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
-          sed -i.bak "s/^  version \".*\"$/  version \"${{ steps.version.outputs.value }}\"/" s2.rb
-          sed -z -i -e 's/[0-9a-f]\{64\}/${{ env.MAC_INTEL_SHA256 }}/1' s2.rb
-          sed -z -i -e 's/[0-9a-f]\{64\}/${{ env.MAC_ARM_SHA256 }}/2' s2.rb
-          sed -z -i -e 's/[0-9a-f]\{64\}/${{ env.LINUX_INTEL_SHA256 }}/3' s2.rb
-          sed -z -i -e 's/[0-9a-f]\{64\}/${{ env.LINUX_ARM_SHA256 }}/4' s2.rb
+          set -euo pipefail
+          CURRENT_BREW_VERSION=$(sed -n 's/^  version "\(.*\)"$/\1/p' s2.rb | head -n1)
+          if [ -n "$CURRENT_BREW_VERSION" ] && [ "$CURRENT_BREW_VERSION" != "$VERSION" ] \
+            && [[ "${CURRENT_BREW_VERSION%%+*}" != *-* ]] \
+            && [ "$(printf '%s\n%s\n' "$CURRENT_BREW_VERSION" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            echo "Homebrew formula version ($CURRENT_BREW_VERSION) is already newer than $VERSION; skipping"
+            exit 0
+          fi
+          sed -i.bak "s/^  version \".*\"$/  version \"$VERSION\"/" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$MAC_INTEL_SHA256/1" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$MAC_ARM_SHA256/2" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$LINUX_INTEL_SHA256/3" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$LINUX_ARM_SHA256/4" s2.rb
       - name: Push formula
         run: |
           git config user.name "$GITHUB_ACTOR"
           git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
           git add s2.rb
-          git commit -m "Update S2 to ${{ steps.version.outputs.value }}"
-          git push
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update S2 to ${{ steps.version.outputs.value }}"
+            git push
+          fi

@@ -20,14 +20,14 @@ use colored::Colorize;
 use semver::Version;
 use sha2::{Digest, Sha256};
 
-use super::channel::{self, InstallChannel};
+use super::{
+    CHECKSUMS_ASSET, CLI_TAG_PREFIX, FetchLatest, TARGET, asset_name,
+    channel::{self, InstallChannel},
+    repo,
+};
 use crate::cli::UpdateArgs;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Target triple this binary was built for, stamped by `build.rs`.
-const TARGET: &str = env!("S2_TARGET");
-const CLI_TAG_PREFIX: &str = "s2-cli-v";
-const CHECKSUMS_ASSET: &str = "SHA256SUMS";
 const DOCS_URL: &str = "https://s2.dev/docs/quickstart#get-started-with-the-cli";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -37,6 +37,8 @@ pub enum UpdateError {
     CurrentExe(#[source] std::io::Error),
     #[error("could not determine the latest release; is GitHub reachable?")]
     LatestUnavailable,
+    #[error("no installable s2-cli release was found for {0}")]
+    NoInstallableRelease(String),
     #[error("failed to build HTTP client: {0}")]
     Http(#[source] reqwest::Error),
     #[error("release {0} does not publish {CHECKSUMS_ASSET}; install manually from {DOCS_URL}")]
@@ -86,9 +88,7 @@ pub async fn run(args: &UpdateArgs) -> Result<(), UpdateError> {
         return report_status(channel, &current).await;
     }
 
-    let target = super::fetch_latest()
-        .await
-        .ok_or(UpdateError::LatestUnavailable)?;
+    let target = latest_for_channel(channel).await?;
 
     // Explicit --skip just records the marker and does nothing else.
     if args.skip {
@@ -328,10 +328,26 @@ fn run_command(command: &CommandSpec) -> Result<(), UpdateError> {
     Ok(())
 }
 
+async fn latest_for_channel(channel: InstallChannel) -> Result<Version, UpdateError> {
+    match super::fetch_latest(channel).await {
+        FetchLatest::Found(version) => Ok(version),
+        FetchLatest::NoneInstallable => {
+            let context = match channel {
+                InstallChannel::InstallScript
+                | InstallChannel::GithubRelease
+                | InstallChannel::Homebrew => format!("{TARGET} ({channel})"),
+                InstallChannel::Docker | InstallChannel::Cargo | InstallChannel::SourceBuild => {
+                    channel.to_string()
+                }
+            };
+            Err(UpdateError::NoInstallableRelease(context))
+        }
+        FetchLatest::Failed => Err(UpdateError::LatestUnavailable),
+    }
+}
+
 async fn report_status(channel: InstallChannel, current: &Version) -> Result<(), UpdateError> {
-    let latest = super::fetch_latest()
-        .await
-        .ok_or(UpdateError::LatestUnavailable)?;
+    let latest = latest_for_channel(channel).await?;
     println!("Installed: {current} (via {channel})");
     println!("Latest:    {latest}");
     if &latest > current {
@@ -495,16 +511,6 @@ async fn get_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwe
         .bytes()
         .await?
         .to_vec())
-}
-
-/// Repository to pull releases from; overridable via `S2_REPO` to match
-/// `install.sh` (useful for forks and testing).
-fn repo() -> String {
-    std::env::var("S2_REPO").unwrap_or_else(|_| "s2-streamstore/s2".to_string())
-}
-
-fn asset_name() -> String {
-    format!("s2-{TARGET}.zip")
 }
 
 fn binary_name() -> &'static str {

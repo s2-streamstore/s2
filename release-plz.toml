@@ -31,6 +31,9 @@ version_group = "s2"
 
 [[package]]
 name = "s2-cli"
+# Kept as a draft until `.github/workflows/release-cli.yml` uploads and verifies
+# all target archives and `SHA256SUMS`, preventing empty releases on CI failure.
+git_release_draft = true
 version_group = "s2"
 
 [[package]]
