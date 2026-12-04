@@ -104,6 +104,8 @@ fn is_s2s_request(headers: &http::HeaderMap) -> bool {
 /// - Unsupported or stacked `Content-Encoding` values are rejected with `415 Unsupported Media
 ///   Type` and an `Accept-Encoding` header listing accepted encodings.
 /// - `zstd` decoding enforces [`super::ZSTD_MAX_WINDOW_LOG`] consistently with S2S frame decoding.
+/// - Decompressed bodies stream data frames only; HTTP trailers on compressed requests are not
+///   forwarded.
 pub fn decompress_request(req: Request) -> Result<Request, UnsupportedContentEncoding> {
     let encoding = match parse_content_encoding(req.headers()) {
         Ok(None) => return Ok(req),

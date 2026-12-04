@@ -51,9 +51,10 @@ enum ZstdFrameState {
 
 /// Bounded multi-frame zstd decoder over any [`io::BufRead`] source.
 ///
-/// Enforces [`ZSTD_MAX_WINDOW_LOG`] and validates standard RFC 8878 frame magic at every frame
-/// boundary. Supports non-blocking readers that return [`io::ErrorKind::WouldBlock`] between
-/// chunks.
+/// Validates standard RFC 8878 frame magic at every frame boundary and bounds window allocation to
+/// [`ZSTD_MAX_WINDOW_LOG`] via `WindowLogMax` (libzstd may still decode small single-chunk
+/// known-size frames directly into the caller's output buffer without allocating a window).
+/// Supports non-blocking readers that return [`io::ErrorKind::WouldBlock`] between chunks.
 pub struct ZstdDecoder<R> {
     reader: R,
     decoder: zstd::stream::raw::Decoder<'static>,
