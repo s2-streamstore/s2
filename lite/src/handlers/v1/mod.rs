@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_router_enforces_body_limit_and_allows_bodyless_get_with_content_encoding() {
+    async fn v1_router_enforces_body_limit_and_allows_empty_encoded_bodies() {
         let app = setup_app().await;
 
         // Bodyless GET requests ignore the body and still succeed when Content-Encoding is set.
@@ -195,6 +195,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Optional-body routes (JsonOpt) still succeed with Content-Encoding and an empty body.
+        for (basin, encoding) in [("empty-gzip", "gzip"), ("empty-zstd", "zstd")] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v1/basins/{basin}"))
+                        .header(header::CONTENT_ENCODING, encoding)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CREATED,
+                "empty {encoding} body on ensure route should succeed"
+            );
+        }
 
         // A small compressed payload expanding past Axum's 2 MiB default body limit is rejected.
         let big_json = format!(r#"{{"basin":"too-big"{}}}"#, " ".repeat(3 * 1024 * 1024));

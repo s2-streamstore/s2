@@ -248,11 +248,7 @@ async fn next_decoded_chunk(
         Some(decoder) => decoder,
         None => {
             let Some(chunk) = next_non_empty_chunk(&mut state.body).await? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "incomplete compressed stream",
-                )
-                .into());
+                return Ok(None);
             };
             let decoder = state
                 .decoder
@@ -438,18 +434,15 @@ mod tests {
                 );
             }
 
-            // Valid empty gzip payload decodes to empty bytes.
-            assert!(
-                decode_body("gzip", Body::from(gzip_bytes(b"")))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
+            // Empty body and valid empty gzip payload both decode to empty bytes.
+            for body in [Body::empty(), Body::from(gzip_bytes(b""))] {
+                assert!(decode_body("gzip", body).await.unwrap().is_empty());
+            }
         });
     }
 
     #[test]
-    fn gzip_rejects_empty_truncated_corrupt_and_trailing_garbage() {
+    fn gzip_rejects_truncated_corrupt_and_trailing_garbage() {
         futures::executor::block_on(async {
             let valid = gzip_bytes(b"hello world");
 
@@ -467,7 +460,6 @@ mod tests {
             trailing_garbage.extend_from_slice(b"junk");
 
             for (label, data) in [
-                ("empty body", Vec::new()),
                 ("truncated header", truncated_header),
                 ("truncated trailer", truncated_trailer),
                 ("bad crc", bad_crc),
@@ -519,11 +511,13 @@ mod tests {
                     "multi chunk_size={chunk_size}"
                 );
             }
+            // Empty body decodes to empty bytes.
+            assert!(decode_body("zstd", Body::empty()).await.unwrap().is_empty());
         });
     }
 
     #[test]
-    fn zstd_rejects_empty_truncated_corrupt_and_trailing_garbage() {
+    fn zstd_rejects_truncated_corrupt_and_trailing_garbage() {
         futures::executor::block_on(async {
             let valid = zstd_bytes(b"hello world");
 
@@ -534,7 +528,6 @@ mod tests {
             trailing.push(0xFF);
 
             for (label, data) in [
-                ("empty body", Vec::new()),
                 ("truncated", truncated),
                 ("garbage", b"not a zstd frame".to_vec()),
                 ("trailing byte", trailing),
