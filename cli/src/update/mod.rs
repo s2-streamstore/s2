@@ -121,10 +121,7 @@ async fn check() -> Option<Version> {
         return None;
     }
     let skipped = state.as_ref().and_then(|s| s.skipped_version.clone());
-    let fetched = match fetch_latest(channel::detect()).await {
-        FetchLatest::Found(version) => Some(version),
-        FetchLatest::NoneInstallable | FetchLatest::Failed => None,
-    };
+    let fetched = fetch_latest(channel::detect()).await.found();
     // Record the attempt even on fetch failure, so an unreachable GitHub does
     // not turn into a lookup on every invocation. Preserve any skip marker.
     let latest_version = fetched
@@ -174,6 +171,15 @@ pub(crate) enum FetchLatest {
     Failed,
 }
 
+impl FetchLatest {
+    fn found(self) -> Option<Version> {
+        match self {
+            Self::Found(version) => Some(version),
+            Self::NoneInstallable | Self::Failed => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -198,24 +204,27 @@ impl ReleaseAsset {
     }
 }
 
-pub(crate) async fn fetch_latest(channel: InstallChannel) -> FetchLatest {
-    let Ok(client) = reqwest::Client::builder()
+async fn fetch_releases() -> Option<Vec<Release>> {
+    let client = reqwest::Client::builder()
         .user_agent(user_agent())
         .timeout(FETCH_TIMEOUT)
         .build()
-    else {
-        return FetchLatest::Failed;
-    };
-    let Ok(response) = client.get(releases_api_url()).send().await else {
-        return FetchLatest::Failed;
-    };
-    let Ok(response) = response.error_for_status() else {
-        return FetchLatest::Failed;
-    };
-    let Ok(body) = response.text().await else {
-        return FetchLatest::Failed;
-    };
-    let Ok(releases) = serde_json::from_str::<Vec<Release>>(&body) else {
+        .ok()?;
+    let body = client
+        .get(releases_api_url())
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+pub(crate) async fn fetch_latest(channel: InstallChannel) -> FetchLatest {
+    let Some(releases) = fetch_releases().await else {
         return FetchLatest::Failed;
     };
     match latest_cli_version(&releases, channel, &asset_name()) {
@@ -301,6 +310,10 @@ mod tests {
         }
     }
 
+    fn published(tag: &str, assets: Vec<ReleaseAsset>) -> Release {
+        release(tag, false, false, assets)
+    }
+
     fn complete_assets() -> Vec<ReleaseAsset> {
         vec![
             asset(CHECKSUMS_ASSET, Some("uploaded")),
@@ -311,13 +324,13 @@ mod tests {
     #[test]
     fn picks_latest_released_cli_tag() {
         let releases = [
-            release("s2-cli-v0.38.0", false, false, complete_assets()),
-            release("s2-lite-v0.38.0", false, false, complete_assets()),
+            published("s2-cli-v0.38.0", complete_assets()),
+            published("s2-lite-v0.38.0", complete_assets()),
             release("s2-cli-v0.39.0", true, false, complete_assets()),
             release("s2-cli-v0.39.1", false, true, complete_assets()),
-            release("s2-cli-v0.38.2", false, false, complete_assets()),
-            release("s2-sdk-v0.31.8", false, false, complete_assets()),
-            release("s2-cli-v0.38.10", false, false, complete_assets()),
+            published("s2-cli-v0.38.2", complete_assets()),
+            published("s2-sdk-v0.31.8", complete_assets()),
+            published("s2-cli-v0.38.10", complete_assets()),
         ];
         assert_eq!(
             latest_cli_version(&releases, InstallChannel::InstallScript, TEST_ASSET),
@@ -326,7 +339,7 @@ mod tests {
         );
         assert_eq!(
             latest_cli_version(
-                &[release("s2-sdk-v0.31.8", false, false, complete_assets())],
+                &[published("s2-sdk-v0.31.8", complete_assets())],
                 InstallChannel::InstallScript,
                 TEST_ASSET,
             ),
@@ -337,9 +350,9 @@ mod tests {
     #[test]
     fn skips_zero_asset_releases_for_artifact_backed_channels() {
         let releases = [
-            release("s2-cli-v0.53.1", false, false, vec![]),
-            release("s2-cli-v0.53.0", false, false, vec![]),
-            release("s2-cli-v0.52.0", false, false, complete_assets()),
+            published("s2-cli-v0.53.1", vec![]),
+            published("s2-cli-v0.53.0", vec![]),
+            published("s2-cli-v0.52.0", complete_assets()),
         ];
 
         for channel in [
@@ -369,37 +382,26 @@ mod tests {
         let linux_asset = "s2-x86_64-unknown-linux-gnu.zip";
         let releases = [
             // Missing macOS target zip.
-            release(
+            published(
                 "s2-cli-v0.54.0",
-                false,
-                false,
                 vec![
                     asset(CHECKSUMS_ASSET, Some("uploaded")),
                     asset(linux_asset, Some("uploaded")),
                 ],
             ),
             // Missing SHA256SUMS.
-            release(
-                "s2-cli-v0.53.2",
-                false,
-                false,
-                vec![asset(TEST_ASSET, Some("uploaded"))],
-            ),
+            published("s2-cli-v0.53.2", vec![asset(TEST_ASSET, Some("uploaded"))]),
             // Aborted upload (`state: "open"`).
-            release(
+            published(
                 "s2-cli-v0.53.1",
-                false,
-                false,
                 vec![
                     asset(CHECKSUMS_ASSET, Some("uploaded")),
                     asset(TEST_ASSET, Some("open")),
                 ],
             ),
             // Omitted `state` is treated as uploaded.
-            release(
+            published(
                 "s2-cli-v0.52.0",
-                false,
-                false,
                 vec![asset(CHECKSUMS_ASSET, None), asset(TEST_ASSET, None)],
             ),
         ];

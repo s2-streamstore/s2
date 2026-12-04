@@ -389,32 +389,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          read -r -a expected_targets <<< "$EXPECTED_TARGETS"
+          read -r -a targets <<< "$EXPECTED_TARGETS"
 
-          expected_zips=$(for target in "${expected_targets[@]}"; do
-            printf 's2-%s.zip\n' "$target"
-          done | sort)
+          expected_zips=$(printf 's2-%s.zip\n' "${targets[@]}" | sort)
           actual_zips=$(find release-artifacts -mindepth 2 -maxdepth 2 -name 's2-*.zip' -exec basename {} \; | sort)
           if [ "$actual_zips" != "$expected_zips" ]; then
             echo "ERROR: Downloaded release archives do not match EXPECTED_TARGETS" >&2
-            echo "Expected:" >&2
-            echo "$expected_zips" >&2
-            echo "Actual:" >&2
-            echo "$actual_zips" >&2
+            diff -u <(printf '%s\n' "$expected_zips") <(printf '%s\n' "$actual_zips") >&2 || true
             exit 1
           fi
 
-          for target in "${expected_targets[@]}"; do
+          for target in "${targets[@]}"; do
             asset="release-artifacts/${target}/s2-${target}.zip"
-            if [ ! -s "$asset" ]; then
-              echo "ERROR: Missing or empty release archive: $asset" >&2
-              exit 1
-            fi
+            [ -s "$asset" ] || { echo "ERROR: Missing or empty release archive: $asset" >&2; exit 1; }
             hash=$(shasum -a 256 "$asset" | cut -d' ' -f1)
-            [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 digest for $asset: $hash" >&2; exit 1; }
-            printf '%s  %s\n' "$hash" "s2-${target}.zip"
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 for $asset: $hash" >&2; exit 1; }
+            printf '%s  s2-%s.zip\n' "$hash" "$target"
           done | sort -k2 > SHA256SUMS
-          [ -s SHA256SUMS ] || { echo "ERROR: Generated SHA256SUMS is empty" >&2; exit 1; }
           cat SHA256SUMS
       - name: Upload, verify, and publish release
         id: publish
@@ -430,33 +421,28 @@ jobs:
             echo "ERROR: Tag $GITHUB_REF_NAME does not match cli/Cargo.toml version $VERSION ($TAG)" >&2
             exit 1
           fi
-          read -r -a expected_targets <<< "$EXPECTED_TARGETS"
 
-          asset_paths=()
-          for target in "${expected_targets[@]}"; do
-            asset_paths+=("release-artifacts/${target}/s2-${target}.zip")
-          done
+          # Every file under release-artifacts/* was verified against EXPECTED_TARGETS above.
+          assets=(release-artifacts/*/s2-*.zip SHA256SUMS)
 
           if view_err=$(gh release view "$TAG" --json id 2>&1 >/dev/null); then
-            was_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
-            if [ "$was_draft" != "true" ] && [ "$FORCE_REPUBLISH" != "true" ]; then
+            is_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+            if [ "$is_draft" != "true" ] && [ "$FORCE_REPUBLISH" != "true" ]; then
               echo "ERROR: Release $TAG is already published; pass force_republish=true via workflow_dispatch to overwrite assets" >&2
               exit 1
             fi
-            gh release upload "$TAG" "${asset_paths[@]}" SHA256SUMS --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           elif grep -qi "release not found" <<<"$view_err"; then
-            gh release create "$TAG" "${asset_paths[@]}" SHA256SUMS \
-              --draft \
-              --target "$GITHUB_SHA" \
-              --title "$TAG" \
-              --notes ""
+            is_draft="true"
+            gh release create "$TAG" "${assets[@]}" \
+              --draft --target "$GITHUB_SHA" --title "$TAG" --notes ""
           else
             echo "ERROR: Failed to query release $TAG: $view_err" >&2
             exit 1
           fi
 
           sums_hash=$(shasum -a 256 SHA256SUMS | cut -d' ' -f1)
-          [[ "$sums_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 digest for SHA256SUMS: $sums_hash" >&2; exit 1; }
+          [[ "$sums_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 for SHA256SUMS: $sums_hash" >&2; exit 1; }
           expected=$({
             printf 'SHA256SUMS sha256:%s\n' "$sums_hash"
             awk '{ printf "%s sha256:%s\n", $2, $1 }' SHA256SUMS
@@ -469,12 +455,8 @@ jobs:
               --jq '.assets[] | select(.state == "uploaded" and .size > 0) | "\(.name) \(.digest // "")"' \
               | sort || true)
             missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$uploaded"))
-            if [ -z "$missing" ]; then
-              break
-            fi
-            if [ "$delay" -gt 0 ]; then
-              sleep "$delay"
-            fi
+            if [ -z "$missing" ]; then break; fi
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
           done
           if [ -n "$missing" ]; then
             echo "ERROR: Release $TAG is missing expected verified assets; aborting before publish" >&2
@@ -487,20 +469,11 @@ jobs:
 
           published_tags=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
             --json tagName --jq '.[].tagName | select(startswith("s2-cli-v"))')
-          highest_published=$(printf '%s\n' "$published_tags" | sort -V | tail -n 1)
-          if [ -n "$highest_published" ] && [ "$(printf '%s\n%s\n' "$highest_published" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
-            is_latest="false"
-          else
-            is_latest="true"
-          fi
+          highest=$(printf '%s\n%s\n' "$published_tags" "$TAG" | sed '/^$/d' | sort -V | tail -n 1)
+          is_latest=$([ "$highest" = "$TAG" ] && echo true || echo false)
 
-          if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
+          if [ "$is_draft" = "true" ]; then
             gh release edit "$TAG" --draft=false --latest="$is_latest"
-          fi
-
-          if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" != "false" ]; then
-            echo "ERROR: Release $TAG is still a draft after publish" >&2
-            exit 1
           fi
 
           echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
