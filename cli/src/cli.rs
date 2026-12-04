@@ -1054,6 +1054,9 @@ pub struct TrimArgs {
     /// Enforce that the sequence number issued to the first record matches.
     #[arg(short = 'm', long)]
     pub match_seq_num: Option<u64>,
+
+    #[command(flatten)]
+    pub encryption_key: EncryptionKeyArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1073,6 +1076,9 @@ pub struct FenceArgs {
     /// Enforce that the sequence number issued to this command matches.
     #[arg(short = 'm', long)]
     pub match_seq_num: Option<u64>,
+
+    #[command(flatten)]
+    pub encryption_key: EncryptionKeyArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1431,11 +1437,13 @@ pub struct GetStreamMetricsArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::{Parser, Subcommand};
+    use std::path::PathBuf;
+
+    use clap::{CommandFactory, Parser, Subcommand};
 
     use super::{
         AccessTokenCommand, COMMAND_GROUPS, Cli, Command, DiffArgs, DiffOutput, DiffResourceKind,
-        IssueAccessTokenArgs,
+        FenceArgs, IssueAccessTokenArgs, TrimArgs,
     };
 
     fn issue_access_token_args_from<I, T>(args: I) -> IssueAccessTokenArgs
@@ -1671,5 +1679,121 @@ mod tests {
         ]);
 
         assert!(err.is_err());
+    }
+
+    fn trim_args_from<I, T>(args: I) -> TrimArgs
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let cli = Cli::try_parse_from(args).expect("cli parses");
+        match cli.command {
+            Some(Command::Trim(args)) => args,
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    fn fence_args_from<I, T>(args: I) -> FenceArgs
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let cli = Cli::try_parse_from(args).expect("cli parses");
+        match cli.command {
+            Some(Command::Fence(args)) => args,
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trim_and_fence_parse_encryption_key_flags() {
+        const KEY_B64: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+        const URI: &str = "s2://my-basin/my-stream";
+
+        let trim_short = trim_args_from(["s2", "trim", URI, "10", "-k", KEY_B64]);
+        assert!(trim_short.encryption_key.key.is_some());
+        assert!(trim_short.encryption_key.key_file.is_none());
+
+        let trim_long = trim_args_from(["s2", "trim", URI, "10", "--encryption-key", KEY_B64]);
+        assert!(trim_long.encryption_key.key.is_some());
+        assert!(trim_long.encryption_key.key_file.is_none());
+
+        let trim_file =
+            trim_args_from(["s2", "trim", URI, "10", "--encryption-key-file", "/tmp/key"]);
+        assert!(trim_file.encryption_key.key.is_none());
+        assert_eq!(
+            trim_file.encryption_key.key_file,
+            Some(PathBuf::from("/tmp/key"))
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "s2",
+                "trim",
+                URI,
+                "10",
+                "--encryption-key",
+                KEY_B64,
+                "--encryption-key-file",
+                "/tmp/key",
+            ])
+            .is_err()
+        );
+
+        let fence_short = fence_args_from(["s2", "fence", URI, "tok", "-k", KEY_B64]);
+        assert!(fence_short.encryption_key.key.is_some());
+        assert!(fence_short.encryption_key.key_file.is_none());
+
+        let fence_long = fence_args_from(["s2", "fence", URI, "tok", "--encryption-key", KEY_B64]);
+        assert!(fence_long.encryption_key.key.is_some());
+        assert!(fence_long.encryption_key.key_file.is_none());
+
+        let fence_file = fence_args_from([
+            "s2",
+            "fence",
+            URI,
+            "tok",
+            "--encryption-key-file",
+            "/tmp/key",
+        ]);
+        assert!(fence_file.encryption_key.key.is_none());
+        assert_eq!(
+            fence_file.encryption_key.key_file,
+            Some(PathBuf::from("/tmp/key"))
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "s2",
+                "fence",
+                URI,
+                "tok",
+                "--encryption-key",
+                KEY_B64,
+                "--encryption-key-file",
+                "/tmp/key",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn trim_and_fence_bind_s2_encryption_key_env_var() {
+        let cmd = Cli::command();
+        for subcommand_name in ["trim", "fence"] {
+            let sub = cmd
+                .find_subcommand(subcommand_name)
+                .unwrap_or_else(|| panic!("missing subcommand {subcommand_name}"));
+            let key_arg = sub
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some("encryption-key"))
+                .unwrap_or_else(|| panic!("{subcommand_name} missing --encryption-key"));
+            assert_eq!(
+                key_arg.get_env().and_then(std::ffi::OsStr::to_str),
+                Some("S2_ENCRYPTION_KEY"),
+                "{subcommand_name} --encryption-key should read S2_ENCRYPTION_KEY"
+            );
+            assert_eq!(key_arg.get_short(), Some('k'));
+        }
     }
 }

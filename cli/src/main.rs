@@ -687,8 +687,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
 
         Command::Trim(args) => {
+            let encryption_key = resolve_encryption_key(&args.encryption_key)?;
             let trim_point = args.trim_point;
-            let out = ops::trim(&s2, args).await?;
+            let out = ops::trim(&s2, args, encryption_key.as_ref()).await?;
             eprintln!(
                 "{}",
                 format!(
@@ -702,8 +703,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
 
         Command::Fence(args) => {
+            let encryption_key = resolve_encryption_key(&args.encryption_key)?;
             let fencing_token = args.new_fencing_token.clone();
-            let out = ops::fence(&s2, args).await?;
+            let out = ops::fence(&s2, args, encryption_key.as_ref()).await?;
             eprintln!(
                 "{}",
                 format!(
@@ -732,6 +734,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             };
 
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut shutdown_tx = Some(shutdown_tx);
             let acks = ops::append(
                 &s2,
                 record_stream,
@@ -744,12 +748,33 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     stream_config: (!args.stream_config.is_empty())
                         .then(|| args.stream_config.into()),
                 },
+                async move {
+                    let _ = shutdown_rx.await;
+                },
             );
             let mut acks = std::pin::pin!(acks);
             let mut last_printed_batch_end: Option<u64> = None;
+            let mut interrupt = InterruptSignal::new();
 
             loop {
                 select! {
+                    biased;
+
+                    _ = interrupt.recv() => {
+                        exit_code = ExitCode::from(EXIT_CODE_SIGINT);
+                        if let Some(tx) = shutdown_tx.take() {
+                            eprintln!(
+                                "{}",
+                                "■ [STOPPING] Flushing accepted records (Ctrl+C again to abort)"
+                                    .yellow()
+                                    .bold()
+                            );
+                            let _ = tx.send(());
+                        } else {
+                            eprintln!("{}", "■ [ABORTED]".red().bold());
+                            break;
+                        }
+                    }
                     ack = acks.next() => {
                         match ack {
                             Some(Ok(ack)) => {
@@ -773,10 +798,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             }
                             None => break, // Stream exhausted, all done
                         }
-                    }
-                    _ = tokio::signal::ctrl_c() => {
-                        eprintln!("{}", "■ [ABORTED]".red().bold());
-                        break;
                     }
                 }
             }
@@ -1306,6 +1327,63 @@ fn print_metrics(
                 println!("unrecognized metric kind: {kind}");
             }
             _ => {}
+        }
+    }
+}
+
+const EXIT_CODE_SIGINT: u8 = 130;
+
+/// Persistent Ctrl+C / SIGINT listener that does not drop pending signals across `select!` polls
+/// and supports distinguishing the first (graceful) interrupt from a second (forced) interrupt.
+struct InterruptSignal {
+    #[cfg(unix)]
+    signal: Option<tokio::signal::unix::Signal>,
+    #[cfg(not(unix))]
+    fut: Option<Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>>,
+}
+
+impl InterruptSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                fut: Some(Box::pin(tokio::signal::ctrl_c())),
+            }
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(signal) = self.signal.as_mut() {
+                if signal.recv().await.is_some() {
+                    return;
+                }
+                self.signal = None;
+            }
+            std::future::pending().await
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(fut) = self.fut.as_mut() {
+                match fut.await {
+                    Ok(()) => {
+                        self.fut = Some(Box::pin(tokio::signal::ctrl_c()));
+                        return;
+                    }
+                    Err(_) => {
+                        self.fut = None;
+                    }
+                }
+            }
+            std::future::pending().await
         }
     }
 }

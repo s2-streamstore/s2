@@ -40,7 +40,7 @@ use crate::{
         ListAccessTokensArgs, ListBasinsArgs, ListNetworkPoliciesArgs, ListStreamsArgs, ReadArgs,
         ReconfigureBasinArgs, ReconfigureStreamArgs, TailArgs, TimeRangeArgs, TrimArgs,
     },
-    error::{CliError, OpKind},
+    error::{CliError, OpKind, RecordParseError},
     types::{BasinConfig, Interval, PermittedOperationGroups, S2BasinAndStreamUri, StreamConfig},
 };
 
@@ -692,8 +692,12 @@ pub async fn check_tail(s2: &S2, uri: S2BasinAndStreamUri) -> Result<StreamPosit
         .map_err(|e| CliError::op(OpKind::CheckTail, e))
 }
 
-pub async fn trim(s2: &S2, args: TrimArgs) -> Result<AppendAck, CliError> {
-    let stream = s2.basin(args.uri.basin).stream(args.uri.stream);
+pub async fn trim(
+    s2: &S2,
+    args: TrimArgs,
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<AppendAck, CliError> {
+    let stream = stream_with_encryption(s2, args.uri, encryption_key);
     append_command(
         &stream,
         CommandRecord::trim(args.trim_point),
@@ -704,8 +708,12 @@ pub async fn trim(s2: &S2, args: TrimArgs) -> Result<AppendAck, CliError> {
     .await
 }
 
-pub async fn fence(s2: &S2, args: FenceArgs) -> Result<AppendAck, CliError> {
-    let stream = s2.basin(args.uri.basin).stream(args.uri.stream);
+pub async fn fence(
+    s2: &S2,
+    args: FenceArgs,
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<AppendAck, CliError> {
+    let stream = stream_with_encryption(s2, args.uri, encryption_key);
     append_command(
         &stream,
         CommandRecord::fence(args.new_fencing_token),
@@ -788,16 +796,17 @@ fn open_producer(
     stream.producer(producer_config)
 }
 
-pub fn append<'a, S, E>(
+pub fn append<'a, S, F>(
     s2: &'a S2,
     records: S,
     uri: S2BasinAndStreamUri,
     encryption_key: Option<&'a EncryptionKey>,
     options: AppendOptions,
+    shutdown: F,
 ) -> impl Stream<Item = Result<RecordAck, CliError>> + Send + 'a
 where
-    S: Stream<Item = Result<AppendRecord, E>> + Send + Unpin + 'a,
-    E: std::error::Error + Send + Sync + 'static,
+    S: Stream<Item = Result<AppendRecord, RecordParseError>> + Send + Unpin + 'a,
+    F: Future<Output = ()> + Send + 'a,
 {
     let producer = open_producer(s2, uri, encryption_key, options);
 
@@ -813,21 +822,16 @@ where
         let mut pending_acks = FuturesOrdered::new();
         let mut stashed_record: Option<AppendRecord> = None;
         let mut stashed_bytes: usize = 0;
+        let mut terminal_err: Option<CliError> = None;
+        tokio::pin!(shutdown);
 
         'inner: loop {
             tokio::select! {
-                permit = producer.reserve(stashed_bytes), if stashed_record.is_some() => {
-                    match permit {
-                        Ok(permit) => {
-                            let record = stashed_record.take().unwrap();
-                            match permit.submit(record) {
-                                Ok(ticket) => pending_acks.push_back(ticket),
-                                Err(e) => {
-                                    yield Err(CliError::op(OpKind::Append, e));
-                                    return;
-                                }
-                            }
-                        }
+                biased;
+
+                Some(res) = pending_acks.next(), if !pending_acks.is_empty() => {
+                    match res {
+                        Ok(ack) => yield Ok(ack),
                         Err(e) => {
                             yield Err(CliError::op(OpKind::Append, e));
                             return;
@@ -835,27 +839,62 @@ where
                     }
                 }
 
+                permit = producer.reserve(stashed_bytes), if stashed_record.is_some() => {
+                    match permit {
+                        Ok(permit) => {
+                            let record = stashed_record.take().unwrap();
+                            match permit.submit(record) {
+                                Ok(ticket) => pending_acks.push_back(ticket),
+                                Err(e) => {
+                                    terminal_err = Some(CliError::op(OpKind::Append, e));
+                                    break 'inner;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            terminal_err = Some(CliError::op(OpKind::Append, e));
+                            break 'inner;
+                        }
+                    }
+                }
+
+                _ = &mut shutdown => {
+                    break 'inner;
+                }
+
                 res = records.next(), if stashed_record.is_none() => {
                     match res {
                         Some(Ok(record)) => {
                             if let Err(err) = record.validate() {
-                                yield Err(CliError::op(OpKind::Append, err));
-                                return;
+                                terminal_err = Some(CliError::op(OpKind::Append, err));
+                                break 'inner;
                             }
                             stashed_bytes = record.metered_bytes();
                             stashed_record = Some(record);
                         }
                         Some(Err(e)) => {
-                            yield Err(CliError::RecordReaderInit(e.to_string()));
-                            return;
+                            terminal_err = Some(CliError::RecordParse(e));
+                            break 'inner;
                         }
                         None => {
                             break 'inner;
                         }
                     }
                 }
+            }
+        }
 
-                Some(res) = pending_acks.next() => {
+        drop(stashed_record);
+        drop(records);
+
+        let close_fut = producer.close();
+        tokio::pin!(close_fut);
+        let close_res = loop {
+            tokio::select! {
+                biased;
+
+                res = &mut close_fut => break res,
+                Some(res) = pending_acks.next(), if !pending_acks.is_empty() => {
                     match res {
                         Ok(ack) => yield Ok(ack),
                         Err(e) => {
@@ -865,9 +904,7 @@ where
                     }
                 }
             }
-        }
-
-        let close_res = producer.close().await;
+        };
 
         while let Some(res) = pending_acks.next().await {
             match res {
@@ -881,6 +918,11 @@ where
 
         if let Err(e) = close_res {
             yield Err(CliError::op(OpKind::Append, e));
+            return;
+        }
+
+        if let Some(e) = terminal_err {
+            yield Err(e);
         }
     }
 }
@@ -1052,5 +1094,442 @@ mod tests {
         assert_eq!(list_streams_prefix(prefix("a"), None).unwrap(), prefix("a"));
         assert_eq!(list_streams_prefix(None, prefix("b")).unwrap(), prefix("b"));
         assert_eq!(list_streams_prefix(None, None).unwrap(), None);
+    }
+
+    #[derive(clap::Parser)]
+    struct TestLiteCli {
+        #[command(flatten)]
+        args: s2_lite::server::LiteArgs,
+    }
+
+    fn shared_lite_endpoint() -> &'static str {
+        static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        ENDPOINT.get_or_init(|| {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            for _ in 0..5 {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+                let addr = listener.local_addr().expect("local addr");
+                drop(listener);
+                let parsed = TestLiteCli::parse_from([
+                    "lite",
+                    "--bind-address",
+                    "127.0.0.1",
+                    "--port",
+                    &addr.port().to_string(),
+                    "--no-dashboard",
+                ]);
+                let (failed_tx, failed_rx) = std::sync::mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                        .expect("lite test runtime");
+                    rt.block_on(async move {
+                        let _ = s2_lite::server::run(parsed.args).await;
+                        let _ = failed_tx.send(());
+                    });
+                });
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while std::time::Instant::now() < deadline {
+                    if failed_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    if let Ok(mut stream) =
+                        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+                    {
+                        use std::io::{Read, Write};
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0u8; 64];
+                        if stream
+                            .write_all(
+                                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                            )
+                            .is_ok()
+                            && let Ok(n) = stream.read(&mut buf)
+                            && buf[..n].starts_with(b"HTTP/1.1 200")
+                        {
+                            return format!("http://{addr}");
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            panic!("failed to start in-process s2-lite server");
+        })
+    }
+
+    fn lite_s2() -> S2 {
+        let endpoint = shared_lite_endpoint();
+        let endpoints = sdk::types::S2Endpoints::new(endpoint, endpoint).expect("valid endpoints");
+        S2::new(sdk::types::S2Config::new("test").with_endpoints(endpoints)).expect("init S2")
+    }
+
+    fn unique_basin_name(prefix: &str) -> BasinName {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        format!("{prefix}-{}", &id[..12])
+            .parse()
+            .expect("valid basin")
+    }
+
+    async fn create_plain_stream(s2: &S2, prefix: &str) -> S2BasinAndStreamUri {
+        let basin = unique_basin_name(prefix);
+        let stream: s2_sdk::types::StreamName = "test-stream".parse().expect("valid stream");
+        s2.create_basin(CreateBasinInput::new(basin.clone()))
+            .await
+            .expect("create basin");
+        s2.basin(basin.clone())
+            .create_stream(CreateStreamInput::new(stream.clone()))
+            .await
+            .expect("create stream");
+        S2BasinAndStreamUri { basin, stream }
+    }
+
+    async fn read_all_bodies(
+        s2: &S2,
+        uri: &S2BasinAndStreamUri,
+        encryption_key: Option<&EncryptionKey>,
+    ) -> Vec<Vec<u8>> {
+        let stream = stream_with_encryption(s2, uri.clone(), encryption_key);
+        let batch = stream
+            .read(ReadInput::new(ReadStart::SeqNum(0)).with_count(100))
+            .await
+            .expect("read records");
+        batch.records.into_iter().map(|r| r.body.to_vec()).collect()
+    }
+
+    #[tokio::test]
+    async fn trim_and_fence_use_encryption_key_on_encrypted_stream() {
+        let s2 = lite_s2();
+        let basin = unique_basin_name("enc-ops");
+        let stream_name: s2_sdk::types::StreamName = "enc-stream".parse().expect("valid stream");
+        s2.create_basin(
+            CreateBasinInput::new(basin.clone()).with_config(
+                sdk::types::BasinConfig::new()
+                    .with_stream_cipher(sdk::types::EncryptionAlgorithm::Aegis256),
+            ),
+        )
+        .await
+        .expect("create encrypted basin");
+        s2.basin(basin.clone())
+            .create_stream(CreateStreamInput::new(stream_name.clone()))
+            .await
+            .expect("create encrypted stream");
+
+        let uri = S2BasinAndStreamUri {
+            basin,
+            stream: stream_name,
+        };
+        let key = EncryptionKey::from_bytes(&[0x42u8; 32]).expect("valid 32-byte key");
+
+        let records = futures::stream::iter([
+            Ok(AppendRecord::new("r0")),
+            Ok(AppendRecord::new("r1")),
+            Ok(AppendRecord::new("r2")),
+        ]);
+        let acks: Vec<_> = append(
+            &s2,
+            records,
+            uri.clone(),
+            Some(&key),
+            AppendOptions {
+                fencing_token: None,
+                match_seq_num: None,
+                linger: Duration::ZERO,
+                stream_config: None,
+            },
+            std::future::pending(),
+        )
+        .collect()
+        .await;
+        assert_eq!(acks.len(), 3);
+        assert!(acks.iter().all(Result::is_ok));
+
+        // Without encryption key, trim and fence fail.
+        let trim_no_key = trim(
+            &s2,
+            TrimArgs {
+                uri: uri.clone(),
+                trim_point: 1,
+                fencing_token: None,
+                match_seq_num: None,
+                encryption_key: Default::default(),
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            trim_no_key,
+            Err(CliError::Operation(OpKind::Trim, _))
+        ));
+
+        let fence_no_key = fence(
+            &s2,
+            FenceArgs {
+                uri: uri.clone(),
+                new_fencing_token: "tok-1".parse().expect("valid fencing token"),
+                fencing_token: None,
+                match_seq_num: None,
+                encryption_key: Default::default(),
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            fence_no_key,
+            Err(CliError::Operation(OpKind::Fence, _))
+        ));
+
+        // With encryption key, fence and trim succeed.
+        let fence_ack = fence(
+            &s2,
+            FenceArgs {
+                uri: uri.clone(),
+                new_fencing_token: "tok-1".parse().expect("valid fencing token"),
+                fencing_token: None,
+                match_seq_num: None,
+                encryption_key: Default::default(),
+            },
+            Some(&key),
+        )
+        .await
+        .expect("fence with encryption key succeeds");
+        assert_eq!(fence_ack.start.seq_num, 3);
+
+        let trim_ack = trim(
+            &s2,
+            TrimArgs {
+                uri: uri.clone(),
+                trim_point: 2,
+                fencing_token: Some("tok-1".parse().expect("valid fencing token")),
+                match_seq_num: None,
+                encryption_key: Default::default(),
+            },
+            Some(&key),
+        )
+        .await
+        .expect("trim with encryption key succeeds");
+        assert_eq!(trim_ack.start.seq_num, 4);
+    }
+
+    #[tokio::test]
+    async fn append_mid_stream_parse_error_flushes_preceding_records_and_reports_parse_error() {
+        use crate::record_format::{JsonFormatter, RecordParser};
+
+        let s2 = lite_s2();
+        let uri = create_plain_stream(&s2, "parse-err").await;
+
+        let lines = futures::stream::iter([
+            Ok(r#"{"body":"first"}"#.to_owned()),
+            Ok(r#"{"body":"second"}"#.to_owned()),
+            Ok("not valid json".to_owned()),
+            Ok(r#"{"body":"unreachable"}"#.to_owned()),
+        ]);
+        let record_stream = <JsonFormatter as RecordParser<_>>::parse_records(lines);
+
+        let started = std::time::Instant::now();
+        let outcomes: Vec<_> = append(
+            &s2,
+            record_stream,
+            uri.clone(),
+            None,
+            AppendOptions {
+                fencing_token: None,
+                match_seq_num: None,
+                linger: Duration::from_secs(10),
+                stream_config: None,
+            },
+            std::future::pending(),
+        )
+        .collect()
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "producer.close() should flush lingering records immediately"
+        );
+        assert_eq!(outcomes.len(), 3, "expected 2 acks + 1 terminal error");
+        let ack0 = outcomes[0].as_ref().expect("first record acked");
+        let ack1 = outcomes[1].as_ref().expect("second record acked");
+        assert_eq!(ack0.seq_num, 0);
+        assert_eq!(ack1.seq_num, 1);
+        assert!(
+            matches!(
+                &outcomes[2],
+                Err(CliError::RecordParse(RecordParseError::Parse(_)))
+            ),
+            "expected RecordParse(Parse), got {:?}",
+            outcomes[2]
+        );
+
+        let bodies = read_all_bodies(&s2, &uri, None).await;
+        assert_eq!(bodies, vec![b"first".to_vec(), b"second".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn append_mid_stream_io_error_flushes_preceding_records_and_reports_io_error() {
+        let s2 = lite_s2();
+        let uri = create_plain_stream(&s2, "io-err").await;
+
+        let records = futures::stream::iter([
+            Ok(AppendRecord::new("before-io-err")),
+            Err(RecordParseError::Io(std::io::Error::other("read broken"))),
+        ]);
+
+        let outcomes: Vec<_> = append(
+            &s2,
+            records,
+            uri.clone(),
+            None,
+            AppendOptions {
+                fencing_token: None,
+                match_seq_num: None,
+                linger: Duration::from_secs(10),
+                stream_config: None,
+            },
+            std::future::pending(),
+        )
+        .collect()
+        .await;
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].as_ref().expect("first record acked").seq_num, 0);
+        assert!(
+            matches!(
+                &outcomes[1],
+                Err(CliError::RecordParse(RecordParseError::Io(_)))
+            ),
+            "expected RecordParse(Io), got {:?}",
+            outcomes[1]
+        );
+
+        let bodies = read_all_bodies(&s2, &uri, None).await;
+        assert_eq!(bodies, vec![b"before-io-err".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn append_mid_stream_validation_error_flushes_preceding_records() {
+        let s2 = lite_s2();
+        let uri = create_plain_stream(&s2, "val-err").await;
+
+        let oversized = AppendRecord::new(vec![b'x'; 2 * 1024 * 1024]);
+        let records = futures::stream::iter([Ok(AppendRecord::new("valid-before")), Ok(oversized)]);
+
+        let outcomes: Vec<_> = append(
+            &s2,
+            records,
+            uri.clone(),
+            None,
+            AppendOptions {
+                fencing_token: None,
+                match_seq_num: None,
+                linger: Duration::from_secs(10),
+                stream_config: None,
+            },
+            std::future::pending(),
+        )
+        .collect()
+        .await;
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].as_ref().expect("valid record acked").seq_num, 0);
+        assert!(
+            matches!(&outcomes[1], Err(CliError::Operation(OpKind::Append, _))),
+            "expected Append validation error, got {:?}",
+            outcomes[1]
+        );
+
+        let bodies = read_all_bodies(&s2, &uri, None).await;
+        assert_eq!(bodies, vec![b"valid-before".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn append_graceful_shutdown_flushes_lingered_records_and_stops_reading_input() {
+        use std::{
+            collections::VecDeque,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        struct SignalingRecords {
+            items: VecDeque<Result<AppendRecord, RecordParseError>>,
+            on_drained: Option<tokio::sync::oneshot::Sender<()>>,
+            extra: tokio::sync::mpsc::UnboundedReceiver<Result<AppendRecord, RecordParseError>>,
+        }
+
+        impl Stream for SignalingRecords {
+            type Item = Result<AppendRecord, RecordParseError>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if let Some(item) = self.items.pop_front() {
+                    return Poll::Ready(Some(item));
+                }
+                if let Some(tx) = self.on_drained.take() {
+                    let _ = tx.send(());
+                }
+                self.extra.poll_recv(cx)
+            }
+        }
+
+        let s2 = lite_s2();
+        let uri = create_plain_stream(&s2, "shutdown").await;
+
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (extra_tx, extra_rx) = tokio::sync::mpsc::unbounded_channel();
+        let records = SignalingRecords {
+            items: VecDeque::from([
+                Ok(AppendRecord::new("lingered-0")),
+                Ok(AppendRecord::new("lingered-1")),
+            ]),
+            on_drained: Some(drained_tx),
+            extra: extra_rx,
+        };
+
+        let acks = append(
+            &s2,
+            records,
+            uri.clone(),
+            None,
+            AppendOptions {
+                fencing_token: None,
+                match_seq_num: None,
+                linger: Duration::from_secs(10),
+                stream_config: None,
+            },
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        );
+
+        let trigger = tokio::spawn(async move {
+            // Fires only after both records were read AND submitted to the producer.
+            drained_rx.await.expect("records accepted");
+            let _ = shutdown_tx.send(());
+            // Queue another record after shutdown; biased select must not consume it.
+            let _ = extra_tx.send(Ok(AppendRecord::new("after-shutdown")));
+            // Keep sender alive so channel does not look like EOF.
+            extra_tx
+        });
+
+        let started = std::time::Instant::now();
+        let outcomes: Vec<_> = acks.collect().await;
+        let _extra_tx = trigger.await.expect("trigger task");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "graceful shutdown should flush lingering records immediately"
+        );
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].as_ref().expect("ack 0").seq_num, 0);
+        assert_eq!(outcomes[1].as_ref().expect("ack 1").seq_num, 1);
+
+        let bodies = read_all_bodies(&s2, &uri, None).await;
+        assert_eq!(bodies, vec![b"lingered-0".to_vec(), b"lingered-1".to_vec()]);
     }
 }
