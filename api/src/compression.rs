@@ -32,7 +32,7 @@ const ZSTD_LEVEL: i32 = 1;
 /// Rejects legacy pre-1.0 zstd frame formats before handing bytes to libzstd, since libzstd's
 /// legacy decoders (when compiled in via transitive Cargo features) do not enforce
 /// `ZSTD_d_windowLogMax`.
-pub fn check_zstd_frame_start(first_byte: u8) -> io::Result<()> {
+pub(crate) fn check_zstd_frame_start(first_byte: u8) -> io::Result<()> {
     match first_byte {
         0x28 | 0x50..=0x5F => Ok(()),
         _ => Err(io::Error::new(
@@ -42,36 +42,45 @@ pub fn check_zstd_frame_start(first_byte: u8) -> io::Result<()> {
     }
 }
 
-/// Bounded multi-frame zstd decoder over an in-memory byte slice.
-///
-/// Enforces [`ZSTD_MAX_WINDOW_LOG`] and validates standard RFC 8878 frame magic at every frame
-/// boundary.
-pub struct ZstdDecoder<'a> {
-    input: &'a [u8],
-    decoder: zstd::stream::raw::Decoder<'static>,
-    at_frame_start: bool,
-    finished_frame: bool,
-    output_full: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZstdFrameState {
+    Start,
+    InFrame { output_full: bool },
+    BetweenFrames,
 }
 
-impl<'a> ZstdDecoder<'a> {
-    /// Creates a new bounded zstd decoder reading from `input`.
-    pub fn new(input: &'a [u8]) -> io::Result<Self> {
+/// Bounded multi-frame zstd decoder over any [`io::BufRead`] source.
+///
+/// Enforces [`ZSTD_MAX_WINDOW_LOG`] and validates standard RFC 8878 frame magic at every frame
+/// boundary. Supports non-blocking readers that return [`io::ErrorKind::WouldBlock`] between
+/// chunks.
+pub struct ZstdDecoder<R> {
+    reader: R,
+    decoder: zstd::stream::raw::Decoder<'static>,
+    state: ZstdFrameState,
+}
+
+impl<R> ZstdDecoder<R> {
+    /// Creates a new bounded zstd decoder reading from `reader`.
+    pub fn new(reader: R) -> io::Result<Self> {
         let mut decoder = zstd::stream::raw::Decoder::new()?;
         decoder.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(
             ZSTD_MAX_WINDOW_LOG,
         ))?;
         Ok(Self {
-            input,
+            reader,
             decoder,
-            at_frame_start: true,
-            finished_frame: false,
-            output_full: false,
+            state: ZstdFrameState::Start,
         })
+    }
+
+    #[cfg(feature = "axum")]
+    pub(crate) fn get_mut(&mut self) -> &mut R {
+        &mut self.reader
     }
 }
 
-impl io::Read for ZstdDecoder<'_> {
+impl<R: io::BufRead> io::Read for ZstdDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
 
@@ -80,46 +89,62 @@ impl io::Read for ZstdDecoder<'_> {
         }
 
         loop {
-            if self.input.is_empty() && !self.output_full {
-                if self.finished_frame {
-                    return Ok(0);
+            let output_full = self.state == ZstdFrameState::InFrame { output_full: true };
+            let input = match self.reader.fill_buf() {
+                Ok(filled) if !filled.is_empty() => filled,
+                Ok(_) if output_full => &[][..],
+                Ok(_) => {
+                    return if self.state == ZstdFrameState::BetweenFrames {
+                        Ok(0)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "incomplete zstd stream",
+                        ))
+                    };
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "incomplete zstd stream",
-                ));
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock && output_full => &[][..],
+                Err(err) => return Err(err),
+            };
+
+            if !input.is_empty() {
+                match self.state {
+                    ZstdFrameState::Start => {
+                        check_zstd_frame_start(input[0])?;
+                        self.state = ZstdFrameState::InFrame { output_full: false };
+                    }
+                    ZstdFrameState::BetweenFrames => {
+                        check_zstd_frame_start(input[0])?;
+                        self.decoder.reinit()?;
+                        self.state = ZstdFrameState::InFrame { output_full: false };
+                    }
+                    ZstdFrameState::InFrame { .. } => {}
+                }
             }
 
-            if self.at_frame_start && !self.input.is_empty() {
-                check_zstd_frame_start(self.input[0])?;
-                if self.finished_frame {
-                    self.decoder.reinit()?;
-                    self.finished_frame = false;
-                }
-                self.at_frame_start = false;
-            }
-
-            let mut src = InBuffer::around(self.input);
+            let mut src = InBuffer::around(input);
             let mut dst = OutBuffer::around(buf);
             let hint = self.decoder.run(&mut src, &mut dst)?;
 
             let bytes_read = src.pos();
             let bytes_written = dst.pos();
-            self.input = &self.input[bytes_read..];
+            let input_non_empty = !input.is_empty();
+            self.reader.consume(bytes_read);
 
-            if hint == 0 {
-                self.finished_frame = true;
-                self.at_frame_start = true;
-                self.output_full = false;
+            self.state = if hint == 0 {
+                ZstdFrameState::BetweenFrames
             } else {
-                self.output_full = bytes_written == buf.len();
-            }
+                ZstdFrameState::InFrame {
+                    output_full: bytes_written == buf.len(),
+                }
+            };
 
             if bytes_written > 0 {
                 return Ok(bytes_written);
             }
 
-            if bytes_read == 0 && !self.input.is_empty() {
+            if bytes_read == 0 && input_non_empty {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "zstd decoder made no progress",
@@ -225,7 +250,7 @@ pub fn zstd_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Read as _;
 
     use flate2::bufread::MultiGzDecoder;
@@ -400,7 +425,7 @@ mod tests {
         assert_eq!(decoded, raw);
     }
 
-    fn legacy_v07_zstd_frame(window_log: u32, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn legacy_v07_zstd_frame(window_log: u32, payload: &[u8]) -> Vec<u8> {
         assert!((10..=30).contains(&window_log));
         assert!(payload.len() <= u16::MAX as usize);
         let len = payload.len() as u16;
@@ -422,7 +447,7 @@ mod tests {
         multi.extend_from_slice(&zstd::bulk::compress(b"world", 1).unwrap());
 
         let mut decoded = Vec::new();
-        ZstdDecoder::new(&multi)
+        ZstdDecoder::new(multi.as_slice())
             .unwrap()
             .read_to_end(&mut decoded)
             .unwrap();
@@ -431,7 +456,7 @@ mod tests {
         // Rejects empty slice.
         let mut out = Vec::new();
         assert_eq!(
-            ZstdDecoder::new(&[])
+            ZstdDecoder::new([].as_slice())
                 .unwrap()
                 .read_to_end(&mut out)
                 .unwrap_err()
@@ -442,7 +467,7 @@ mod tests {
         // Rejects legacy v0.7 frames both standalone and after a valid modern frame.
         let legacy = legacy_v07_zstd_frame(27, b"legacy");
         assert_eq!(
-            ZstdDecoder::new(&legacy)
+            ZstdDecoder::new(legacy.as_slice())
                 .unwrap()
                 .read_to_end(&mut out)
                 .unwrap_err()
@@ -453,7 +478,7 @@ mod tests {
         let mut mixed = zstd::bulk::compress(b"", 1).unwrap();
         mixed.extend_from_slice(&legacy);
         assert_eq!(
-            ZstdDecoder::new(&mixed)
+            ZstdDecoder::new(mixed.as_slice())
                 .unwrap()
                 .read_to_end(&mut out)
                 .unwrap_err()
@@ -466,7 +491,7 @@ mod tests {
         enc.window_log(ZSTD_MAX_WINDOW_LOG + 1).unwrap();
         enc.write_all(b"over window").unwrap();
         let over = enc.finish().unwrap();
-        ZstdDecoder::new(&over)
+        ZstdDecoder::new(over.as_slice())
             .unwrap()
             .read_to_end(&mut out)
             .expect_err("window_log above ZSTD_MAX_WINDOW_LOG should fail");

@@ -11,9 +11,8 @@ use axum::{
 use bytes::{Buf as _, Bytes};
 use futures_util::{StreamExt as _, stream};
 use http::{HeaderValue, StatusCode, header};
-use zstd::stream::raw::{DParameter, InBuffer, Operation as _, OutBuffer};
 
-use super::{ZSTD_MAX_WINDOW_LOG, check_zstd_frame_start};
+use super::{ZstdDecoder, check_zstd_frame_start};
 
 const DECODE_CHUNK_BYTES: usize = 16 * 1024;
 const ACCEPTED_ENCODINGS: &str = "zstd,gzip";
@@ -51,23 +50,25 @@ pub type RequestDecompressionLayer = axum::middleware::MapRequestLayer<
     (Request,),
 >;
 
+fn decompress_request_ready(
+    req: Request,
+) -> std::future::Ready<Result<Request, UnsupportedContentEncoding>> {
+    std::future::ready(decompress_request(req))
+}
+
 /// Returns a middleware layer that transparently decompresses `gzip` and `zstd` request bodies
-/// while bounding the zstd decoder window to [`ZSTD_MAX_WINDOW_LOG`].
+/// while bounding the zstd decoder window to [`super::ZSTD_MAX_WINDOW_LOG`].
 pub fn request_decompression_layer() -> RequestDecompressionLayer {
-    axum::middleware::map_request(
-        (|req| std::future::ready(decompress_request(req)))
-            as fn(Request) -> std::future::Ready<Result<Request, UnsupportedContentEncoding>>,
-    )
+    axum::middleware::map_request(decompress_request_ready as _)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentEncoding {
-    Identity,
+enum StreamEncoding {
     Gzip,
     Zstd,
 }
 
-fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<ContentEncoding>, ()> {
+fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<StreamEncoding>, ()> {
     let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
     let Some(first) = values.next() else {
         return Ok(None);
@@ -77,14 +78,20 @@ fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<ContentEnc
     }
     let raw = first.to_str().map_err(|_| ())?.trim();
     if raw.eq_ignore_ascii_case("identity") {
-        Ok(Some(ContentEncoding::Identity))
+        Ok(None)
     } else if raw.eq_ignore_ascii_case("gzip") {
-        Ok(Some(ContentEncoding::Gzip))
+        Ok(Some(StreamEncoding::Gzip))
     } else if raw.eq_ignore_ascii_case("zstd") {
-        Ok(Some(ContentEncoding::Zstd))
+        Ok(Some(StreamEncoding::Zstd))
     } else {
         Err(())
     }
+}
+
+fn is_s2s_request(headers: &http::HeaderMap) -> bool {
+    crate::mime::content_type(headers)
+        .as_ref()
+        .is_some_and(crate::mime::is_s2s_proto)
 }
 
 /// Inspects `Content-Encoding` on `req` and wraps the request body in a streaming decoder when
@@ -96,46 +103,28 @@ fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<ContentEnc
 ///   with `415 Unsupported Media Type`.
 /// - Unsupported or stacked `Content-Encoding` values are rejected with `415 Unsupported Media
 ///   Type` and an `Accept-Encoding` header listing accepted encodings.
-/// - `zstd` decoding enforces [`ZSTD_MAX_WINDOW_LOG`] consistently with S2S frame decoding.
+/// - `zstd` decoding enforces [`super::ZSTD_MAX_WINDOW_LOG`] consistently with S2S frame decoding.
 pub fn decompress_request(req: Request) -> Result<Request, UnsupportedContentEncoding> {
-    let parsed = parse_content_encoding(req.headers());
-    if matches!(parsed, Ok(None) | Ok(Some(ContentEncoding::Identity))) {
-        return Ok(req);
-    }
-
-    let is_s2s = crate::mime::content_type(req.headers())
-        .as_ref()
-        .is_some_and(crate::mime::is_s2s_proto);
-
-    let encoding = match parsed {
-        Ok(Some(enc)) if !is_s2s => enc,
-        Ok(Some(_)) => {
+    let encoding = match parse_content_encoding(req.headers()) {
+        Ok(None) => return Ok(req),
+        _ if is_s2s_request(req.headers()) => {
             return Err(UnsupportedContentEncoding {
                 accept_encoding: "identity",
             });
         }
+        Ok(Some(encoding)) => encoding,
         Err(()) => {
             return Err(UnsupportedContentEncoding {
-                accept_encoding: if is_s2s {
-                    "identity"
-                } else {
-                    ACCEPTED_ENCODINGS
-                },
+                accept_encoding: ACCEPTED_ENCODINGS,
             });
         }
-        Ok(None) => unreachable!("handled above"),
     };
 
     let (mut parts, body) = req.into_parts();
     parts.headers.remove(header::CONTENT_ENCODING);
     parts.headers.remove(header::CONTENT_LENGTH);
 
-    let decoded_body = match encoding {
-        ContentEncoding::Identity => unreachable!("handled above"),
-        ContentEncoding::Gzip => Body::from_stream(gzip_body_stream(body.into_data_stream())),
-        ContentEncoding::Zstd => Body::from_stream(zstd_body_stream(body.into_data_stream())),
-    };
-
+    let decoded_body = Body::from_stream(decode_body_stream(encoding, body.into_data_stream()));
     Ok(Request::from_parts(parts, decoded_body))
 }
 
@@ -193,155 +182,98 @@ impl io::BufRead for ChunkReader {
     }
 }
 
-struct GzipStreamState {
-    body: BodyDataStream,
-    decoder: Option<flate2::bufread::MultiGzDecoder<ChunkReader>>,
-    out_buf: Vec<u8>,
+enum BodyDecoder {
+    Gzip(Box<flate2::bufread::MultiGzDecoder<ChunkReader>>),
+    Zstd(ZstdDecoder<ChunkReader>),
 }
 
-fn gzip_body_stream(
-    body: BodyDataStream,
-) -> impl futures_core::Stream<Item = Result<Bytes, BoxError>> {
-    stream::try_unfold(
-        GzipStreamState {
-            body,
-            decoder: None,
-            out_buf: Vec::new(),
-        },
-        next_gzip_chunk,
-    )
-}
-
-async fn next_gzip_chunk(
-    mut state: GzipStreamState,
-) -> Result<Option<(Bytes, GzipStreamState)>, BoxError> {
-    loop {
-        if state.decoder.is_none() {
-            let Some(chunk) = next_non_empty_chunk(&mut state.body).await? else {
-                return Err(
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete gzip stream").into(),
-                );
-            };
-            let reader = ChunkReader { chunk, eof: false };
-            state.decoder = Some(flate2::bufread::MultiGzDecoder::new(reader));
-            state.out_buf.resize(DECODE_CHUNK_BYTES, 0);
+impl BodyDecoder {
+    fn new(encoding: StreamEncoding, first_chunk: Bytes) -> io::Result<Self> {
+        let reader = ChunkReader {
+            chunk: first_chunk,
+            eof: false,
+        };
+        match encoding {
+            StreamEncoding::Gzip => Ok(Self::Gzip(Box::new(flate2::bufread::MultiGzDecoder::new(
+                reader,
+            )))),
+            StreamEncoding::Zstd => {
+                check_zstd_frame_start(reader.chunk[0])?;
+                Ok(Self::Zstd(ZstdDecoder::new(reader)?))
+            }
         }
+    }
 
-        let decoder = state.decoder.as_mut().expect("initialized above");
-        match decoder.read(&mut state.out_buf) {
-            Ok(0) => return Ok(None),
-            Ok(n) => {
-                let out = Bytes::copy_from_slice(&state.out_buf[..n]);
-                return Ok(Some((out, state)));
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                debug_assert!(decoder.get_ref().chunk.is_empty());
-                match next_non_empty_chunk(&mut state.body).await? {
-                    Some(chunk) => decoder.get_mut().chunk = chunk,
-                    None => decoder.get_mut().eof = true,
-                }
-            }
-            Err(err) => return Err(err.into()),
+    fn reader_mut(&mut self) -> &mut ChunkReader {
+        match self {
+            Self::Gzip(decoder) => decoder.get_mut(),
+            Self::Zstd(decoder) => decoder.get_mut(),
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Gzip(decoder) => decoder.read(buf),
+            Self::Zstd(decoder) => decoder.read(buf),
         }
     }
 }
 
-struct ZstdStreamState {
+struct DecodeStreamState {
+    encoding: StreamEncoding,
     body: BodyDataStream,
-    decoder: Option<zstd::stream::raw::Decoder<'static>>,
-    chunk: Bytes,
+    decoder: Option<BodyDecoder>,
     out_buf: Vec<u8>,
-    at_frame_start: bool,
-    output_full: bool,
-    finished_frame: bool,
 }
 
-fn zstd_body_stream(
+fn decode_body_stream(
+    encoding: StreamEncoding,
     body: BodyDataStream,
 ) -> impl futures_core::Stream<Item = Result<Bytes, BoxError>> {
     stream::try_unfold(
-        ZstdStreamState {
+        DecodeStreamState {
+            encoding,
             body,
             decoder: None,
-            chunk: Bytes::new(),
             out_buf: Vec::new(),
-            at_frame_start: true,
-            output_full: false,
-            finished_frame: false,
         },
-        next_zstd_chunk,
+        next_decoded_chunk,
     )
 }
 
-async fn next_zstd_chunk(
-    mut state: ZstdStreamState,
-) -> Result<Option<(Bytes, ZstdStreamState)>, BoxError> {
+async fn next_decoded_chunk(
+    mut state: DecodeStreamState,
+) -> Result<Option<(Bytes, DecodeStreamState)>, BoxError> {
+    let decoder = match state.decoder.as_mut() {
+        Some(decoder) => decoder,
+        None => {
+            let Some(chunk) = next_non_empty_chunk(&mut state.body).await? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete compressed stream",
+                )
+                .into());
+            };
+            let decoder = state
+                .decoder
+                .insert(BodyDecoder::new(state.encoding, chunk)?);
+            state.out_buf.resize(DECODE_CHUNK_BYTES, 0);
+            decoder
+        }
+    };
+
     loop {
-        if state.chunk.is_empty() && !state.output_full {
-            match next_non_empty_chunk(&mut state.body).await? {
-                Some(chunk) => state.chunk = chunk,
-                None => {
-                    if state.finished_frame {
-                        return Ok(None);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "incomplete zstd stream",
-                    )
-                    .into());
+        match decoder.read(&mut state.out_buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => return Ok(Some((Bytes::copy_from_slice(&state.out_buf[..n]), state))),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                debug_assert!(decoder.reader_mut().chunk.is_empty());
+                match next_non_empty_chunk(&mut state.body).await? {
+                    Some(chunk) => decoder.reader_mut().chunk = chunk,
+                    None => decoder.reader_mut().eof = true,
                 }
             }
-        }
-
-        if state.at_frame_start && !state.chunk.is_empty() {
-            check_zstd_frame_start(state.chunk[0])?;
-        }
-
-        let decoder = match state.decoder.as_mut() {
-            Some(decoder) => decoder,
-            None => {
-                let mut decoder = zstd::stream::raw::Decoder::new()?;
-                decoder.set_parameter(DParameter::WindowLogMax(ZSTD_MAX_WINDOW_LOG))?;
-                state.out_buf.resize(DECODE_CHUNK_BYTES, 0);
-                state.decoder.insert(decoder)
-            }
-        };
-
-        if state.at_frame_start && !state.chunk.is_empty() {
-            if state.finished_frame {
-                decoder.reinit()?;
-                state.finished_frame = false;
-            }
-            state.at_frame_start = false;
-        }
-
-        let mut input = InBuffer::around(state.chunk.as_ref());
-        let mut output = OutBuffer::around(state.out_buf.as_mut_slice());
-        let hint = decoder.run(&mut input, &mut output)?;
-
-        let bytes_read = input.pos();
-        let bytes_written = output.pos();
-        state.chunk.advance(bytes_read);
-
-        if hint == 0 {
-            state.finished_frame = true;
-            state.at_frame_start = true;
-            state.output_full = false;
-        } else {
-            state.output_full = bytes_written == state.out_buf.len();
-        }
-
-        if bytes_written > 0 {
-            let out = Bytes::copy_from_slice(&state.out_buf[..bytes_written]);
-            return Ok(Some((out, state)));
-        }
-
-        if bytes_read == 0 && !state.chunk.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "zstd decoder made no progress",
-            )
-            .into());
+            Err(err) => return Err(err.into()),
         }
     }
 }
@@ -357,6 +289,7 @@ mod tests {
     use http::{Request, StatusCode, header};
 
     use super::*;
+    use crate::compression::{ZSTD_MAX_WINDOW_LOG, tests::legacy_v07_zstd_frame};
 
     fn gzip_bytes(data: &[u8]) -> Vec<u8> {
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
@@ -383,8 +316,22 @@ mod tests {
         Body::from_stream(stream::iter(chunks))
     }
 
+    fn encoded_request(encoding: &str, body: Body) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/test")
+            .header(header::CONTENT_ENCODING, encoding)
+            .body(body)
+            .unwrap()
+    }
+
     async fn read_body(req: Request<Body>) -> Result<Bytes, axum::Error> {
         body::to_bytes(req.into_body(), usize::MAX).await
+    }
+
+    async fn decode_body(encoding: &str, body: Body) -> Result<Bytes, axum::Error> {
+        let out = decompress_request(encoded_request(encoding, body)).unwrap();
+        read_body(out).await
     }
 
     #[test]
@@ -398,8 +345,7 @@ mod tests {
                 if let Some(enc) = encoding {
                     builder = builder.header(header::CONTENT_ENCODING, enc);
                 }
-                let req = builder.body(Body::from("hello")).unwrap();
-                let out = decompress_request(req).expect("should pass through");
+                let out = decompress_request(builder.body(Body::from("hello")).unwrap()).unwrap();
                 assert_eq!(out.headers()[header::CONTENT_LENGTH], "5");
                 assert_eq!(read_body(out).await.unwrap(), Bytes::from_static(b"hello"));
             }
@@ -419,8 +365,7 @@ mod tests {
             for value in &headers {
                 builder = builder.header(header::CONTENT_ENCODING, *value);
             }
-            let req = builder.body(Body::from("payload")).unwrap();
-            let err = decompress_request(req)
+            let err = decompress_request(builder.body(Body::from("payload")).unwrap())
                 .expect_err(&format!("expected 415 for {headers:?}"))
                 .into_response();
             assert_eq!(err.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -453,8 +398,7 @@ mod tests {
             if let Some(enc) = encoding {
                 builder = builder.header(header::CONTENT_ENCODING, enc);
             }
-            let req = builder.body(Body::from("raw-frames")).unwrap();
-            let out = decompress_request(req).expect("s2s/proto without encoding should pass");
+            let out = decompress_request(builder.body(Body::from("raw-frames")).unwrap()).unwrap();
             assert_eq!(
                 futures::executor::block_on(read_body(out)).unwrap(),
                 Bytes::from_static(b"raw-frames")
@@ -474,7 +418,7 @@ mod tests {
                 .uri("/test")
                 .header(header::CONTENT_ENCODING, " GZIP ")
                 .header(header::CONTENT_LENGTH, compressed.len().to_string())
-                .body(Body::from(compressed.clone()))
+                .body(Body::from(compressed))
                 .unwrap();
             let out = decompress_request(req).unwrap();
             assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
@@ -485,30 +429,22 @@ mod tests {
             let mut multi = gzip_bytes(b"first member ");
             multi.extend_from_slice(&gzip_bytes(b"second member"));
             for chunk_size in [1, 3, 7, 13, multi.len()] {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, "gzip")
-                    .body(chunked_body(&multi, chunk_size))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
                 assert_eq!(
-                    read_body(out).await.unwrap(),
+                    decode_body("gzip", chunked_body(&multi, chunk_size))
+                        .await
+                        .unwrap(),
                     Bytes::from_static(b"first member second member"),
                     "chunk_size={chunk_size}"
                 );
             }
 
             // Valid empty gzip payload decodes to empty bytes.
-            let empty_gz = gzip_bytes(b"");
-            let req = Request::builder()
-                .method("POST")
-                .uri("/test")
-                .header(header::CONTENT_ENCODING, "gzip")
-                .body(Body::from(empty_gz))
-                .unwrap();
-            let out = decompress_request(req).unwrap();
-            assert!(read_body(out).await.unwrap().is_empty());
+            assert!(
+                decode_body("gzip", Body::from(gzip_bytes(b"")))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         });
     }
 
@@ -537,14 +473,7 @@ mod tests {
                 ("bad crc", bad_crc),
                 ("trailing garbage", trailing_garbage),
             ] {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, "gzip")
-                    .body(chunked_body(&data, 3))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
-                read_body(out)
+                decode_body("gzip", chunked_body(&data, 3))
                     .await
                     .expect_err(&format!("expected error for {label}"));
             }
@@ -582,15 +511,10 @@ mod tests {
             multi.extend_from_slice(&zstd_bytes(b""));
             multi.extend_from_slice(&zstd_bytes(b"beta"));
             for chunk_size in [1, 4, multi.len()] {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, "zstd")
-                    .body(chunked_body(&multi, chunk_size))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
                 assert_eq!(
-                    read_body(out).await.unwrap(),
+                    decode_body("zstd", chunked_body(&multi, chunk_size))
+                        .await
+                        .unwrap(),
                     Bytes::from_static(b"alpha-beta"),
                     "multi chunk_size={chunk_size}"
                 );
@@ -615,14 +539,7 @@ mod tests {
                 ("garbage", b"not a zstd frame".to_vec()),
                 ("trailing byte", trailing),
             ] {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, "zstd")
-                    .body(chunked_body(&data, 2))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
-                read_body(out)
+                decode_body("zstd", chunked_body(&data, 2))
                     .await
                     .expect_err(&format!("expected error for {label}"));
             }
@@ -636,14 +553,13 @@ mod tests {
             let payload = b"window log bound check";
 
             let within = zstd_with_window_log(ZSTD_MAX_WINDOW_LOG, payload);
-            let req = Request::builder()
-                .method("POST")
-                .uri("/test")
-                .header(header::CONTENT_ENCODING, "zstd")
-                .body(Body::from(within))
-                .unwrap();
-            let out = decompress_request(req).unwrap();
-            assert_eq!(read_body(out).await.unwrap().as_ref(), payload.as_slice());
+            assert_eq!(
+                decode_body("zstd", Body::from(within))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                payload.as_slice()
+            );
 
             for over_log in [ZSTD_MAX_WINDOW_LOG + 1, 27] {
                 let over = zstd_with_window_log(over_log, payload);
@@ -654,14 +570,7 @@ mod tests {
                     None,
                     "streaming encoder should emit unknown content size"
                 );
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, "zstd")
-                    .body(Body::from(over))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
-                read_body(out)
+                decode_body("zstd", Body::from(over))
                     .await
                     .expect_err(&format!("window_log={over_log} should fail"));
             }
@@ -669,14 +578,7 @@ mod tests {
             // Re-initialization between concatenated frames must preserve window_log_max.
             let mut mixed = zstd_with_window_log(16, b"ok");
             mixed.extend_from_slice(&zstd_with_window_log(ZSTD_MAX_WINDOW_LOG + 1, b"too large"));
-            let req = Request::builder()
-                .method("POST")
-                .uri("/test")
-                .header(header::CONTENT_ENCODING, "zstd")
-                .body(Body::from(mixed))
-                .unwrap();
-            let out = decompress_request(req).unwrap();
-            read_body(out)
+            decode_body("zstd", Body::from(mixed))
                 .await
                 .expect_err("second frame above ZSTD_MAX_WINDOW_LOG should fail");
         });
@@ -687,14 +589,12 @@ mod tests {
         futures::executor::block_on(async {
             // Standalone skippable frame decodes to empty bytes.
             let skippable = [0x50u8, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 1, 2, 3, 4];
-            let req = Request::builder()
-                .method("POST")
-                .uri("/test")
-                .header(header::CONTENT_ENCODING, "zstd")
-                .body(chunked_body(&skippable, 3))
-                .unwrap();
-            let out = decompress_request(req).unwrap();
-            assert!(read_body(out).await.unwrap().is_empty());
+            assert!(
+                decode_body("zstd", chunked_body(&skippable, 3))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             // Skippable frame followed by checksummed modern frame.
             let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
@@ -704,23 +604,15 @@ mod tests {
 
             let mut combined = skippable.to_vec();
             combined.extend_from_slice(&checksummed);
-            let req = Request::builder()
-                .method("POST")
-                .uri("/test")
-                .header(header::CONTENT_ENCODING, "zstd")
-                .body(chunked_body(&combined, 2))
-                .unwrap();
-            let out = decompress_request(req).unwrap();
             assert_eq!(
-                read_body(out).await.unwrap(),
+                decode_body("zstd", chunked_body(&combined, 2))
+                    .await
+                    .unwrap(),
                 Bytes::from_static(b"checksummed payload")
             );
 
             // Legacy v0.7 frame magic rejected both standalone and after a modern frame.
-            let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];
-            legacy.extend_from_slice(b"{}");
-            legacy.extend_from_slice(&[0xC0, 0x00, 0x00]);
-
+            let legacy = legacy_v07_zstd_frame(27, b"{}");
             let mut after_modern = zstd_bytes(b"");
             after_modern.extend_from_slice(&legacy);
 
@@ -728,14 +620,7 @@ mod tests {
                 ("standalone legacy", legacy),
                 ("legacy after modern", after_modern),
             ] {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, "zstd")
-                    .body(chunked_body(&data, 3))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
-                read_body(out)
+                decode_body("zstd", chunked_body(&data, 3))
                     .await
                     .expect_err(&format!("{label} should be rejected"));
             }
@@ -753,15 +638,10 @@ mod tests {
             enc.write_all(b"extended header body").unwrap();
             let compressed = enc.finish().unwrap();
 
-            let req = Request::builder()
-                .method("POST")
-                .uri("/test")
-                .header(header::CONTENT_ENCODING, "gzip")
-                .body(chunked_body(&compressed, 1))
-                .unwrap();
-            let out = decompress_request(req).unwrap();
             assert_eq!(
-                read_body(out).await.unwrap(),
+                decode_body("gzip", chunked_body(&compressed, 1))
+                    .await
+                    .unwrap(),
                 Bytes::from_static(b"extended header body")
             );
         });
@@ -802,13 +682,7 @@ mod tests {
                     Ok::<Bytes, BoxError>(Bytes::from(prefix)),
                     Err(Box::new(UpstreamMarkerError) as BoxError),
                 ]));
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header(header::CONTENT_ENCODING, encoding)
-                    .body(body)
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
+                let out = decompress_request(encoded_request(encoding, body)).unwrap();
                 let mut stream = out.into_body().into_data_stream();
                 let mut saw_upstream_err = false;
                 while let Some(item) = stream.next().await {
@@ -840,13 +714,8 @@ mod tests {
             // incrementally once the limit is reached.
             let big = vec![b'0'; 512 * 1024];
             for (encoding, compressed) in [("gzip", gzip_bytes(&big)), ("zstd", zstd_bytes(&big))] {
-                let req = Request::builder()
-                    .method("POST")
-                    .uri("/echo")
-                    .header(header::CONTENT_ENCODING, encoding)
-                    .body(Body::from(compressed))
-                    .unwrap();
-                let out = decompress_request(req).unwrap();
+                let out =
+                    decompress_request(encoded_request(encoding, Body::from(compressed))).unwrap();
                 let err = body::to_bytes(out.into_body(), 64 * 1024)
                     .await
                     .expect_err(&format!("encoding={encoding} should exceed 64 KiB limit"));

@@ -82,6 +82,25 @@ mod tests {
         frame
     }
 
+    async fn post_basin(
+        app: &axum::Router,
+        encoding: &str,
+        body: impl Into<Body>,
+    ) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, encoding)
+                    .body(body.into())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn v1_router_decompresses_gzip_and_zstd_requests() {
         let app = setup_app().await;
@@ -91,38 +110,19 @@ mod tests {
         let gzip_body = gzip_if_smaller(gzip_json.as_bytes(), &[])
             .unwrap()
             .expect("compressible json should gzip");
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/basins")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CONTENT_ENCODING, "gzip")
-                    .body(Body::from(gzip_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            post_basin(&app, "gzip", gzip_body).await.status(),
+            StatusCode::CREATED
+        );
 
         let zstd_json = format!(r#"{{"basin":"zstd-basin"{}}}"#, " ".repeat(128));
         let zstd_body = zstd_if_smaller(zstd_json.as_bytes(), &[])
             .unwrap()
             .expect("compressible json should zstd-compress");
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/basins")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CONTENT_ENCODING, "zstd")
-                    .body(Body::from(zstd_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            post_basin(&app, "zstd", zstd_body).await.status(),
+            StatusCode::CREATED
+        );
     }
 
     /// Build a minimal valid pre-1.0 (v0.7) zstd frame with unknown content size, explicit
@@ -146,38 +146,15 @@ mod tests {
         let app = setup_app().await;
 
         let ok_frame = raw_zstd_frame(ZSTD_MAX_WINDOW_LOG, br#"{"basin":"window-ok"}"#);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/basins")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CONTENT_ENCODING, "zstd")
-                    .body(Body::from(ok_frame))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            post_basin(&app, "zstd", ok_frame).await.status(),
+            StatusCode::CREATED
+        );
 
         for window_log in [ZSTD_MAX_WINDOW_LOG + 1, 27] {
             let over_frame = raw_zstd_frame(window_log, br#"{"basin":"window-over"}"#);
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/v1/basins")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CONTENT_ENCODING, "zstd")
-                        .body(Body::from(over_frame))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
             assert_eq!(
-                resp.status(),
+                post_basin(&app, "zstd", over_frame).await.status(),
                 StatusCode::BAD_REQUEST,
                 "window_log={window_log} should be rejected"
             );
@@ -192,21 +169,8 @@ mod tests {
             ("standalone v0.7", legacy_frame),
             ("concatenated v0.7", legacy_after_modern),
         ] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/v1/basins")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CONTENT_ENCODING, "zstd")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
             assert_eq!(
-                resp.status(),
+                post_basin(&app, "zstd", body).await.status(),
                 StatusCode::BAD_REQUEST,
                 "{label} legacy frame should be rejected"
             );
@@ -244,21 +208,8 @@ mod tests {
                 zstd_if_smaller(big_json.as_bytes(), &[]).unwrap().unwrap(),
             ),
         ] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/v1/basins")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CONTENT_ENCODING, encoding)
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
             assert_eq!(
-                resp.status(),
+                post_basin(&app, encoding, body).await.status(),
                 StatusCode::BAD_REQUEST,
                 "oversized {encoding} body should be rejected"
             );
@@ -269,19 +220,7 @@ mod tests {
     async fn v1_router_rejects_unsupported_and_s2s_content_encoding() {
         let app = setup_app().await;
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/basins")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CONTENT_ENCODING, "br")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = post_basin(&app, "br", "{}").await;
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(resp.headers()[header::ACCEPT_ENCODING], "zstd,gzip");
 

@@ -2003,9 +2003,7 @@ mod test {
             .decompressed()
             .expect_err("window_log above ZSTD_MAX_WINDOW_LOG should fail");
 
-        let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];
-        legacy.extend_from_slice(b"{}");
-        legacy.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let legacy = compression::tests::legacy_v07_zstd_frame(27, b"{}");
         CompressedData {
             compression: CompressionAlgorithm::Zstd,
             reconnect_advised: false,
