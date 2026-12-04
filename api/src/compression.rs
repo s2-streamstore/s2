@@ -2,9 +2,18 @@
 //!
 //! No semver guarantees are provided outside lockstep workspace releases (`s2-sdk`).
 
+#[cfg(feature = "axum")]
+mod http;
+
 use std::io::{self, Write as _};
 
 use flate2::{Compression, write::GzEncoder};
+
+#[cfg(feature = "axum")]
+pub use self::http::{
+    RequestDecompressionLayer, UnsupportedContentEncoding, decompress_request,
+    request_decompression_layer,
+};
 
 /// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
 pub const THRESHOLD_BYTES: usize = 1024;

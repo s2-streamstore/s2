@@ -1,4 +1,4 @@
-use tower_http::{compression::CompressionLayer, decompression::RequestDecompressionLayer};
+use tower_http::compression::CompressionLayer;
 
 use crate::backend::Backend;
 
@@ -32,6 +32,183 @@ pub fn router() -> axum::Router<Backend> {
         .merge(metrics::router())
         .route_layer((
             CompressionLayer::new().compress_when(compress_when),
-            RequestDecompressionLayer::new(),
+            s2_api::compression::request_decompression_layer(),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use bytesize::ByteSize;
+    use s2_api::compression::{ZSTD_MAX_WINDOW_LOG, gzip_if_smaller, zstd_if_smaller};
+    use slatedb::{Db, config::Settings, object_store::memory::InMemory};
+    use tower::ServiceExt as _;
+    use uuid::Uuid;
+
+    use crate::{backend::Backend, handlers};
+
+    async fn setup_app() -> axum::Router {
+        let object_store = Arc::new(InMemory::new());
+        let db_path = format!("/tmp/v1-decompression-test-{}", Uuid::new_v4());
+        let db = Db::builder(db_path, object_store)
+            .with_settings(Settings {
+                flush_interval: Some(Duration::from_millis(5)),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("create in-memory db");
+        handlers::router().with_state(Backend::new(db, ByteSize::mib(10)))
+    }
+
+    /// Build a minimal valid RFC 8878 zstd frame with unknown content size, explicit `window_log`,
+    /// and a single raw block carrying `payload`.
+    fn raw_zstd_frame(window_log: u32, payload: &[u8]) -> Vec<u8> {
+        assert!((10..=30).contains(&window_log));
+        assert!(payload.len() <= 0x1FFFF);
+        let window_desc = ((window_log - 10) as u8) << 3;
+        let block_header = ((payload.len() as u32) << 3) | 1; // last=1, type=Raw(0)
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        frame.push(0x00); // FHD: single_segment=0, unknown content size
+        frame.push(window_desc);
+        frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn v1_router_decompresses_gzip_and_zstd_requests() {
+        let app = setup_app().await;
+
+        // Pad JSON with whitespace so gzip_if_smaller / zstd_if_smaller shrink it.
+        let gzip_json = format!(r#"{{"basin":"gzip-basin"{}}}"#, " ".repeat(128));
+        let gzip_body = gzip_if_smaller(gzip_json.as_bytes(), &[])
+            .unwrap()
+            .expect("compressible json should gzip");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Body::from(gzip_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let zstd_json = format!(r#"{{"basin":"zstd-basin"{}}}"#, " ".repeat(128));
+        let zstd_body = zstd_if_smaller(zstd_json.as_bytes(), &[])
+            .unwrap()
+            .expect("compressible json should zstd-compress");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "zstd")
+                    .body(Body::from(zstd_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn v1_router_enforces_zstd_window_log_limit() {
+        let app = setup_app().await;
+
+        let ok_frame = raw_zstd_frame(ZSTD_MAX_WINDOW_LOG, br#"{"basin":"window-ok"}"#);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "zstd")
+                    .body(Body::from(ok_frame))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        for window_log in [ZSTD_MAX_WINDOW_LOG + 1, 27] {
+            let over_frame = raw_zstd_frame(window_log, br#"{"basin":"window-over"}"#);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/basins")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CONTENT_ENCODING, "zstd")
+                        .body(Body::from(over_frame))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "window_log={window_log} should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_router_rejects_unsupported_and_s2s_content_encoding() {
+        let app = setup_app().await;
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_ENCODING, "br")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(resp.headers()[header::ACCEPT_ENCODING], "zstd,gzip");
+
+        for encoding in ["zstd", "gzip"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/streams/test/records")
+                        .header("s2-basin", "test-basin")
+                        .header(header::CONTENT_TYPE, "s2s/proto")
+                        .header(header::CONTENT_ENCODING, encoding)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "s2s/proto with Content-Encoding: {encoding} should return 415"
+            );
+            assert_eq!(resp.headers()[header::ACCEPT_ENCODING], "identity");
+        }
+    }
 }
