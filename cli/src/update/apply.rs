@@ -20,14 +20,14 @@ use colored::Colorize;
 use semver::Version;
 use sha2::{Digest, Sha256};
 
-use super::channel::{self, InstallChannel};
+use super::{
+    CHECKSUMS_ASSET, CLI_TAG_PREFIX, TARGET, asset_name,
+    channel::{self, InstallChannel},
+    repo,
+};
 use crate::cli::UpdateArgs;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Target triple this binary was built for, stamped by `build.rs`.
-const TARGET: &str = env!("S2_TARGET");
-const CLI_TAG_PREFIX: &str = "s2-cli-v";
-const CHECKSUMS_ASSET: &str = "SHA256SUMS";
 const DOCS_URL: &str = "https://s2.dev/docs/quickstart#get-started-with-the-cli";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -86,7 +86,7 @@ pub async fn run(args: &UpdateArgs) -> Result<(), UpdateError> {
         return report_status(channel, &current).await;
     }
 
-    let target = super::fetch_latest()
+    let target = super::fetch_latest(channel)
         .await
         .ok_or(UpdateError::LatestUnavailable)?;
 
@@ -329,7 +329,7 @@ fn run_command(command: &CommandSpec) -> Result<(), UpdateError> {
 }
 
 async fn report_status(channel: InstallChannel, current: &Version) -> Result<(), UpdateError> {
-    let latest = super::fetch_latest()
+    let latest = super::fetch_latest(channel)
         .await
         .ok_or(UpdateError::LatestUnavailable)?;
     println!("Installed: {current} (via {channel})");
@@ -495,16 +495,6 @@ async fn get_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwe
         .bytes()
         .await?
         .to_vec())
-}
-
-/// Repository to pull releases from; overridable via `S2_REPO` to match
-/// `install.sh` (useful for forks and testing).
-fn repo() -> String {
-    std::env::var("S2_REPO").unwrap_or_else(|_| "s2-streamstore/s2".to_string())
-}
-
-fn asset_name() -> String {
-    format!("s2-{TARGET}.zip")
 }
 
 fn binary_name() -> &'static str {

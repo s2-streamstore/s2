@@ -344,6 +344,17 @@ jobs:
   upload_release_artifacts:
     needs: [build_binaries, create_manifest]
     runs-on: ubuntu-22.04
+    env:
+      # Must match the `build_binaries` matrix targets above.
+      EXPECTED_TARGETS: >-
+        aarch64-apple-darwin
+        aarch64-pc-windows-msvc
+        aarch64-unknown-linux-gnu
+        aarch64-unknown-linux-musl
+        x86_64-apple-darwin
+        x86_64-pc-windows-msvc
+        x86_64-unknown-linux-gnu
+        x86_64-unknown-linux-musl
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -357,21 +368,99 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: '*-*-*'
+          path: release-artifacts
       - name: Generate checksums
         # `s2 update` downloads this file to verify an artifact before
         # replacing the binary in place. Names are bare (no directory) to match
         # the uploaded asset names below.
+        shell: bash
         run: |
-          find . -name 's2-*.zip' -print0 | while IFS= read -r -d '' f; do
-            printf '%s  %s\n' "$(shasum -a 256 "$f" | cut -d' ' -f1)" "$(basename "$f")"
+          set -euo pipefail
+          read -r -a expected_targets <<< "$EXPECTED_TARGETS"
+
+          expected_zips=$(for target in "${expected_targets[@]}"; do
+            printf 's2-%s.zip\n' "$target"
+          done | sort)
+          actual_zips=$(find release-artifacts -mindepth 2 -maxdepth 2 -name 's2-*.zip' -exec basename {} \; | sort)
+          if [ "$actual_zips" != "$expected_zips" ]; then
+            echo "ERROR: Downloaded release archives do not match EXPECTED_TARGETS" >&2
+            echo "Expected:" >&2
+            echo "$expected_zips" >&2
+            echo "Actual:" >&2
+            echo "$actual_zips" >&2
+            exit 1
+          fi
+
+          for target in "${expected_targets[@]}"; do
+            asset="release-artifacts/${target}/s2-${target}.zip"
+            if [ ! -s "$asset" ]; then
+              echo "ERROR: Missing or empty release archive: $asset" >&2
+              exit 1
+            fi
+            printf '%s  %s\n' "$(shasum -a 256 "$asset" | cut -d' ' -f1)" "s2-${target}.zip"
           done | sort -k2 > SHA256SUMS
+          [ -s SHA256SUMS ] || { echo "ERROR: Generated SHA256SUMS is empty" >&2; exit 1; }
           cat SHA256SUMS
-      - name: Upload to release
+      - name: Upload, verify, and publish release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
-          TAG="s2-cli-v${{ steps.version.outputs.value }}"
-          gh release upload "$TAG" */s2-*.zip SHA256SUMS --clobber || gh release create "$TAG" */s2-*.zip SHA256SUMS --title "$TAG" --notes ""
+          set -euo pipefail
+          TAG="s2-cli-v${VERSION}"
+          read -r -a expected_targets <<< "$EXPECTED_TARGETS"
+
+          asset_paths=()
+          expected_assets=(SHA256SUMS)
+          for target in "${expected_targets[@]}"; do
+            asset_paths+=("release-artifacts/${target}/s2-${target}.zip")
+            expected_assets+=("s2-${target}.zip")
+          done
+
+          if view_err=$(gh release view "$TAG" --json id 2>&1 >/dev/null); then
+            gh release upload "$TAG" "${asset_paths[@]}" SHA256SUMS --clobber
+          elif grep -qi "release not found" <<<"$view_err"; then
+            gh release create "$TAG" "${asset_paths[@]}" SHA256SUMS \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --notes ""
+          else
+            echo "ERROR: Failed to query release $TAG: $view_err" >&2
+            exit 1
+          fi
+
+          expected=$(printf '%s\n' "${expected_assets[@]}" | sort)
+          uploaded=""
+          for attempt in 1 2 3; do
+            uploaded=$(gh release view "$TAG" --json assets \
+              --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name' \
+              | sort || true)
+            if [ "$uploaded" = "$expected" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 2
+            fi
+          done
+          if [ "$uploaded" != "$expected" ]; then
+            echo "ERROR: Release $TAG assets mismatch; leaving release unpublished" >&2
+            echo "Expected:" >&2
+            echo "$expected" >&2
+            echo "Actual (uploaded, non-empty):" >&2
+            echo "$uploaded" >&2
+            exit 1
+          fi
+
+          if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
+            gh release edit "$TAG" --draft=false
+          fi
+
+          if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" != "false" ]; then
+            echo "ERROR: Release $TAG is still a draft after publish" >&2
+            exit 1
+          fi
 
   update_homebrew:
     needs: upload_release_artifacts

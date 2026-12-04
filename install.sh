@@ -123,12 +123,23 @@ then
         *) TAG="s2-cli-v${VERSION}" ;;
     esac
 else
-    TAG=$(curl -sSL "https://github.com/${REPO}/releases?q=s2-cli&expanded=true" \
-        | grep -o 'releases/tag/s2-cli-v[^"]*' \
-        | head -1 \
-        | grep -o 's2-cli-v[^"]*')
+    CANDIDATES=$(curl -fsSL "https://github.com/${REPO}/releases?q=s2-cli&expanded=true" \
+        | grep -o 'releases/tag/s2-cli-v[0-9A-Za-z._+-]*' \
+        | sed 's|^releases/tag/||' || true)
+    TAG=""
+    SEEN=" "
+    for CANDIDATE in ${CANDIDATES}; do
+        case "${SEEN}" in
+            *" ${CANDIDATE} "*) continue ;;
+        esac
+        SEEN="${SEEN}${CANDIDATE} "
+        if curl -fsSLI "https://github.com/${REPO}/releases/download/${CANDIDATE}/${TARGET}" >/dev/null 2>&1; then
+            TAG="${CANDIDATE}"
+            break
+        fi
+    done
     if [ -z "${TAG}" ]; then
-        echo_red "Failed to determine latest s2-cli release."
+        echo_red "Failed to determine latest s2-cli release for ${TARGET}."
         exit 1
     fi
 fi
