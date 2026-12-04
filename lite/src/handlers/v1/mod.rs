@@ -125,6 +125,22 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
     }
 
+    /// Build a minimal valid pre-1.0 (v0.7) zstd frame with unknown content size, explicit
+    /// `window_log`, and a single raw block carrying `payload`.
+    fn legacy_v07_zstd_frame(window_log: u32, payload: &[u8]) -> Vec<u8> {
+        assert!((10..=30).contains(&window_log));
+        assert!(payload.len() <= u16::MAX as usize);
+        let len = payload.len() as u16;
+        let mut frame = Vec::with_capacity(12 + payload.len());
+        frame.extend_from_slice(&[0x27, 0xB5, 0x2F, 0xFD]);
+        frame.push(0x00);
+        frame.push(((window_log - 10) as u8) << 3);
+        frame.extend_from_slice(&[0x40, (len >> 8) as u8, (len & 0xFF) as u8]);
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        frame
+    }
+
     #[tokio::test]
     async fn v1_router_enforces_zstd_window_log_limit() {
         let app = setup_app().await;
@@ -164,6 +180,87 @@ mod tests {
                 resp.status(),
                 StatusCode::BAD_REQUEST,
                 "window_log={window_log} should be rejected"
+            );
+        }
+
+        // Legacy pre-1.0 zstd frames must also be rejected even when zstd-sys legacy support is
+        // enabled transitively in the binary.
+        let legacy_frame = legacy_v07_zstd_frame(27, br#"{"basin":"legacy-v07"}"#);
+        let mut legacy_after_modern = raw_zstd_frame(16, b"");
+        legacy_after_modern.extend_from_slice(&legacy_frame);
+        for (label, body) in [
+            ("standalone v0.7", legacy_frame),
+            ("concatenated v0.7", legacy_after_modern),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/basins")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CONTENT_ENCODING, "zstd")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{label} legacy frame should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_router_enforces_body_limit_and_allows_bodyless_get_with_content_encoding() {
+        let app = setup_app().await;
+
+        // Bodyless GET requests ignore the body and still succeed when Content-Encoding is set.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_ENCODING, "zstd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // A small compressed payload expanding past Axum's 2 MiB default body limit is rejected.
+        let big_json = format!(r#"{{"basin":"too-big"{}}}"#, " ".repeat(3 * 1024 * 1024));
+        for (encoding, body) in [
+            (
+                "gzip",
+                gzip_if_smaller(big_json.as_bytes(), &[]).unwrap().unwrap(),
+            ),
+            (
+                "zstd",
+                zstd_if_smaller(big_json.as_bytes(), &[]).unwrap().unwrap(),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/basins")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CONTENT_ENCODING, encoding)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "oversized {encoding} body should be rejected"
             );
         }
     }

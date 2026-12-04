@@ -295,6 +295,9 @@ impl CompressedData {
                 read_to_end_limited(&mut decoder, fallback_capacity())
             }
             CompressionAlgorithm::Zstd => {
+                if let Some(&first) = self.payload.first() {
+                    compression::check_zstd_frame_start(first)?;
+                }
                 let capacity = match zstd::zstd_safe::get_frame_content_size(&self.payload[..]) {
                     Ok(Some(content_size)) => {
                         let size = usize::try_from(content_size).unwrap_or(usize::MAX);
@@ -303,9 +306,8 @@ impl CompressedData {
                     }
                     _ => fallback_capacity(),
                 };
-                let mut decoder = zstd::stream::Decoder::with_buffer(&self.payload[..])?;
-                decoder.window_log_max(compression::ZSTD_MAX_WINDOW_LOG)?;
-                read_to_end_limited(&mut decoder, capacity)
+                let decoder = compression::ZstdDecoder::new(&self.payload[..])?;
+                read_to_end_limited(decoder, capacity)
             }
         }
     }
@@ -2000,6 +2002,27 @@ mod test {
         exceeds_limit
             .decompressed()
             .expect_err("window_log above ZSTD_MAX_WINDOW_LOG should fail");
+
+        let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];
+        legacy.extend_from_slice(b"{}");
+        legacy.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: Bytes::from(legacy.clone()),
+        }
+        .decompressed()
+        .expect_err("legacy zstd frame format should fail");
+
+        let mut legacy_after_modern = zstd::bulk::compress(b"", 1).unwrap();
+        legacy_after_modern.extend_from_slice(&legacy);
+        CompressedData {
+            compression: CompressionAlgorithm::Zstd,
+            reconnect_advised: false,
+            payload: Bytes::from(legacy_after_modern),
+        }
+        .decompressed()
+        .expect_err("concatenated legacy zstd frame should fail");
     }
 
     #[test]

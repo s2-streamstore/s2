@@ -3,6 +3,7 @@
 use std::io::{self, Read as _};
 
 use axum::{
+    BoxError,
     body::{Body, BodyDataStream},
     extract::Request,
     response::{IntoResponse, Response},
@@ -12,7 +13,7 @@ use futures_util::{StreamExt as _, stream};
 use http::{HeaderValue, StatusCode, header};
 use zstd::stream::raw::{DParameter, InBuffer, Operation as _, OutBuffer};
 
-use super::ZSTD_MAX_WINDOW_LOG;
+use super::{ZSTD_MAX_WINDOW_LOG, check_zstd_frame_start};
 
 const DECODE_CHUNK_BYTES: usize = 16 * 1024;
 const ACCEPTED_ENCODINGS: &str = "zstd,gzip";
@@ -97,12 +98,16 @@ fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<ContentEnc
 ///   Type` and an `Accept-Encoding` header listing accepted encodings.
 /// - `zstd` decoding enforces [`ZSTD_MAX_WINDOW_LOG`] consistently with S2S frame decoding.
 pub fn decompress_request(req: Request) -> Result<Request, UnsupportedContentEncoding> {
+    let parsed = parse_content_encoding(req.headers());
+    if matches!(parsed, Ok(None) | Ok(Some(ContentEncoding::Identity))) {
+        return Ok(req);
+    }
+
     let is_s2s = crate::mime::content_type(req.headers())
         .as_ref()
         .is_some_and(crate::mime::is_s2s_proto);
 
-    let encoding = match parse_content_encoding(req.headers()) {
-        Ok(None) | Ok(Some(ContentEncoding::Identity)) => return Ok(req),
+    let encoding = match parsed {
         Ok(Some(enc)) if !is_s2s => enc,
         Ok(Some(_)) => {
             return Err(UnsupportedContentEncoding {
@@ -118,6 +123,7 @@ pub fn decompress_request(req: Request) -> Result<Request, UnsupportedContentEnc
                 },
             });
         }
+        Ok(None) => unreachable!("handled above"),
     };
 
     let (mut parts, body) = req.into_parts();
@@ -133,12 +139,21 @@ pub fn decompress_request(req: Request) -> Result<Request, UnsupportedContentEnc
     Ok(Request::from_parts(parts, decoded_body))
 }
 
-async fn next_non_empty_chunk(body: &mut BodyDataStream) -> io::Result<Option<Bytes>> {
+fn unwrap_axum_error(mut err: BoxError) -> BoxError {
+    loop {
+        match err.downcast::<axum::Error>() {
+            Ok(inner) => err = inner.into_inner(),
+            Err(original) => return original,
+        }
+    }
+}
+
+async fn next_non_empty_chunk(body: &mut BodyDataStream) -> Result<Option<Bytes>, BoxError> {
     loop {
         match body.next().await {
             Some(Ok(chunk)) if chunk.is_empty() => continue,
             Some(Ok(chunk)) => return Ok(Some(chunk)),
-            Some(Err(err)) => return Err(io::Error::other(err)),
+            Some(Err(err)) => return Err(unwrap_axum_error(err.into_inner())),
             None => return Ok(None),
         }
     }
@@ -184,7 +199,9 @@ struct GzipStreamState {
     out_buf: Vec<u8>,
 }
 
-fn gzip_body_stream(body: BodyDataStream) -> impl futures_core::Stream<Item = io::Result<Bytes>> {
+fn gzip_body_stream(
+    body: BodyDataStream,
+) -> impl futures_core::Stream<Item = Result<Bytes, BoxError>> {
     stream::try_unfold(
         GzipStreamState {
             body,
@@ -197,14 +214,13 @@ fn gzip_body_stream(body: BodyDataStream) -> impl futures_core::Stream<Item = io
 
 async fn next_gzip_chunk(
     mut state: GzipStreamState,
-) -> io::Result<Option<(Bytes, GzipStreamState)>> {
+) -> Result<Option<(Bytes, GzipStreamState)>, BoxError> {
     loop {
         if state.decoder.is_none() {
             let Some(chunk) = next_non_empty_chunk(&mut state.body).await? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "incomplete gzip stream",
-                ));
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete gzip stream").into(),
+                );
             };
             let reader = ChunkReader { chunk, eof: false };
             state.decoder = Some(flate2::bufread::MultiGzDecoder::new(reader));
@@ -225,7 +241,7 @@ async fn next_gzip_chunk(
                     None => decoder.get_mut().eof = true,
                 }
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
     }
 }
@@ -235,17 +251,21 @@ struct ZstdStreamState {
     decoder: Option<zstd::stream::raw::Decoder<'static>>,
     chunk: Bytes,
     out_buf: Vec<u8>,
+    at_frame_start: bool,
     output_full: bool,
     finished_frame: bool,
 }
 
-fn zstd_body_stream(body: BodyDataStream) -> impl futures_core::Stream<Item = io::Result<Bytes>> {
+fn zstd_body_stream(
+    body: BodyDataStream,
+) -> impl futures_core::Stream<Item = Result<Bytes, BoxError>> {
     stream::try_unfold(
         ZstdStreamState {
             body,
             decoder: None,
             chunk: Bytes::new(),
             out_buf: Vec::new(),
+            at_frame_start: true,
             output_full: false,
             finished_frame: false,
         },
@@ -255,7 +275,7 @@ fn zstd_body_stream(body: BodyDataStream) -> impl futures_core::Stream<Item = io
 
 async fn next_zstd_chunk(
     mut state: ZstdStreamState,
-) -> io::Result<Option<(Bytes, ZstdStreamState)>> {
+) -> Result<Option<(Bytes, ZstdStreamState)>, BoxError> {
     loop {
         if state.chunk.is_empty() && !state.output_full {
             match next_non_empty_chunk(&mut state.body).await? {
@@ -267,9 +287,14 @@ async fn next_zstd_chunk(
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "incomplete zstd stream",
-                    ));
+                    )
+                    .into());
                 }
             }
+        }
+
+        if state.at_frame_start && !state.chunk.is_empty() {
+            check_zstd_frame_start(state.chunk[0])?;
         }
 
         let decoder = match state.decoder.as_mut() {
@@ -282,9 +307,12 @@ async fn next_zstd_chunk(
             }
         };
 
-        if state.finished_frame && !state.chunk.is_empty() {
-            decoder.reinit()?;
-            state.finished_frame = false;
+        if state.at_frame_start && !state.chunk.is_empty() {
+            if state.finished_frame {
+                decoder.reinit()?;
+                state.finished_frame = false;
+            }
+            state.at_frame_start = false;
         }
 
         let mut input = InBuffer::around(state.chunk.as_ref());
@@ -297,6 +325,7 @@ async fn next_zstd_chunk(
 
         if hint == 0 {
             state.finished_frame = true;
+            state.at_frame_start = true;
             state.output_full = false;
         } else {
             state.output_full = bytes_written == state.out_buf.len();
@@ -311,7 +340,8 @@ async fn next_zstd_chunk(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "zstd decoder made no progress",
-            ));
+            )
+            .into());
         }
     }
 }
@@ -320,14 +350,9 @@ async fn next_zstd_chunk(
 mod tests {
     use std::io::Write as _;
 
-    use axum::{
-        Router,
-        body::{self, Body},
-        extract::DefaultBodyLimit,
-        routing::{get, post},
-    };
+    use axum::body::{self, Body};
     use bytes::Bytes;
-    use flate2::{Compression, write::GzEncoder};
+    use flate2::{Compression, GzBuilder, write::GzEncoder};
     use futures_util::stream;
     use http::{Request, StatusCode, header};
 
@@ -622,6 +647,8 @@ mod tests {
 
             for over_log in [ZSTD_MAX_WINDOW_LOG + 1, 27] {
                 let over = zstd_with_window_log(over_log, payload);
+                // Unknown content size ensures libzstd takes the streaming allocation path rather
+                // than its small known-size single-pass shortcut (which allocates no window).
                 assert_eq!(
                     zstd::zstd_safe::get_frame_content_size(&over).unwrap(),
                     None,
@@ -656,15 +683,159 @@ mod tests {
     }
 
     #[test]
+    fn zstd_handles_skippable_and_checksummed_frames_and_rejects_legacy_magic() {
+        futures::executor::block_on(async {
+            // Standalone skippable frame decodes to empty bytes.
+            let skippable = [0x50u8, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 1, 2, 3, 4];
+            let req = Request::builder()
+                .method("POST")
+                .uri("/test")
+                .header(header::CONTENT_ENCODING, "zstd")
+                .body(chunked_body(&skippable, 3))
+                .unwrap();
+            let out = decompress_request(req).unwrap();
+            assert!(read_body(out).await.unwrap().is_empty());
+
+            // Skippable frame followed by checksummed modern frame.
+            let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+            enc.include_checksum(true).unwrap();
+            enc.write_all(b"checksummed payload").unwrap();
+            let checksummed = enc.finish().unwrap();
+
+            let mut combined = skippable.to_vec();
+            combined.extend_from_slice(&checksummed);
+            let req = Request::builder()
+                .method("POST")
+                .uri("/test")
+                .header(header::CONTENT_ENCODING, "zstd")
+                .body(chunked_body(&combined, 2))
+                .unwrap();
+            let out = decompress_request(req).unwrap();
+            assert_eq!(
+                read_body(out).await.unwrap(),
+                Bytes::from_static(b"checksummed payload")
+            );
+
+            // Legacy v0.7 frame magic rejected both standalone and after a modern frame.
+            let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];
+            legacy.extend_from_slice(b"{}");
+            legacy.extend_from_slice(&[0xC0, 0x00, 0x00]);
+
+            let mut after_modern = zstd_bytes(b"");
+            after_modern.extend_from_slice(&legacy);
+
+            for (label, data) in [
+                ("standalone legacy", legacy),
+                ("legacy after modern", after_modern),
+            ] {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/test")
+                    .header(header::CONTENT_ENCODING, "zstd")
+                    .body(chunked_body(&data, 3))
+                    .unwrap();
+                let out = decompress_request(req).unwrap();
+                read_body(out)
+                    .await
+                    .expect_err(&format!("{label} should be rejected"));
+            }
+        });
+    }
+
+    #[test]
+    fn gzip_decodes_extended_headers_split_across_chunks() {
+        futures::executor::block_on(async {
+            let mut enc = GzBuilder::new()
+                .extra(b"extra-meta".to_vec())
+                .filename("payload.json")
+                .comment("optional header comment")
+                .write(Vec::new(), Compression::fast());
+            enc.write_all(b"extended header body").unwrap();
+            let compressed = enc.finish().unwrap();
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/test")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(chunked_body(&compressed, 1))
+                .unwrap();
+            let out = decompress_request(req).unwrap();
+            assert_eq!(
+                read_body(out).await.unwrap(),
+                Bytes::from_static(b"extended header body")
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_non_utf8_content_encoding_and_preserves_upstream_body_errors() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/test")
+            .header(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_bytes(b"\xFF").unwrap(),
+            )
+            .body(Body::from("data"))
+            .unwrap();
+        let resp = decompress_request(req)
+            .expect_err("non-UTF-8 Content-Encoding should return 415")
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(resp.headers()[header::ACCEPT_ENCODING], "zstd,gzip");
+
+        #[derive(Debug)]
+        struct UpstreamMarkerError;
+        impl std::fmt::Display for UpstreamMarkerError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("upstream marker")
+            }
+        }
+        impl std::error::Error for UpstreamMarkerError {}
+
+        futures::executor::block_on(async {
+            for (encoding, prefix) in [
+                ("gzip", gzip_bytes(b"hello")[..8].to_vec()),
+                ("zstd", zstd_bytes(b"hello")[..6].to_vec()),
+            ] {
+                let body = Body::from_stream(stream::iter(vec![
+                    Ok::<Bytes, BoxError>(Bytes::from(prefix)),
+                    Err(Box::new(UpstreamMarkerError) as BoxError),
+                ]));
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/test")
+                    .header(header::CONTENT_ENCODING, encoding)
+                    .body(body)
+                    .unwrap();
+                let out = decompress_request(req).unwrap();
+                let mut stream = out.into_body().into_data_stream();
+                let mut saw_upstream_err = false;
+                while let Some(item) = stream.next().await {
+                    if let Err(err) = item {
+                        // `Body::from_stream` adds two `axum::Error` layers (StreamBody + boxed);
+                        // verify at most two layers wrap the upstream error, matching
+                        // `axum_core::extract::rejection::FailedToBufferBody::from_err`.
+                        let inner = match err.into_inner().downcast::<axum::Error>() {
+                            Ok(e) => e.into_inner(),
+                            Err(e) => e,
+                        };
+                        assert!(
+                            inner.is::<UpstreamMarkerError>(),
+                            "{encoding} should preserve upstream error type across decompression"
+                        );
+                        saw_upstream_err = true;
+                        break;
+                    }
+                }
+                assert!(saw_upstream_err, "{encoding} should surface upstream error");
+            }
+        });
+    }
+
+    #[test]
     fn streaming_decompression_respects_body_limit() {
         futures::executor::block_on(async {
-            // Verify the layer attaches cleanly to an axum Router.
-            let _router: Router = Router::new()
-                .route("/echo", post(|body: Bytes| async move { body }))
-                .route("/ping", get(|| async { "pong" }))
-                .route_layer(DefaultBodyLimit::max(64 * 1024))
-                .route_layer(request_decompression_layer());
-
             // 512 KiB of compressible data expands past a 64 KiB body limit and fails
             // incrementally once the limit is reached.
             let big = vec![b'0'; 512 * 1024];
