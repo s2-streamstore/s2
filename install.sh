@@ -128,11 +128,12 @@ else
         exit 1
     }
     CANDIDATES=$(printf '%s\n' "${RELEASES_HTML}" \
-        | grep -o 'releases/tag/s2-cli-v[0-9A-Za-z._+-]*' \
+        | grep -o 'releases/tag/s2-cli-v[0-9][0-9A-Za-z._+-]*' \
         | sed 's|^releases/tag/||')
     TAG=""
     SEEN=" "
-    for CANDIDATE in ${CANDIDATES}; do
+    while IFS= read -r CANDIDATE; do
+        [ -n "${CANDIDATE}" ] || continue
         case "${SEEN}" in
             *" ${CANDIDATE} "*) continue ;;
         esac
@@ -151,7 +152,9 @@ else
                 exit 1
                 ;;
         esac
-    done
+    done <<EOF
+${CANDIDATES}
+EOF
     if [ -z "${TAG}" ]; then
         echo_red "Failed to determine latest s2-cli release for ${TARGET}."
         exit 1

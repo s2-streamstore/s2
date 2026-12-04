@@ -194,6 +194,8 @@ struct ReleaseAsset {
     name: String,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 impl ReleaseAsset {
@@ -201,6 +203,7 @@ impl ReleaseAsset {
         self.state
             .as_deref()
             .is_none_or(|state| state == "uploaded")
+            && self.size.is_none_or(|size| size > 0)
     }
 }
 
@@ -298,6 +301,7 @@ mod tests {
         ReleaseAsset {
             name: name.to_string(),
             state: state.map(ToString::to_string),
+            size: Some(1024),
         }
     }
 
@@ -391,18 +395,41 @@ mod tests {
             ),
             // Missing SHA256SUMS.
             published("s2-cli-v0.53.2", vec![asset(TEST_ASSET, Some("uploaded"))]),
-            // Aborted upload (`state: "open"`).
+            // Zero-byte uploaded asset is rejected.
             published(
                 "s2-cli-v0.53.1",
+                vec![
+                    asset(CHECKSUMS_ASSET, Some("uploaded")),
+                    ReleaseAsset {
+                        name: TEST_ASSET.to_string(),
+                        state: Some("uploaded".to_string()),
+                        size: Some(0),
+                    },
+                ],
+            ),
+            // Aborted upload (`state: "open"`).
+            published(
+                "s2-cli-v0.53.0",
                 vec![
                     asset(CHECKSUMS_ASSET, Some("uploaded")),
                     asset(TEST_ASSET, Some("open")),
                 ],
             ),
-            // Omitted `state` is treated as uploaded.
+            // Omitted `state` and `size` are treated as uploaded.
             published(
                 "s2-cli-v0.52.0",
-                vec![asset(CHECKSUMS_ASSET, None), asset(TEST_ASSET, None)],
+                vec![
+                    ReleaseAsset {
+                        name: CHECKSUMS_ASSET.to_string(),
+                        state: None,
+                        size: None,
+                    },
+                    ReleaseAsset {
+                        name: TEST_ASSET.to_string(),
+                        state: None,
+                        size: None,
+                    },
+                ],
             ),
         ];
 

@@ -37,11 +37,8 @@ pub enum UpdateError {
     CurrentExe(#[source] std::io::Error),
     #[error("could not determine the latest release; is GitHub reachable?")]
     LatestUnavailable,
-    #[error("no installable s2-cli release was found for {target} ({channel})")]
-    NoInstallableRelease {
-        target: &'static str,
-        channel: InstallChannel,
-    },
+    #[error("no installable s2-cli release was found for {0}")]
+    NoInstallableRelease(String),
     #[error("failed to build HTTP client: {0}")]
     Http(#[source] reqwest::Error),
     #[error("release {0} does not publish {CHECKSUMS_ASSET}; install manually from {DOCS_URL}")]
@@ -334,10 +331,17 @@ fn run_command(command: &CommandSpec) -> Result<(), UpdateError> {
 async fn latest_for_channel(channel: InstallChannel) -> Result<Version, UpdateError> {
     match super::fetch_latest(channel).await {
         FetchLatest::Found(version) => Ok(version),
-        FetchLatest::NoneInstallable => Err(UpdateError::NoInstallableRelease {
-            target: TARGET,
-            channel,
-        }),
+        FetchLatest::NoneInstallable => {
+            let context = match channel {
+                InstallChannel::InstallScript
+                | InstallChannel::GithubRelease
+                | InstallChannel::Homebrew => format!("{TARGET} ({channel})"),
+                InstallChannel::Docker | InstallChannel::Cargo | InstallChannel::SourceBuild => {
+                    channel.to_string()
+                }
+            };
+            Err(UpdateError::NoInstallableRelease(context))
+        }
         FetchLatest::Failed => Err(UpdateError::LatestUnavailable),
     }
 }
