@@ -68,7 +68,7 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
                     // Empty batch when stop condition met before any record (R3).
                     send_proto(respond, proto_read_batch_records(&[], Some(42)));
                 } else {
-                    // wait=0 at tail returns 416 ReadUnwrittenError (R3).
+                    // 416 response surfaces as ReadUnwrittenError (R3).
                     send_tail_json(respond, 416, 42, 4200);
                 }
             }

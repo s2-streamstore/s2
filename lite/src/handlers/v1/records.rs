@@ -21,10 +21,7 @@ use s2_common::{
 };
 
 use crate::{
-    backend::{
-        Backend,
-        error::{ReadError, UnwrittenError},
-    },
+    backend::{Backend, error::ReadError},
     handlers::v1::error::ServiceError,
 };
 
@@ -166,7 +163,7 @@ pub struct ReadArgs {
         )),
         (
             status = StatusCode::RANGE_NOT_SATISFIABLE,
-            description = "Requested starting position is beyond the tail without `clamp` (`seq_num > tail.seq_num` or `timestamp > tail.timestamp`), or a unary read with `wait` of `0` reached the tail with no records (unless stopped first by `count`, `bytes`, or `until`).",
+            description = "Requested starting position is beyond the tail without `clamp` (`seq_num > tail.seq_num` or `timestamp > tail.timestamp`).",
             body = v1t::stream::TailResponse,
         ),
         (status = StatusCode::BAD_REQUEST, body = v1t::error::ErrorInfo),
@@ -356,11 +353,8 @@ async fn merge_read_session(
             }
             ReadSessionOutput::Heartbeat(pos) => {
                 acc.tail = Some(pos);
-                if !acc.records.is_empty() || until.deny(pos.timestamp) {
+                if !acc.records.is_empty() || until.deny(pos.timestamp) || !may_follow {
                     break;
-                }
-                if !may_follow {
-                    return Err(ReadError::Unwritten(UnwrittenError(pos)).into());
                 }
                 wait_mode = true;
             }
@@ -1193,7 +1187,12 @@ mod tests {
             .unwrap(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_empty_unary_with_tail(
+            response,
+            StreamPosition::MIN,
+            "read auto-create empty stream",
+        )
+        .await;
         let config = backend
             .get_stream_config(basin, stream)
             .await
@@ -1602,6 +1601,28 @@ mod tests {
         );
     }
 
+    async fn assert_empty_unary_with_tail(
+        response: Response,
+        expected_tail: StreamPosition,
+        context: &str,
+    ) {
+        assert_eq!(response.status(), StatusCode::OK, "{context}: expected 200");
+        let body = response_json(response, "empty unary body").await;
+        assert_eq!(
+            body["records"],
+            serde_json::json!([]),
+            "{context}: expected empty records"
+        );
+        assert_eq!(
+            (
+                body["tail"]["seq_num"].as_u64(),
+                body["tail"]["timestamp"].as_u64()
+            ),
+            (Some(expected_tail.seq_num), Some(expected_tail.timestamp)),
+            "{context}: tail mismatch"
+        );
+    }
+
     #[tokio::test]
     async fn streaming_no_wait_at_tail_emits_heartbeat_over_s2s_and_sse() {
         // Empty stream.
@@ -1793,21 +1814,44 @@ mod tests {
 
     #[tokio::test]
     async fn unary_read_no_wait_tail_and_stop_mapping() {
-        // Empty stream without wait -> 416 with StreamPosition::MIN.
+        // Empty stream without wait -> 200 OK with empty records and StreamPosition::MIN.
         let (empty_app, _empty_backend, empty_basin, empty_stream) = setup_app_with_config(
-            "unary-empty-416",
+            "unary-empty-tail",
             BasinConfig::default(),
             OptionalStreamConfig::default(),
         )
         .await;
-        let resp = send(
-            &empty_app,
-            request_builder("GET", records_uri(&empty_stream, "seq_num=0"), &empty_basin)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_416(resp, StreamPosition::MIN, "unary empty stream").await;
+        for query in ["seq_num=0", "tail_offset=0", "seq_num=10&clamp=true"] {
+            let resp = send(
+                &empty_app,
+                request_builder("GET", records_uri(&empty_stream, query), &empty_basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_empty_unary_with_tail(
+                resp,
+                StreamPosition::MIN,
+                &format!("unary empty `{query}`"),
+            )
+            .await;
+        }
+        // Empty stream strictly beyond tail without clamp -> 416 with StreamPosition::MIN.
+        for query in ["seq_num=1", "timestamp=1"] {
+            let resp = send(
+                &empty_app,
+                request_builder("GET", records_uri(&empty_stream, query), &empty_basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_416(
+                resp,
+                StreamPosition::MIN,
+                &format!("unary empty beyond tail `{query}`"),
+            )
+            .await;
+        }
 
         // Non-empty stream.
         let (app, backend, basin, stream) = setup_app_with_config(
@@ -1827,27 +1871,47 @@ mod tests {
         )
         .await;
 
-        // Starting at tail with wait=0 -> 416 with tail.
-        let resp = send(
-            &app,
-            request_builder("GET", records_uri(&stream, "seq_num=2&wait=0"), &basin)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_416(resp, ack.end, "unary at tail wait=0").await;
+        // Starting at tail (or clamped to tail) with wait=0 -> 200 OK with empty records + tail.
+        for query in ["seq_num=2&wait=0", "tail_offset=0", "seq_num=10&clamp=true"] {
+            let resp = send(
+                &app,
+                request_builder("GET", records_uri(&stream, query), &basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_empty_unary_with_tail(resp, ack.end, &format!("unary at tail `{query}`")).await;
+        }
 
-        // `until` cutting off before first record -> 200 OK empty.
-        let resp = send(
-            &app,
-            request_builder("GET", records_uri(&stream, "seq_num=0&until=500"), &basin)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = response_json(resp, "unary empty until response").await;
-        assert_eq!(body["records"], serde_json::json!([]));
+        // Strictly beyond tail without clamp -> 416 with tail.
+        for query in ["seq_num=10", "timestamp=9999"] {
+            let resp = send(
+                &app,
+                request_builder("GET", records_uri(&stream, query), &basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_416(resp, ack.end, &format!("unary beyond tail `{query}`")).await;
+        }
+
+        // `until` or `bytes` cutting off before first record -> 200 OK empty without `tail`.
+        for query in ["seq_num=0&until=500", "seq_num=0&bytes=1"] {
+            let resp = send(
+                &app,
+                request_builder("GET", records_uri(&stream, query), &basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "query `{query}`");
+            let body = response_json(resp, "unary empty cutoff response").await;
+            assert_eq!(body["records"], serde_json::json!([]), "query `{query}`");
+            assert!(
+                body.get("tail").is_none(),
+                "query `{query}` should omit tail"
+            );
+        }
 
         // Non-empty catch-up with wait=0 -> 200 OK with records + tail.
         let resp = send(
@@ -1880,7 +1944,7 @@ mod tests {
         assert_eq!(body["records"].as_array().map(Vec::len), Some(1));
         assert!(body.get("tail").is_none());
 
-        // Fully trimmed stream -> 416 with tail.
+        // Fully trimmed stream -> 200 OK with empty records and tail.
         let trim_ack = append_records(
             &backend,
             &basin,
@@ -1896,7 +1960,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_416(resp, trim_ack.end, "unary across trimmed gap").await;
+        assert_empty_unary_with_tail(resp, trim_ack.end, "unary across trimmed gap").await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2030,25 +2094,6 @@ mod tests {
             }
         }
 
-        async fn assert_future_until_416_unary_heartbeat_streaming(
-            app: &axum::Router,
-            basin: &BasinName,
-            stream: &StreamName,
-            query: &str,
-            expected_tail: StreamPosition,
-            label: &str,
-        ) {
-            let resp = send(
-                app,
-                request_builder("GET", records_uri(stream, query), basin)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_416(resp, expected_tail, label).await;
-            assert_streaming_tail_heartbeat(app, basin, stream, query, expected_tail).await;
-        }
-
         // 1. Empty stream (tail = (0, 0)).
         let (empty_app, _empty_backend, empty_basin, empty_stream) = setup_app_with_config(
             "until-empty-stop",
@@ -2072,14 +2117,14 @@ mod tests {
             .await;
         }
 
-        // Empty stream with future-reachable until=1 -> unary 416, streaming tail heartbeat.
-        assert_future_until_416_unary_heartbeat_streaming(
+        // Empty stream with future-reachable until=1 (default wait=0) -> unary 200 empty + tail,
+        // streaming tail heartbeat, no sleep.
+        assert_at_tail_until_stop(
             &empty_app,
             &empty_basin,
             &empty_stream,
             "seq_num=0&until=1",
             StreamPosition::MIN,
-            "unary empty future until",
         )
         .await;
 
@@ -2133,16 +2178,9 @@ mod tests {
         assert!(sse.pings.is_empty());
         assert_eq!(tokio::time::Instant::now(), started);
 
-        // Future-reachable until=2001 at tail -> unary 416, streaming tail heartbeat.
-        assert_future_until_416_unary_heartbeat_streaming(
-            &app,
-            &basin,
-            &stream,
-            "seq_num=2&until=2001",
-            ack.end,
-            "unary nonempty future until",
-        )
-        .await;
+        // Future-reachable until=2001 at tail (default wait=0) -> unary 200 empty + tail,
+        // streaming tail heartbeat, no sleep.
+        assert_at_tail_until_stop(&app, &basin, &stream, "seq_num=2&until=2001", ack.end).await;
 
         // Strictly beyond tail without clamp -> 416 across all modes even when until <=
         // tail.timestamp.
