@@ -29,8 +29,11 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Repository to pull releases from; overridable via `S2_REPO` to match
 /// `install.sh` (useful for forks and testing).
 fn repo() -> String {
-    std::env::var("S2_REPO")
-        .ok()
+    repo_from(std::env::var("S2_REPO").ok())
+}
+
+fn repo_from(env_value: Option<String>) -> String {
+    env_value
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "s2-streamstore/s2".to_string())
 }
@@ -118,7 +121,10 @@ async fn check() -> Option<Version> {
         return None;
     }
     let skipped = state.as_ref().and_then(|s| s.skipped_version.clone());
-    let fetched = fetch_latest(channel::detect()).await;
+    let fetched = match fetch_latest(channel::detect()).await {
+        FetchLatest::Found(version) => Some(version),
+        FetchLatest::NoneInstallable | FetchLatest::Failed => None,
+    };
     // Record the attempt even on fetch failure, so an unreachable GitHub does
     // not turn into a lookup on every invocation. Preserve any skip marker.
     let latest_version = fetched
@@ -159,6 +165,15 @@ pub fn skip_version(version: &Version) -> bool {
     true
 }
 
+pub(crate) enum FetchLatest {
+    Found(Version),
+    /// GitHub responded with a valid release list, but no release on the page
+    /// had the artifacts required for this channel and target.
+    NoneInstallable,
+    /// Network, HTTP, or JSON decoding failure.
+    Failed,
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -183,24 +198,30 @@ impl ReleaseAsset {
     }
 }
 
-pub(crate) async fn fetch_latest(channel: InstallChannel) -> Option<Version> {
-    let client = reqwest::Client::builder()
+pub(crate) async fn fetch_latest(channel: InstallChannel) -> FetchLatest {
+    let Ok(client) = reqwest::Client::builder()
         .user_agent(user_agent())
         .timeout(FETCH_TIMEOUT)
         .build()
-        .ok()?;
-    let body = client
-        .get(releases_api_url())
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .text()
-        .await
-        .ok()?;
-    let releases: Vec<Release> = serde_json::from_str(&body).ok()?;
-    latest_cli_version(&releases, channel, &asset_name())
+    else {
+        return FetchLatest::Failed;
+    };
+    let Ok(response) = client.get(releases_api_url()).send().await else {
+        return FetchLatest::Failed;
+    };
+    let Ok(response) = response.error_for_status() else {
+        return FetchLatest::Failed;
+    };
+    let Ok(body) = response.text().await else {
+        return FetchLatest::Failed;
+    };
+    let Ok(releases) = serde_json::from_str::<Vec<Release>>(&body) else {
+        return FetchLatest::Failed;
+    };
+    match latest_cli_version(&releases, channel, &asset_name()) {
+        Some(version) => FetchLatest::Found(version),
+        None => FetchLatest::NoneInstallable,
+    }
 }
 
 fn latest_cli_version(
@@ -232,9 +253,9 @@ fn release_installable(release: &Release, channel: InstallChannel, target_asset:
         // `upload_release_artifacts` only runs after `create_manifest`, so an
         // uploaded `SHA256SUMS` proves the multi-arch Docker image was pushed.
         InstallChannel::Docker => has_asset(CHECKSUMS_ASSET),
-        // Cargo installs from crates.io and source builds check out the git
-        // tag; neither depends on prebuilt GitHub archives (and either may run
-        // on a target without one).
+        // Once a release is published (drafts are omitted by GitHub's public
+        // API), Cargo and source builds do not require a prebuilt archive for
+        // the host target triple.
         InstallChannel::Cargo | InstallChannel::SourceBuild => true,
     }
 }
@@ -395,5 +416,62 @@ mod tests {
             latest_cli_version(&releases, InstallChannel::Docker, TEST_ASSET),
             Some(Version::new(0, 54, 0))
         );
+    }
+
+    #[test]
+    fn deserializes_github_releases_json_payload() {
+        let payload = r#"[
+            {
+                "id": 103,
+                "tag_name": "s2-cli-v0.53.1",
+                "prerelease": false,
+                "draft": false,
+                "body": "empty release",
+                "assets": []
+            },
+            {
+                "id": 102,
+                "tag_name": "s2-cli-v0.53.0",
+                "prerelease": false,
+                "draft": false
+            },
+            {
+                "id": 101,
+                "tag_name": "s2-cli-v0.52.1",
+                "prerelease": false,
+                "draft": false,
+                "assets": [
+                    {"id": 1, "name": "SHA256SUMS", "state": "uploaded", "size": 776},
+                    {"id": 2, "name": "s2-aarch64-apple-darwin.zip", "state": "open", "size": 0}
+                ]
+            },
+            {
+                "id": 100,
+                "tag_name": "s2-cli-v0.52.0",
+                "prerelease": false,
+                "draft": false,
+                "assets": [
+                    {"id": 3, "name": "SHA256SUMS", "state": "uploaded", "size": 776},
+                    {"id": 4, "name": "s2-aarch64-apple-darwin.zip", "size": 11317936}
+                ]
+            }
+        ]"#;
+
+        let releases: Vec<Release> = serde_json::from_str(payload).unwrap();
+        assert_eq!(
+            latest_cli_version(&releases, InstallChannel::InstallScript, TEST_ASSET),
+            Some(Version::new(0, 52, 0))
+        );
+        assert_eq!(
+            latest_cli_version(&releases, InstallChannel::Cargo, TEST_ASSET),
+            Some(Version::new(0, 53, 1))
+        );
+    }
+
+    #[test]
+    fn repo_from_uses_default_when_missing_or_empty() {
+        assert_eq!(repo_from(None), "s2-streamstore/s2");
+        assert_eq!(repo_from(Some(String::new())), "s2-streamstore/s2");
+        assert_eq!(repo_from(Some("example/fork".to_string())), "example/fork");
     }
 }

@@ -10,6 +10,12 @@ permissions:
   contents: write
   packages: write
 
+# Serialize CLI release runs so tag pushes, manual dispatches, and re-runs
+# cannot race on `--clobber` asset uploads, `:latest` Docker tags, or formula bumps.
+concurrency:
+  group: release-cli
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: s2-streamstore/s2
@@ -397,7 +403,9 @@ jobs:
               echo "ERROR: Missing or empty release archive: $asset" >&2
               exit 1
             fi
-            printf '%s  %s\n' "$(shasum -a 256 "$asset" | cut -d' ' -f1)" "s2-${target}.zip"
+            hash=$(shasum -a 256 "$asset" | cut -d' ' -f1)
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 digest for $asset: $hash" >&2; exit 1; }
+            printf '%s  %s\n' "$hash" "s2-${target}.zip"
           done | sort -k2 > SHA256SUMS
           [ -s SHA256SUMS ] || { echo "ERROR: Generated SHA256SUMS is empty" >&2; exit 1; }
           cat SHA256SUMS
@@ -412,10 +420,8 @@ jobs:
           read -r -a expected_targets <<< "$EXPECTED_TARGETS"
 
           asset_paths=()
-          expected_assets=(SHA256SUMS)
           for target in "${expected_targets[@]}"; do
             asset_paths+=("release-artifacts/${target}/s2-${target}.zip")
-            expected_assets+=("s2-${target}.zip")
           done
 
           if view_err=$(gh release view "$TAG" --json id 2>&1 >/dev/null); then
@@ -431,30 +437,38 @@ jobs:
             exit 1
           fi
 
-          expected=$(printf '%s\n' "${expected_assets[@]}" | sort)
+          sums_hash=$(shasum -a 256 SHA256SUMS | cut -d' ' -f1)
+          [[ "$sums_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid sha256 digest for SHA256SUMS: $sums_hash" >&2; exit 1; }
+          expected=$({
+            printf 'SHA256SUMS sha256:%s\n' "$sums_hash"
+            awk '{ printf "%s sha256:%s\n", $2, $1 }' SHA256SUMS
+          } | sort)
+
           uploaded=""
+          missing=""
           for attempt in 1 2 3; do
             uploaded=$(gh release view "$TAG" --json assets \
-              --jq '.assets[] | select(.state == "uploaded" and .size > 0) | .name' \
+              --jq '.assets[] | select(.state == "uploaded" and .size > 0) | "\(.name) \(.digest // "")"' \
               | sort || true)
-            if [ "$uploaded" = "$expected" ]; then
+            missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$uploaded"))
+            if [ -z "$missing" ]; then
               break
             fi
             if [ "$attempt" -lt 3 ]; then
               sleep 2
             fi
           done
-          if [ "$uploaded" != "$expected" ]; then
-            echo "ERROR: Release $TAG assets mismatch; leaving release unpublished" >&2
-            echo "Expected:" >&2
-            echo "$expected" >&2
+          if [ -n "$missing" ]; then
+            echo "ERROR: Release $TAG is missing expected verified assets; aborting before publish" >&2
+            echo "Missing (name digest):" >&2
+            echo "$missing" >&2
             echo "Actual (uploaded, non-empty):" >&2
             echo "$uploaded" >&2
             exit 1
           fi
 
           if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
-            gh release edit "$TAG" --draft=false
+            gh release edit "$TAG" --draft=false --latest
           fi
 
           if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" != "false" ]; then
