@@ -137,9 +137,9 @@ dependencies = [
 
 [[package]]
 name = "antithesis_sdk"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8ed6751597568a284314fd9e2db420665898600109dedc7d8d9b588f00ae9c4"
+checksum = "767249b21dcb1930549bab6dc7551881730c1ad813fa7cdd2933ffd50762490b"
 dependencies = [
  "libc",
  "libloading",
@@ -3832,7 +3832,7 @@ dependencies = [
 [[package]]
 name = "s2-verification"
 version = "0.4.0"
-source = "git+https://github.com/s2-streamstore/s2-verification?rev=fbeb69f53d6731a08b22c8c03d201526e7ed2c8d#fbeb69f53d6731a08b22c8c03d201526e7ed2c8d"
+source = "git+https://github.com/s2-streamstore/s2-verification?rev=91289f065554013827e8375e2e61df65f2898e59#91289f065554013827e8375e2e61df65f2898e59"
 dependencies = [
  "antithesis_sdk",
  "clap",
