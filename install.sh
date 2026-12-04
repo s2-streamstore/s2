@@ -123,7 +123,10 @@ then
         *) TAG="s2-cli-v${VERSION}" ;;
     esac
 else
-    RELEASES_HTML=$(curl -fsSL "https://github.com/${REPO}/releases?q=s2-cli&expanded=true")
+    RELEASES_HTML=$(curl -fsSL "https://github.com/${REPO}/releases?q=s2-cli&expanded=true") || {
+        echo_red "Failed to fetch s2-cli releases."
+        exit 1
+    }
     CANDIDATES=$(printf '%s\n' "${RELEASES_HTML}" \
         | grep -o 'releases/tag/s2-cli-v[0-9A-Za-z._+-]*' \
         | sed 's|^releases/tag/||')

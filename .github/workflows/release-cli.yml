@@ -5,16 +5,15 @@ on:
     tags:
       - 's2-cli-v*'
   workflow_dispatch:
+    inputs:
+      force_republish:
+        description: 'Allow overwriting assets on an already-published release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   packages: write
-
-# Serialize CLI release runs so tag pushes, manual dispatches, and re-runs
-# cannot race on `--clobber` asset uploads, `:latest` Docker tags, or formula bumps.
-concurrency:
-  group: release-cli
-  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -280,6 +279,9 @@ jobs:
     name: Create multi-arch Docker manifest
     needs: build_images
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-cli-manifest
+      cancel-in-progress: false
     outputs:
       digest: ${{ steps.verify.outputs.digest }}
     steps:
@@ -350,6 +352,11 @@ jobs:
   upload_release_artifacts:
     needs: [build_binaries, create_manifest]
     runs-on: ubuntu-22.04
+    concurrency:
+      group: release-cli-upload-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      is_latest: ${{ steps.publish.outputs.is_latest }}
     env:
       # Must match the `build_binaries` matrix targets above.
       EXPECTED_TARGETS: >-
@@ -410,13 +417,19 @@ jobs:
           [ -s SHA256SUMS ] || { echo "ERROR: Generated SHA256SUMS is empty" >&2; exit 1; }
           cat SHA256SUMS
       - name: Upload, verify, and publish release
+        id: publish
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
+          FORCE_REPUBLISH: ${{ inputs.force_republish || false }}
         run: |
           set -euo pipefail
           TAG="s2-cli-v${VERSION}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+            echo "ERROR: Tag $GITHUB_REF_NAME does not match cli/Cargo.toml version $VERSION ($TAG)" >&2
+            exit 1
+          fi
           read -r -a expected_targets <<< "$EXPECTED_TARGETS"
 
           asset_paths=()
@@ -425,6 +438,11 @@ jobs:
           done
 
           if view_err=$(gh release view "$TAG" --json id 2>&1 >/dev/null); then
+            was_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+            if [ "$was_draft" != "true" ] && [ "$FORCE_REPUBLISH" != "true" ]; then
+              echo "ERROR: Release $TAG is already published; pass force_republish=true via workflow_dispatch to overwrite assets" >&2
+              exit 1
+            fi
             gh release upload "$TAG" "${asset_paths[@]}" SHA256SUMS --clobber
           elif grep -qi "release not found" <<<"$view_err"; then
             gh release create "$TAG" "${asset_paths[@]}" SHA256SUMS \
@@ -446,7 +464,7 @@ jobs:
 
           uploaded=""
           missing=""
-          for attempt in 1 2 3; do
+          for delay in 2 4 8 10 15 0; do
             uploaded=$(gh release view "$TAG" --json assets \
               --jq '.assets[] | select(.state == "uploaded" and .size > 0) | "\(.name) \(.digest // "")"' \
               | sort || true)
@@ -454,8 +472,8 @@ jobs:
             if [ -z "$missing" ]; then
               break
             fi
-            if [ "$attempt" -lt 3 ]; then
-              sleep 2
+            if [ "$delay" -gt 0 ]; then
+              sleep "$delay"
             fi
           done
           if [ -n "$missing" ]; then
@@ -467,8 +485,17 @@ jobs:
             exit 1
           fi
 
+          published_tags=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName --jq '.[].tagName | select(startswith("s2-cli-v"))')
+          highest_published=$(printf '%s\n' "$published_tags" | sort -V | tail -n 1)
+          if [ -n "$highest_published" ] && [ "$(printf '%s\n%s\n' "$highest_published" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            is_latest="false"
+          else
+            is_latest="true"
+          fi
+
           if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --draft=false --latest="$is_latest"
           fi
 
           if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" != "false" ]; then
@@ -476,10 +503,16 @@ jobs:
             exit 1
           fi
 
+          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
+
   update_homebrew:
     needs: upload_release_artifacts
+    if: needs.upload_release_artifacts.outputs.is_latest == 'true'
     runs-on: ubuntu-22.04
     environment: release
+    concurrency:
+      group: release-cli-homebrew
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
