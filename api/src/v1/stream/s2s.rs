@@ -200,34 +200,12 @@ impl CompressionAlgorithm {
     }
 
     pub fn from_accept_encoding(headers: &http::HeaderMap) -> Self {
-        let mut gzip = false;
-        for header_value in headers.get_all(http::header::ACCEPT_ENCODING) {
-            if let Ok(value) = header_value.to_str() {
-                for encoding in value.split(',') {
-                    let mut parts = encoding.split(';');
-                    let encoding = parts.next().unwrap_or("").trim();
-                    if parts.any(is_zero_qvalue) {
-                        continue;
-                    }
-                    if encoding.eq_ignore_ascii_case("zstd") {
-                        return Self::Zstd;
-                    } else if encoding.eq_ignore_ascii_case("gzip") {
-                        gzip = true;
-                    }
-                }
-            }
+        match compression::negotiate_accept_encoding(headers) {
+            Ok(Some(compression::Encoding::Zstd)) => Self::Zstd,
+            Ok(Some(compression::Encoding::Gzip)) => Self::Gzip,
+            Ok(None) | Err(()) => Self::None,
         }
-        if gzip { Self::Gzip } else { Self::None }
     }
-}
-
-/// Whether an `Accept-Encoding` parameter is a `q=0` weight, which marks the coding as
-/// "not acceptable" (RFC 9110 §12.4.2).
-fn is_zero_qvalue(param: &str) -> bool {
-    let Some((name, value)) = param.split_once('=') else {
-        return false;
-    };
-    name.trim().eq_ignore_ascii_case("q") && value.trim().parse::<f32>().is_ok_and(|q| q == 0.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -921,6 +899,10 @@ mod test {
     #[case("gzip;q=0", CompressionAlgorithm::None)]
     #[case("gzip;Q=0.000, zstd;q=0", CompressionAlgorithm::None)]
     #[case("zstd;q=0.001", CompressionAlgorithm::Zstd)]
+    #[case("gzip;q=0.9, zstd;q=0.5", CompressionAlgorithm::Zstd)]
+    #[case("x-gzip", CompressionAlgorithm::Gzip)]
+    #[case("identity;q=0", CompressionAlgorithm::None)]
+    #[case("*;q=0", CompressionAlgorithm::None)]
     fn from_accept_encoding_skips_refused_codings(
         #[case] accept_encoding: &'static str,
         #[case] expected: CompressionAlgorithm,

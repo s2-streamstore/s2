@@ -10,9 +10,12 @@ use std::io::{self, Write as _};
 use flate2::{Compression, write::GzEncoder};
 
 #[cfg(feature = "axum")]
+#[doc(hidden)]
+pub use self::http::ResponseCompressionRequest;
+#[cfg(feature = "axum")]
 pub use self::http::{
-    RequestDecompressionLayer, UnsupportedContentEncoding, decompress_request,
-    request_decompression_layer,
+    NotAcceptable, RequestDecompressionLayer, ResponseCompressionLayer, UnsupportedContentEncoding,
+    decompress_request, request_decompression_layer, response_compression_layer,
 };
 
 /// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
@@ -25,6 +28,107 @@ pub const THRESHOLD_BYTES: usize = 1024;
 pub const ZSTD_MAX_WINDOW_LOG: u32 = 24;
 
 const ZSTD_LEVEL: i32 = 1;
+
+/// HTTP / S2S compression algorithm supported by `s2-api`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    Gzip,
+    Zstd,
+}
+
+#[cfg(feature = "axum")]
+impl Encoding {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
+        }
+    }
+
+    pub(crate) fn compress_if_smaller(self, raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Gzip => gzip_if_smaller(raw, &[]),
+            Self::Zstd => zstd_if_smaller(raw, &[]),
+        }
+    }
+}
+
+/// Parse an RFC 9110 §12.4.2 weight parameter (`q=<qvalue>` or `Q=<qvalue>`), returning
+/// `Some(true)` for positive weights (`0.001`..=`1.000`), `Some(false)` for zero (`0`..`0.000`),
+/// and `None` for malformed parameters.
+fn parse_qvalue_accepted(param: &str) -> Option<bool> {
+    let q = param
+        .strip_prefix("q=")
+        .or_else(|| param.strip_prefix("Q="))?;
+    let (whole, frac) = match q.split_once('.') {
+        Some((whole, frac)) if frac.len() <= 3 => (whole, frac),
+        Some(_) => return None,
+        None => (q, ""),
+    };
+    match whole {
+        "0" if frac.bytes().all(|b| b.is_ascii_digit()) => Some(frac.bytes().any(|b| b != b'0')),
+        "1" if frac.bytes().all(|b| b == b'0') => Some(true),
+        _ => None,
+    }
+}
+
+/// Negotiate the content coding from `Accept-Encoding` headers per RFC 9110 §12.5.3, always
+/// preferring `zstd > gzip > identity` whenever acceptable (`q > 0`).
+///
+/// Supports `zstd`, `gzip`, `x-gzip` (alias for `gzip`), `identity`, and `*` across multiple
+/// header values and comma-separated entries, with case-insensitive matching and RFC 9110 §12.4.2
+/// `q=0` exclusions.
+///
+/// Returns `Ok(Some(encoding))` for `zstd`/`gzip`, `Ok(None)` for `identity`, or `Err(())` when
+/// the client explicitly excluded `identity` (`identity;q=0` or `*;q=0` without a positive
+/// explicit `identity`) and neither `zstd` nor `gzip` is acceptable.
+pub(crate) fn negotiate_accept_encoding(
+    headers: &::http::HeaderMap,
+) -> Result<Option<Encoding>, ()> {
+    let mut zstd: Option<bool> = None;
+    let mut gzip: Option<bool> = None;
+    let mut identity: Option<bool> = None;
+    let mut wildcard: Option<bool> = None;
+
+    for header_value in headers.get_all(::http::header::ACCEPT_ENCODING) {
+        let Ok(value) = header_value.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let (coding, accepted) = match item.split_once(';') {
+                Some((coding, param)) => {
+                    let Some(accepted) = parse_qvalue_accepted(param.trim_ascii()) else {
+                        continue;
+                    };
+                    (coding.trim_ascii(), accepted)
+                }
+                None => (item.trim_ascii(), true),
+            };
+            let slot = if coding.eq_ignore_ascii_case("zstd") {
+                &mut zstd
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                &mut gzip
+            } else if coding.eq_ignore_ascii_case("identity") {
+                &mut identity
+            } else if coding == "*" {
+                &mut wildcard
+            } else {
+                continue;
+            };
+            *slot = (*slot).max(Some(accepted));
+        }
+    }
+
+    if zstd.or(wildcard) == Some(true) {
+        Ok(Some(Encoding::Zstd))
+    } else if gzip.or(wildcard) == Some(true) {
+        Ok(Some(Encoding::Gzip))
+    } else if identity.or(wildcard) == Some(false) {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
 
 /// Validates that `first_byte` starts a standard RFC 8878 zstd frame (`0x28`) or skippable frame
 /// (`0x50..=0x5F`).
@@ -258,7 +362,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    fn incompressible_bytes(len: usize) -> Vec<u8> {
+    pub(crate) fn incompressible_bytes(len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for byte in &mut out {
