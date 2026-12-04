@@ -1221,10 +1221,7 @@ fn decompress_single(encoding: &str, bytes: Bytes, max_bytes: usize) -> Result<B
             max_bytes,
         ),
         "zstd" => {
-            let mut decoder = zstd::stream::Decoder::with_buffer(bytes.as_ref())
-                .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
-            decoder
-                .window_log_max(compression::ZSTD_MAX_WINDOW_LOG)
+            let decoder = compression::ZstdDecoder::new(bytes.as_ref())
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             read_bounded(decoder, initial_capacity, max_bytes)
         }
@@ -3176,6 +3173,29 @@ mod tests {
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),
             "expected ResponseCompression error for window_log=25, got {err:?}"
+        );
+
+        let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];
+        legacy.extend_from_slice(b"{}");
+        legacy.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let err =
+            decompress_body(&headers, Bytes::from(legacy.clone()), MAX_RESPONSE_BYTES).unwrap_err();
+        assert!(
+            matches!(err, HttpError::ResponseCompression(_)),
+            "expected ResponseCompression error for legacy zstd frame, got {err:?}"
+        );
+
+        let mut legacy_after_modern = zstd::bulk::compress(b"", 1).unwrap();
+        legacy_after_modern.extend_from_slice(&legacy);
+        let err = decompress_body(
+            &headers,
+            Bytes::from(legacy_after_modern),
+            MAX_RESPONSE_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, HttpError::ResponseCompression(_)),
+            "expected ResponseCompression error for concatenated legacy zstd frame, got {err:?}"
         );
     }
 
