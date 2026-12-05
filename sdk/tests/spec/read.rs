@@ -10,7 +10,7 @@ use std::{
 use s2_sdk::{
     error::ReadError,
     session::ReadSession,
-    types::{EncryptionKey, ReadInput, ReadRetryPolicy, ReadStart},
+    types::{EncryptionKey, ReadInput, ReadRetryPolicy, ReadStart, RetentionPolicy, StreamConfig},
 };
 
 use crate::support::*;
@@ -77,9 +77,15 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
     .await;
 
     let key = EncryptionKey::from_bytes(&[0x11u8; 32]).unwrap();
-    let stream = server.stream(no_retry_config()).with_encryption_key(key);
+    let cfg = StreamConfig::new().with_retention_policy(RetentionPolicy::AgeSecs(3600));
+    let stream = server
+        .stream(no_retry_config())
+        .with_encryption_key(key)
+        .with_stream_config(cfg)
+        .unwrap();
 
-    // R4 + C4: check_tail returns tail position and omits s2-encryption-key / s2-stream-config.
+    // R4 + C4: check_tail returns tail position, sends s2-stream-config, and omits
+    // s2-encryption-key.
     let tail = stream.check_tail().await.unwrap();
     assert_eq!(tail.seq_num, 42);
     assert_eq!(tail.timestamp, 4200);
@@ -108,15 +114,12 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
     assert_eq!(unwritten.tail.seq_num, 42);
 
     let log = captured.lock().unwrap();
-    // Call 1: check_tail -> no encryption key header
+    // Call 1: check_tail -> sends s2-stream-config, omits s2-encryption-key
     assert!(
         !log[0].2,
         "R4/C4: check_tail must not send s2-encryption-key"
     );
-    assert!(
-        !log[0].3,
-        "R4/C4: check_tail must not send s2-stream-config"
-    );
+    assert!(log[0].3, "R4/C4: check_tail must send s2-stream-config");
     // Call 2: ReadInput::new(ReadStart::TAIL) -> tail_offset=0 elided (R1) and omitted stop params
     // left unset (R2).
     assert!(
@@ -125,6 +128,7 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
         log[1].1
     );
     assert!(log[1].2, "C4: read must send s2-encryption-key");
+    assert!(log[1].3, "C4: read must send s2-stream-config");
     // Call 3: explicit start + stop params
     assert_eq!(log[2].1.get("seq_num").map(String::as_str), Some("100"));
     assert_eq!(log[2].1.get("count").map(String::as_str), Some("10"));

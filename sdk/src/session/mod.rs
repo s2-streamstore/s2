@@ -23,6 +23,15 @@ pub(crate) struct StreamHeaders {
 }
 
 impl StreamHeaders {
+    pub(crate) fn apply_stream_config(&self, request: &mut crate::client::Request) {
+        if let Some(ref value) = self.stream_config {
+            request.headers_mut().insert(
+                s2_api::v1::config::STREAM_CONFIG_HEADER.clone(),
+                value.clone(),
+            );
+        }
+    }
+
     pub(crate) fn apply(&self, request: &mut crate::client::Request) {
         if let Some(ref value) = self.encryption {
             request.headers_mut().insert(
@@ -30,11 +39,6 @@ impl StreamHeaders {
                 value.clone(),
             );
         }
-        if let Some(ref value) = self.stream_config {
-            request.headers_mut().insert(
-                s2_api::v1::config::STREAM_CONFIG_HEADER.clone(),
-                value.clone(),
-            );
-        }
+        self.apply_stream_config(request);
     }
 }

@@ -66,7 +66,11 @@ pub async fn check_tail(
     stream: StreamName,
 ) -> Result<StreamPosition, CheckTailError> {
     backend
-        .open_for_check_tail(&basin, &stream)
+        .open_for_check_tail(
+            &basin,
+            &stream,
+            s2_common::config::OptionalStreamConfig::default(),
+        )
         .await?
         .check_tail()
         .await

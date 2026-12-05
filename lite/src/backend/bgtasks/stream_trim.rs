@@ -570,7 +570,7 @@ mod tests {
                 .await;
         let stream_id = StreamId::new(&basin, &stream);
         backend
-            .open_for_check_tail(&basin, &stream)
+            .open_for_check_tail(&basin, &stream, OptionalStreamConfig::default())
             .await
             .unwrap()
             .check_tail()

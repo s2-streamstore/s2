@@ -14,7 +14,7 @@ use s2_common::{
     ValidationError,
     basin::BasinName,
     caps::RECORD_BATCH_MAX,
-    http::extract::Header,
+    http::extract::{Header, HeaderOpt},
     read_extent::ReadLimit,
     record::{Metered, MeteredSize as _},
     stream::{ReadBatch, ReadEnd, ReadFrom, ReadSessionOutput, ReadStart, StreamName},
@@ -100,11 +100,12 @@ pub struct CheckTailArgs {
     basin: BasinName,
     #[from_request(via(Path))]
     stream: StreamName,
+    stream_config: HeaderOpt<v1t::config::StreamConfigHeader>,
 }
 
 /// Check the tail.
 ///
-/// Creates a missing stream with the basin's default config if `create_stream_on_read` is enabled.
+/// Creates a missing stream if `create_stream_on_read` is enabled, applying `s2-stream-config`.
 #[cfg_attr(feature = "utoipa", utoipa::path(
     get,
     path = super::paths::streams::records::CHECK_TAIL,
@@ -118,7 +119,7 @@ pub struct CheckTailArgs {
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
         (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
-    params(v1t::StreamNamePathSegment),
+    params(v1t::StreamNamePathSegment, s2_api::data::S2StreamConfigHeader),
     servers(
         (url = super::paths::cloud_endpoints::BASIN, variables(
             ("basin" = (
@@ -129,10 +130,15 @@ pub struct CheckTailArgs {
 ))]
 pub async fn check_tail(
     State(backend): State<Backend>,
-    CheckTailArgs { basin, stream }: CheckTailArgs,
+    CheckTailArgs {
+        basin,
+        stream,
+        stream_config: HeaderOpt(stream_config),
+    }: CheckTailArgs,
 ) -> Result<Json<v1t::stream::TailResponse>, ServiceError> {
+    let stream_config = stream_config.map(|h| h.0).unwrap_or_default();
     let tail = backend
-        .open_for_check_tail(&basin, &stream)
+        .open_for_check_tail(&basin, &stream, stream_config)
         .await?
         .check_tail()
         .await?;
@@ -1201,6 +1207,53 @@ mod tests {
             "read auto-create empty stream",
         )
         .await;
+        let config = backend
+            .get_stream_config(basin, stream)
+            .await
+            .expect("get stream config");
+        assert_eq!(config, expected_auto_created_config());
+    }
+
+    #[tokio::test]
+    async fn check_tail_auto_creates_stream_with_stream_config_header() {
+        let basin_config = BasinConfig {
+            create_stream_on_append: false,
+            create_stream_on_read: true,
+            ..basin_config_with_create_stream_on_append()
+        };
+        let (app, backend, basin, stream) =
+            setup_app_without_stream("check-tail-create-config", basin_config).await;
+
+        let bad_response = send(
+            &app,
+            request_builder("GET", format!("/v1/streams/{stream}/records/tail"), &basin)
+                .header(
+                    STREAM_CONFIG_HEADER.as_str(),
+                    r#"{"retention_policy":{"age":0}}"#,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_response.status(), StatusCode::BAD_REQUEST);
+        let bad_body = response_json(bad_response, "invalid check-tail header response").await;
+        assert_eq!(bad_body["code"], "bad_header");
+        assert_no_streams(&backend, &basin).await;
+
+        let response = send(
+            &app,
+            request_builder("GET", format!("/v1/streams/{stream}/records/tail"), &basin)
+                .header(STREAM_CONFIG_HEADER.as_str(), STREAM_CONFIG_HEADER_VALUE)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response, "check-tail auto-create response").await;
+        assert_eq!(
+            body,
+            serde_json::json!({"tail": {"seq_num": 0, "timestamp": 0}})
+        );
         let config = backend
             .get_stream_config(basin, stream)
             .await

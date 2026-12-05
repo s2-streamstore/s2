@@ -30,16 +30,20 @@ use crate::{
 
 impl Backend {
     /// Open a stream for a check tail.
+    ///
+    /// `stream_config` is applied if the stream is created on read. Unset fields inherit the
+    /// basin's default stream configuration. Ignored if the stream already exists.
     pub async fn open_for_check_tail(
         &self,
         basin: &BasinName,
         stream: &StreamName,
+        stream_config: OptionalStreamConfig,
     ) -> Result<StreamHandle, CheckTailError> {
         self.stream_handle_with_auto_create::<CheckTailError>(
             basin,
             stream,
             AutoCreateOn::Read,
-            OptionalStreamConfig::default(),
+            stream_config,
             |_| Ok(EncryptionSpec::Plain),
         )
         .await

@@ -147,7 +147,7 @@ async fn test_check_tail_handle_survives_streamer_dormancy_before_call() {
 
     let ack = append_payloads(&backend, &basin_name, &stream_name, &[b"seed"]).await;
     let handle = backend
-        .open_for_check_tail(&basin_name, &stream_name)
+        .open_for_check_tail(&basin_name, &stream_name, OptionalStreamConfig::default())
         .await
         .expect("Failed to open check-tail handle");
 

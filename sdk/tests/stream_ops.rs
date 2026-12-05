@@ -940,7 +940,7 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     let read_stream = unique_stream_name();
     let mut session = basin
         .stream(read_stream.clone())
-        .with_stream_config(override_config)?
+        .with_stream_config(override_config.clone())?
         .read_session(ReadStart::TAIL)?;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut catching_up = session.until_caught_up();
@@ -955,6 +955,25 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     assert_eq!(
         config.retention_policy(),
         Some(&RetentionPolicy::AgeSecs(3600))
+    );
+
+    // 6. check_tail on a with_stream_config stream applies override when auto-creating.
+    let tail_stream = unique_stream_name();
+    let tail = basin
+        .stream(tail_stream.clone())
+        .with_stream_config(override_config)?
+        .check_tail()
+        .await?;
+    assert_eq!(tail.seq_num, 0);
+    assert_eq!(tail.timestamp, 0);
+    let config = basin.get_stream_config(tail_stream).await?;
+    assert_eq!(
+        config.retention_policy(),
+        Some(&RetentionPolicy::AgeSecs(3600))
+    );
+    assert_eq!(
+        config.delete_on_empty().map(|d| d.min_age_secs()),
+        Some(300)
     );
 
     s2.delete_basin(basin_name).await?;

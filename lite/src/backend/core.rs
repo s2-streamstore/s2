@@ -813,7 +813,7 @@ mod tests {
                         .map(drop)
                         .map_err(|e| format!("{e:?}")),
                     AutoCreateOn::Read => backend
-                        .open_for_check_tail(&basin, &stream)
+                        .open_for_check_tail(&basin, &stream, OptionalStreamConfig::default())
                         .await
                         .map(drop)
                         .map_err(|e| format!("{e:?}")),
@@ -938,7 +938,7 @@ mod tests {
                             .map(drop)
                             .map_err(|e| format!("{e:?}")),
                         AutoCreateOn::Read => backend
-                            .open_for_check_tail(&basin, &stream)
+                            .open_for_check_tail(&basin, &stream, OptionalStreamConfig::default())
                             .await
                             .map(drop)
                             .map_err(|e| format!("{e:?}")),
