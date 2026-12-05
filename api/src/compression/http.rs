@@ -343,7 +343,8 @@ pub type ResponseCompressionLayer = axum::middleware::MapResponseLayer<
 
 /// Returns a middleware layer that compresses eligible unary HTTP responses with `zstd` or
 /// `gzip` based on `Accept-Encoding` negotiation (RFC 9110 §12.5.3), always preferring
-/// `zstd > gzip > identity` whenever acceptable (`q > 0`).
+/// `zstd > gzip > identity` for explicitly advertised acceptable (`q > 0`) codings (wildcard `*`
+/// defaults to `identity` rather than guessing an unadvertised decoder).
 ///
 /// - Only responses whose `body.size_hint().exact()` is at least [`super::THRESHOLD_BYTES`] are
 ///   buffered and compressed; unknown-size streaming bodies pass through untouched without

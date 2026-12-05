@@ -73,20 +73,21 @@ fn parse_qvalue_accepted(param: &str) -> Option<bool> {
 }
 
 /// Negotiate the content coding from `Accept-Encoding` headers per RFC 9110 §12.5.3, always
-/// preferring `zstd > gzip > identity` whenever acceptable (`q > 0`).
+/// preferring `zstd > gzip > identity` for explicitly advertised acceptable (`q > 0`) codings.
 ///
-/// Supports `zstd`, `gzip`, `x-gzip` (alias for `gzip`), `identity`, and `*` across multiple
-/// header values and comma-separated entries, with case-insensitive matching and RFC 9110 §12.4.2
-/// `q=0` exclusions.
+/// Only explicit `zstd`, `gzip`, and `x-gzip` (alias for `gzip`) tokens enable compression;
+/// wildcard `*` defaults to `identity` rather than guessing an unadvertised decoder, and only
+/// affects `identity` exclusion (`*;q=0`). Supports multiple header values, comma-separated
+/// entries, case-insensitive matching, and RFC 9110 §12.4.2 `q=0` exclusions.
 ///
 /// Returns `Ok(Some(encoding))` for `zstd`/`gzip`, `Ok(None)` for `identity`, or `Err(())` when
-/// the client explicitly excluded `identity` (`identity;q=0` or `*;q=0` without a positive
-/// explicit `identity`) and neither `zstd` nor `gzip` is acceptable.
+/// the client excluded `identity` (`identity;q=0` or `*;q=0` without a positive explicit
+/// `identity`) and neither `zstd` nor `gzip` was explicitly accepted.
 pub(crate) fn negotiate_accept_encoding(
     headers: &::http::HeaderMap,
 ) -> Result<Option<Encoding>, ()> {
-    let mut zstd: Option<bool> = None;
-    let mut gzip: Option<bool> = None;
+    let mut zstd = false;
+    let mut gzip = false;
     let mut identity: Option<bool> = None;
     let mut wildcard: Option<bool> = None;
 
@@ -96,34 +97,29 @@ pub(crate) fn negotiate_accept_encoding(
         };
         for item in value.split(',') {
             let (coding, accepted) = match item.split_once(';') {
-                Some((coding, param)) => (
-                    coding.trim_ascii(),
-                    parse_qvalue_accepted(param.trim_ascii()),
-                ),
-                None => (item.trim_ascii(), Some(true)),
-            };
-            // Treat a malformed weight on `zstd` / `gzip` / `x-gzip` as explicitly refused so a
-            // sibling `*` wildcard cannot re-enable a coding the client tried to exclude. Ignore
-            // malformed weights on `identity` and `*` to avoid spurious 406 responses.
-            if coding.eq_ignore_ascii_case("zstd") {
-                zstd = zstd.max(Some(accepted.unwrap_or(false)));
-            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-                gzip = gzip.max(Some(accepted.unwrap_or(false)));
-            } else if coding.eq_ignore_ascii_case("identity") {
-                if let Some(accepted) = accepted {
-                    identity = identity.max(Some(accepted));
+                Some((coding, param)) => {
+                    let Some(accepted) = parse_qvalue_accepted(param.trim_ascii()) else {
+                        continue;
+                    };
+                    (coding.trim_ascii(), accepted)
                 }
-            } else if coding == "*"
-                && let Some(accepted) = accepted
-            {
+                None => (item.trim_ascii(), true),
+            };
+            if coding.eq_ignore_ascii_case("zstd") {
+                zstd |= accepted;
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                gzip |= accepted;
+            } else if coding.eq_ignore_ascii_case("identity") {
+                identity = identity.max(Some(accepted));
+            } else if coding == "*" {
                 wildcard = wildcard.max(Some(accepted));
             }
         }
     }
 
-    if zstd.or(wildcard) == Some(true) {
+    if zstd {
         Ok(Some(Encoding::Zstd))
-    } else if gzip.or(wildcard) == Some(true) {
+    } else if gzip {
         Ok(Some(Encoding::Gzip))
     } else if identity.or(wildcard) == Some(false) {
         Err(())
@@ -419,23 +415,24 @@ pub(crate) mod tests {
     #[case(&["identity;q=0.001"], IDENTITY)]
     #[case(&["br, identity;q=0"], NOT_ACCEPTABLE)]
     #[case(&["identity;q=0, gzip"], GZIP)]
-    // Wildcard `*`.
-    #[case(&["*"], ZSTD)]
-    #[case(&["*;q=0.5"], ZSTD)]
+    // Wildcard `*` never enables compression on its own (defaults to `identity`) and only governs
+    // `identity` exclusion via `*;q=0`.
+    #[case(&["*"], IDENTITY)]
+    #[case(&["*;q=0.5"], IDENTITY)]
     #[case(&["*;q=0"], NOT_ACCEPTABLE)]
     #[case(&["*;q=0, identity"], IDENTITY)]
     #[case(&["*;q=0, gzip"], GZIP)]
     #[case(&["*;q=0, x-gzip;q=0.5"], GZIP)]
-    #[case(&["zstd;q=0, *"], GZIP)]
-    #[case(&["*, zstd;q=0"], GZIP)]
+    #[case(&["identity;q=0, *"], NOT_ACCEPTABLE)]
+    #[case(&["zstd;q=0, *"], IDENTITY)]
+    #[case(&["*, zstd;q=0"], IDENTITY)]
     #[case(&["zstd;q=0, gzip;q=0, *"], IDENTITY)]
     #[case(&["zstd;q=0, gzip;q=0, identity;q=0, *"], NOT_ACCEPTABLE)]
     #[case(&["zstd;q=0.5, *;q=0.8"], ZSTD)]
     #[case(&["zstd;q=0.5, gzip;q=0.5, *;q=0.8"], ZSTD)]
-    #[case(&["gzip;q=0.8, *;q=0.5"], ZSTD)]
+    #[case(&["gzip;q=0.8, *;q=0.5"], GZIP)]
     #[case(&["br, *;q=0"], NOT_ACCEPTABLE)]
-    // Malformed q-values / parameters on compression codings act as refusals (even with `*`),
-    // while malformed `identity`/`*` weights are ignored rather than returning 406.
+    // Malformed q-values / parameters are ignored.
     #[case(&["zstd;q=1.001"], IDENTITY)]
     #[case(&["zstd;q=1.5"], IDENTITY)]
     #[case(&["zstd;q=-0.5"], IDENTITY)]
@@ -447,8 +444,8 @@ pub(crate) mod tests {
     #[case(&["zstd;foo=bar"], IDENTITY)]
     #[case(&["zstd;"], IDENTITY)]
     #[case(&["zstd;q=bad, gzip"], GZIP)]
-    #[case(&["zstd;q=0.0000, *"], GZIP)]
-    #[case(&["zstd; q = 0, *"], GZIP)]
+    #[case(&["zstd;q=0.0000, *"], IDENTITY)]
+    #[case(&["zstd; q = 0, *"], IDENTITY)]
     #[case(&["zstd;q=0.0000, gzip;q=0.0000, *"], IDENTITY)]
     #[case(&["zstd;q=bad, zstd"], ZSTD)]
     #[case(&["identity;q=bad"], IDENTITY)]
