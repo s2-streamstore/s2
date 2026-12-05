@@ -1,6 +1,7 @@
-//! Internal compression and buffer helpers shared across workspace crates.
+//! Internal compression and buffer helpers shared across S2 crates.
 //!
-//! No semver guarantees are provided outside lockstep workspace releases (`s2-sdk`).
+//! No semver guarantees are provided outside lockstep S2 releases (`s2-sdk`, `s2-lite`,
+//! `s2-cloud`).
 
 #[cfg(feature = "axum")]
 mod http;
@@ -10,21 +11,124 @@ use std::io::{self, Write as _};
 use flate2::{Compression, write::GzEncoder};
 
 #[cfg(feature = "axum")]
+#[doc(hidden)]
+pub use self::http::ResponseCompressionRequest;
+#[cfg(feature = "axum")]
 pub use self::http::{
-    RequestDecompressionLayer, UnsupportedContentEncoding, decompress_request,
-    request_decompression_layer,
+    NotAcceptable, RequestDecompressionLayer, ResponseCompressionLayer, UnsupportedContentEncoding,
+    decompress_request, request_decompression_layer, response_compression_layer,
 };
 
 /// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
 pub const THRESHOLD_BYTES: usize = 1024;
 
-/// Maximum zstd decoder window log (2^24 = 16 MiB).
+/// Maximum zstd decoder window log (2^23 = 8 MiB).
 ///
-/// Covers standard streaming zstd encoders (e.g. 8 MiB default `windowLog=23`) while bounding
-/// decoder memory well below libzstd's 128 MiB default.
-pub const ZSTD_MAX_WINDOW_LOG: u32 = 24;
+/// Matches the RFC 9659 HTTP `zstd` content-coding ceiling (covering standard libzstd levels 1–19
+/// and Go `klauspost/compress/zstd` defaults) while bounding per-decoder memory well below
+/// libzstd's 128 MiB (`windowLog=27`) default.
+pub const ZSTD_MAX_WINDOW_LOG: u32 = 23;
 
 const ZSTD_LEVEL: i32 = 1;
+
+/// HTTP / S2S compression algorithm supported by `s2-api`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    Gzip,
+    Zstd,
+}
+
+#[cfg(feature = "axum")]
+impl Encoding {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
+        }
+    }
+
+    pub(crate) fn compress_if_smaller(self, raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Gzip => gzip_if_smaller(raw, &[]),
+            Self::Zstd => zstd_if_smaller(raw, &[]),
+        }
+    }
+}
+
+/// Parse an RFC 9110 §12.4.2 weight parameter (`q=<qvalue>` or `Q=<qvalue>`), returning
+/// `Some(true)` for positive weights (`0.001`..=`1.000`), `Some(false)` for zero (`0`..`0.000`),
+/// and `None` for malformed parameters.
+fn parse_qvalue_accepted(param: &str) -> Option<bool> {
+    let q = param
+        .strip_prefix("q=")
+        .or_else(|| param.strip_prefix("Q="))?;
+    let (whole, frac) = match q.split_once('.') {
+        Some((whole, frac)) if frac.len() <= 3 => (whole, frac),
+        Some(_) => return None,
+        None => (q, ""),
+    };
+    match whole {
+        "0" if frac.bytes().all(|b| b.is_ascii_digit()) => Some(frac.bytes().any(|b| b != b'0')),
+        "1" if frac.bytes().all(|b| b == b'0') => Some(true),
+        _ => None,
+    }
+}
+
+/// Negotiate the content coding from `Accept-Encoding` headers per RFC 9110 §12.5.3, always
+/// preferring `zstd > gzip > identity` for explicitly advertised acceptable (`q > 0`) codings.
+///
+/// Only explicit `zstd`, `gzip`, and `x-gzip` (alias for `gzip`) tokens enable compression;
+/// wildcard `*` defaults to `identity` rather than guessing an unadvertised decoder, and only
+/// affects `identity` exclusion (`*;q=0`). Supports multiple header values, comma-separated
+/// entries, case-insensitive matching, and RFC 9110 §12.4.2 `q=0` exclusions.
+///
+/// Returns `Ok(Some(encoding))` for `zstd`/`gzip`, `Ok(None)` for `identity`, or `Err(())` when
+/// the client excluded `identity` (`identity;q=0` or `*;q=0` without a positive explicit
+/// `identity`) and neither `zstd` nor `gzip` was explicitly accepted.
+pub(crate) fn negotiate_accept_encoding(
+    headers: &::http::HeaderMap,
+) -> Result<Option<Encoding>, ()> {
+    let mut zstd = false;
+    let mut gzip = false;
+    let mut identity: Option<bool> = None;
+    let mut wildcard: Option<bool> = None;
+
+    for header_value in headers.get_all(::http::header::ACCEPT_ENCODING) {
+        let Ok(value) = header_value.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let (coding, accepted) = match item.split_once(';') {
+                Some((coding, param)) => {
+                    let Some(accepted) = parse_qvalue_accepted(param.trim_ascii()) else {
+                        continue;
+                    };
+                    (coding.trim_ascii(), accepted)
+                }
+                None => (item.trim_ascii(), true),
+            };
+            if coding.eq_ignore_ascii_case("zstd") {
+                zstd |= accepted;
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                gzip |= accepted;
+            } else if coding.eq_ignore_ascii_case("identity") {
+                identity = identity.max(Some(accepted));
+            } else if coding == "*" {
+                wildcard = wildcard.max(Some(accepted));
+            }
+        }
+    }
+
+    if zstd {
+        Ok(Some(Encoding::Zstd))
+    } else if gzip {
+        Ok(Some(Encoding::Gzip))
+    } else if identity.or(wildcard) == Some(false) {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
 
 /// Validates that `first_byte` starts a standard RFC 8878 zstd frame (`0x28`) or skippable frame
 /// (`0x50..=0x5F`).
@@ -254,11 +358,128 @@ pub fn zstd_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>>
 pub(crate) mod tests {
     use std::io::Read as _;
 
+    use ::http::{HeaderMap, HeaderValue, header};
     use flate2::bufread::MultiGzDecoder;
+    use rstest::rstest;
 
     use super::*;
 
-    fn incompressible_bytes(len: usize) -> Vec<u8> {
+    const ZSTD: Result<Option<Encoding>, ()> = Ok(Some(Encoding::Zstd));
+    const GZIP: Result<Option<Encoding>, ()> = Ok(Some(Encoding::Gzip));
+    const IDENTITY: Result<Option<Encoding>, ()> = Ok(None);
+    const NOT_ACCEPTABLE: Result<Option<Encoding>, ()> = Err(());
+
+    #[rstest]
+    // Missing or empty headers default to identity.
+    #[case(&[], IDENTITY)]
+    #[case(&[""], IDENTITY)]
+    #[case(&["   \t  "], IDENTITY)]
+    #[case(&[", ,"], IDENTITY)]
+    // Single encodings, aliases, case-insensitivity, and OWS.
+    #[case(&["zstd"], ZSTD)]
+    #[case(&["gzip"], GZIP)]
+    #[case(&["x-gzip"], GZIP)]
+    #[case(&["identity"], IDENTITY)]
+    #[case(&["br, deflate"], IDENTITY)]
+    #[case(&["ZSTD"], ZSTD)]
+    #[case(&["gZiP"], GZIP)]
+    #[case(&["X-GZIP"], GZIP)]
+    #[case(&["IDENTITY"], IDENTITY)]
+    #[case(&[" gzip\t; q=0.5 ,\tzstd ;\tQ=0.8\t"], ZSTD)]
+    // Server always prefers zstd > gzip > identity for any acceptable (`q > 0`) coding.
+    #[case(&["gzip, zstd"], ZSTD)]
+    #[case(&["zstd, gzip"], ZSTD)]
+    #[case(&["gzip, identity"], GZIP)]
+    #[case(&["zstd, gzip, identity"], ZSTD)]
+    #[case(&["gzip;q=0.5, zstd;q=0.5, identity;q=0.5"], ZSTD)]
+    #[case(&["gzip;q=0.5, identity;q=0.5"], GZIP)]
+    #[case(&["zstd;q=0.5, gzip;q=0.8"], ZSTD)]
+    #[case(&["zstd;q=0.8, gzip;q=0.5"], ZSTD)]
+    #[case(&["zstd;q=0.5, identity;q=0.8"], ZSTD)]
+    #[case(&["gzip;q=0.5, identity"], GZIP)]
+    #[case(&["zstd;q=0.999, gzip;q=1.000"], ZSTD)]
+    #[case(&["zstd;q=0.001"], ZSTD)]
+    #[case(&["zstd;q=1."], ZSTD)]
+    #[case(&["zstd;q=1.000"], ZSTD)]
+    #[case(&["zstd;q=0."], IDENTITY)]
+    #[case(&["zstd;q=0.000"], IDENTITY)]
+    // `x-gzip` alias with weights and exclusions.
+    #[case(&["zstd;q=0, x-gzip;q=0.8"], GZIP)]
+    #[case(&["zstd;q=0.5, x-gzip;q=0.8"], ZSTD)]
+    #[case(&["gzip, x-gzip;q=0"], GZIP)]
+    #[case(&["gzip;q=0, x-gzip;q=0.5"], GZIP)]
+    // `q=0` exclusions and unsatisfiable identity exclusions.
+    #[case(&["zstd;q=0, gzip"], GZIP)]
+    #[case(&["zstd;q=0, gzip;q=0"], IDENTITY)]
+    #[case(&["identity;q=0"], NOT_ACCEPTABLE)]
+    #[case(&["identity;q=0.000"], NOT_ACCEPTABLE)]
+    #[case(&["identity;q=0."], NOT_ACCEPTABLE)]
+    #[case(&["identity;q=0.001"], IDENTITY)]
+    #[case(&["br, identity;q=0"], NOT_ACCEPTABLE)]
+    #[case(&["identity;q=0, gzip"], GZIP)]
+    // Wildcard `*` never enables compression on its own (defaults to `identity`) and only governs
+    // `identity` exclusion via `*;q=0`.
+    #[case(&["*"], IDENTITY)]
+    #[case(&["*;q=0.5"], IDENTITY)]
+    #[case(&["*;q=0"], NOT_ACCEPTABLE)]
+    #[case(&["*;q=0, identity"], IDENTITY)]
+    #[case(&["*;q=0, gzip"], GZIP)]
+    #[case(&["*;q=0, x-gzip;q=0.5"], GZIP)]
+    #[case(&["identity;q=0, *"], NOT_ACCEPTABLE)]
+    #[case(&["zstd;q=0, *"], IDENTITY)]
+    #[case(&["*, zstd;q=0"], IDENTITY)]
+    #[case(&["zstd;q=0, gzip;q=0, *"], IDENTITY)]
+    #[case(&["zstd;q=0, gzip;q=0, identity;q=0, *"], NOT_ACCEPTABLE)]
+    #[case(&["zstd;q=0.5, *;q=0.8"], ZSTD)]
+    #[case(&["zstd;q=0.5, gzip;q=0.5, *;q=0.8"], ZSTD)]
+    #[case(&["gzip;q=0.8, *;q=0.5"], GZIP)]
+    #[case(&["br, *;q=0"], NOT_ACCEPTABLE)]
+    // Malformed q-values / parameters are ignored.
+    #[case(&["zstd;q=1.001"], IDENTITY)]
+    #[case(&["zstd;q=1.5"], IDENTITY)]
+    #[case(&["zstd;q=-0.5"], IDENTITY)]
+    #[case(&["zstd;q=.5"], IDENTITY)]
+    #[case(&["zstd;q=0.0001"], IDENTITY)]
+    #[case(&["zstd;q=abc"], IDENTITY)]
+    #[case(&["zstd;q =0.5"], IDENTITY)]
+    #[case(&["zstd;q= 0.5"], IDENTITY)]
+    #[case(&["zstd;foo=bar"], IDENTITY)]
+    #[case(&["zstd;"], IDENTITY)]
+    #[case(&["zstd;q=bad, gzip"], GZIP)]
+    #[case(&["zstd;q=0.0000, *"], IDENTITY)]
+    #[case(&["zstd; q = 0, *"], IDENTITY)]
+    #[case(&["zstd;q=0.0000, gzip;q=0.0000, *"], IDENTITY)]
+    #[case(&["zstd;q=bad, zstd"], ZSTD)]
+    #[case(&["identity;q=bad"], IDENTITY)]
+    #[case(&["*;q=bad"], IDENTITY)]
+    // Multiple `Accept-Encoding` header lines combine as comma-separated entries.
+    #[case(&["gzip;q=0.5", "zstd;q=0.8"], ZSTD)]
+    #[case(&["br", "identity;q=0"], NOT_ACCEPTABLE)]
+    #[case(&["*;q=0", "gzip"], GZIP)]
+    fn negotiate_accept_encoding_cases(
+        #[case] values: &[&'static str],
+        #[case] expected: Result<Option<Encoding>, ()>,
+    ) {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+        }
+        assert_eq!(negotiate_accept_encoding(&headers), expected);
+    }
+
+    #[test]
+    fn negotiate_accept_encoding_skips_non_utf8_header_values() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_bytes(b"\xFF").unwrap(),
+        );
+        assert_eq!(negotiate_accept_encoding(&headers), IDENTITY);
+        headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(negotiate_accept_encoding(&headers), GZIP);
+    }
+
+    pub(crate) fn incompressible_bytes(len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for byte in &mut out {
