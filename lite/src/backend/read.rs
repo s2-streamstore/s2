@@ -141,157 +141,75 @@ async fn read_session<C: ReadStreamerClient>(
     }
     let stream_id = client.stream_id();
     let tail = client.check_tail().await?;
-    let mut state = ReadSessionState {
-        start_seq_num: read_start_seq_num(&db, stream_id, start, tail).await?,
-        limit: EvaluatedReadLimit::Remaining(end.limit),
-        until: end.until,
-        wait: end.wait,
-        wait_deadline: None,
+    let mut state = ReadSessionState::new(
+        read_start_seq_num(&db, stream_id, start, tail).await?,
         tail,
-    };
+        end,
+    );
+
     let session = async_stream::try_stream! {
-        'session: while let EvaluatedReadLimit::Remaining(limit) = state.limit {
+        'session: loop {
+            // 1. Catch up from DB through `state.tail`.
             if state.start_seq_num < state.tail.seq_num {
-                let prefix = kv::stream_record_data::ser_key_prefix(stream_id);
-                let start_suffix = kv::stream_record_data::ser_key_suffix(StreamPosition {
-                    seq_num: state.start_seq_num,
-                    timestamp: 0,
-                });
-                let end_suffix = kv::stream_record_data::ser_key_suffix(StreamPosition {
-                    seq_num: state.tail.seq_num,
-                    timestamp: 0,
-                });
-                let scan_opts = ScanOptions {
-                    durability_filter: DurabilityLevel::Remote,
-                    read_ahead_bytes: 1024 * 1024,
-                    cache_blocks: true,
-                    max_fetch_tasks: 8,
-                    ..Default::default()
-                };
-                let mut it = db
-                    .scan_prefix_with_options(prefix, start_suffix..end_suffix, &scan_opts)
-                    .await?;
-
-                let mut records = Metered::with_capacity(
-                    limit.into_allowance(caps::RECORD_BATCH_MAX).count as usize,
-                );
-                let mut stopped_before_tail = false;
-
+                let mut scan =
+                    DbScan::open(&db, stream_id, state.start_seq_num, state.tail.seq_num).await?;
                 while let EvaluatedReadLimit::Remaining(limit) = state.limit {
-                    let Some(kv) = it.next().await? else {
-                        break;
-                    };
-                    let (deser_stream_id, pos) = kv::stream_record_data::deser_key(kv.key)?;
-                    assert_eq!(deser_stream_id, stream_id);
-
-                    let record = kv::stream_record_data::deser_value(kv.value)?.sequenced(pos);
-
-                    if end.until.deny(pos.timestamp)
-                        || limit.deny(
-                            records.len() as u64 + 1,
-                            records.metered_size() as u64 + record.metered_size() as u64,
-                        )
-                    {
-                        stopped_before_tail = true;
-                        break;
+                    let (records, end) = scan.next_batch(limit, state.until).await?;
+                    if !records.is_empty() {
+                        yield state.on_batch(StoredReadBatch { records, tail: None });
                     }
-
-                    if records.len() == caps::RECORD_BATCH_MAX.count
-                        || records.metered_size() + record.metered_size() > caps::RECORD_BATCH_MAX.bytes
-                    {
-                        let new_records_buf = Metered::with_capacity(
-                            limit
-                                .count()
-                                .map_or(u64::MAX, |n| n.saturating_sub(records.len() as u64))
-                                .min(caps::RECORD_BATCH_MAX.count as u64) as usize,
-                        );
-                        yield state.on_batch(StoredReadBatch {
-                            records: std::mem::replace(&mut records, new_records_buf),
-                            tail: None,
-                        });
+                    match end {
+                        None => {}
+                        Some(ScanEnd::ReachedTail) => break,
+                        Some(ScanEnd::Stopped) => break 'session,
                     }
-
-                    records.push(record);
                 }
-
-                if !records.is_empty() {
-                    yield state.on_batch(StoredReadBatch {
-                        records,
-                        tail: None,
-                    });
-                }
-                if stopped_before_tail {
+                if state.limit == EvaluatedReadLimit::Exhausted {
                     break 'session;
                 }
                 state.start_seq_num = state.tail.seq_num;
-            } else {
-                assert_eq!(state.start_seq_num, state.tail.seq_num);
-                let follow_rx = if end.may_follow()
-                    && !end.until.deny(state.tail.timestamp)
-                    && !state.wait_deadline_expired()
-                {
-                    let follow_res = client.follow(state.start_seq_num).await?;
-                    // Only a delivered batch should reset the absolute wait budget.
-                    state.arm_wait_deadline_if_unset();
-                    match (follow_res, state.wait_deadline_expired()) {
-                        (Ok(follow_rx), false) => Some(follow_rx),
-                        (Err(tail), false) => {
-                            state.advance_tail(tail);
-                            continue 'session;
+            }
+
+            // 2. Hand off to live follow, or stop cleanly with a tail heartbeat.
+            let follow_rx = match state.try_follow(&client).await? {
+                FollowTransition::CatchUp => continue 'session,
+                FollowTransition::Live(rx) => Some(rx),
+                FollowTransition::Stop => None,
+            };
+            yield StoredReadSessionOutput::Heartbeat(state.tail);
+            let Some(mut follow_rx) = follow_rx else {
+                break 'session;
+            };
+
+            // 3. Follow live broadcasts until done or lagged.
+            while let EvaluatedReadLimit::Remaining(limit) = state.limit {
+                match next_follow_event(&mut follow_rx, state.wait).await {
+                    FollowEvent::Records(records) => {
+                        let tail = super::streamer::next_pos(&records);
+                        let allowed = count_allowed_records(limit, state.until, &records);
+                        let truncated = allowed < records.len();
+                        if allowed > 0 {
+                            yield state.on_batch(StoredReadBatch {
+                                records: records.into_iter().take(allowed).collect(),
+                                tail: Some(tail),
+                            });
                         }
-                        (Ok(_), true) => None,
-                        (Err(tail), true) => {
-                            assert!(state.tail.seq_num < tail.seq_num, "tail cannot regress");
-                            // Stop at `state.tail` (already scanned) rather than advertising the
-                            // unscanned `tail` in a heartbeat.
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                yield StoredReadSessionOutput::Heartbeat(state.tail);
-                let Some(mut follow_rx) = follow_rx else {
-                    break 'session;
-                };
-                while let EvaluatedReadLimit::Remaining(limit) = state.limit {
-                    let msg = tokio::select! {
-                        biased;
-                        msg = follow_rx.recv() => msg,
-                        _ = new_heartbeat_sleep() => {
-                            yield StoredReadSessionOutput::Heartbeat(state.tail);
-                            continue;
-                        }
-                        _ = wait_sleep_until(state.wait_deadline) => {
+                        if truncated {
                             break 'session;
                         }
-                    };
-                    match msg {
-                        Ok(mut records) => {
-                            let count = records.len();
-                            let tail = super::streamer::next_pos(&records);
-                            let allowed_count = count_allowed_records(limit, end.until, &records);
-                            if allowed_count > 0 {
-                                yield state.on_batch(StoredReadBatch {
-                                    records: records.drain(..allowed_count).collect(),
-                                    tail: Some(tail),
-                                });
-                            }
-                            if allowed_count < count {
-                                break 'session;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Catch up using DB
-                            state.advance_tail(client.check_tail().await?);
-                            continue 'session;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            Err(StreamerMissingInActionError)?
-                        }
                     }
+                    FollowEvent::Heartbeat => {
+                        yield StoredReadSessionOutput::Heartbeat(state.tail);
+                    }
+                    FollowEvent::WaitExpired => break 'session,
+                    FollowEvent::Lagged => {
+                        state.advance_tail(client.check_tail().await?);
+                        continue 'session;
+                    }
+                    FollowEvent::Closed => Err(StreamerMissingInActionError)?,
                 }
             }
+            break 'session;
         }
     };
     Ok(session.right_stream())
@@ -363,34 +281,201 @@ async fn resolve_timestamp(
     })
 }
 
+enum ScanEnd {
+    ReachedTail,
+    Stopped,
+}
+
+struct DbScan {
+    stream_id: StreamId,
+    it: slatedb::DbIterator,
+    pending: Option<Metered<StoredSequencedRecord>>,
+}
+
+impl DbScan {
+    async fn open(
+        db: &slatedb::Db,
+        stream_id: StreamId,
+        start_seq_num: SeqNum,
+        end_seq_num: SeqNum,
+    ) -> Result<Self, StorageError> {
+        let prefix = kv::stream_record_data::ser_key_prefix(stream_id);
+        let start_suffix = kv::stream_record_data::ser_key_suffix(StreamPosition {
+            seq_num: start_seq_num,
+            timestamp: 0,
+        });
+        let end_suffix = kv::stream_record_data::ser_key_suffix(StreamPosition {
+            seq_num: end_seq_num,
+            timestamp: 0,
+        });
+        let scan_opts = ScanOptions {
+            durability_filter: DurabilityLevel::Remote,
+            read_ahead_bytes: 1024 * 1024,
+            cache_blocks: true,
+            max_fetch_tasks: 8,
+            ..Default::default()
+        };
+        let it = db
+            .scan_prefix_with_options(prefix, start_suffix..end_suffix, &scan_opts)
+            .await?;
+        Ok(Self {
+            stream_id,
+            it,
+            pending: None,
+        })
+    }
+
+    async fn next_record(
+        &mut self,
+    ) -> Result<Option<Metered<StoredSequencedRecord>>, StorageError> {
+        if let Some(record) = self.pending.take() {
+            return Ok(Some(record));
+        }
+        let Some(kv) = self.it.next().await? else {
+            return Ok(None);
+        };
+        let (deser_stream_id, pos) = kv::stream_record_data::deser_key(kv.key)?;
+        assert_eq!(deser_stream_id, self.stream_id);
+        Ok(Some(
+            kv::stream_record_data::deser_value(kv.value)?.sequenced(pos),
+        ))
+    }
+
+    async fn next_batch(
+        &mut self,
+        limit: ReadLimit,
+        until: ReadUntil,
+    ) -> Result<(Metered<Vec<StoredSequencedRecord>>, Option<ScanEnd>), StorageError> {
+        let mut records =
+            Metered::with_capacity(limit.into_allowance(caps::RECORD_BATCH_MAX).count as usize);
+
+        loop {
+            let Some(record) = self.next_record().await? else {
+                return Ok((records, Some(ScanEnd::ReachedTail)));
+            };
+
+            let next_count = records.len() as u64 + 1;
+            let next_bytes = records.metered_size() as u64 + record.metered_size() as u64;
+            if until.deny(record.position().timestamp) || limit.deny(next_count, next_bytes) {
+                return Ok((records, Some(ScanEnd::Stopped)));
+            }
+
+            if !records.is_empty()
+                && (next_count > caps::RECORD_BATCH_MAX.count as u64
+                    || next_bytes > caps::RECORD_BATCH_MAX.bytes as u64)
+            {
+                self.pending = Some(record);
+                return Ok((records, None));
+            }
+
+            records.push(record);
+
+            if limit.remaining(records.len() as u64, records.metered_size() as u64)
+                == EvaluatedReadLimit::Exhausted
+            {
+                return Ok((records, Some(ScanEnd::Stopped)));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WaitBudget {
+    duration: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+impl WaitBudget {
+    fn new(duration: Option<Duration>) -> Self {
+        Self {
+            duration,
+            deadline: None,
+        }
+    }
+
+    fn arm_if_unset(&mut self) {
+        if self.deadline.is_none() {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.deadline = self.duration.map(|d| Instant::now() + d);
+    }
+
+    fn is_expired(&self) -> bool {
+        self.deadline.is_some_and(|d| d <= Instant::now())
+    }
+
+    async fn expired(self) {
+        match self.deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+enum FollowTransition {
+    CatchUp,
+    Live(broadcast::Receiver<Vec<Metered<StoredSequencedRecord>>>),
+    Stop,
+}
+
 struct ReadSessionState {
-    start_seq_num: u64,
+    start_seq_num: SeqNum,
+    tail: StreamPosition,
     limit: EvaluatedReadLimit,
     until: ReadUntil,
-    wait: Option<Duration>,
-    wait_deadline: Option<Instant>,
-    tail: StreamPosition,
+    may_follow: bool,
+    wait: WaitBudget,
 }
 
 impl ReadSessionState {
+    fn new(start_seq_num: SeqNum, tail: StreamPosition, end: ReadEnd) -> Self {
+        Self {
+            start_seq_num,
+            tail,
+            limit: EvaluatedReadLimit::Remaining(end.limit),
+            until: end.until,
+            may_follow: end.may_follow(),
+            wait: WaitBudget::new(end.wait),
+        }
+    }
+
     fn advance_tail(&mut self, tail: StreamPosition) {
         assert!(self.tail.seq_num < tail.seq_num, "tail cannot regress");
         self.tail = tail;
     }
 
-    fn arm_wait_deadline_if_unset(&mut self) {
-        if self.wait_deadline.is_none() {
-            self.reset_wait_deadline();
+    async fn try_follow(
+        &mut self,
+        client: &impl ReadStreamerClient,
+    ) -> Result<FollowTransition, StreamerMissingInActionError> {
+        debug_assert_eq!(self.start_seq_num, self.tail.seq_num);
+        if !self.may_follow || self.until.deny(self.tail.timestamp) || self.wait.is_expired() {
+            return Ok(FollowTransition::Stop);
         }
-    }
 
-    fn reset_wait_deadline(&mut self) {
-        self.wait_deadline = self.wait.map(|wait| Instant::now() + wait);
-    }
+        let follow_res = client.follow(self.start_seq_num).await?;
+        // Only a delivered batch resets the wait budget.
+        self.wait.arm_if_unset();
 
-    fn wait_deadline_expired(&self) -> bool {
-        self.wait_deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
+        if self.wait.is_expired() {
+            if let Err(tail) = follow_res {
+                assert!(self.tail.seq_num < tail.seq_num, "tail cannot regress");
+            }
+            // Keep `self.tail` at the already-scanned position so the terminal heartbeat
+            // never skips unscanned records.
+            return Ok(FollowTransition::Stop);
+        }
+
+        match follow_res {
+            Ok(rx) => Ok(FollowTransition::Live(rx)),
+            Err(tail) => {
+                self.advance_tail(tail);
+                Ok(FollowTransition::CatchUp)
+            }
+        }
     }
 
     fn on_batch(&mut self, batch: StoredReadBatch) -> StoredReadSessionOutput {
@@ -408,8 +493,32 @@ impl ReadSessionState {
         assert!(self.until.allow(last_position.timestamp));
         self.start_seq_num = last_position.seq_num + 1;
         self.limit = limit.remaining(count, bytes);
-        self.reset_wait_deadline();
+        self.wait.reset();
         StoredReadSessionOutput::Batch(batch)
+    }
+}
+
+enum FollowEvent {
+    Records(Vec<Metered<StoredSequencedRecord>>),
+    Heartbeat,
+    WaitExpired,
+    Lagged,
+    Closed,
+}
+
+async fn next_follow_event(
+    follow_rx: &mut broadcast::Receiver<Vec<Metered<StoredSequencedRecord>>>,
+    wait: WaitBudget,
+) -> FollowEvent {
+    tokio::select! {
+        biased;
+        msg = follow_rx.recv() => match msg {
+            Ok(records) => FollowEvent::Records(records),
+            Err(broadcast::error::RecvError::Lagged(_)) => FollowEvent::Lagged,
+            Err(broadcast::error::RecvError::Closed) => FollowEvent::Closed,
+        },
+        _ = new_heartbeat_sleep() => FollowEvent::Heartbeat,
+        _ = wait.expired() => FollowEvent::WaitExpired,
     }
 }
 
@@ -442,15 +551,6 @@ fn new_heartbeat_sleep() -> tokio::time::Sleep {
 #[cfg(test)]
 fn new_heartbeat_sleep() -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_millis(rand::random_range(5..15)))
-}
-
-async fn wait_sleep_until(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => {
-            std::future::pending::<()>().await;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1784,5 +1884,86 @@ mod tests {
             session.next().await.unwrap().unwrap(),
             ReadSessionOutput::Heartbeat(tail) if tail == expected_tail
         ));
+    }
+
+    #[rstest]
+    #[case::exact_limit_omits_heartbeat(ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 1), false)]
+    #[case::higher_limit_reaches_tail(ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 2), true)]
+    #[tokio::test]
+    async fn read_db_scan_splits_across_batch_max(
+        #[case] limit: ReadLimit,
+        #[case] expect_heartbeat: bool,
+    ) {
+        let db = create_empty_test_db().await;
+        let stream_id: StreamId = [11u8; 32].into();
+        let total = caps::RECORD_BATCH_MAX.count as u64 + 1;
+        let stored: Metered<s2_storage::record::StoredRecord> =
+            s2_storage::record::StoredRecord::Plaintext(
+                Record::try_from_parts(vec![], bytes::Bytes::from_static(b"x")).unwrap(),
+            )
+            .into();
+        let val = kv::stream_record_data::ser_value(stored.as_ref());
+        let mut batch = WriteBatch::new();
+        for seq_num in 0..total {
+            batch.put(
+                kv::stream_record_data::ser_key(
+                    stream_id,
+                    StreamPosition {
+                        seq_num,
+                        timestamp: 1000 + seq_num,
+                    },
+                ),
+                val.as_ref(),
+            );
+        }
+        db.write(batch).assert_durable().await;
+
+        let tail = StreamPosition {
+            seq_num: total,
+            timestamp: 1000 + total - 1,
+        };
+        let client = ScriptedFollowClient::new(
+            stream_id,
+            db.clone(),
+            tail,
+            Duration::ZERO,
+            [],
+            FollowStep::Ok,
+        );
+        let outputs: Vec<_> = read_session(
+            db,
+            client,
+            read_from_seq(0),
+            ReadEnd {
+                limit,
+                until: ReadUntil::Unbounded,
+                wait: None,
+            },
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+        let batch_lens: Vec<usize> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                StoredReadSessionOutput::Batch(b) => Some(b.records.len()),
+                StoredReadSessionOutput::Heartbeat(_) => None,
+            })
+            .collect();
+        assert_eq!(batch_lens, vec![caps::RECORD_BATCH_MAX.count, 1]);
+        let heartbeats: Vec<StreamPosition> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                StoredReadSessionOutput::Heartbeat(pos) => Some(*pos),
+                StoredReadSessionOutput::Batch(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            heartbeats,
+            if expect_heartbeat { vec![tail] } else { vec![] }
+        );
     }
 }

@@ -343,19 +343,16 @@ async fn merge_read_session(
                 );
                 acc.records.append(batch.records);
                 acc.tail = batch.tail;
-                // A live follow batch (`tail: Some(...)`) completes a unary long-poll immediately.
-                // A DB catch-up batch (`tail: None`, initial or post-lag) keeps draining until
-                // either the trailing `Heartbeat` supplies `tail` or the session ends on a bound.
-                if acc.tail.is_some() {
-                    break;
-                }
             }
             ReadSessionOutput::Heartbeat(pos) => {
                 acc.tail = Some(pos);
-                if !acc.records.is_empty() {
-                    break;
-                }
             }
+        }
+        // Complete as soon as we have both records and a tail (a live follow batch, or a DB
+        // catch-up followed by a tail heartbeat). Otherwise keep draining until a bound or wait
+        // expiry closes the session.
+        if !acc.records.is_empty() && acc.tail.is_some() {
+            break;
         }
     }
     Ok(acc)
