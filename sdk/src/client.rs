@@ -50,7 +50,7 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const H2_SEND_CHUNK_BYTES: usize = 16 * 1024;
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 const HTTP_BODY_MIN_SLACK_BYTES: usize = 4096;
 
@@ -3152,7 +3152,7 @@ mod tests {
 
     #[test]
     fn decompress_zstd_enforces_window_log_max() {
-        assert_eq!(compression::ZSTD_MAX_WINDOW_LOG, 24);
+        assert_eq!(compression::ZSTD_MAX_WINDOW_LOG, 23);
         let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
             let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
             encoder.window_log(window_log).unwrap();
@@ -3172,7 +3172,8 @@ mod tests {
         let err = decompress_body(&headers, exceeds_limit, MAX_RESPONSE_BYTES).unwrap_err();
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),
-            "expected ResponseCompression error for window_log=25, got {err:?}"
+            "expected ResponseCompression error for window_log={}, got {err:?}",
+            compression::ZSTD_MAX_WINDOW_LOG + 1
         );
 
         let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];

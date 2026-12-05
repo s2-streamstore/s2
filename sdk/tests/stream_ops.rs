@@ -15,6 +15,30 @@ fn past_millis(offset_ms: u64) -> u64 {
     now_millis().saturating_sub(offset_ms)
 }
 
+/// Assert that an at-tail unary `wait = 0` read returns `200` with empty records and `tail`
+/// (newer servers) or `416` with `tail` (older servers during rollout).
+fn assert_empty_at_tail(
+    result: Result<ReadBatch, ReadError>,
+    expected_seq_num: u64,
+    expected_timestamp: Option<u64>,
+) {
+    let tail = match result {
+        Ok(batch) => {
+            assert!(
+                batch.records.is_empty(),
+                "expected empty batch, got {batch:?}"
+            );
+            batch.tail.expect("at-tail empty batch must include tail")
+        }
+        Err(ReadError::ReadUnwritten(ReadUnwrittenError { tail, .. })) => tail,
+        Err(other) => panic!("expected empty batch or ReadUnwritten, got {other:?}"),
+    };
+    assert_eq!(tail.seq_num, expected_seq_num);
+    if let Some(ts) = expected_timestamp {
+        assert_eq!(tail.timestamp, ts);
+    }
+}
+
 #[test_context(S2Stream)]
 #[tokio_shared_rt::test(shared)]
 async fn append_and_check_tail(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
@@ -421,13 +445,10 @@ async fn read_from_tail_offset_variants(
         ])
         .await?;
 
-    let result = stream.read(ReadInput::new(ReadStart::TailOffset(0))).await;
-    assert_matches!(
-        result,
-        Err(ReadError::ReadUnwritten(ReadUnwrittenError {
-            tail: StreamPosition { seq_num: 5, .. },
-            ..
-        }))
+    assert_empty_at_tail(
+        stream.read(ReadInput::new(ReadStart::TailOffset(0))).await,
+        5,
+        None,
     );
 
     let batch = stream
@@ -522,40 +543,40 @@ async fn read_timestamp_bounds(stream: &S2Stream) -> Result<(), Box<dyn std::err
 async fn read_empty_and_beyond_tail_unary(
     stream: &S2Stream,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Empty stream: without wait -> ReadUnwritten(0, 0); with wait -> empty batch.
-    assert_matches!(
+    // Empty stream: without wait -> empty batch with tail (0, 0) (or 416 on older servers);
+    // with wait -> empty batch.
+    assert_empty_at_tail(
         stream.read(ReadInput::new(ReadStart::TAIL)).await,
-        Err(ReadError::ReadUnwritten(ReadUnwrittenError {
-            tail: StreamPosition {
-                seq_num: 0,
-                timestamp: 0,
-                ..
-            },
-            ..
-        }))
+        0,
+        Some(0),
     );
     let waited_empty = stream
         .read(ReadInput::new(ReadStart::TAIL).with_wait_secs(1))
         .await?;
     assert!(waited_empty.records.is_empty());
+    assert_eq!(waited_empty.tail, Some(StreamPosition::new(0, 0)));
 
-    // Beyond tail: without wait (with or without clamp) -> ReadUnwritten(1); with clamp + wait ->
-    // empty batch.
+    // Beyond tail: without clamp -> ReadUnwritten(1); with clamp -> empty batch with tail(1)
+    // (or 416 without wait on older servers).
     let ack = stream.append(AppendRecord::new("lorem")).await?;
     assert_eq!(ack.end.seq_num, 1);
 
-    for clamp in [false, true] {
-        let res = stream
-            .read(ReadInput::new(ReadStart::SeqNum(10)).with_clamp(clamp))
-            .await;
-        assert_matches!(
-            res,
-            Err(ReadError::ReadUnwritten(ReadUnwrittenError {
-                tail: StreamPosition { seq_num: 1, .. },
-                ..
-            }))
-        );
-    }
+    let unclamped = stream.read(ReadInput::new(ReadStart::SeqNum(10))).await;
+    assert_matches!(
+        unclamped,
+        Err(ReadError::ReadUnwritten(ReadUnwrittenError {
+            tail: StreamPosition { seq_num: 1, .. },
+            ..
+        }))
+    );
+
+    assert_empty_at_tail(
+        stream
+            .read(ReadInput::new(ReadStart::SeqNum(10)).with_clamp(true))
+            .await,
+        1,
+        Some(ack.tail.timestamp),
+    );
 
     let clamped_wait = stream
         .read(
@@ -565,6 +586,7 @@ async fn read_empty_and_beyond_tail_unary(
         )
         .await?;
     assert!(clamped_wait.records.is_empty());
+    assert_eq!(clamped_wait.tail, Some(ack.tail));
 
     Ok(())
 }

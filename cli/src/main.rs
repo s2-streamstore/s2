@@ -78,10 +78,41 @@ async fn main() -> miette::Result<ExitCode> {
     };
 
     let result = run(cli).await;
-    if passive_update_check && result.is_ok() {
-        update::notify(update_check).await;
+    match result {
+        Ok(outcome) => {
+            if passive_update_check && outcome.notify_update {
+                update::notify(update_check).await;
+            }
+            Ok(outcome.code)
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(result?)
+}
+
+struct RunOutcome {
+    code: ExitCode,
+    notify_update: bool,
+}
+
+impl RunOutcome {
+    const SUCCESS: Self = Self {
+        code: ExitCode::SUCCESS,
+        notify_update: true,
+    };
+
+    fn from_code(code: ExitCode) -> Self {
+        Self {
+            code,
+            notify_update: true,
+        }
+    }
+
+    fn interrupted() -> Self {
+        Self {
+            code: ExitCode::from(EXIT_CODE_SIGINT),
+            notify_update: false,
+        }
+    }
 }
 
 /// Whether the arguments ask for the help of `s2` itself. It takes no options of its own, so
@@ -232,7 +263,7 @@ fn print_token_removal(removal: access_token::TokenRemoval) {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, CliError> {
+async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
     let Some(command) = cli.command else {
         cli::command_with_top_level_help().print_help().ok();
         std::process::exit(0);
@@ -246,7 +277,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             )
             .with(tracing_subscriber::fmt::layer())
             .init();
-        return lite::run(args).await.map(|()| ExitCode::SUCCESS);
+        return lite::run(args).await.map(|()| RunOutcome::SUCCESS);
     }
 
     tracing_subscriber::registry()
@@ -262,19 +293,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
     if let Command::Login(args) = &command {
         login::login(args).await?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Logout(args) = &command {
         login::logout(args).await?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Auth(auth_cmd) = &command {
         match auth_cmd {
             AuthCommand::Login(args) => login::login(args).await?,
             AuthCommand::Logout(args) => login::logout(args).await?,
-            AuthCommand::Status => return auth::status().await,
+            AuthCommand::Status => return auth::status().await.map(RunOutcome::from_code),
             AuthCommand::Use { method } => {
                 let saved_path = select_auth_method(*method).await?;
                 let message = match method {
@@ -308,7 +339,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             },
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Config(config_cmd) = &command {
@@ -364,14 +395,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             }
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Update(args) = &command {
         update::apply::run(args)
             .await
             .map_err(|e| CliError::Update(e.to_string()))?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Apply(ApplyArgs { schema: true, .. }) = &command {
@@ -380,7 +411,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             "{}",
             serde_json::to_string_pretty(&schema).expect("valid schema")
         );
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Diff(args) = &command {
@@ -406,7 +437,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             CliError::SdkInit(e.into())
         }
     })?;
-    let mut exit_code = ExitCode::SUCCESS;
+    let mut run_outcome = RunOutcome::SUCCESS;
     let result: Result<(), CliError> = (async {
         match command {
         Command::Login(..)
@@ -582,7 +613,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let use_diff_exit_code = args.exit_code;
             let outcome = diff::run(&s2, args).await?;
             if use_diff_exit_code && outcome.has_differences {
-                exit_code = ExitCode::from(1);
+                run_outcome = RunOutcome::from_code(ExitCode::from(1));
             }
         }
 
@@ -687,8 +718,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
 
         Command::Trim(args) => {
+            let encryption_key = resolve_encryption_key(&args.encryption_key)?;
             let trim_point = args.trim_point;
-            let out = ops::trim(&s2, args).await?;
+            let out = ops::trim(&s2, args, encryption_key.as_ref()).await?;
             eprintln!(
                 "{}",
                 format!(
@@ -702,8 +734,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
 
         Command::Fence(args) => {
+            let encryption_key = resolve_encryption_key(&args.encryption_key)?;
             let fencing_token = args.new_fencing_token.clone();
-            let out = ops::fence(&s2, args).await?;
+            let out = ops::fence(&s2, args, encryption_key.as_ref()).await?;
             eprintln!(
                 "{}",
                 format!(
@@ -732,6 +765,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             };
 
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut shutdown_tx = Some(shutdown_tx);
             let acks = ops::append(
                 &s2,
                 record_stream,
@@ -744,12 +779,33 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     stream_config: (!args.stream_config.is_empty())
                         .then(|| args.stream_config.into()),
                 },
+                async move {
+                    let _ = shutdown_rx.await;
+                },
             );
             let mut acks = std::pin::pin!(acks);
             let mut last_printed_batch_end: Option<u64> = None;
+            let mut interrupt = InterruptSignal::new();
 
             loop {
                 select! {
+                    biased;
+
+                    _ = interrupt.recv() => {
+                        run_outcome = RunOutcome::interrupted();
+                        if let Some(tx) = shutdown_tx.take() {
+                            eprintln!(
+                                "{}",
+                                "■ [STOPPING] Flushing accepted records (Ctrl+C again to abort)"
+                                    .yellow()
+                                    .bold()
+                            );
+                            let _ = tx.send(());
+                        } else {
+                            eprintln!("{}", "■ [ABORTED]".red().bold());
+                            break;
+                        }
+                    }
                     ack = acks.next() => {
                         match ack {
                             Some(Ok(ack)) => {
@@ -773,10 +829,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             }
                             None => break, // Stream exhausted, all done
                         }
-                    }
-                    _ = tokio::signal::ctrl_c() => {
-                        eprintln!("{}", "■ [ABORTED]".red().bold());
-                        break;
                     }
                 }
             }
@@ -980,7 +1032,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     .await;
 
     result
-        .map(|()| exit_code)
+        .map(|()| run_outcome)
         .map_err(|err| err.with_token_source(token_source).with_target(target))
 }
 
@@ -1307,6 +1359,37 @@ fn print_metrics(
             }
             _ => {}
         }
+    }
+}
+
+const EXIT_CODE_SIGINT: u8 = 130;
+
+#[cfg(unix)]
+type PlatformInterrupt = tokio::signal::unix::Signal;
+#[cfg(windows)]
+type PlatformInterrupt = tokio::signal::windows::CtrlC;
+
+/// Persistent Ctrl+C / SIGINT listener that does not drop pending signals across `select!` polls
+/// and supports distinguishing the first (graceful) interrupt from a second (forced) interrupt.
+struct InterruptSignal(Option<PlatformInterrupt>);
+
+impl InterruptSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
+        let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        #[cfg(windows)]
+        let signal = tokio::signal::windows::ctrl_c().ok();
+        Self(signal)
+    }
+
+    async fn recv(&mut self) {
+        if let Some(signal) = self.0.as_mut()
+            && signal.recv().await.is_some()
+        {
+            return;
+        }
+        self.0 = None;
+        std::future::pending().await
     }
 }
 

@@ -107,8 +107,8 @@ impl TestEnv {
         }
     }
 
-    fn s2(&self) -> Command {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("s2"));
+    fn s2_std(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("s2"));
         cmd.env("HOME", self.home.path());
         cmd.env("XDG_CONFIG_HOME", self.home.path().join(".config"));
         cmd.env("APPDATA", self.home.path());
@@ -118,12 +118,30 @@ impl TestEnv {
             "S2_ACCOUNT_ENDPOINT",
             "S2_BASIN_ENDPOINT",
             "S2_COMPRESSION",
+            "S2_ENCRYPTION_KEY",
             "S2_SSL_NO_VERIFY",
             "S2_OAUTH_ISSUER",
         ] {
             cmd.env_remove(key);
         }
         cmd
+    }
+
+    fn s2(&self) -> Command {
+        Command::from_std(self.s2_std())
+    }
+
+    fn s2_std_at(&self, endpoint: &str) -> std::process::Command {
+        let mut cmd = self.s2_std();
+        cmd.env("S2_ACCESS_TOKEN", "test-token")
+            .env("S2_ACCOUNT_ENDPOINT", endpoint)
+            .env("S2_BASIN_ENDPOINT", endpoint)
+            .env("NO_COLOR", "1");
+        cmd
+    }
+
+    fn s2_at(&self, endpoint: &str) -> Command {
+        Command::from_std(self.s2_std_at(endpoint))
     }
 
     fn config_dir(&self) -> std::path::PathBuf {
@@ -691,6 +709,17 @@ struct StubServer {
 
 impl StubServer {
     fn start(handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        Self::start_async(move |method, uri| {
+            let res = handler(&method, &uri);
+            async move { res }
+        })
+    }
+
+    fn start_async<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, String)> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
         let endpoint = format!("http://{}", listener.local_addr().expect("stub address"));
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -724,7 +753,7 @@ impl StubServer {
                                                 .path_and_query()
                                                 .map(|pq| pq.as_str().to_owned())
                                                 .unwrap_or_else(|| "/".to_owned());
-                                            let (status, body) = handler(&method, &uri);
+                                            let (status, body) = handler(method, uri).await;
                                             Ok::<_, Infallible>(
                                                 hyper::Response::builder()
                                                     .status(status)
@@ -940,4 +969,467 @@ fn diff_and_apply_dry_run_use_basin_location_not_account_default() {
                 "= stream loc-basin/express-stream",
             )),
         );
+}
+
+#[derive(clap::Parser)]
+struct InProcessLiteCli {
+    #[command(flatten)]
+    args: s2_lite::server::LiteArgs,
+}
+
+fn shared_in_process_lite_endpoint() -> &'static str {
+    static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ENDPOINT.get_or_init(|| {
+        use std::io::{Read, Write};
+
+        use clap::Parser as _;
+
+        let mut last_error: Option<String> = None;
+        for _ in 0..5 {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind free port");
+            let addr = listener.local_addr().expect("local addr");
+            drop(listener);
+            let parsed = InProcessLiteCli::try_parse_from([
+                "lite",
+                "--bind-address",
+                "127.0.0.1",
+                "--port",
+                &addr.port().to_string(),
+                "--no-dashboard",
+            ])
+            .expect("parse in-process s2-lite args");
+            let (failed_tx, failed_rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("in-process s2-lite runtime");
+                rt.block_on(async move {
+                    let msg = match s2_lite::server::run(parsed.args).await {
+                        Ok(()) => "server exited unexpectedly".to_owned(),
+                        Err(err) => format!("{err:#}"),
+                    };
+                    let _ = failed_tx.send(msg);
+                });
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while std::time::Instant::now() < deadline {
+                if let Ok(err) = failed_rx.try_recv() {
+                    last_error = Some(err);
+                    break;
+                }
+                if let Ok(mut stream) =
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+                {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 64];
+                    if stream
+                        .write_all(
+                            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .is_ok()
+                        && let Ok(n) = stream.read(&mut buf)
+                        && buf[..n].starts_with(b"HTTP/1.1 200")
+                    {
+                        return format!("http://{addr}");
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        panic!(
+            "in-process s2-lite server did not become healthy (last error: {})",
+            last_error.as_deref().unwrap_or("timed out")
+        );
+    })
+}
+
+fn unique_test_basin(prefix: &str) -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("{prefix}-{}", &id[..12])
+}
+
+#[test]
+fn trim_and_fence_on_encrypted_stream_require_and_accept_encryption_key() {
+    const KEY_B64: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+
+    let endpoint = shared_in_process_lite_endpoint();
+    let env = TestEnv::new();
+    let s2 = || env.s2_at(endpoint);
+
+    let basin = unique_test_basin("enc-cli");
+    let uri = format!("s2://{basin}/cipher-stream");
+
+    s2().args(["basin", "create", &basin, "--stream-cipher", "aegis-256"])
+        .assert()
+        .success();
+    s2().args(["stream", "create", &uri]).assert().success();
+    s2().args(["append", &uri, "-k", KEY_B64])
+        .write_stdin("rec-0\nrec-1\nrec-2\n")
+        .assert()
+        .success();
+
+    s2().args(["trim", &uri, "2"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("missing encryption key"));
+    s2().args(["fence", &uri, "tok-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("missing encryption key"));
+
+    s2().args(["fence", &uri, "tok-1", "-k", KEY_B64])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "✓ [APPENDED] new fencing token \"tok-1\"",
+        ));
+
+    let key_file = env.home.path().join("enc.key");
+    std::fs::write(&key_file, format!("{KEY_B64}\n")).expect("write key file");
+    s2().args([
+        "fence",
+        &uri,
+        "tok-2",
+        "-f",
+        "tok-1",
+        "--encryption-key-file",
+        key_file.to_str().unwrap(),
+    ])
+    .assert()
+    .success()
+    .stderr(predicate::str::contains(
+        "✓ [APPENDED] new fencing token \"tok-2\"",
+    ));
+
+    s2().env("S2_ENCRYPTION_KEY", KEY_B64)
+        .args(["trim", &uri, "2", "-f", "tok-2"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("✓ [APPENDED] trim to 2"));
+
+    s2().args([
+        "read",
+        &uri,
+        "--seq-num",
+        "2",
+        "--count",
+        "10",
+        "-k",
+        KEY_B64,
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("rec-2"))
+    .stderr(
+        predicate::str::contains("new fencing token \"tok-1\"")
+            .and(predicate::str::contains("new fencing token \"tok-2\""))
+            .and(predicate::str::contains("trim to 2")),
+    );
+}
+
+#[rstest::rstest]
+#[case::parse(
+    "json",
+    b"{\"body\":\"first\"}\n{\"body\":\"second\"}\nnot-json\n{\"body\":\"after\"}\n".to_vec(),
+    "✓ [APPENDED] 0..2",
+    "Failed to parse input record",
+    "first\nsecond\n",
+)]
+#[case::io(
+    "text",
+    b"first\n\xff\xfe\nafter\n".to_vec(),
+    "✓ [APPENDED] 0..1",
+    "Failed to read input record",
+    "first\n",
+)]
+#[case::validation(
+    "text",
+    [b"first\n".as_slice(), &vec![b'x'; 2 * 1024 * 1024], b"\nafter\n".as_slice()].concat(),
+    "✓ [APPENDED] 0..1",
+    "Failed to append",
+    "first\n",
+)]
+fn append_mid_stream_error_flushes_preceding_records(
+    #[case] format: &str,
+    #[case] input: Vec<u8>,
+    #[case] expected_ack: &str,
+    #[case] expected_err: &str,
+    #[case] expected_stdout: &str,
+) {
+    let endpoint = shared_in_process_lite_endpoint();
+    let env = TestEnv::new();
+    let s2 = || env.s2_at(endpoint);
+
+    let basin = unique_test_basin("append-err");
+    let uri = format!("s2://{basin}/events");
+    s2().args(["basin", "create", &basin]).assert().success();
+    s2().args(["stream", "create", &uri]).assert().success();
+
+    let input_path = env.home.path().join("records.in");
+    std::fs::write(&input_path, input).expect("write input");
+
+    let started = std::time::Instant::now();
+    s2().args([
+        "append",
+        &uri,
+        "--format",
+        format,
+        "--linger",
+        "30s",
+        "-i",
+        input_path.to_str().unwrap(),
+    ])
+    .assert()
+    .failure()
+    .stderr(
+        predicate::str::contains(expected_ack)
+            .and(predicate::str::contains(expected_err))
+            .and(predicate::str::contains("Record Reader").not()),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "append should flush lingering records immediately on mid-stream error"
+    );
+
+    s2().args(["read", &uri, "--seq-num", "0", "--count", "10"])
+        .assert()
+        .success()
+        .stdout(expected_stdout.to_owned());
+}
+
+#[cfg(unix)]
+struct AppendChild {
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
+    line_rx: std::sync::mpsc::Receiver<String>,
+    stderr_reader: Option<JoinHandle<String>>,
+}
+
+#[cfg(unix)]
+impl AppendChild {
+    fn spawn(env: &TestEnv, endpoint: &str, args: &[&str]) -> Self {
+        use std::{
+            io::{BufRead, BufReader},
+            process::Stdio,
+        };
+
+        let mut cmd = env.s2_std_at(endpoint);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn s2 append");
+        let stdin = child.stdin.take().expect("child stdin");
+        let stderr = child.stderr.take().expect("child stderr");
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut all = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let line = line.expect("read stderr line");
+                all.push_str(&line);
+                all.push('\n');
+                let _ = line_tx.send(line);
+            }
+            all
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            line_rx,
+            stderr_reader: Some(stderr_reader),
+        }
+    }
+
+    fn write_stdin(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(bytes).expect("write stdin");
+        stdin.flush().expect("flush stdin");
+    }
+
+    fn wait_for_stderr(&self, needle: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self
+                .line_rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|e| panic!("timed out waiting for stderr `{needle}`: {e}"));
+            if line.contains(needle) {
+                return;
+            }
+        }
+    }
+
+    fn send_sigint(&self) {
+        let pid = self.child.as_ref().expect("child running").id();
+        let status = std::process::Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .expect("run kill -INT");
+        assert!(status.success(), "kill -INT {pid} failed: {status}");
+    }
+
+    fn finish(mut self) -> (std::process::ExitStatus, String) {
+        let mut child = self.child.take().expect("child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll s2 append") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(self.stdin.take());
+                let stderr = self
+                    .stderr_reader
+                    .take()
+                    .expect("stderr reader")
+                    .join()
+                    .expect("join stderr reader");
+                panic!("timed out waiting for s2 append to exit; stderr:\n{stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(self.stdin.take());
+        let stderr = self
+            .stderr_reader
+            .take()
+            .expect("stderr reader")
+            .join()
+            .expect("join stderr reader");
+        (status, stderr)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AppendChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(self.stdin.take());
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn append_ctrl_c_flushes_lingered_records_and_exits_sigint() {
+    let endpoint = shared_in_process_lite_endpoint();
+    let env = TestEnv::new();
+    let s2 = || env.s2_at(endpoint);
+
+    let basin = unique_test_basin("sigint-cli");
+    let uri = format!("s2://{basin}/events");
+    s2().args(["basin", "create", &basin]).assert().success();
+    s2().args(["stream", "create", &uri]).assert().success();
+
+    let mut child = AppendChild::spawn(&env, endpoint, &["append", &uri, "--linger", "30s"]);
+
+    // Write a full 1000-record batch first so we observe `✓ [APPENDED] 0..1000`, proving the
+    // process has started, connected, and installed its SIGINT handler.
+    let first_batch: String = (0..1000).map(|i| format!("b0-{i}\n")).collect();
+    child.write_stdin(first_batch.as_bytes());
+    child.wait_for_stderr("✓ [APPENDED] 0..1000");
+
+    // Write two more records that will stay lingered (30s linger) while stdin remains open,
+    // allowing generous headroom for the stdin reader thread to hand them to the producer.
+    child.write_stdin(b"lingered-1\nlingered-2\n");
+    std::thread::sleep(Duration::from_secs(1));
+
+    let sigint_sent = std::time::Instant::now();
+    child.send_sigint();
+    let (status, stderr_output) = child.finish();
+    let elapsed = sigint_sent.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "first Ctrl+C should flush immediately rather than waiting for 30s linger (took {elapsed:?}); stderr:\n{stderr_output}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "expected SIGINT exit code 130, got {status:?}; stderr:\n{stderr_output}"
+    );
+    assert!(
+        stderr_output.contains("■ [STOPPING]"),
+        "expected stopping message on stderr:\n{stderr_output}"
+    );
+    assert!(
+        stderr_output.contains("✓ [APPENDED] 1000..1002"),
+        "expected flushed ack for lingered records on stderr:\n{stderr_output}"
+    );
+    assert!(
+        !stderr_output.contains("■ [ABORTED]"),
+        "graceful drain should not print ABORTED:\n{stderr_output}"
+    );
+
+    s2().args(["read", &uri, "--seq-num", "1000", "--count", "10"])
+        .assert()
+        .success()
+        .stdout("lingered-1\nlingered-2\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn append_second_ctrl_c_aborts_stalled_drain_immediately() {
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+    let seen_tx = Arc::new(Mutex::new(Some(seen_tx)));
+    let server = StubServer::start_async(move |_, _| {
+        if let Some(tx) = seen_tx.lock().expect("lock").take() {
+            let _ = tx.send(());
+        }
+        std::future::pending()
+    });
+
+    let env = TestEnv::new();
+    let mut child = AppendChild::spawn(
+        &env,
+        &server.endpoint,
+        &["append", "s2://test-basin/stalled", "--linger", "0s"],
+    );
+    child.write_stdin(b"in-flight-record\n");
+    seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("stalling server did not receive append request");
+
+    // First Ctrl+C enters draining mode.
+    child.send_sigint();
+    child.wait_for_stderr("■ [STOPPING]");
+
+    // Second Ctrl+C aborts immediately and exits non-zero.
+    let second_sigint = std::time::Instant::now();
+    child.send_sigint();
+    let (status, stderr_output) = child.finish();
+    let abort_elapsed = second_sigint.elapsed();
+
+    assert!(
+        abort_elapsed < Duration::from_secs(5),
+        "second Ctrl+C should abort immediately (took {abort_elapsed:?}); stderr:\n{stderr_output}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "expected SIGINT exit code 130 on forced abort, got {status:?}; stderr:\n{stderr_output}"
+    );
+    assert!(
+        stderr_output.contains("■ [STOPPING]"),
+        "expected stopping message on stderr:\n{stderr_output}"
+    );
+    assert!(
+        stderr_output.contains("■ [ABORTED]"),
+        "expected aborted message on stderr:\n{stderr_output}"
+    );
+    assert!(
+        !stderr_output.contains("✓ [APPENDED]"),
+        "stalled record should not have been acked:\n{stderr_output}"
+    );
 }

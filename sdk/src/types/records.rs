@@ -902,7 +902,7 @@ impl ReadInput {
 
     /// Set the limit on number of records.
     ///
-    /// Defaults to `1000` for non-streaming [`read`](crate::S2Stream::read).
+    /// Defaults to `1000` for single-batch [`read`](crate::S2Stream::read).
     ///
     /// For [`read_session`](crate::S2Stream::read_session) and
     /// [`read_batch_session`](crate::S2Stream::read_batch_session), `count` must be at least `1`
@@ -918,7 +918,7 @@ impl ReadInput {
 
     /// Set the limit on total metered bytes of records.
     ///
-    /// Defaults to `1 MiB` for non-streaming [`read`](crate::S2Stream::read).
+    /// Defaults to `1 MiB` for single-batch [`read`](crate::S2Stream::read).
     ///
     /// For [`read_session`](crate::S2Stream::read_session) and
     /// [`read_batch_session`](crate::S2Stream::read_batch_session), `bytes` must be at least `1`
@@ -965,11 +965,11 @@ impl ReadInput {
 
     /// Set the retry policy for retryable failures (`T5b`).
     ///
-    /// Applies to unary [`S2Stream::read`](crate::S2Stream::read),
+    /// Applies to single-batch [`S2Stream::read`](crate::S2Stream::read),
     /// [`S2Stream::read_session`](crate::S2Stream::read_session), and
     /// [`S2Stream::read_batch_session`](crate::S2Stream::read_batch_session).
     /// Non-retryable failures and [`S2::close`](crate::S2::close) stop retries immediately;
-    /// dropping a unary `read` future cancels the call, whereas dropping a session `next()`
+    /// dropping a single-batch `read` future cancels the call, whereas dropping a session `next()`
     /// future cancels only that wait (closing or dropping the session stops it).
     ///
     /// Defaults to [`ReadRetryPolicy::Budgeted`].
@@ -1020,7 +1020,7 @@ impl ReadInput {
 /// Record that is durably sequenced on a stream.
 ///
 /// `body` and header `Bytes` slices may share the backing allocation they arrived in (for
-/// streaming reads, the decoded S2S frame or incoming transport buffer; for unary
+/// read sessions, the decoded S2S frame or incoming transport buffer; for single-batch
 /// [`read`](crate::S2Stream::read), the HTTP response body). Copy into an independent allocation
 /// (for example via `.to_vec()` or `Bytes::copy_from_slice`) if retaining small records long-term
 /// independently of their batch (`Bytes::clone` still shares the underlying buffer).
@@ -1112,13 +1112,17 @@ impl SequencedRecord {
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream.
     ///
-    /// It can be empty only for a [`read`](crate::S2Stream::read) operation when the
-    /// stop condition was already met.
+    /// Never empty on a [`read_batch_session`](crate::S2Stream::read_batch_session) batch.
+    /// On a [`read`](crate::S2Stream::read) operation, empty when no records match before
+    /// reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or
+    /// `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of
     /// the last record.
     ///
-    /// Present only when reading recent records or upon reaching the tail.
+    /// Included whenever a read reaches the tail without hitting a `count` or `bytes` limit (for
+    /// read sessions, on the batch or via `last_observed_tail`), as well as on non-empty batches
+    /// serving recent records.
     pub tail: Option<StreamPosition>,
 }
 

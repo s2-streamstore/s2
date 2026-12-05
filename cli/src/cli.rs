@@ -1054,6 +1054,9 @@ pub struct TrimArgs {
     /// Enforce that the sequence number issued to the first record matches.
     #[arg(short = 'm', long)]
     pub match_seq_num: Option<u64>,
+
+    #[command(flatten)]
+    pub encryption_key: EncryptionKeyArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1073,6 +1076,9 @@ pub struct FenceArgs {
     /// Enforce that the sequence number issued to this command matches.
     #[arg(short = 'm', long)]
     pub match_seq_num: Option<u64>,
+
+    #[command(flatten)]
+    pub encryption_key: EncryptionKeyArgs,
 }
 
 #[derive(Args, Debug)]

@@ -17,7 +17,7 @@ include = [
 ]
 
 [features]
-axum = ["dep:axum", "s2-common/axum"]
+axum = ["dep:axum", "dep:futures-util", "s2-common/axum"]
 utoipa = ["dep:utoipa", "s2-common/utoipa"]
 codegen = ["dep:prost-build"]
 
@@ -27,7 +27,7 @@ base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 flate2 = { workspace = true }
 futures-core = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, optional = true }
 http = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }

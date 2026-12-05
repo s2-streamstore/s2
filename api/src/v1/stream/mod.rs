@@ -182,23 +182,21 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
     /// Record count limit.
-    /// Non-streaming reads are capped by the default limit of 1000 records.
+    /// Single-batch reads are capped at 1000 records.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub count: Option<u64>,
     /// Metered bytes limit.
-    /// Non-streaming reads are capped by the default limit of 1 MiB.
+    /// Single-batch reads are capped at 1 MiB.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
     /// Since record timestamps never decrease, a read at the tail stops without waiting once `tail.timestamp >= until`.
     #[cfg_attr(feature = "utoipa", param(value_type = record::Timestamp, required = false))]
     pub until: Option<record::Timestamp>,
-    /// Duration in seconds to wait for new records.
-    /// The default duration is 0 if there is a bound on `count`, `bytes`, or `until`, and otherwise infinite.
-    /// Non-streaming reads are always bounded on `count` and `bytes`, so you can achieve long poll semantics by specifying a non-zero duration up to 60 seconds.
-    /// In the context of an SSE or S2S streaming read, the duration will bound how much time can elapse between records throughout the lifetime of the session.
-    /// When `wait` is 0 (explicitly or by default), a unary read that reaches the tail with no records returns `416` unless stopped first by `count`, `bytes`, or `until`.
-    /// When a streaming read ends cleanly at the tail without exhausting `count` or `bytes`, its final message carries `tail` (see `ReadBatch.tail`).
+    /// Duration in seconds to wait for new records at the tail.
+    /// Defaults to 0 when bounded by `count`, `bytes`, or `until`, and infinite otherwise.
+    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds.
+    /// Read sessions (SSE or S2S) apply `wait` as the maximum idle time between records across the session.
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,
 }
@@ -469,10 +467,10 @@ pub enum AppendConditionFailed {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-    /// This can only be empty in response to a unary read (i.e. not SSE), if the request cannot be satisfied without violating an explicit bound (`count`, `bytes`, `until`, or `wait`).
+    /// Never empty on an SSE `batch` event. On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
-    /// Present only when reading recent records or upon reaching the tail. On a `200` unary read that reaches the tail without exhausting the effective `count` or `bytes` limit, `tail` is always populated. On a streaming read, reaching the tail without exhausting `count` or `bytes` is always signaled by either a `batch` with `tail.seq_num` one past its last record or an immediate `ping` event carrying `tail` (both when switching to live following and as a final message before `[DONE]` when ending cleanly at the tail).
+    /// Included whenever a read reaches the tail without hitting a `count` or `bytes` limit (for read sessions, on the batch or a `ping` event), as well as on non-empty batches serving recent records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<StreamPosition>,
 }

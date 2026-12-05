@@ -1,20 +1,32 @@
-//! Bounded streaming HTTP request-body decompression (`gzip` and `zstd`).
+//! HTTP request-body decompression and unary response-body compression (`gzip` and `zstd`).
 
-use std::io::{self, Read as _};
+use std::{
+    future::{Ready, ready},
+    io::{self, Read as _},
+};
 
 use axum::{
     BoxError,
-    body::{Body, BodyDataStream},
-    extract::Request,
+    body::{Body, BodyDataStream, HttpBody as _},
+    extract::{FromRequestParts, Request},
     response::{IntoResponse, Response},
 };
 use bytes::{Buf as _, Bytes};
-use futures_util::{StreamExt as _, stream};
-use http::{HeaderValue, StatusCode, header};
+use futures_util::{
+    StreamExt as _,
+    future::{BoxFuture, Either},
+    stream,
+};
+use http::{HeaderValue, Method, StatusCode, header, request::Parts};
 
-use super::{ZstdDecoder, check_zstd_frame_start};
+use super::{
+    Encoding, THRESHOLD_BYTES, ZstdDecoder, check_zstd_frame_start, negotiate_accept_encoding,
+    trim_excess_capacity,
+};
 
 const DECODE_CHUNK_BYTES: usize = 16 * 1024;
+const RESPONSE_MIN_SLACK_BYTES: usize = 4096;
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const ACCEPTED_ENCODINGS: &str = "zstd,gzip";
 
 /// Rejection returned by [`decompress_request`] when `Content-Encoding` is unsupported.
@@ -45,15 +57,13 @@ impl IntoResponse for UnsupportedContentEncoding {
 
 /// Axum middleware layer type returned by [`request_decompression_layer`].
 pub type RequestDecompressionLayer = axum::middleware::MapRequestLayer<
-    fn(Request) -> std::future::Ready<Result<Request, UnsupportedContentEncoding>>,
+    fn(Request) -> Ready<Result<Request, UnsupportedContentEncoding>>,
     (),
     (Request,),
 >;
 
-fn decompress_request_ready(
-    req: Request,
-) -> std::future::Ready<Result<Request, UnsupportedContentEncoding>> {
-    std::future::ready(decompress_request(req))
+fn decompress_request_ready(req: Request) -> Ready<Result<Request, UnsupportedContentEncoding>> {
+    ready(decompress_request(req))
 }
 
 /// Returns a middleware layer that transparently decompresses `gzip` and `zstd` request bodies
@@ -62,13 +72,7 @@ pub fn request_decompression_layer() -> RequestDecompressionLayer {
     axum::middleware::map_request(decompress_request_ready as _)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamEncoding {
-    Gzip,
-    Zstd,
-}
-
-fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<StreamEncoding>, ()> {
+fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<Encoding>, ()> {
     let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
     let Some(first) = values.next() else {
         return Ok(None);
@@ -80,9 +84,9 @@ fn parse_content_encoding(headers: &http::HeaderMap) -> Result<Option<StreamEnco
     if raw.eq_ignore_ascii_case("identity") {
         Ok(None)
     } else if raw.eq_ignore_ascii_case("gzip") {
-        Ok(Some(StreamEncoding::Gzip))
+        Ok(Some(Encoding::Gzip))
     } else if raw.eq_ignore_ascii_case("zstd") {
-        Ok(Some(StreamEncoding::Zstd))
+        Ok(Some(Encoding::Zstd))
     } else {
         Err(())
     }
@@ -190,16 +194,16 @@ enum BodyDecoder {
 }
 
 impl BodyDecoder {
-    fn new(encoding: StreamEncoding, first_chunk: Bytes) -> io::Result<Self> {
+    fn new(encoding: Encoding, first_chunk: Bytes) -> io::Result<Self> {
         let reader = ChunkReader {
             chunk: first_chunk,
             eof: false,
         };
         match encoding {
-            StreamEncoding::Gzip => Ok(Self::Gzip(Box::new(flate2::bufread::MultiGzDecoder::new(
+            Encoding::Gzip => Ok(Self::Gzip(Box::new(flate2::bufread::MultiGzDecoder::new(
                 reader,
             )))),
-            StreamEncoding::Zstd => {
+            Encoding::Zstd => {
                 check_zstd_frame_start(reader.chunk[0])?;
                 Ok(Self::Zstd(ZstdDecoder::new(reader)?))
             }
@@ -222,14 +226,14 @@ impl BodyDecoder {
 }
 
 struct DecodeStreamState {
-    encoding: StreamEncoding,
+    encoding: Encoding,
     body: BodyDataStream,
     decoder: Option<BodyDecoder>,
     out_buf: Vec<u8>,
 }
 
 fn decode_body_stream(
-    encoding: StreamEncoding,
+    encoding: Encoding,
     body: BodyDataStream,
 ) -> impl futures_core::Stream<Item = Result<Bytes, BoxError>> {
     stream::try_unfold(
@@ -276,6 +280,197 @@ async fn next_decoded_chunk(
     }
 }
 
+/// Rejection returned by [`response_compression_layer`] when `Accept-Encoding` excludes
+/// `identity` and no supported compression coding is acceptable (`406 Not Acceptable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotAcceptable;
+
+impl IntoResponse for NotAcceptable {
+    fn into_response(self) -> Response {
+        Response::builder()
+            .status(StatusCode::NOT_ACCEPTABLE)
+            .header(header::VARY, HeaderValue::from_static("accept-encoding"))
+            .body(Body::empty())
+            .expect("valid response builder")
+    }
+}
+
+/// Request metadata extracted by [`response_compression_layer`] prior to invoking the inner
+/// service.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseCompressionRequest(Option<Encoding>);
+
+fn is_event_stream_request(headers: &http::HeaderMap) -> bool {
+    crate::mime::accept(headers)
+        .as_ref()
+        .is_some_and(crate::mime::is_event_stream)
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ResponseCompressionRequest {
+    type Rejection = NotAcceptable;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let encoding = match negotiate_accept_encoding(&parts.headers) {
+            Ok(encoding) => encoding,
+            // `s2s/proto` negotiates per-frame compression and `text/event-stream` is never
+            // HTTP-compressed, so do not reject them with HTTP-level 406.
+            Err(())
+                if is_s2s_request(&parts.headers) || is_event_stream_request(&parts.headers) =>
+            {
+                None
+            }
+            Err(()) => return Err(NotAcceptable),
+        };
+        // `HEAD` skips response-body compression while still setting `Vary: accept-encoding` on
+        // otherwise-eligible responses to match `GET` (RFC 9110 §9.3.2).
+        Ok(Self(if parts.method == Method::HEAD {
+            None
+        } else {
+            encoding
+        }))
+    }
+}
+
+/// Axum middleware layer type returned by [`response_compression_layer`].
+pub type ResponseCompressionLayer = axum::middleware::MapResponseLayer<
+    fn(
+        ResponseCompressionRequest,
+        Response,
+    ) -> Either<Ready<Response>, BoxFuture<'static, Response>>,
+    (),
+    (ResponseCompressionRequest,),
+>;
+
+/// Returns a middleware layer that compresses eligible unary HTTP responses with `zstd` or
+/// `gzip` based on `Accept-Encoding` negotiation (RFC 9110 §12.5.3), always preferring
+/// `zstd > gzip > identity` for explicitly advertised acceptable (`q > 0`) codings (wildcard `*`
+/// defaults to `identity` rather than guessing an unadvertised decoder).
+///
+/// - Only responses whose `body.size_hint().exact()` is within `[THRESHOLD_BYTES, 8 MiB]` are
+///   buffered and compressed; unknown-size streaming bodies and oversized responses pass through
+///   untouched without buffering. HTTP trailers on buffered responses are not forwarded.
+/// - Skips compressing `HEAD` requests (still appending `Vary: accept-encoding` when otherwise
+///   eligible), bodyless statuses (`1xx`, `204`, `205`, `304`), responses that already carry
+///   `Content-Encoding` or `Content-Range`, and `text/event-stream` / `s2s/proto` responses.
+/// - Sets `Vary: accept-encoding` (appending without duplicating case-insensitively) on every
+///   compression-eligible response, including `identity` and incompressible fallbacks.
+/// - Rejects unsatisfiable `Accept-Encoding` (e.g. `identity;q=0` or `*;q=0`) with `406 Not
+///   Acceptable` before invoking the inner service (bypassed for `Content-Type: s2s/proto` and
+///   `Accept: text/event-stream` requests). Once an encoding is negotiated, small or incompressible
+///   responses still fall back to uncompressed rather than failing post-handler.
+/// - Apply inside tracing, metrics, and CORS layers on an Axum router whose inner service returns
+///   `Response<axum::body::Body>` with `Error = Infallible`, so outer layers observe `406`
+///   responses and `size_hint().exact()` reaches this layer intact.
+pub fn response_compression_layer() -> ResponseCompressionLayer {
+    axum::middleware::map_response(compress_response_layer_fn as _)
+}
+
+fn is_streaming_content_type(headers: &http::HeaderMap) -> bool {
+    crate::mime::content_type(headers)
+        .as_ref()
+        .is_some_and(|mime| crate::mime::is_event_stream(mime) || crate::mime::is_s2s_proto(mime))
+}
+
+fn status_has_no_body(status: StatusCode) -> bool {
+    status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::RESET_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+}
+
+fn append_vary_accept_encoding(headers: &mut http::HeaderMap) {
+    let already_present = headers.get_all(header::VARY).iter().any(|value| {
+        value.as_bytes().split(|&b| b == b',').any(|token| {
+            let token = token.trim_ascii();
+            token == b"*" || token.eq_ignore_ascii_case(b"accept-encoding")
+        })
+    });
+    if !already_present {
+        headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+}
+
+fn response_exact_compressible_len(res: &Response) -> Option<usize> {
+    if status_has_no_body(res.status())
+        || res.headers().contains_key(header::CONTENT_ENCODING)
+        || res.headers().contains_key(header::CONTENT_RANGE)
+        || is_streaming_content_type(res.headers())
+    {
+        return None;
+    }
+    res.body()
+        .size_hint()
+        .exact()
+        .and_then(|len| usize::try_from(len).ok())
+        .filter(|len| (THRESHOLD_BYTES..=MAX_BUFFERED_RESPONSE_BYTES).contains(len))
+}
+
+fn compress_response_layer_fn(
+    ResponseCompressionRequest(encoding): ResponseCompressionRequest,
+    res: Response,
+) -> Either<Ready<Response>, BoxFuture<'static, Response>> {
+    let Some(exact_len) = response_exact_compressible_len(&res) else {
+        return Either::Left(ready(res));
+    };
+
+    let (mut parts, body) = res.into_parts();
+    append_vary_accept_encoding(&mut parts.headers);
+
+    let Some(encoding) = encoding else {
+        return Either::Left(ready(Response::from_parts(parts, body)));
+    };
+
+    Either::Right(Box::pin(compress_response_body(
+        parts, body, exact_len, encoding,
+    )))
+}
+
+async fn compress_response_body(
+    parts: http::response::Parts,
+    body: Body,
+    exact_len: usize,
+    encoding: Encoding,
+) -> Response {
+    let raw = match axum::body::to_bytes(body, exact_len).await {
+        Ok(raw) => raw,
+        Err(err) => {
+            let err_body = Body::from_stream(stream::once(ready(Err::<Bytes, _>(err))));
+            return Response::from_parts(parts, err_body);
+        }
+    };
+    compress_buffered_response(parts, raw, encoding, |data| {
+        encoding.compress_if_smaller(data)
+    })
+}
+
+fn compress_buffered_response(
+    mut parts: http::response::Parts,
+    raw: Bytes,
+    encoding: Encoding,
+    compress: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
+) -> Response {
+    if raw.len() < THRESHOLD_BYTES {
+        return Response::from_parts(parts, Body::from(raw));
+    }
+    match compress(&raw) {
+        Ok(Some(mut compressed)) => {
+            debug_assert!(compressed.len() < raw.len());
+            trim_excess_capacity(&mut compressed, RESPONSE_MIN_SLACK_BYTES);
+            parts.headers.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static(encoding.as_str()),
+            );
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(compressed.len()));
+            parts.headers.remove(header::ACCEPT_RANGES);
+            Response::from_parts(parts, Body::from(compressed))
+        }
+        Ok(None) | Err(_) => Response::from_parts(parts, Body::from(raw)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -285,6 +480,7 @@ mod tests {
     use flate2::{Compression, GzBuilder, write::GzEncoder};
     use futures_util::stream;
     use http::{Request, StatusCode, header};
+    use rstest::rstest;
 
     use super::*;
     use crate::compression::{ZSTD_MAX_WINDOW_LOG, tests::legacy_v07_zstd_frame};
@@ -543,7 +739,7 @@ mod tests {
 
     #[test]
     fn zstd_enforces_window_log_max_including_across_frames() {
-        assert_eq!(ZSTD_MAX_WINDOW_LOG, 24);
+        assert_eq!(ZSTD_MAX_WINDOW_LOG, 23);
         futures::executor::block_on(async {
             let payload = b"window log bound check";
 
@@ -720,5 +916,484 @@ mod tests {
                 );
             }
         });
+    }
+
+    fn get_req(accept_encoding: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("GET").uri("/test");
+        if let Some(ae) = accept_encoding {
+            builder = builder.header(header::ACCEPT_ENCODING, ae);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    fn decode_compressed(encoding: &str, data: &[u8]) -> Vec<u8> {
+        let mut decoded = Vec::new();
+        match encoding {
+            "zstd" => ZstdDecoder::new(data)
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap(),
+            "gzip" => flate2::bufread::MultiGzDecoder::new(data)
+                .read_to_end(&mut decoded)
+                .unwrap(),
+            other => panic!("unexpected encoding: {other}"),
+        };
+        decoded
+    }
+
+    async fn read_response_body(res: Response) -> Bytes {
+        body::to_bytes(res.into_body(), usize::MAX).await.unwrap()
+    }
+
+    async fn run_response_compression(
+        req: Request<Body>,
+        res: Response,
+    ) -> Result<Response, NotAcceptable> {
+        let (mut parts, _body) = req.into_parts();
+        let ctx = ResponseCompressionRequest::from_request_parts(&mut parts, &()).await?;
+        Ok(compress_response_layer_fn(ctx, res).await)
+    }
+
+    fn vary_values(res: &Response) -> Vec<&str> {
+        res.headers()
+            .get_all(header::VARY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect()
+    }
+
+    #[rstest]
+    #[case(Method::GET, "identity;q=0")]
+    #[case(Method::GET, "*;q=0")]
+    #[case(Method::GET, "br, identity;q=0")]
+    #[case(Method::GET, "br, *;q=0")]
+    #[case(Method::HEAD, "identity;q=0")]
+    fn response_compression_rejects_unsatisfiable_accept_encoding(
+        #[case] method: Method,
+        #[case] ae: &str,
+    ) {
+        futures::executor::block_on(async {
+            let req = Request::builder()
+                .method(method)
+                .uri("/v1/basins")
+                .header(header::ACCEPT_ENCODING, ae)
+                .body(Body::empty())
+                .unwrap();
+            let resp = run_response_compression(req, Response::new(Body::empty()))
+                .await
+                .expect_err("expected 406")
+                .into_response();
+            assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
+            assert_eq!(vary_values(&resp), vec!["accept-encoding"]);
+            assert!(read_response_body(resp).await.is_empty());
+        });
+    }
+
+    #[rstest]
+    #[case::s2s(Method::POST, header::CONTENT_TYPE, "s2s/proto", "*;q=0", "s2s/proto")]
+    #[case::sse(
+        Method::GET,
+        header::ACCEPT,
+        "text/event-stream",
+        "identity;q=0",
+        "text/event-stream"
+    )]
+    fn response_compression_bypasses_406_for_s2s_and_sse(
+        #[case] method: Method,
+        #[case] req_header: header::HeaderName,
+        #[case] req_header_val: &str,
+        #[case] ae: &str,
+        #[case] resp_content_type: &str,
+    ) {
+        futures::executor::block_on(async {
+            let req = Request::builder()
+                .method(method)
+                .uri("/v1/streams/s/records")
+                .header(req_header, req_header_val)
+                .header(header::ACCEPT_ENCODING, ae)
+                .body(Body::empty())
+                .unwrap();
+            let resp = run_response_compression(
+                req,
+                Response::builder()
+                    .header(header::CONTENT_TYPE, resp_content_type)
+                    .body(Body::from(vec![b'a'; 2048]))
+                    .unwrap(),
+            )
+            .await
+            .expect("streaming request should not be rejected with 406");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!resp.headers().contains_key(header::VARY));
+        });
+    }
+
+    #[test]
+    fn response_compression_skips_below_threshold() {
+        futures::executor::block_on(async {
+            let below = vec![b'a'; THRESHOLD_BYTES - 1];
+            let res = Response::builder()
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, below.len().to_string())
+                .body(Body::from(below.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(Some("zstd, gzip")), res)
+                .await
+                .unwrap();
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!out.headers().contains_key(header::VARY));
+            assert_eq!(out.headers()[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(
+                out.headers()[header::CONTENT_LENGTH],
+                below.len().to_string().as_str()
+            );
+            assert_eq!(read_response_body(out).await.as_ref(), below.as_slice());
+        });
+    }
+
+    #[rstest]
+    #[case("zstd", "zstd")]
+    #[case("gzip", "gzip")]
+    #[case("x-gzip", "gzip")]
+    fn response_compression_compresses_eligible_responses(
+        #[values(THRESHOLD_BYTES, 64 * 1024)] len: usize,
+        #[case] ae: &str,
+        #[case] expected_ce: &str,
+    ) {
+        futures::executor::block_on(async {
+            let raw: Vec<u8> = (0..len).map(|i| b'a' + (i % 4) as u8).collect();
+            let res = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, raw.len().to_string())
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::from(raw.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(Some(ae)), res)
+                .await
+                .unwrap();
+            assert_eq!(out.headers()[header::CONTENT_ENCODING], expected_ce);
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            assert!(!out.headers().contains_key(header::ACCEPT_RANGES));
+
+            let content_length: usize = out.headers()[header::CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let compressed = read_response_body(out).await;
+            assert_eq!(content_length, compressed.len());
+            assert!(compressed.len() < raw.len());
+
+            if expected_ce == "zstd" {
+                assert_eq!(
+                    zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                    Some(raw.len() as u64),
+                    "zstd frame must pledge exact uncompressed length"
+                );
+            }
+            assert_eq!(decode_compressed(expected_ce, &compressed), raw);
+            let compressed_len = compressed.len();
+            let compressed_cap = compressed.try_into_mut().unwrap().capacity();
+            assert!(
+                compressed_cap
+                    <= compressed_len + (compressed_len / 8).max(RESPONSE_MIN_SLACK_BYTES),
+                "retained excessive capacity {compressed_cap} for len {compressed_len}"
+            );
+        });
+    }
+
+    #[test]
+    fn response_compression_compresses_error_responses() {
+        futures::executor::block_on(async {
+            let err_body = vec![b'e'; 2048];
+            let res = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(err_body.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(Some("zstd")), res)
+                .await
+                .unwrap();
+            assert_eq!(out.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(out.headers()[header::CONTENT_ENCODING], "zstd");
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            let compressed = read_response_body(out).await;
+            assert_eq!(decode_compressed("zstd", &compressed), err_body);
+        });
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::identity(Some("identity"))]
+    #[case::excluded_codings(Some("zstd;q=0, gzip;q=0, identity"))]
+    fn response_compression_identity_sets_vary_without_compressing(#[case] ae: Option<&str>) {
+        futures::executor::block_on(async {
+            let raw = vec![b'a'; 2048];
+            let res = Response::builder()
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::from(raw.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(ae), res).await.unwrap();
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            assert_eq!(out.headers()[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(read_response_body(out).await.as_ref(), raw.as_slice());
+        });
+    }
+
+    #[rstest]
+    #[case("zstd")]
+    #[case("gzip")]
+    fn response_compression_incompressible_falls_back_with_vary(#[case] ae: &str) {
+        futures::executor::block_on(async {
+            let incompressible = crate::compression::tests::incompressible_bytes(4096);
+            let res = Response::builder()
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, incompressible.len().to_string())
+                .body(Body::from(incompressible.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(Some(ae)), res)
+                .await
+                .unwrap();
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            assert_eq!(out.headers()[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(
+                out.headers()[header::CONTENT_LENGTH],
+                incompressible.len().to_string().as_str()
+            );
+            assert_eq!(
+                read_response_body(out).await.as_ref(),
+                incompressible.as_slice()
+            );
+        });
+    }
+
+    #[test]
+    fn response_compression_compressor_error_falls_back_with_vary() {
+        futures::executor::block_on(async {
+            let raw = vec![b'a'; 2048];
+            let (mut parts, _) = Response::builder()
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(())
+                .unwrap()
+                .into_parts();
+            append_vary_accept_encoding(&mut parts.headers);
+            let out =
+                compress_buffered_response(parts, Bytes::from(raw.clone()), Encoding::Zstd, |_| {
+                    Err(io::Error::from(io::ErrorKind::OutOfMemory))
+                });
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            assert_eq!(out.headers()[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(read_response_body(out).await.as_ref(), raw.as_slice());
+        });
+    }
+
+    #[rstest]
+    #[case::empty(&[], &["accept-encoding"])]
+    #[case::appends_after_existing(&["origin"], &["origin", "accept-encoding"])]
+    #[case::dedups_case_insensitive(&["Accept-Encoding"], &["Accept-Encoding"])]
+    #[case::dedups_in_comma_list(
+        &["Origin, ACCEPT-ENCODING, Accept"],
+        &["Origin, ACCEPT-ENCODING, Accept"],
+    )]
+    #[case::does_not_match_substring(
+        &["X-Accept-Encoding"],
+        &["X-Accept-Encoding", "accept-encoding"],
+    )]
+    #[case::honors_wildcard(&["*"], &["*"])]
+    #[case::dedups_across_multiple_headers(
+        &["Origin", "accept-encoding"],
+        &["Origin", "accept-encoding"],
+    )]
+    fn response_compression_vary_appending_and_dedup(
+        #[case] initial: &[&'static str],
+        #[case] expected: &[&str],
+    ) {
+        let mut headers = http::HeaderMap::new();
+        for v in initial {
+            headers.append(header::VARY, HeaderValue::from_static(v));
+        }
+        append_vary_accept_encoding(&mut headers);
+        let actual: Vec<&str> = headers
+            .get_all(header::VARY)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::already_encoded(StatusCode::OK, header::CONTENT_ENCODING, "br", Some("br"))]
+    #[case::partial_content(
+        StatusCode::PARTIAL_CONTENT,
+        header::CONTENT_RANGE,
+        "bytes 0-2047/4096",
+        None
+    )]
+    fn response_compression_skips_preencoded_and_partial_responses(
+        #[case] status: StatusCode,
+        #[case] header_name: header::HeaderName,
+        #[case] header_val: &str,
+        #[case] expected_ce: Option<&str>,
+    ) {
+        futures::executor::block_on(async {
+            let payload = vec![b'a'; 2048];
+            let res = Response::builder()
+                .status(status)
+                .header(header_name, header_val)
+                .body(Body::from(payload.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(Some("zstd")), res)
+                .await
+                .unwrap();
+            assert_eq!(
+                out.headers()
+                    .get(header::CONTENT_ENCODING)
+                    .map(|v| v.to_str().unwrap()),
+                expected_ce
+            );
+            assert!(!out.headers().contains_key(header::VARY));
+            assert_eq!(read_response_body(out).await.as_ref(), payload.as_slice());
+        });
+    }
+
+    #[rstest]
+    #[case("text/event-stream")]
+    #[case("text/event-stream; charset=utf-8")]
+    #[case("TEXT/EVENT-STREAM")]
+    #[case("s2s/proto")]
+    #[case("S2S/PROTO")]
+    fn response_compression_skips_streaming_content_types(#[case] ct: &str) {
+        futures::executor::block_on(async {
+            let payload = vec![b'a'; 2048];
+            let res = Response::builder()
+                .header(header::CONTENT_TYPE, ct)
+                .body(Body::from(payload.clone()))
+                .unwrap();
+            let out = run_response_compression(get_req(Some("zstd")), res)
+                .await
+                .unwrap();
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!out.headers().contains_key(header::VARY));
+            assert_eq!(read_response_body(out).await.as_ref(), payload.as_slice());
+        });
+    }
+
+    #[test]
+    fn response_compression_passes_through_unknown_size_stream_without_polling() {
+        futures::executor::block_on(async {
+            let polled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let polled_clone = polled.clone();
+            let stream_body = Body::from_stream(stream::poll_fn(move |_| {
+                polled_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::task::Poll::Ready(None::<io::Result<Bytes>>)
+            }));
+            assert!(stream_body.size_hint().exact().is_none());
+            let out = run_response_compression(get_req(Some("zstd")), Response::new(stream_body))
+                .await
+                .unwrap();
+            assert!(
+                !polled.load(std::sync::atomic::Ordering::SeqCst),
+                "unknown-size streaming body must not be polled by response compression middleware"
+            );
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!out.headers().contains_key(header::VARY));
+        });
+    }
+
+    #[rstest]
+    #[case::eligible(2048, true)]
+    #[case::below_threshold(0, false)]
+    fn response_compression_head_skips_compression_and_sets_vary_when_eligible(
+        #[case] body_len: usize,
+        #[case] expect_vary: bool,
+    ) {
+        futures::executor::block_on(async {
+            let payload = vec![b'a'; body_len];
+            let req = Request::builder()
+                .method(Method::HEAD)
+                .uri("/test")
+                .header(header::ACCEPT_ENCODING, "zstd")
+                .body(Body::empty())
+                .unwrap();
+            let out = run_response_compression(req, Response::new(Body::from(payload.clone())))
+                .await
+                .unwrap();
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            if expect_vary {
+                assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            } else {
+                assert!(!out.headers().contains_key(header::VARY));
+            }
+            assert_eq!(read_response_body(out).await.as_ref(), payload.as_slice());
+        });
+    }
+
+    #[rstest]
+    #[case(StatusCode::CONTINUE)]
+    #[case(StatusCode::SWITCHING_PROTOCOLS)]
+    #[case(StatusCode::NO_CONTENT)]
+    #[case(StatusCode::RESET_CONTENT)]
+    #[case(StatusCode::NOT_MODIFIED)]
+    fn response_compression_skips_bodyless_statuses(#[case] status: StatusCode) {
+        futures::executor::block_on(async {
+            let res = Response::builder()
+                .status(status)
+                .body(Body::from(vec![b'a'; 2048]))
+                .unwrap();
+            let out = run_response_compression(get_req(Some("zstd")), res)
+                .await
+                .unwrap();
+            assert_eq!(out.status(), status);
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!out.headers().contains_key(header::VARY));
+        });
+    }
+
+    #[test]
+    fn response_compression_skips_responses_above_max_buffered_bytes() {
+        futures::executor::block_on(async {
+            let oversized_len = MAX_BUFFERED_RESPONSE_BYTES + 1;
+            let res = Response::new(Body::from(vec![0u8; oversized_len]));
+            let out = run_response_compression(get_req(Some("zstd")), res)
+                .await
+                .unwrap();
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!out.headers().contains_key(header::VARY));
+            assert_eq!(out.body().size_hint().exact(), Some(oversized_len as u64));
+        });
+    }
+
+    #[rstest]
+    #[case::stream_error(Body::from_stream(stream::once(ready(Err::<Bytes, _>(
+        io::Error::other("boom"),
+    )))))]
+    #[case::exceeds_exact_len(Body::from(vec![b'a'; 4096]))]
+    fn response_compression_propagates_body_read_errors(#[case] failing_body: Body) {
+        futures::executor::block_on(async {
+            let (mut parts, _) = Response::builder()
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(())
+                .unwrap()
+                .into_parts();
+            append_vary_accept_encoding(&mut parts.headers);
+            let out = compress_response_body(parts, failing_body, 2048, Encoding::Zstd).await;
+            assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
+            assert_eq!(out.headers()[header::ACCEPT_RANGES], "bytes");
+            body::to_bytes(out.into_body(), usize::MAX)
+                .await
+                .expect_err("body error must reach the caller");
+        });
+    }
+
+    #[test]
+    fn response_compression_layer_attaches_to_axum_router() {
+        let _router: axum::Router = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route_layer((response_compression_layer(), request_decompression_layer()));
     }
 }
