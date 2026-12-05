@@ -57,10 +57,10 @@ HTTP/2 connection pool:
 * Single-page listings (`list_*`) return a [`Page`](types::Page) with a `next_start_after()`
   cursor helper; full listings (`list_all_*`) return a lazy [`Listing`](types::Listing)
   (`Unpin` + `Stream` with an inherent `.next().await` method).
-* Configure optional per-stream [`EncryptionKey`](types::EncryptionKey) or create-on-first-use
-  [`StreamConfig`](types::StreamConfig) once on [`S2Stream`] via [`S2Stream::with_encryption_key`]
-  and [`S2Stream::with_stream_config`]; they apply to both appends and reads opened from that
-  handle.
+* Configure optional per-stream [`EncryptionKey`](types::EncryptionKey) (for appends and reads) or
+  create-on-first-use [`StreamConfig`](types::StreamConfig) (for appends, reads, and
+  [`S2Stream::check_tail`]) once on [`S2Stream`] via [`S2Stream::with_encryption_key`] and
+  [`S2Stream::with_stream_config`].
 * Basin and stream metrics are available directly via [`S2Basin::get_metrics`] and
   [`S2Stream::get_metrics`] (in addition to [`S2::get_account_metrics`], [`S2::get_basin_metrics`],
   and [`S2::get_stream_metrics`]).

@@ -14,7 +14,7 @@ use s2_common::{
     ValidationError,
     basin::BasinName,
     caps::RECORD_BATCH_MAX,
-    http::extract::Header,
+    http::extract::{Header, HeaderOpt},
     read_extent::ReadLimit,
     record::{Metered, MeteredSize as _},
     stream::{ReadBatch, ReadEnd, ReadFrom, ReadSessionOutput, ReadStart, StreamName},
@@ -50,9 +50,9 @@ struct SseDelivered {
     bytes: u64,
 }
 
-/// Adjusts the read bounds to resume after `last_event_id`, and returns the
-/// count/bytes already delivered so emitted event ids stay cumulative across
-/// reconnects.
+/// Adjusts the read bounds to resume after `last_event_id` (clearing `clamp` so resuming from a
+/// delivered position cannot silently clamp if the tail regressed), and returns the count/bytes
+/// already delivered so emitted event ids stay cumulative across reconnects.
 fn apply_last_event_id(
     mut start: ReadStart,
     mut end: v1t::stream::ReadEnd,
@@ -66,6 +66,7 @@ fn apply_last_event_id(
     }) = last_event_id
     {
         start.from = ReadFrom::SeqNum(seq_num.saturating_add(1));
+        start.clamp = false;
         end.count = end.count.map(|c| c.saturating_sub(count));
         end.bytes = end.bytes.map(|c| c.saturating_sub(bytes));
         delivered = SseDelivered { count, bytes };
@@ -99,9 +100,12 @@ pub struct CheckTailArgs {
     basin: BasinName,
     #[from_request(via(Path))]
     stream: StreamName,
+    stream_config: HeaderOpt<v1t::config::StreamConfigHeader>,
 }
 
 /// Check the tail.
+///
+/// Creates a missing stream if `create_stream_on_read` is enabled, applying `s2-stream-config`.
 #[cfg_attr(feature = "utoipa", utoipa::path(
     get,
     path = super::paths::streams::records::CHECK_TAIL,
@@ -113,8 +117,9 @@ pub struct CheckTailArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
-    params(v1t::StreamNamePathSegment),
+    params(v1t::StreamNamePathSegment, s2_api::data::S2StreamConfigHeader),
     servers(
         (url = super::paths::cloud_endpoints::BASIN, variables(
             ("basin" = (
@@ -125,10 +130,14 @@ pub struct CheckTailArgs {
 ))]
 pub async fn check_tail(
     State(backend): State<Backend>,
-    CheckTailArgs { basin, stream }: CheckTailArgs,
+    CheckTailArgs {
+        basin,
+        stream,
+        stream_config: HeaderOpt(stream_config),
+    }: CheckTailArgs,
 ) -> Result<Json<v1t::stream::TailResponse>, ServiceError> {
     let tail = backend
-        .open_for_check_tail(&basin, &stream)
+        .open_for_check_tail(&basin, &stream, stream_config.map_or_default(|h| h.0))
         .await?
         .check_tail()
         .await?;
@@ -171,12 +180,14 @@ pub struct ReadArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
     params(
         v1t::StreamNamePathSegment,
         s2_api::data::S2FormatHeader,
         s2_api::data::S2EncryptionKeyHeader,
         s2_api::data::S2StreamConfigHeader,
+        v1t::stream::sse::LastEventIdHeader,
         v1t::stream::ReadStart,
         v1t::stream::ReadEnd,
     ),
@@ -506,7 +517,7 @@ mod tests {
         stream::{
             proto,
             s2s::{self, FrameDecoder, SessionMessage},
-            sse::LastEventId,
+            sse::{LAST_EVENT_ID_HEADER, LastEventId},
         },
     };
     use s2_common::{
@@ -1203,6 +1214,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_tail_auto_creates_stream_with_stream_config_header() {
+        let basin_config = BasinConfig {
+            create_stream_on_append: false,
+            create_stream_on_read: true,
+            ..basin_config_with_create_stream_on_append()
+        };
+        let (app, backend, basin, stream) =
+            setup_app_without_stream("check-tail-create-config", basin_config).await;
+
+        let tail_uri = format!("/v1/streams/{stream}/records/tail");
+        let bad_response = send(
+            &app,
+            request_builder("GET", tail_uri.clone(), &basin)
+                .header(
+                    STREAM_CONFIG_HEADER.as_str(),
+                    r#"{"retention_policy":{"age":0}}"#,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_response.status(), StatusCode::BAD_REQUEST);
+        let bad_body = response_json(bad_response, "invalid check-tail header response").await;
+        assert_eq!(bad_body["code"], "bad_header");
+        assert_no_streams(&backend, &basin).await;
+
+        let response = send(
+            &app,
+            request_builder("GET", tail_uri, &basin)
+                .header(STREAM_CONFIG_HEADER.as_str(), STREAM_CONFIG_HEADER_VALUE)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response, "check-tail auto-create response").await;
+        assert_eq!(
+            body,
+            serde_json::json!({"tail": {"seq_num": 0, "timestamp": 0}})
+        );
+        let config = backend
+            .get_stream_config(basin, stream)
+            .await
+            .expect("get stream config");
+        assert_eq!(config, expected_auto_created_config());
+    }
+
+    #[tokio::test]
     async fn invalid_read_bounds_do_not_auto_create_stream() {
         let basin_config = BasinConfig {
             create_stream_on_read: true,
@@ -1800,6 +1859,22 @@ mod tests {
         )
         .await;
         assert_416(sse_resp, ack.end, "SSE beyond tail").await;
+
+        let sse_resumed_resp = send(
+            &app,
+            request_builder("GET", records_uri(&stream, "seq_num=0&clamp=true"), &basin)
+                .header(header::ACCEPT, "text/event-stream")
+                .header(LAST_EVENT_ID_HEADER.as_str(), "10,1,10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_416(
+            sse_resumed_resp,
+            ack.end,
+            "SSE Last-Event-Id beyond tail clears clamp",
+        )
+        .await;
     }
 
     #[tokio::test]
