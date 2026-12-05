@@ -186,7 +186,7 @@ impl AsRef<str> for DoneEventData {
     }
 }
 
-/// Payload of an SSE `error` event emitted when a streaming read terminates with an error, carrying the HTTP status code alongside the error details.
+/// Payload of an SSE `error` event emitted when a read session terminates with an error, carrying the HTTP status code alongside the error details.
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -1020,7 +1020,7 @@ impl ReadInput {
 /// Record that is durably sequenced on a stream.
 ///
 /// `body` and header `Bytes` slices may share the backing allocation they arrived in (for
-/// streaming reads, the decoded S2S frame or incoming transport buffer; for single-batch
+/// read sessions, the decoded S2S frame or incoming transport buffer; for single-batch
 /// [`read`](crate::S2Stream::read), the HTTP response body). Copy into an independent allocation
 /// (for example via `.to_vec()` or `Bytes::copy_from_slice`) if retaining small records long-term
 /// independently of their batch (`Bytes::clone` still shares the underlying buffer).
