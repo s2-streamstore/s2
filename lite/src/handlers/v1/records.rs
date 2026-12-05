@@ -212,7 +212,7 @@ pub async fn read(
                 .await?
                 .read(start, end)
                 .await?;
-            let batch = merge_read_session(session, end).await?;
+            let batch = merge_read_session(session).await?;
             match response_mime {
                 JsonOrProto::Json => Ok(Json(v1t::stream::json::serialize_read_batch(
                     format, &batch,
@@ -325,10 +325,7 @@ pub async fn read(
 
 async fn merge_read_session(
     session: impl Stream<Item = Result<ReadSessionOutput, ReadError>>,
-    end: ReadEnd,
 ) -> Result<ReadBatch, ServiceError> {
-    let may_follow = end.may_follow();
-    let until = end.until;
     let mut acc = ReadBatch {
         records: Metered::with_capacity(RECORD_BATCH_MAX.count),
         tail: None,
@@ -353,7 +350,7 @@ async fn merge_read_session(
             }
             ReadSessionOutput::Heartbeat(pos) => {
                 acc.tail = Some(pos);
-                if !acc.records.is_empty() || until.deny(pos.timestamp) || !may_follow {
+                if !acc.records.is_empty() {
                     break;
                 }
                 wait_mode = true;
@@ -1627,6 +1624,27 @@ mod tests {
         );
     }
 
+    async fn assert_empty_unary_proto_with_tail(
+        response: Response,
+        expected_tail: StreamPosition,
+        context: &str,
+    ) {
+        assert_eq!(response.status(), StatusCode::OK, "{context}: expected 200");
+        let bytes = body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read protobuf body");
+        let batch = proto::ReadBatch::decode(bytes).expect("decode protobuf batch");
+        assert!(
+            batch.records.is_empty(),
+            "{context}: expected empty records"
+        );
+        assert_eq!(
+            batch.tail,
+            Some(expected_tail.into()),
+            "{context}: tail mismatch"
+        );
+    }
+
     #[tokio::test]
     async fn streaming_no_wait_at_tail_emits_heartbeat_over_s2s_and_sse() {
         // Empty stream.
@@ -1854,14 +1872,8 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(proto_resp.status(), StatusCode::OK);
-        let proto_bytes = body::to_bytes(proto_resp.into_body(), usize::MAX)
-            .await
-            .expect("read empty protobuf body");
-        let proto_batch =
-            proto::ReadBatch::decode(proto_bytes).expect("decode empty protobuf batch");
-        assert!(proto_batch.records.is_empty());
-        assert_eq!(proto_batch.tail, Some(StreamPosition::MIN.into()));
+        assert_empty_unary_proto_with_tail(proto_resp, StreamPosition::MIN, "unary empty protobuf")
+            .await;
         // Empty stream strictly beyond tail without clamp -> 416 with StreamPosition::MIN.
         for query in ["seq_num=1", "timestamp=1"] {
             let resp = send(
@@ -1916,14 +1928,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(proto_resp.status(), StatusCode::OK);
-        let proto_bytes = body::to_bytes(proto_resp.into_body(), usize::MAX)
-            .await
-            .expect("read non-empty tail protobuf body");
-        let proto_batch =
-            proto::ReadBatch::decode(proto_bytes).expect("decode non-empty tail protobuf batch");
-        assert!(proto_batch.records.is_empty());
-        assert_eq!(proto_batch.tail, Some(ack.end.into()));
+        assert_empty_unary_proto_with_tail(proto_resp, ack.end, "unary at tail protobuf").await;
 
         // `timestamp == tail.timestamp` matches the last record and reports `tail`.
         let resp = send(
