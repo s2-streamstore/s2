@@ -3481,7 +3481,7 @@ async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
     assert_eq!(rbs.next().await.unwrap().unwrap().records.len(), 1);
     drop(rbs);
 
-    // 2. `check_tail` omits both `s2-stream-config` and `s2-encryption-key`.
+    // 2. `check_tail` sends `s2-stream-config` and omits `s2-encryption-key`.
     configured.check_tail().await.unwrap();
 
     // 3. Sibling handle omits both headers; calling `with_stream_config` again replaces config.
@@ -3515,8 +3515,9 @@ async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
     // check_tail
     assert!(entries[6].path.ends_with("/records/tail"));
     assert_eq!(
-        entries[6].stream_config, None,
-        "check_tail must omit s2-stream-config"
+        entries[6].stream_config.as_deref(),
+        Some(expected_v1),
+        "check_tail must carry compact s2-stream-config"
     );
     assert_eq!(
         entries[6].encryption_key, None,
