@@ -1962,7 +1962,7 @@ mod test {
 
     #[test]
     fn decompressed_enforces_zstd_window_log_max() {
-        assert_eq!(ZSTD_MAX_WINDOW_LOG, 24);
+        assert_eq!(ZSTD_MAX_WINDOW_LOG, 23);
         let encode_with_window_log = |window_log: u32, payload: &[u8]| -> Bytes {
             let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
             encoder.window_log(window_log).unwrap();

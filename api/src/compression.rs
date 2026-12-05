@@ -22,11 +22,12 @@ pub use self::http::{
 /// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
 pub const THRESHOLD_BYTES: usize = 1024;
 
-/// Maximum zstd decoder window log (2^24 = 16 MiB).
+/// Maximum zstd decoder window log (2^23 = 8 MiB).
 ///
-/// Covers standard streaming zstd encoders (e.g. 8 MiB default `windowLog=23`) while bounding
-/// decoder memory well below libzstd's 128 MiB default.
-pub const ZSTD_MAX_WINDOW_LOG: u32 = 24;
+/// Matches the RFC 9659 HTTP `zstd` content-coding ceiling (covering standard libzstd levels 1–19
+/// and Go `klauspost/compress/zstd` defaults) while bounding per-decoder memory well below
+/// libzstd's 128 MiB (`windowLog=27`) default.
+pub const ZSTD_MAX_WINDOW_LOG: u32 = 23;
 
 const ZSTD_LEVEL: i32 = 1;
 

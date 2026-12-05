@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn zstd_enforces_window_log_max_including_across_frames() {
-        assert_eq!(ZSTD_MAX_WINDOW_LOG, 24);
+        assert_eq!(ZSTD_MAX_WINDOW_LOG, 23);
         futures::executor::block_on(async {
             let payload = b"window log bound check";
 
