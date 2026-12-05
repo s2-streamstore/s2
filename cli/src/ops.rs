@@ -1,6 +1,8 @@
 use std::{ops::Range, time::Duration};
 
-use futures::{Stream, StreamExt, TryStreamExt, stream::FuturesOrdered};
+use futures::{
+    FutureExt, Stream, StreamExt, TryStreamExt, future::FusedFuture, stream::FuturesOrdered,
+};
 use s2_common::stream::StreamNamePrefix;
 use s2_sdk::{
     self as sdk, S2, S2Stream,
@@ -40,7 +42,7 @@ use crate::{
         ListAccessTokensArgs, ListBasinsArgs, ListNetworkPoliciesArgs, ListStreamsArgs, ReadArgs,
         ReconfigureBasinArgs, ReconfigureStreamArgs, TailArgs, TimeRangeArgs, TrimArgs,
     },
-    error::{CliError, OpKind},
+    error::{CliError, OpKind, RecordParseError},
     types::{BasinConfig, Interval, PermittedOperationGroups, S2BasinAndStreamUri, StreamConfig},
 };
 
@@ -692,8 +694,12 @@ pub async fn check_tail(s2: &S2, uri: S2BasinAndStreamUri) -> Result<StreamPosit
         .map_err(|e| CliError::op(OpKind::CheckTail, e))
 }
 
-pub async fn trim(s2: &S2, args: TrimArgs) -> Result<AppendAck, CliError> {
-    let stream = s2.basin(args.uri.basin).stream(args.uri.stream);
+pub async fn trim(
+    s2: &S2,
+    args: TrimArgs,
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<AppendAck, CliError> {
+    let stream = stream_with_encryption(s2, args.uri, encryption_key);
     append_command(
         &stream,
         CommandRecord::trim(args.trim_point),
@@ -704,8 +710,12 @@ pub async fn trim(s2: &S2, args: TrimArgs) -> Result<AppendAck, CliError> {
     .await
 }
 
-pub async fn fence(s2: &S2, args: FenceArgs) -> Result<AppendAck, CliError> {
-    let stream = s2.basin(args.uri.basin).stream(args.uri.stream);
+pub async fn fence(
+    s2: &S2,
+    args: FenceArgs,
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<AppendAck, CliError> {
+    let stream = stream_with_encryption(s2, args.uri, encryption_key);
     append_command(
         &stream,
         CommandRecord::fence(args.new_fencing_token),
@@ -788,100 +798,84 @@ fn open_producer(
     stream.producer(producer_config)
 }
 
-pub fn append<'a, S, E>(
+pub fn append<'a, S, F>(
     s2: &'a S2,
     records: S,
     uri: S2BasinAndStreamUri,
     encryption_key: Option<&'a EncryptionKey>,
     options: AppendOptions,
+    shutdown: F,
 ) -> impl Stream<Item = Result<RecordAck, CliError>> + Send + 'a
 where
-    S: Stream<Item = Result<AppendRecord, E>> + Send + Unpin + 'a,
-    E: std::error::Error + Send + Sync + 'static,
+    S: Stream<Item = Result<AppendRecord, RecordParseError>> + Send + Unpin + 'a,
+    F: Future<Output = ()> + Send + 'a,
 {
+    fn append_err(e: impl Into<crate::error::SdkError>) -> CliError {
+        CliError::op(OpKind::Append, e)
+    }
+
     let producer = open_producer(s2, uri, encryption_key, options);
 
-    async_stream::stream! {
-        let producer = match producer {
-            Ok(producer) => producer,
-            Err(e) => {
-                yield Err(CliError::op(OpKind::Append, e));
-                return;
-            }
-        };
+    async_stream::try_stream! {
+        let producer = producer.map_err(append_err)?;
         let mut records = records;
         let mut pending_acks = FuturesOrdered::new();
-        let mut stashed_record: Option<AppendRecord> = None;
-        let mut stashed_bytes: usize = 0;
+        let mut stashed: Option<AppendRecord> = None;
+        tokio::pin!(shutdown);
 
-        'inner: loop {
+        let terminal_err = loop {
             tokio::select! {
-                permit = producer.reserve(stashed_bytes), if stashed_record.is_some() => {
-                    match permit {
-                        Ok(permit) => {
-                            let record = stashed_record.take().unwrap();
-                            match permit.submit(record) {
-                                Ok(ticket) => pending_acks.push_back(ticket),
-                                Err(e) => {
-                                    yield Err(CliError::op(OpKind::Append, e));
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            yield Err(CliError::op(OpKind::Append, e));
-                            return;
-                        }
+                biased;
+
+                Some(res) = pending_acks.next(), if !pending_acks.is_empty() => match res {
+                    Ok(ack) => yield ack,
+                    Err(e) => break Err(append_err(e)),
+                },
+
+                permit = producer.reserve(stashed.as_ref().map_or(0, AppendRecord::metered_bytes)),
+                    if stashed.is_some() =>
+                {
+                    match permit.and_then(|p| p.submit(stashed.take().unwrap())) {
+                        Ok(ticket) => pending_acks.push_back(ticket),
+                        Err(e) => break Ok(Some(append_err(e))),
                     }
                 }
 
-                res = records.next(), if stashed_record.is_none() => {
-                    match res {
-                        Some(Ok(record)) => {
-                            if let Err(err) = record.validate() {
-                                yield Err(CliError::op(OpKind::Append, err));
-                                return;
-                            }
-                            stashed_bytes = record.metered_bytes();
-                            stashed_record = Some(record);
-                        }
-                        Some(Err(e)) => {
-                            yield Err(CliError::RecordReaderInit(e.to_string()));
-                            return;
-                        }
-                        None => {
-                            break 'inner;
-                        }
-                    }
-                }
+                _ = &mut shutdown => break Ok(None),
 
-                Some(res) = pending_acks.next() => {
-                    match res {
-                        Ok(ack) => yield Ok(ack),
-                        Err(e) => {
-                            yield Err(CliError::op(OpKind::Append, e));
-                            return;
-                        }
-                    }
-                }
+                res = records.next(), if stashed.is_none() => match res {
+                    Some(Ok(record)) => match record.validate() {
+                        Ok(()) => stashed = Some(record),
+                        Err(err) => break Ok(Some(append_err(err))),
+                    },
+                    Some(Err(e)) => break Ok(Some(CliError::RecordParse(e))),
+                    None => break Ok(None),
+                },
             }
-        }
+        }?;
 
-        let close_res = producer.close().await;
+        drop(records);
 
-        while let Some(res) = pending_acks.next().await {
-            match res {
-                Ok(ack) => yield Ok(ack),
-                Err(e) => {
-                    yield Err(CliError::op(OpKind::Append, e));
-                    return;
+        let close_fut = producer.close().fuse();
+        tokio::pin!(close_fut);
+        let mut close_res = None;
+
+        while !close_fut.is_terminated() || !pending_acks.is_empty() {
+            let ack = tokio::select! {
+                biased;
+
+                res = &mut close_fut, if !close_fut.is_terminated() => {
+                    close_res = Some(res);
+                    continue;
                 }
-            }
+
+                Some(res) = pending_acks.next(), if !pending_acks.is_empty() => res,
+            };
+            yield ack.map_err(append_err)?;
         }
 
-        if let Err(e) = close_res {
-            yield Err(CliError::op(OpKind::Append, e));
-        }
+        close_res.transpose().map_err(append_err)?;
+        terminal_err.map_or(Ok(()), Err)?;
     }
 }
 

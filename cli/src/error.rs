@@ -64,6 +64,10 @@ pub enum CliError {
     #[error("Failed to initialize a `Record Reader`! {0}")]
     RecordReaderInit(String),
 
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    RecordParse(#[from] RecordParseError),
+
     #[error("Failed to write records: {0}")]
     RecordWrite(String),
 
@@ -303,11 +307,11 @@ pub enum OpGroupsParseError {
     InvalidPermissionChar(char),
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Diagnostic)]
 pub enum RecordParseError {
-    #[error("Error reading: {0}")]
+    #[error("Failed to read input record")]
     Io(#[from] std::io::Error),
-    #[error("Error parsing: {0}")]
+    #[error("Failed to parse input record: {0}")]
     Parse(String),
 }
 
@@ -468,5 +472,27 @@ mod tests {
             CliError::Operation(OpKind::Read, wrapped_ni).with_target(Target::Local),
             CliError::NotImplemented(OpKind::Read, _)
         ));
+    }
+
+    #[rstest]
+    #[case::parse(
+        RecordParseError::Parse("expected value at line 1 column 1".to_owned()),
+        "Failed to parse input record",
+        "expected value at line 1 column 1"
+    )]
+    #[case::io(
+        RecordParseError::Io(std::io::Error::other("stream did not contain valid UTF-8")),
+        "Failed to read input record",
+        "stream did not contain valid UTF-8"
+    )]
+    fn record_parse_error_reports_parse_and_io_distinctly_without_duplication(
+        #[case] err: RecordParseError,
+        #[case] heading: &str,
+        #[case] detail: &str,
+    ) {
+        let rendered = format!("{:?}", miette::Report::new(CliError::from(err)));
+        assert!(rendered.contains(heading), "{rendered}");
+        assert_eq!(rendered.matches(detail).count(), 1, "{rendered}");
+        assert!(!rendered.contains("Record Reader"), "{rendered}");
     }
 }
