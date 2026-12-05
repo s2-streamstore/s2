@@ -150,8 +150,7 @@ async fn read_session<C: ReadStreamerClient>(
     let session = async_stream::try_stream! {
         'session: loop {
             // 1. Catch up from DB through `state.tail`.
-            let mut empty_scan = false;
-            if state.start_seq_num < state.tail.seq_num {
+            let empty_scan = if state.start_seq_num < state.tail.seq_num {
                 let mut delivered = false;
                 let mut scan =
                     DbScan::open(&db, stream_id, state.start_seq_num, state.tail.seq_num).await?;
@@ -171,8 +170,10 @@ async fn read_session<C: ReadStreamerClient>(
                     }
                 }
                 state.start_seq_num = state.tail.seq_num;
-                empty_scan = !delivered;
-            }
+                !delivered
+            } else {
+                false
+            };
 
             // 2. Hand off to live follow, or stop cleanly with a tail heartbeat.
             let follow_rx = if empty_scan && state.wait.is_expired() {
@@ -1721,6 +1722,7 @@ mod tests {
     async fn read_err_tail_catchup_with_records_resets_wait_budget() {
         let db = create_empty_test_db().await;
         let stream_id: StreamId = [10u8; 32].into();
+        let wait = Duration::from_millis(30);
         let client = ScriptedFollowClient::new(
             stream_id,
             db.clone(),
@@ -1732,37 +1734,51 @@ mod tests {
 
         // Each of the 3 `Err(tail)` catch-ups sleeps 20ms (< 30ms wait) and yields a real record,
         // resetting the wait budget each time so total catch-up time (60ms+) exceeds `wait` (30ms)
-        // without prematurely terminating the session.
-        let outputs: Vec<_> = read_session(
-            db,
-            client,
-            read_from_seq(0),
-            unbounded_wait_end(Duration::from_millis(30)),
-        )
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
+        // and the session still enters live follow with a fresh budget after the last batch.
+        let mut session = Box::pin(
+            read_session(db, client, read_from_seq(0), unbounded_wait_end(wait))
+                .await
+                .unwrap(),
+        );
 
-        let delivered: Vec<u64> = outputs
-            .iter()
-            .filter_map(|output| match output {
-                StoredReadSessionOutput::Batch(batch) => {
-                    Some(batch.records.iter().map(|r| r.position().seq_num))
-                }
-                StoredReadSessionOutput::Heartbeat(_) => None,
-            })
-            .flatten()
-            .collect();
+        let mut delivered = Vec::new();
+        let mut last_batch_at = None;
+        for _ in 0..3 {
+            let StoredReadSessionOutput::Batch(batch) = session.next().await.unwrap().unwrap()
+            else {
+                panic!("expected catch-up batch");
+            };
+            delivered.extend(batch.records.iter().map(|r| r.position().seq_num));
+            last_batch_at = Some(Instant::now());
+        }
         assert_eq!(delivered, vec![0, 1, 2]);
+        let last_batch_at = last_batch_at.unwrap();
+
+        let expected_tail = StreamPosition {
+            seq_num: 3,
+            timestamp: 3000,
+        };
+        assert!(matches!(
+            session.next().await.unwrap().unwrap(),
+            StoredReadSessionOutput::Heartbeat(tail) if tail == expected_tail
+        ));
+        let handoff_at = Instant::now();
         assert!(
-            matches!(
-                outputs.last(),
-                Some(StoredReadSessionOutput::Heartbeat(tail))
-                    if *tail == StreamPosition { seq_num: 3, timestamp: 3000 }
-            ),
-            "expected final heartbeat at tail (3, 3000), got {outputs:?}"
+            handoff_at < last_batch_at + wait,
+            "handoff heartbeat should arrive before the reset wait budget expires"
+        );
+
+        // Drain live follow until expiry; if `on_batch` had not reset the budget, the session
+        // would have stopped immediately at `handoff_at`.
+        while let Some(output) = session.next().await {
+            assert!(matches!(
+                output.unwrap(),
+                StoredReadSessionOutput::Heartbeat(tail) if tail == expected_tail
+            ));
+        }
+        assert!(
+            Instant::now() >= last_batch_at + wait && Instant::now() > handoff_at,
+            "session should stay live until the reset wait budget expires"
         );
     }
 
@@ -1813,10 +1829,11 @@ mod tests {
             assert_eq!(Instant::now(), resumed_at);
         } else {
             // Durable record appended while parked is still delivered (resetting the wait budget),
-            // followed by the catching-up heartbeat at `ack1.end`.
+            // followed by live follow at `ack1.end`.
             let ReadSessionOutput::Batch(batch) = session.next().await.unwrap().unwrap() else {
                 panic!("expected catch-up batch for record 1");
             };
+            let batch_at = Instant::now();
             let seq_nums: Vec<u64> = batch.records.iter().map(|r| r.position().seq_num).collect();
             assert_eq!(seq_nums, vec![1]);
             assert!(batch.tail.is_none());
@@ -1824,6 +1841,18 @@ mod tests {
                 session.next().await.unwrap().unwrap(),
                 ReadSessionOutput::Heartbeat(tail) if tail == ack1.end
             ));
+            // Must remain live (not close immediately) because delivering record 1 reset `wait`.
+            assert!(matches!(
+                session.next().await.unwrap().unwrap(),
+                ReadSessionOutput::Heartbeat(tail) if tail == ack1.end
+            ));
+            while let Some(output) = session.next().await {
+                assert!(matches!(
+                    output.unwrap(),
+                    ReadSessionOutput::Heartbeat(tail) if tail == ack1.end
+                ));
+            }
+            assert!(Instant::now() >= batch_at + wait);
         }
     }
 
@@ -1864,48 +1893,65 @@ mod tests {
         assert_eq!(seq_nums, (0..LAG_BURST as u64).collect::<Vec<_>>());
         assert!(batch.tail.is_none());
 
-        // Delivering the batch resets the wait budget, transitioning back to follow with a
-        // catching-up heartbeat.
+        // Delivering the batch resets the wait budget, transitioning back to live follow
+        // (handoff heartbeat followed by a periodic live heartbeat rather than immediate EOF).
+        assert!(matches!(
+            session.next().await.unwrap().unwrap(),
+            ReadSessionOutput::Heartbeat(tail) if tail == expected_tail
+        ));
         assert!(matches!(
             session.next().await.unwrap().unwrap(),
             ReadSessionOutput::Heartbeat(tail) if tail == expected_tail
         ));
     }
 
+    #[derive(Clone, Copy)]
+    enum SplitLimit {
+        Count(u64),
+        ExactTotalBytes,
+    }
+
     #[rstest]
-    #[case::count_exact_limit_omits_heartbeat(
+    #[case::count_split_exact_count_omits_heartbeat(
         caps::RECORD_BATCH_MAX.count as u64 + 1,
         1,
-        ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 1),
+        SplitLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 1),
         vec![caps::RECORD_BATCH_MAX.count, 1],
         false,
     )]
-    #[case::count_higher_limit_reaches_tail(
+    #[case::count_split_higher_count_reaches_tail(
         caps::RECORD_BATCH_MAX.count as u64 + 1,
         1,
-        ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 2),
+        SplitLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 2),
         vec![caps::RECORD_BATCH_MAX.count, 1],
         true,
     )]
-    #[case::bytes_exact_limit_omits_heartbeat(
+    #[case::bytes_split_exact_count_omits_heartbeat(
         3,
         400 * 1024,
-        ReadLimit::Count(3),
+        SplitLimit::Count(3),
         vec![2, 1],
         false,
     )]
-    #[case::bytes_higher_limit_reaches_tail(
+    #[case::bytes_split_higher_count_reaches_tail(
         3,
         400 * 1024,
-        ReadLimit::Count(4),
+        SplitLimit::Count(4),
         vec![2, 1],
         true,
+    )]
+    #[case::bytes_split_exact_bytes_omits_heartbeat(
+        3,
+        400 * 1024,
+        SplitLimit::ExactTotalBytes,
+        vec![2, 1],
+        false,
     )]
     #[tokio::test]
     async fn read_db_scan_splits_across_batch_max(
         #[case] total: u64,
         #[case] body_len: usize,
-        #[case] limit: ReadLimit,
+        #[case] split_limit: SplitLimit,
         #[case] expected_batch_lens: Vec<usize>,
         #[case] expect_heartbeat: bool,
     ) {
@@ -1916,6 +1962,10 @@ mod tests {
                 Record::try_from_parts(vec![], bytes::Bytes::from(vec![b'x'; body_len])).unwrap(),
             )
             .into();
+        let limit = match split_limit {
+            SplitLimit::Count(n) => ReadLimit::Count(n),
+            SplitLimit::ExactTotalBytes => ReadLimit::Bytes(stored.metered_size() as u64 * total),
+        };
         let val = kv::stream_record_data::ser_value(stored.as_ref());
         let mut batch = WriteBatch::new();
         for seq_num in 0..total {
