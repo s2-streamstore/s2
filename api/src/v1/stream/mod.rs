@@ -182,11 +182,11 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
     /// Record count limit.
-    /// Unary reads are capped at 1000 records.
+    /// Single-batch reads are capped at 1000 records.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub count: Option<u64>,
     /// Metered bytes limit.
-    /// Unary reads are capped at 1 MiB.
+    /// Single-batch reads are capped at 1 MiB.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
@@ -195,7 +195,7 @@ pub struct ReadEnd {
     pub until: Option<record::Timestamp>,
     /// Duration in seconds to wait for new records at the tail.
     /// Defaults to 0 when bounded by `count`, `bytes`, or `until`, and infinite otherwise.
-    /// Unary reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds.
+    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds.
     /// Streaming reads (SSE or S2S) apply `wait` as the maximum idle time between records across the session.
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,
@@ -467,10 +467,10 @@ pub enum AppendConditionFailed {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-    /// Never empty on an SSE `batch` event. On a unary read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
+    /// Never empty on an SSE `batch` event. On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
-    /// Always reported when a read reaches the tail without hitting its effective `count` or `bytes` limit—on the batch for unary reads, and via a batch with `tail.seq_num` one past its last record or a `ping` event for streaming reads. Also included on non-empty batches serving recent records; an empty unary batch carries `tail` only when the read reached the tail.
+    /// Always reported when a read reaches the tail without hitting its effective `count` or `bytes` limit—on the batch for single-batch reads, and via a batch with `tail.seq_num` one past its last record or a `ping` event for streaming reads. Also included on non-empty batches serving recent records; an empty single-batch read carries `tail` only when the read reached the tail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<StreamPosition>,
 }
