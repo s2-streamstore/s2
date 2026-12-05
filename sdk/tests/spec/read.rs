@@ -90,10 +90,11 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
     assert!(empty_batch.records.is_empty());
     assert_eq!(empty_batch.tail.unwrap().seq_num, 42);
 
-    // R2 + R3: explicit count/bytes/until/wait=0 serialized; 416 surfaces as ReadUnwrittenError.
+    // R2 + R3: explicit count/bytes/until/wait=0 serialized; beyond-tail 416 surfaces as
+    // ReadUnwrittenError.
     let err = stream
         .read(
-            ReadInput::new(ReadStart::TAIL)
+            ReadInput::new(ReadStart::SeqNum(100))
                 .with_count(10)
                 .with_bytes(1024)
                 .with_until(9999)
@@ -124,7 +125,8 @@ async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() 
         log[1].1
     );
     assert!(log[1].2, "C4: read must send s2-encryption-key");
-    // Call 3: explicit stop params
+    // Call 3: explicit start + stop params
+    assert_eq!(log[2].1.get("seq_num").map(String::as_str), Some("100"));
     assert_eq!(log[2].1.get("count").map(String::as_str), Some("10"));
     assert_eq!(log[2].1.get("bytes").map(String::as_str), Some("1024"));
     assert_eq!(log[2].1.get("until").map(String::as_str), Some("9999"));

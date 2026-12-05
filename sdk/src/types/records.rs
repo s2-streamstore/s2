@@ -1112,13 +1112,18 @@ impl SequencedRecord {
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream.
     ///
-    /// It can be empty only for a [`read`](crate::S2Stream::read) operation when the
-    /// stop condition was already met.
+    /// Never empty on a [`read_batch_session`](crate::S2Stream::read_batch_session) batch.
+    /// On a [`read`](crate::S2Stream::read) operation, empty when no records match before
+    /// reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or
+    /// `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of
     /// the last record.
     ///
-    /// Present only when reading recent records or upon reaching the tail.
+    /// Always reported when a read reaches the tail without hitting its effective `count` or
+    /// `bytes` limit, and also included on non-empty batches serving recent records. On a
+    /// [`read`](crate::S2Stream::read) operation, an empty batch carries `tail` only when the
+    /// read reached the tail.
     pub tail: Option<StreamPosition>,
 }
 

@@ -467,10 +467,10 @@ pub enum AppendConditionFailed {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-    /// Never empty on an SSE `batch` event. On a unary read, empty when no records match before reaching the tail or a `count`, `bytes`, or `until` bound.
+    /// Never empty on an SSE `batch` event. On a unary read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
-    /// Always reported when a read reaches the tail without hitting its `count` or `bytes` limit—on the batch for unary reads, and via the batch or a `ping` event for streaming reads. Also included when reading recent records.
+    /// Always reported when a read reaches the tail without hitting its effective `count` or `bytes` limit—on the batch for unary reads, and via a batch with `tail.seq_num` one past its last record or a `ping` event for streaming reads. Also included on non-empty batches serving recent records; an empty unary batch carries `tail` only when the read reached the tail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<StreamPosition>,
 }

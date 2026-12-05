@@ -1163,6 +1163,10 @@ mod tests {
             "{start}&{bound}&wait={wait}: {body}"
         );
         assert_eq!(body["records"], serde_json::json!([]));
+        assert!(
+            body.get("tail").is_none(),
+            "{start}&{bound}&wait={wait}: zero limit should omit tail, got {body}"
+        );
     }
 
     #[tokio::test]
@@ -1821,7 +1825,12 @@ mod tests {
             OptionalStreamConfig::default(),
         )
         .await;
-        for query in ["seq_num=0", "tail_offset=0", "seq_num=10&clamp=true"] {
+        for query in [
+            "seq_num=0",
+            "timestamp=0",
+            "tail_offset=0",
+            "seq_num=10&clamp=true",
+        ] {
             let resp = send(
                 &empty_app,
                 request_builder("GET", records_uri(&empty_stream, query), &empty_basin)
@@ -1836,6 +1845,23 @@ mod tests {
             )
             .await;
         }
+        // Empty stream over protobuf preserves `tail: Some((0, 0))` (not omitted).
+        let proto_resp = send(
+            &empty_app,
+            request_builder("GET", records_uri(&empty_stream, "seq_num=0"), &empty_basin)
+                .header(header::ACCEPT, "application/protobuf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(proto_resp.status(), StatusCode::OK);
+        let proto_bytes = body::to_bytes(proto_resp.into_body(), usize::MAX)
+            .await
+            .expect("read empty protobuf body");
+        let proto_batch =
+            proto::ReadBatch::decode(proto_bytes).expect("decode empty protobuf batch");
+        assert!(proto_batch.records.is_empty());
+        assert_eq!(proto_batch.tail, Some(StreamPosition::MIN.into()));
         // Empty stream strictly beyond tail without clamp -> 416 with StreamPosition::MIN.
         for query in ["seq_num=1", "timestamp=1"] {
             let resp = send(
@@ -1882,6 +1908,38 @@ mod tests {
             .await;
             assert_empty_unary_with_tail(resp, ack.end, &format!("unary at tail `{query}`")).await;
         }
+        let proto_resp = send(
+            &app,
+            request_builder("GET", records_uri(&stream, "tail_offset=0"), &basin)
+                .header(header::ACCEPT, "application/protobuf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(proto_resp.status(), StatusCode::OK);
+        let proto_bytes = body::to_bytes(proto_resp.into_body(), usize::MAX)
+            .await
+            .expect("read non-empty tail protobuf body");
+        let proto_batch =
+            proto::ReadBatch::decode(proto_bytes).expect("decode non-empty tail protobuf batch");
+        assert!(proto_batch.records.is_empty());
+        assert_eq!(proto_batch.tail, Some(ack.end.into()));
+
+        // `timestamp == tail.timestamp` matches the last record and reports `tail`.
+        let resp = send(
+            &app,
+            request_builder("GET", records_uri(&stream, "timestamp=2000"), &basin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = response_json(resp, "unary timestamp at tail response").await;
+        let records = body["records"].as_array().expect("records array");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["seq_num"], 1);
+        assert_eq!(body["tail"]["seq_num"], ack.end.seq_num);
+        assert_eq!(body["tail"]["timestamp"], ack.end.timestamp);
 
         // Strictly beyond tail without clamp -> 416 with tail.
         for query in ["seq_num=10", "timestamp=9999"] {
@@ -1895,8 +1953,13 @@ mod tests {
             assert_416(resp, ack.end, &format!("unary beyond tail `{query}`")).await;
         }
 
-        // `until` or `bytes` cutting off before first record -> 200 OK empty without `tail`.
-        for query in ["seq_num=0&until=500", "seq_num=0&bytes=1"] {
+        // Pre-tail cutoffs or zero limits (including at tail) -> 200 OK empty without `tail`.
+        for query in [
+            "seq_num=0&until=500",
+            "seq_num=0&bytes=1",
+            "seq_num=2&count=0",
+            "seq_num=2&bytes=0",
+        ] {
             let resp = send(
                 &app,
                 request_builder("GET", records_uri(&stream, query), &basin)
@@ -1927,24 +1990,33 @@ mod tests {
         assert_eq!(body["tail"]["seq_num"], 2);
         assert_eq!(body["tail"]["timestamp"], 2000);
 
-        // Count-bounded stopping before tail -> 200 OK without tail.
-        let resp = send(
-            &app,
-            request_builder(
-                "GET",
-                records_uri(&stream, "seq_num=0&count=1&wait=0"),
-                &basin,
+        // Count-bounded stopping before or exactly on tail -> 200 OK without tail.
+        for (query, expected_len) in [
+            ("seq_num=0&count=1&wait=0", 1),
+            ("seq_num=0&count=2&wait=0", 2),
+        ] {
+            let resp = send(
+                &app,
+                request_builder("GET", records_uri(&stream, query), &basin)
+                    .body(Body::empty())
+                    .unwrap(),
             )
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = response_json(resp, "unary bounded response").await;
-        assert_eq!(body["records"].as_array().map(Vec::len), Some(1));
-        assert!(body.get("tail").is_none());
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "query `{query}`");
+            let body = response_json(resp, "unary bounded response").await;
+            assert_eq!(
+                body["records"].as_array().map(Vec::len),
+                Some(expected_len),
+                "query `{query}`"
+            );
+            assert!(
+                body.get("tail").is_none(),
+                "query `{query}` should omit tail"
+            );
+        }
 
-        // Fully trimmed stream -> 200 OK with empty records and tail.
+        // Fully trimmed stream -> 200 OK with empty records and tail (including `timestamp ==
+        // tail.timestamp`).
         let trim_ack = append_records(
             &backend,
             &basin,
@@ -1953,14 +2025,29 @@ mod tests {
         )
         .await;
         while backend.clone().tick_stream_trim().await.expect("trim tick") {}
+        for query in ["seq_num=0", "timestamp=3000"] {
+            let resp = send(
+                &app,
+                request_builder("GET", records_uri(&stream, query), &basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_empty_unary_with_tail(
+                resp,
+                trim_ack.end,
+                &format!("unary across trimmed gap `{query}`"),
+            )
+            .await;
+        }
         let resp = send(
             &app,
-            request_builder("GET", records_uri(&stream, "seq_num=0"), &basin)
+            request_builder("GET", records_uri(&stream, "timestamp=3001"), &basin)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_empty_unary_with_tail(resp, trim_ack.end, "unary across trimmed gap").await;
+        assert_416(resp, trim_ack.end, "unary trimmed timestamp beyond tail").await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1987,11 +2074,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = response_json(resp, "unary wait expiry body").await;
-        assert_eq!(body["records"], serde_json::json!([]));
-        assert_eq!(body["tail"]["seq_num"], initial_ack.end.seq_num);
-        assert_eq!(body["tail"]["timestamp"], initial_ack.end.timestamp);
+        assert_empty_unary_with_tail(resp, initial_ack.end, "unary wait expiry").await;
 
         // 2. Record appended during wait -> wakes and returns 200 OK with the new record and tail.
         let append_task = tokio::spawn({
@@ -2046,21 +2129,8 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert_eq!(resp.status(), StatusCode::OK, "unary query `{query}`");
-            let body = response_json(resp, "unary empty until response").await;
-            assert_eq!(
-                body["records"],
-                serde_json::json!([]),
-                "unary query `{query}`"
-            );
-            assert_eq!(
-                body["tail"]["seq_num"], expected_tail.seq_num,
-                "unary query `{query}`"
-            );
-            assert_eq!(
-                body["tail"]["timestamp"], expected_tail.timestamp,
-                "unary query `{query}`"
-            );
+            assert_empty_unary_with_tail(resp, expected_tail, &format!("unary query `{query}`"))
+                .await;
 
             // S2S + SSE: catching-up tail heartbeat / ping before clean EOF / [DONE].
             assert_streaming_tail_heartbeat(app, basin, stream, query, expected_tail).await;
