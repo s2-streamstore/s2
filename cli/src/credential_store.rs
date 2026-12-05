@@ -35,11 +35,11 @@ impl CredentialKind {
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum CredentialStoreError {
-    #[error("The OS credential store is unavailable: {0}")]
+    #[error("The OS credential store is unavailable: {message}")]
     #[diagnostic(help(
-        "Unlock or enable the OS credential store and retry. To explicitly use a private plaintext file, pass `--insecure-storage`."
+        "Unlock or enable the OS credential store and retry. To explicitly use a private plaintext file, pass `--insecure-storage` (e.g. `s2 login --insecure-storage` or `s2 auth access-token set --insecure-storage`)."
     ))]
-    SecureStorageUnavailable(String),
+    SecureStorageUnavailable { message: String, transient: bool },
 
     #[error("Failed to access the OS credential store: {0}")]
     CredentialStore(String),
@@ -74,12 +74,16 @@ pub enum CredentialStoreError {
 
 impl CredentialStoreError {
     pub fn is_transient(&self) -> bool {
-        matches!(
-            self,
-            Self::SecureStorageUnavailable(_)
-                | Self::CredentialStore(_)
-                | Self::CredentialFile { .. }
-        )
+        match self {
+            Self::SecureStorageUnavailable { transient, .. } => *transient,
+            Self::CredentialFile { .. } => true,
+            Self::CredentialStore(_)
+            | Self::CredentialNotFound
+            | Self::InvalidPath
+            | Self::Config(_) => false,
+            #[cfg(unix)]
+            Self::UnsafeCredentialFile(_) => false,
+        }
     }
 }
 
@@ -93,12 +97,10 @@ pub fn save(
         CredentialStore::Keyring => {
             let value = std::str::from_utf8(bytes)
                 .expect("credential JSON serialization always produces valid UTF-8");
-            let entry = keyring_entry(kind, credential_id).map_err(|error| {
-                CredentialStoreError::SecureStorageUnavailable(error.to_string())
-            })?;
+            let entry = keyring_entry(kind, credential_id)?;
             entry
                 .set_password(value)
-                .map_err(|error| CredentialStoreError::SecureStorageUnavailable(error.to_string()))
+                .map_err(|error| map_keyring_error(error, None))
         }
         CredentialStore::File => {
             write_private_file(&credential_file_path(kind, credential_id)?, bytes)
@@ -113,14 +115,13 @@ pub fn load(
 ) -> Result<Vec<u8>, CredentialStoreError> {
     match store {
         CredentialStore::Keyring => {
-            let entry = keyring_entry(kind, credential_id)
-                .map_err(|error| CredentialStoreError::CredentialStore(error.to_string()))?;
+            let entry = keyring_entry(kind, credential_id)?;
             entry
                 .get_password()
                 .map(String::into_bytes)
                 .map_err(|error| match error {
                     keyring::Error::NoEntry => CredentialStoreError::CredentialNotFound,
-                    error => CredentialStoreError::CredentialStore(error.to_string()),
+                    error => map_keyring_error(error, None),
                 })
         }
         CredentialStore::File => {
@@ -147,11 +148,10 @@ pub fn delete(
 ) -> Result<(), CredentialStoreError> {
     match store {
         CredentialStore::Keyring => {
-            let entry = keyring_entry(kind, credential_id)
-                .map_err(|error| CredentialStoreError::CredentialStore(error.to_string()))?;
+            let entry = keyring_entry(kind, credential_id)?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(error) => Err(CredentialStoreError::CredentialStore(error.to_string())),
+                Err(error) => Err(map_keyring_error(error, None)),
             }
         }
         CredentialStore::File => {
@@ -205,8 +205,36 @@ pub fn credential_location(
 fn keyring_entry(
     kind: CredentialKind,
     credential_id: &str,
-) -> Result<keyring::Entry, keyring::Error> {
+) -> Result<keyring::Entry, CredentialStoreError> {
     keyring::Entry::new(KEYRING_SERVICE, &keyring_account(kind, credential_id))
+        .map_err(|error| map_keyring_error(error, keyring::Entry::store_status().as_ref().err()))
+}
+
+fn map_keyring_error(
+    error: keyring::Error,
+    store_init_error: Option<&keyring::Error>,
+) -> CredentialStoreError {
+    match error {
+        // `keyring` v1 initializes the platform store once in a process-wide LazyLock; a
+        // `NoDefaultStore` error is permanent for the lifetime of this process.
+        keyring::Error::NoDefaultStore => CredentialStoreError::SecureStorageUnavailable {
+            message: store_init_error.map_or_else(|| error.to_string(), ToString::to_string),
+            transient: false,
+        },
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+            CredentialStoreError::SecureStorageUnavailable {
+                message: error.to_string(),
+                transient: true,
+            }
+        }
+        keyring::Error::NotSupportedByStore(_) | keyring::Error::TooLong(_, _) => {
+            CredentialStoreError::SecureStorageUnavailable {
+                message: error.to_string(),
+                transient: false,
+            }
+        }
+        error => CredentialStoreError::CredentialStore(error.to_string()),
+    }
 }
 
 fn keyring_account(kind: CredentialKind, credential_id: &str) -> String {
@@ -365,12 +393,96 @@ fn sync_directory(_path: &Path) -> Result<(), CredentialStoreError> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use rstest::rstest;
 
     use super::*;
 
+    #[rstest]
+    #[case::no_default_store(keyring::Error::NoDefaultStore, true, false)]
+    #[case::no_storage_access(
+        keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        true,
+        true
+    )]
+    #[case::platform_failure(
+        keyring::Error::PlatformFailure(Box::new(std::io::Error::other("daemon failed"))),
+        true,
+        true
+    )]
+    #[case::not_supported(
+        keyring::Error::NotSupportedByStore("unsupported".to_owned()),
+        true,
+        false
+    )]
+    #[case::too_long(keyring::Error::TooLong("password".to_owned(), 2560), true, false)]
+    #[case::bad_encoding(keyring::Error::BadEncoding(b"secret".to_vec()), false, false)]
+    #[case::bad_data_format(
+        keyring::Error::BadDataFormat(b"secret".to_vec(), Box::new(std::io::Error::other("bad"))),
+        false,
+        false
+    )]
+    #[case::bad_store_format(
+        keyring::Error::BadStoreFormat("malformed".to_owned()),
+        false,
+        false
+    )]
+    #[case::invalid(
+        keyring::Error::Invalid("user".to_owned(), "empty".to_owned()),
+        false,
+        false
+    )]
+    #[case::ambiguous(keyring::Error::Ambiguous(Vec::new()), false, false)]
+    fn keyring_errors_classify_availability_help_and_transience(
+        #[case] keyring_error: keyring::Error,
+        #[case] unavailable: bool,
+        #[case] transient: bool,
+    ) {
+        let error = map_keyring_error(keyring_error, None);
+        assert_eq!(
+            matches!(error, CredentialStoreError::SecureStorageUnavailable { .. }),
+            unavailable,
+            "{error:?}"
+        );
+        assert_eq!(error.is_transient(), transient, "{error:?}");
+        if unavailable {
+            let help = error.help().expect("help text").to_string();
+            assert!(help.contains("--insecure-storage"), "{help}");
+        } else {
+            assert!(error.help().is_none());
+        }
+    }
+
+    #[test]
+    fn no_default_store_surfaces_store_init_error() {
+        let init_error =
+            keyring::Error::PlatformFailure(Box::new(std::io::Error::other("dbus unavailable")));
+        let error = map_keyring_error(keyring::Error::NoDefaultStore, Some(&init_error));
+        assert!(!error.is_transient());
+        assert!(error.to_string().contains("dbus unavailable"), "{error}");
+    }
+
+    #[test]
+    fn keyring_data_errors_do_not_expose_secret_bytes() {
+        let secret = b"super-secret-token";
+        for keyring_error in [
+            keyring::Error::BadEncoding(secret.to_vec()),
+            keyring::Error::BadDataFormat(
+                secret.to_vec(),
+                Box::new(std::io::Error::other("corrupt")),
+            ),
+        ] {
+            let error = map_keyring_error(keyring_error, None);
+            assert!(!error.to_string().contains("super-secret-token"));
+            assert!(!format!("{error:?}").contains("super-secret-token"));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn private_file_is_atomically_replaced_with_user_only_permissions() {
         let directory = tempfile::tempdir().unwrap();
@@ -396,6 +508,7 @@ mod tests {
         assert_eq!(fs::read_dir(&credential_directory).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_file_permissions_are_repaired_before_reading() {
         let directory = tempfile::tempdir().unwrap();
@@ -421,6 +534,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_file_symlinks_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
