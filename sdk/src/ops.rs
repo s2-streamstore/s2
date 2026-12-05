@@ -977,8 +977,7 @@ impl S2Stream {
     }
 
     /// Return a clone of this stream handle configured with a create-on-first-use [`StreamConfig`]
-    /// sent on every append, read, and `check_tail` (`append`, `read`, `check_tail`, and sessions
-    /// opened from this handle; `C4`).
+    /// sent on every `append`, `read`, `check_tail`, and session opened from this handle (`C4`).
     ///
     /// Unset fields inherit the basin's default stream configuration. Ignored by the server if the
     /// stream already exists. Sibling handles and already-opened sessions are unaffected.
@@ -1052,8 +1051,8 @@ impl S2Stream {
 
     /// Check tail position.
     ///
-    /// Sends any [`StreamConfig`] configured via [`with_stream_config`](Self::with_stream_config),
-    /// and never sends `s2-encryption-key`.
+    /// To supply a create-on-first-use [`StreamConfig`], configure it on the stream handle via
+    /// [`with_stream_config`](Self::with_stream_config).
     pub async fn check_tail(&self) -> Result<StreamPosition, ReadError> {
         let req = self
             .client
