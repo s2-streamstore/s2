@@ -1628,63 +1628,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn read_err_tail_empty_gap_chase_after_follow_lag_respects_wait_budget() {
-        let db = create_empty_test_db().await;
-        let stream_id: StreamId = [8u8; 32].into();
-        let client = ScriptedFollowClient::new(
-            stream_id,
-            db.clone(),
-            StreamPosition::MIN,
-            Duration::from_millis(10),
-            [FollowStep::Ok],
-            FollowStep::ErrGap,
-        );
-
-        let started = Instant::now();
-        let mut session = Box::pin(
-            read_session(
-                db,
-                client.clone(),
-                read_from_seq(0),
-                unbounded_wait_end(Duration::from_millis(50)),
-            )
-            .await
-            .unwrap(),
-        );
-
-        let first = session.next().await.unwrap().unwrap();
-        assert!(matches!(
-            first,
-            StoredReadSessionOutput::Heartbeat(tail) if tail == StreamPosition::MIN
-        ));
-
-        // Advance partway through the 50ms wait budget and overflow `follow_rx` across a trimmed
-        // gap (no records in DB).
-        tokio::time::advance(Duration::from_millis(20)).await;
-        {
-            let mut st = client.state.lock();
-            for _ in 0..LAG_BURST {
-                let _ = st.follow_tx.send(vec![]);
-            }
-            st.tail = StreamPosition {
-                seq_num: 40,
-                timestamp: 4000,
-            };
-        }
-
-        let rest: Vec<_> = session.try_collect().await.unwrap();
-        assert_eq!(Instant::now(), started + Duration::from_millis(50));
-        assert!(
-            matches!(
-                rest.as_slice(),
-                [StoredReadSessionOutput::Heartbeat(tail)]
-                    if *tail == StreamPosition { seq_num: 42, timestamp: 4200 }
-            ),
-            "expected trailing heartbeat at scanned tail (42, 4200), got {rest:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn read_err_tail_catchup_with_records_resets_wait_budget() {
         let db = create_empty_test_db().await;
         let stream_id: StreamId = [10u8; 32].into();

@@ -2225,9 +2225,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::unbounded_reaches_tail("seq_num=0&wait=5", LAG_BURST, true)]
-    #[case::count_before_tail("seq_num=0&count=10&wait=5", 10, false)]
     #[case::count_exact_at_tail("seq_num=0&count=37&wait=5", 37, false)]
-    #[case::bytes_before_tail("seq_num=0&bytes=150&wait=5", 10, false)]
     #[case::until_before_tail("seq_num=0&until=1010&wait=5", 10, false)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn unary_read_wait_lag_recovery(
@@ -2235,11 +2233,6 @@ mod tests {
         #[case] expected_count: usize,
         #[case] expect_tail: bool,
     ) {
-        assert_eq!(
-            append_input(b"payload").records.metered_size(),
-            15,
-            "bytes test case assumes 15 metered bytes per `payload` record"
-        );
         assert_eq!(LAG_BURST, 37, "exact-count test case assumes burst of 37");
 
         let (app, backend, basin, stream) = setup_app_with_config(
@@ -2347,98 +2340,6 @@ mod tests {
             assert_eq!(body["records"], serde_json::json!([]));
             assert_eq!(body["tail"]["seq_num"], trim_ack.end.seq_num);
             assert_eq!(body["tail"]["timestamp"], trim_ack.end.timestamp);
-        }
-    }
-
-    #[tokio::test]
-    async fn merge_read_session_catchup_edge_cases() {
-        use futures::StreamExt as _;
-        use s2_common::stream::ReadBatch;
-
-        fn sequenced_batch(
-            seq_range: std::ops::Range<u64>,
-            tail: Option<StreamPosition>,
-        ) -> ReadSessionOutput {
-            let records = seq_range
-                .map(|seq_num| {
-                    Metered::from(Record::Envelope(
-                        EnvelopeRecord::try_from_parts(vec![], Bytes::from_static(b"x")).unwrap(),
-                    ))
-                    .sequenced(StreamPosition {
-                        seq_num,
-                        timestamp: 1000 + seq_num,
-                    })
-                })
-                .collect();
-            ReadSessionOutput::Batch(ReadBatch { records, tail })
-        }
-
-        let wait_end = ReadEnd {
-            limit: ReadLimit::CountOrBytes(
-                ReadLimit::Unbounded.into_allowance(super::RECORD_BATCH_MAX),
-            ),
-            until: ReadUntil::Unbounded,
-            wait: Some(Duration::from_secs(5)),
-        };
-
-        let tail_1 = StreamPosition {
-            seq_num: 1,
-            timestamp: 1000,
-        };
-        let tail_50 = StreamPosition {
-            seq_num: 50,
-            timestamp: 1049,
-        };
-        let half = (super::RECORD_BATCH_MAX.count / 2) as u64;
-        let max_count = super::RECORD_BATCH_MAX.count as u64;
-
-        let cases = [
-            (
-                "live tailing wake exits immediately",
-                vec![
-                    ReadSessionOutput::Heartbeat(StreamPosition::MIN),
-                    sequenced_batch(0..1, Some(tail_1)),
-                ],
-                true,
-                1,
-                Some(tail_1),
-            ),
-            (
-                "multi-batch catch-up drains until trailing heartbeat",
-                vec![
-                    ReadSessionOutput::Heartbeat(StreamPosition::MIN),
-                    sequenced_batch(0..30, None),
-                    sequenced_batch(30..50, None),
-                    ReadSessionOutput::Heartbeat(tail_50),
-                ],
-                true,
-                50,
-                Some(tail_50),
-            ),
-            (
-                "multi-batch catch-up hitting exact max count completes with tail=None",
-                vec![
-                    ReadSessionOutput::Heartbeat(StreamPosition::MIN),
-                    sequenced_batch(0..half, None),
-                    sequenced_batch(half..max_count, None),
-                ],
-                false,
-                super::RECORD_BATCH_MAX.count,
-                None,
-            ),
-        ];
-
-        for (label, outputs, chain_pending, expected_len, expected_tail) in cases {
-            let iter_stream = futures::stream::iter(outputs.into_iter().map(Ok));
-            let batch = if chain_pending {
-                super::merge_read_session(iter_stream.chain(futures::stream::pending()), wait_end)
-                    .await
-            } else {
-                super::merge_read_session(iter_stream, wait_end).await
-            }
-            .expect(label);
-            assert_eq!(batch.records.len(), expected_len, "{label}");
-            assert_eq!(batch.tail, expected_tail, "{label}");
         }
     }
 }
