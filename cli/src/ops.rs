@@ -854,7 +854,6 @@ where
             }
         }?;
 
-        drop(stashed);
         drop(records);
 
         let close_fut = producer.close().fuse();

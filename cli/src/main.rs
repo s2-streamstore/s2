@@ -78,10 +78,41 @@ async fn main() -> miette::Result<ExitCode> {
     };
 
     let result = run(cli).await;
-    if passive_update_check && result.is_ok() {
-        update::notify(update_check).await;
+    match result {
+        Ok(outcome) => {
+            if passive_update_check && outcome.notify_update {
+                update::notify(update_check).await;
+            }
+            Ok(outcome.code)
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(result?)
+}
+
+struct RunOutcome {
+    code: ExitCode,
+    notify_update: bool,
+}
+
+impl RunOutcome {
+    const SUCCESS: Self = Self {
+        code: ExitCode::SUCCESS,
+        notify_update: true,
+    };
+
+    fn from_code(code: ExitCode) -> Self {
+        Self {
+            code,
+            notify_update: true,
+        }
+    }
+
+    fn interrupted() -> Self {
+        Self {
+            code: ExitCode::from(EXIT_CODE_SIGINT),
+            notify_update: false,
+        }
+    }
 }
 
 /// Whether the arguments ask for the help of `s2` itself. It takes no options of its own, so
@@ -232,7 +263,7 @@ fn print_token_removal(removal: access_token::TokenRemoval) {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, CliError> {
+async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
     let Some(command) = cli.command else {
         cli::command_with_top_level_help().print_help().ok();
         std::process::exit(0);
@@ -246,7 +277,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             )
             .with(tracing_subscriber::fmt::layer())
             .init();
-        return lite::run(args).await.map(|()| ExitCode::SUCCESS);
+        return lite::run(args).await.map(|()| RunOutcome::SUCCESS);
     }
 
     tracing_subscriber::registry()
@@ -262,19 +293,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
     if let Command::Login(args) = &command {
         login::login(args).await?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Logout(args) = &command {
         login::logout(args).await?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Auth(auth_cmd) = &command {
         match auth_cmd {
             AuthCommand::Login(args) => login::login(args).await?,
             AuthCommand::Logout(args) => login::logout(args).await?,
-            AuthCommand::Status => return auth::status().await,
+            AuthCommand::Status => return auth::status().await.map(RunOutcome::from_code),
             AuthCommand::Use { method } => {
                 let saved_path = select_auth_method(*method).await?;
                 let message = match method {
@@ -308,7 +339,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             },
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Config(config_cmd) = &command {
@@ -364,14 +395,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             }
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Update(args) = &command {
         update::apply::run(args)
             .await
             .map_err(|e| CliError::Update(e.to_string()))?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Apply(ApplyArgs { schema: true, .. }) = &command {
@@ -380,7 +411,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             "{}",
             serde_json::to_string_pretty(&schema).expect("valid schema")
         );
-        return Ok(ExitCode::SUCCESS);
+        return Ok(RunOutcome::SUCCESS);
     }
 
     if let Command::Diff(args) = &command {
@@ -406,7 +437,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             CliError::SdkInit(e.into())
         }
     })?;
-    let mut exit_code = ExitCode::SUCCESS;
+    let mut run_outcome = RunOutcome::SUCCESS;
     let result: Result<(), CliError> = (async {
         match command {
         Command::Login(..)
@@ -582,7 +613,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let use_diff_exit_code = args.exit_code;
             let outcome = diff::run(&s2, args).await?;
             if use_diff_exit_code && outcome.has_differences {
-                exit_code = ExitCode::from(1);
+                run_outcome = RunOutcome::from_code(ExitCode::from(1));
             }
         }
 
@@ -761,7 +792,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     biased;
 
                     _ = interrupt.recv() => {
-                        exit_code = ExitCode::from(EXIT_CODE_SIGINT);
+                        run_outcome = RunOutcome::interrupted();
                         if let Some(tx) = shutdown_tx.take() {
                             eprintln!(
                                 "{}",
@@ -1001,7 +1032,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     .await;
 
     result
-        .map(|()| exit_code)
+        .map(|()| run_outcome)
         .map_err(|err| err.with_token_source(token_source).with_target(target))
 }
 
