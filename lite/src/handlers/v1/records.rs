@@ -330,7 +330,6 @@ async fn merge_read_session(
         records: Metered::with_capacity(RECORD_BATCH_MAX.count),
         tail: None,
     };
-    let mut wait_mode = false;
     tokio::pin!(session);
     while let Some(output) = session.next().await {
         match output? {
@@ -344,17 +343,16 @@ async fn merge_read_session(
                 );
                 acc.records.append(batch.records);
                 acc.tail = batch.tail;
-                if wait_mode {
-                    break;
-                }
             }
             ReadSessionOutput::Heartbeat(pos) => {
                 acc.tail = Some(pos);
-                if !acc.records.is_empty() {
-                    break;
-                }
-                wait_mode = true;
             }
+        }
+        // Complete as soon as we have both records and a tail (a live follow batch, or a DB
+        // catch-up followed by a tail heartbeat). Otherwise keep draining until a bound or wait
+        // expiry closes the session.
+        if !acc.records.is_empty() && acc.tail.is_some() {
+            break;
         }
     }
     Ok(acc)
@@ -532,7 +530,10 @@ mod tests {
     use tower::ServiceExt as _;
     use uuid::Uuid;
 
-    use crate::{backend::Backend, handlers};
+    use crate::{
+        backend::{Backend, FOLLOWER_MAX_LAG},
+        handlers,
+    };
 
     fn basin_config_with_stream_cipher(stream_cipher: EncryptionAlgorithm) -> BasinConfig {
         BasinConfig {
@@ -2268,5 +2269,235 @@ mod tests {
             "nonempty beyond tail",
         )
         .await;
+    }
+
+    // `tokio::sync::broadcast` rounds channel capacity up to the next power of two, so exceed
+    // `FOLLOWER_MAX_LAG.next_power_of_two()` to guarantee `RecvError::Lagged`.
+    const LAG_BURST: usize = FOLLOWER_MAX_LAG.next_power_of_two() + 5;
+
+    async fn assert_pending_for(
+        fut: &mut futures::future::BoxFuture<'static, Response>,
+        duration: Duration,
+        context: &str,
+    ) {
+        tokio::select! {
+            resp = fut => panic!(
+                "{context}: unexpectedly completed early with status={}",
+                resp.status()
+            ),
+            _ = tokio::time::sleep(duration) => {}
+        }
+    }
+
+    async fn park_unary_read(
+        app: &axum::Router,
+        basin: &BasinName,
+        stream: &StreamName,
+        query: &str,
+    ) -> futures::future::BoxFuture<'static, Response> {
+        let app = app.clone();
+        let req = request_builder("GET", records_uri(stream, query), basin)
+            .body(Body::empty())
+            .unwrap();
+        let mut read_fut: futures::future::BoxFuture<'static, Response> =
+            Box::pin(async move { app.oneshot(req).await.expect("request should complete") });
+        // Let the request enter follow mode and park on `follow_rx` while leaving the future
+        // unpolled afterwards so a subsequent burst deterministically overflows the broadcast
+        // channel (`RecvError::Lagged`).
+        assert_pending_for(
+            &mut read_fut,
+            Duration::from_millis(50),
+            &format!("parking unary wait read `{query}`"),
+        )
+        .await;
+        read_fut
+    }
+
+    async fn append_lag_burst(
+        backend: &Backend,
+        basin: &BasinName,
+        stream: &StreamName,
+    ) -> StreamPosition {
+        let mut last_ack = None;
+        for i in 0..LAG_BURST {
+            last_ack = Some(
+                append_records(
+                    backend,
+                    basin,
+                    stream,
+                    vec![envelope_record(b"payload", Some(1000 + i as u64))],
+                )
+                .await,
+            );
+        }
+        last_ack.expect("non-empty burst").end
+    }
+
+    #[rstest::rstest]
+    #[case::unbounded_reaches_tail("seq_num=0&wait=5".to_owned(), LAG_BURST, true)]
+    #[case::count_exact_at_tail(
+        format!("seq_num=0&count={LAG_BURST}&wait=5"),
+        LAG_BURST,
+        false
+    )]
+    #[case::until_before_tail("seq_num=0&until=1010&wait=5".to_owned(), 10, false)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unary_read_wait_lag_recovery(
+        #[case] query: String,
+        #[case] expected_count: usize,
+        #[case] expect_tail: bool,
+    ) {
+        let (app, backend, basin, stream) = setup_app_with_config(
+            "unary-lag-recovery",
+            BasinConfig::default(),
+            OptionalStreamConfig::default(),
+        )
+        .await;
+        let read_fut = park_unary_read(&app, &basin, &stream, &query).await;
+        let expected_tail = append_lag_burst(&backend, &basin, &stream).await;
+
+        let resumed_at = tokio::time::Instant::now();
+        let resp = read_fut.await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            resumed_at,
+            "lag recovery `{query}` must return immediately without waiting"
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = response_json(resp, "unary lag recovery body").await;
+        let seq_nums: Vec<u64> = body["records"]
+            .as_array()
+            .expect("records array")
+            .iter()
+            .map(|r| r["seq_num"].as_u64().expect("seq_num"))
+            .collect();
+        assert_eq!(seq_nums, (0..expected_count as u64).collect::<Vec<_>>());
+        if expect_tail {
+            assert_eq!(body["tail"]["seq_num"], expected_tail.seq_num);
+            assert_eq!(body["tail"]["timestamp"], expected_tail.timestamp);
+        } else {
+            assert!(
+                body.get("tail").is_none(),
+                "bounded lag recovery `{query}` should omit tail, got {body}"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::expires(false)]
+    #[case::wakes_on_append(true)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unary_read_wait_lag_recovery_across_trimmed_gap(#[case] wake_with_append: bool) {
+        let (app, backend, basin, stream) = setup_app_with_config(
+            "unary-lag-trimmed",
+            BasinConfig::default(),
+            OptionalStreamConfig::default(),
+        )
+        .await;
+
+        let started = tokio::time::Instant::now();
+        let mut read_fut = park_unary_read(&app, &basin, &stream, "seq_num=0&wait=5").await;
+        append_lag_burst(&backend, &basin, &stream).await;
+        let trim_ack = append_records(
+            &backend,
+            &basin,
+            &stream,
+            vec![trim_record(u64::MAX, Some(5000))],
+        )
+        .await;
+        while backend.clone().tick_stream_trim().await.expect("trim tick") {}
+
+        // Poll through lag recovery; must remain parked rather than returning early.
+        let lag_recovered_at = tokio::time::Instant::now();
+        assert_pending_for(
+            &mut read_fut,
+            Duration::from_millis(50),
+            "trimmed lag gap read",
+        )
+        .await;
+
+        if wake_with_append {
+            let after_ack = append_records(
+                &backend,
+                &basin,
+                &stream,
+                vec![envelope_record(b"after-trim", Some(6000))],
+            )
+            .await;
+            let appended_at = tokio::time::Instant::now();
+            let resp = read_fut.await;
+            assert_eq!(tokio::time::Instant::now(), appended_at);
+            assert!(
+                appended_at < started + Duration::from_secs(5),
+                "should wake well before wait expiry"
+            );
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = response_json(resp, "unary trimmed lag wake body").await;
+            let records = body["records"].as_array().expect("records array");
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["seq_num"], after_ack.start.seq_num);
+            assert_eq!(records[0]["body"], "after-trim");
+            assert_eq!(body["tail"]["seq_num"], after_ack.end.seq_num);
+            assert_eq!(body["tail"]["timestamp"], after_ack.end.timestamp);
+        } else {
+            let resp = read_fut.await;
+            let finished_at = tokio::time::Instant::now();
+            assert!(
+                finished_at >= started + Duration::from_secs(5),
+                "expected wait=5s expiry, finished after {:?}",
+                finished_at - started
+            );
+            assert!(
+                finished_at < lag_recovered_at + Duration::from_secs(5),
+                "trimmed lag recovery must not reset the 5s wait budget, finished {:?} after lag recovery",
+                finished_at - lag_recovered_at
+            );
+            assert_empty_unary_with_tail(resp, trim_ack.end, "unary trimmed lag expiry").await;
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::trailing_heartbeat(true)]
+    #[case::bounded_eof_clears_stale_tail(false)]
+    #[tokio::test]
+    async fn merge_read_session_accumulates_multiple_tailless_batches(
+        #[case] emit_trailing_heartbeat: bool,
+    ) {
+        let sequenced = |seq_num, timestamp, body: &'static [u8]| {
+            Metered::from(Record::try_from_parts(vec![], bytes::Bytes::from_static(body)).unwrap())
+                .sequenced(StreamPosition { seq_num, timestamp })
+        };
+        let batch_of = |rec| {
+            let mut records = Metered::with_capacity(1);
+            records.push(rec);
+            ReadSessionOutput::Batch(super::ReadBatch {
+                records,
+                tail: None,
+            })
+        };
+        let final_tail = StreamPosition {
+            seq_num: 2,
+            timestamp: 2000,
+        };
+        let mut items = vec![
+            Ok(ReadSessionOutput::Heartbeat(StreamPosition::MIN)),
+            Ok(batch_of(sequenced(0, 1000, b"first"))),
+            Ok(batch_of(sequenced(1, 2000, b"second"))),
+        ];
+        if emit_trailing_heartbeat {
+            items.push(Ok(ReadSessionOutput::Heartbeat(final_tail)));
+        }
+
+        let merged = super::merge_read_session(futures::stream::iter(items))
+            .await
+            .expect("merge should succeed");
+        let seq_nums: Vec<u64> = merged
+            .records
+            .iter()
+            .map(|r| r.position().seq_num)
+            .collect();
+        assert_eq!(seq_nums, vec![0, 1]);
+        assert_eq!(merged.tail, emit_trailing_heartbeat.then_some(final_tail));
     }
 }
