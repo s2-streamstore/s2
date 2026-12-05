@@ -6,7 +6,18 @@ use serde::Serialize;
 use super::{ReadBatch, StreamPosition};
 use crate::v1::error::{ErrorInfo, ErrorResponse, StandardError};
 
-static LAST_EVENT_ID_HEADER: http::HeaderName = http::HeaderName::from_static("last-event-id");
+pub static LAST_EVENT_ID_HEADER: http::HeaderName = http::HeaderName::from_static("last-event-id");
+
+#[rustfmt::skip]
+#[derive(Debug)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "utoipa", into_params(parameter_in = Header))]
+pub struct LastEventIdHeader {
+    /// Resume an SSE read session after the last delivered `batch` event ID (`seq_num,count,bytes`).
+    /// Overrides the starting position to `seq_num + 1`, subtracts delivered `count` and `bytes` from the request's bounds, and ignores `clamp`.
+    #[cfg_attr(feature = "utoipa", param(required = false, rename = "last-event-id", value_type = String, pattern = "^[0-9]+,[0-9]+,[0-9]+$"))]
+    pub last_event_id: String,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LastEventId {
@@ -218,7 +229,7 @@ impl TryFrom<ErrorResponse> for ErrorEventData {
 }
 
 /// Heartbeat carrying the tail, sent only when the server has nothing earlier to send.
-/// Emitted upon reaching the tail (when entering live following or before `[DONE]`, if the last `batch` did not already report it) and at least every 15 seconds while waiting for new records.
+/// Emitted upon reaching the tail (when entering live following, or before `[DONE]` if the last `batch` did not already report it) and at least every 15 seconds while waiting for new records.
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

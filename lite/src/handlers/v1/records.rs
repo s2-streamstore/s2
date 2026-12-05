@@ -50,9 +50,9 @@ struct SseDelivered {
     bytes: u64,
 }
 
-/// Adjusts the read bounds to resume after `last_event_id`, and returns the
-/// count/bytes already delivered so emitted event ids stay cumulative across
-/// reconnects.
+/// Adjusts the read bounds to resume after `last_event_id` (clearing `clamp` so resuming from a
+/// delivered position cannot silently clamp if the tail regressed), and returns the count/bytes
+/// already delivered so emitted event ids stay cumulative across reconnects.
 fn apply_last_event_id(
     mut start: ReadStart,
     mut end: v1t::stream::ReadEnd,
@@ -66,6 +66,7 @@ fn apply_last_event_id(
     }) = last_event_id
     {
         start.from = ReadFrom::SeqNum(seq_num.saturating_add(1));
+        start.clamp = false;
         end.count = end.count.map(|c| c.saturating_sub(count));
         end.bytes = end.bytes.map(|c| c.saturating_sub(bytes));
         delivered = SseDelivered { count, bytes };
@@ -102,6 +103,8 @@ pub struct CheckTailArgs {
 }
 
 /// Check the tail.
+///
+/// Creates a missing stream with the basin's default config if `create_stream_on_read` is enabled.
 #[cfg_attr(feature = "utoipa", utoipa::path(
     get,
     path = super::paths::streams::records::CHECK_TAIL,
@@ -113,6 +116,7 @@ pub struct CheckTailArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
     params(v1t::StreamNamePathSegment),
     servers(
@@ -171,12 +175,14 @@ pub struct ReadArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
     params(
         v1t::StreamNamePathSegment,
         s2_api::data::S2FormatHeader,
         s2_api::data::S2EncryptionKeyHeader,
         s2_api::data::S2StreamConfigHeader,
+        v1t::stream::sse::LastEventIdHeader,
         v1t::stream::ReadStart,
         v1t::stream::ReadEnd,
     ),
@@ -1800,6 +1806,22 @@ mod tests {
         )
         .await;
         assert_416(sse_resp, ack.end, "SSE beyond tail").await;
+
+        let sse_resumed_resp = send(
+            &app,
+            request_builder("GET", records_uri(&stream, "seq_num=0&clamp=true"), &basin)
+                .header(header::ACCEPT, "text/event-stream")
+                .header("last-event-id", "10,1,10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_416(
+            sse_resumed_resp,
+            ack.end,
+            "SSE Last-Event-Id beyond tail clears clamp",
+        )
+        .await;
     }
 
     #[tokio::test]
