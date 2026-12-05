@@ -117,7 +117,7 @@ trait ReadStreamerClient: Send + Sync + 'static {
 
 impl ReadStreamerClient for GuardedStreamerClient {
     fn stream_id(&self) -> StreamId {
-        self.stream_id()
+        GuardedStreamerClient::stream_id(self)
     }
 
     async fn check_tail(&self) -> Result<StreamPosition, StreamerMissingInActionError> {
@@ -287,7 +287,7 @@ async fn read_session<C: ReadStreamerClient>(
                             continue 'session;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
-                            Err::<(), _>(StreamerMissingInActionError)?;
+                            Err(StreamerMissingInActionError)?
                         }
                     }
                 }
@@ -1505,7 +1505,7 @@ mod tests {
         }
 
         async fn follow(&self, start_seq_num: SeqNum) -> FollowResult {
-            let (step, new_tail, delay) = {
+            let (step, outcome, delay) = {
                 let mut st = self.state.lock();
                 st.follow_calls += 1;
                 assert!(
@@ -1515,25 +1515,28 @@ mod tests {
                 );
                 assert_eq!(start_seq_num, st.tail.seq_num);
                 let step = st.steps.pop_front().unwrap_or(st.default_step);
-                if matches!(step, FollowStep::Ok) {
-                    return Ok(Ok(st.follow_tx.subscribe()));
-                }
-                let ts_delta = if matches!(step, FollowStep::ErrRecord) {
-                    1000
-                } else {
-                    100
+                let outcome = match step {
+                    FollowStep::Ok => Ok(st.follow_tx.subscribe()),
+                    FollowStep::ErrGap | FollowStep::ErrRecord => {
+                        let ts_delta = if matches!(step, FollowStep::ErrRecord) {
+                            1000
+                        } else {
+                            100
+                        };
+                        st.tail = StreamPosition {
+                            seq_num: st.tail.seq_num + 1,
+                            timestamp: st.tail.timestamp + ts_delta,
+                        };
+                        Err(st.tail)
+                    }
                 };
-                st.tail = StreamPosition {
-                    seq_num: st.tail.seq_num + 1,
-                    timestamp: st.tail.timestamp + ts_delta,
-                };
-                (step, st.tail, st.follow_delay)
+                (step, outcome, st.follow_delay)
             };
 
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            if matches!(step, FollowStep::ErrRecord) {
+            if let (FollowStep::ErrRecord, Err(new_tail)) = (step, &outcome) {
                 let pos = StreamPosition {
                     seq_num: new_tail.seq_num - 1,
                     timestamp: new_tail.timestamp,
@@ -1541,7 +1544,7 @@ mod tests {
                 put_plaintext_record(&self.db, self.stream_id, pos, format!("r{}", pos.seq_num))
                     .await;
             }
-            Ok(Err(new_tail))
+            Ok(outcome)
         }
     }
 
@@ -1558,12 +1561,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unset_deadline(false, 10, 6, StreamPosition { seq_num: 6, timestamp: 1500 })]
-    #[case::armed_by_db_batch(true, 20, 3, StreamPosition { seq_num: 3, timestamp: 1200 })]
+    #[case::empty_chase_unset_deadline(false, 10, FollowStep::ErrGap, 6, StreamPosition { seq_num: 6, timestamp: 1500 })]
+    #[case::empty_chase_armed_by_db_batch(true, 20, FollowStep::ErrGap, 3, StreamPosition { seq_num: 3, timestamp: 1200 })]
+    #[case::ok_expires_during_follow(true, 60, FollowStep::Ok, 1, StreamPosition { seq_num: 1, timestamp: 1000 })]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn read_err_tail_empty_gap_chase_respects_wait_budget(
+    async fn read_follow_respects_wait_budget(
         #[case] seed_record: bool,
         #[case] follow_delay_ms: u64,
+        #[case] default_step: FollowStep,
         #[case] expected_follow_calls: usize,
         #[case] expected_tail: StreamPosition,
     ) {
@@ -1590,7 +1595,7 @@ mod tests {
             },
             Duration::from_millis(follow_delay_ms),
             [],
-            FollowStep::ErrGap,
+            default_step,
         );
 
         let mut session = Box::pin(
@@ -1604,27 +1609,25 @@ mod tests {
             .unwrap(),
         );
 
-        let started = if seed_record {
+        if seed_record {
             let batch = session.next().await.unwrap().unwrap();
             assert!(matches!(
                 batch,
                 StoredReadSessionOutput::Batch(ref b) if b.records.len() == 1 && b.tail.is_none()
             ));
-            Instant::now()
-        } else {
-            Instant::now()
-        };
+        }
+        let started = Instant::now();
 
-        let rest: Vec<_> = session.try_collect().await.unwrap();
+        let hb = session.next().await.unwrap().unwrap();
+        assert!(
+            matches!(hb, StoredReadSessionOutput::Heartbeat(tail) if tail == expected_tail),
+            "expected trailing heartbeat at {expected_tail:?}, got {hb:?}"
+        );
+        // Must have dropped any follow receiver before yielding the terminal heartbeat.
+        assert_eq!(client.state.lock().follow_tx.receiver_count(), 0);
+        assert!(session.next().await.is_none());
         assert_eq!(client.state.lock().follow_calls, expected_follow_calls);
         assert_eq!(Instant::now(), started + Duration::from_millis(60));
-        assert!(
-            matches!(
-                rest.as_slice(),
-                [StoredReadSessionOutput::Heartbeat(tail)] if *tail == expected_tail
-            ),
-            "expected single trailing heartbeat at {expected_tail:?}, got {rest:?}"
-        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1677,7 +1680,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn read_wait_elapsed_before_err_tail_does_not_skip_existing_records() {
+    async fn read_wait_elapsed_at_scan_end_heartbeats_scanned_tail() {
         let (backend, basin, stream) = setup_stream().await;
         let ack0 = append_body(&backend, &basin, &stream, b"first".as_slice()).await;
 

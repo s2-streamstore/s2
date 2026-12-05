@@ -2224,24 +2224,26 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::unbounded_reaches_tail("seq_num=0&wait=5", LAG_BURST, true)]
-    #[case::count_exact_at_tail("seq_num=0&count=37&wait=5", 37, false)]
-    #[case::until_before_tail("seq_num=0&until=1010&wait=5", 10, false)]
+    #[case::unbounded_reaches_tail("seq_num=0&wait=5".to_owned(), LAG_BURST, true)]
+    #[case::count_exact_at_tail(
+        format!("seq_num=0&count={LAG_BURST}&wait=5"),
+        LAG_BURST,
+        false
+    )]
+    #[case::until_before_tail("seq_num=0&until=1010&wait=5".to_owned(), 10, false)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn unary_read_wait_lag_recovery(
-        #[case] query: &str,
+        #[case] query: String,
         #[case] expected_count: usize,
         #[case] expect_tail: bool,
     ) {
-        assert_eq!(LAG_BURST, 37, "exact-count test case assumes burst of 37");
-
         let (app, backend, basin, stream) = setup_app_with_config(
             "unary-lag-recovery",
             BasinConfig::default(),
             OptionalStreamConfig::default(),
         )
         .await;
-        let read_fut = park_unary_read(&app, &basin, &stream, query).await;
+        let read_fut = park_unary_read(&app, &basin, &stream, &query).await;
         let expected_tail = append_lag_burst(&backend, &basin, &stream).await;
 
         let resumed_at = tokio::time::Instant::now();
