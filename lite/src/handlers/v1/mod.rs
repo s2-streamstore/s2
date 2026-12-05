@@ -36,6 +36,7 @@ mod tests {
         http::{Request, StatusCode, header},
     };
     use bytesize::ByteSize;
+    use rstest::rstest;
     use s2_api::compression::{ZSTD_MAX_WINDOW_LOG, gzip_if_smaller, zstd_if_smaller};
     use slatedb::{Db, config::Settings, object_store::memory::InMemory};
     use tower::ServiceExt as _;
@@ -349,25 +350,81 @@ mod tests {
         out
     }
 
-    #[tokio::test]
-    async fn v1_router_compresses_unary_responses_and_respects_negotiation_and_fallbacks() {
-        use prost::Message as _;
+    fn read_req(
+        basin: &str,
+        stream: &str,
+        accept: &str,
+        accept_encoding: Option<&str>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/streams/{stream}/records?seq_num=0"))
+            .header("s2-basin", basin)
+            .header(header::ACCEPT, accept);
+        if let Some(ae) = accept_encoding {
+            builder = builder.header(header::ACCEPT_ENCODING, ae);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
 
+    #[rstest]
+    #[case("zstd", "zstd")]
+    #[case("gzip", "gzip")]
+    #[case("gzip, zstd", "zstd")]
+    #[case("gzip;q=0.9, zstd;q=0.5", "zstd")]
+    #[case("zstd;q=0, gzip", "gzip")]
+    #[case("x-gzip", "gzip")]
+    #[tokio::test]
+    async fn v1_router_compresses_unary_responses(
+        #[case] accept_encoding: &str,
+        #[case] expected_ce: &str,
+    ) {
         let app = setup_app().await;
         let compressible = bytes::Bytes::from(vec![b'a'; 4096]);
         create_basin_and_stream_with_record(&app, "resp-comp", "compressible", compressible).await;
 
-        let read_req = |basin: &str, stream: &str, accept: &str, accept_encoding: Option<&str>| {
-            let mut builder = Request::builder()
-                .method("GET")
-                .uri(format!("/v1/streams/{stream}/records?seq_num=0"))
-                .header("s2-basin", basin)
-                .header(header::ACCEPT, accept);
-            if let Some(ae) = accept_encoding {
-                builder = builder.header(header::ACCEPT_ENCODING, ae);
-            }
-            builder.body(Body::empty()).unwrap()
-        };
+        let identity_body = body_bytes(
+            send(
+                &app,
+                read_req("resp-comp", "compressible", "application/json", None),
+            )
+            .await,
+        )
+        .await;
+        assert!(identity_body.len() >= s2_api::compression::THRESHOLD_BYTES);
+
+        let resp = send(
+            &app,
+            read_req(
+                "resp-comp",
+                "compressible",
+                "application/json",
+                Some(accept_encoding),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_ENCODING], expected_ce);
+        assert_eq!(resp.headers()[header::VARY], "accept-encoding");
+        let content_length: usize = resp.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = body_bytes(resp).await;
+        assert_eq!(content_length, body.len());
+        assert!(body.len() < identity_body.len());
+        assert_eq!(
+            decode_http_response_body(expected_ce, body).await,
+            identity_body
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_router_response_compression_identity_head_cors_and_below_threshold() {
+        let app = setup_app().await;
+        let compressible = bytes::Bytes::from(vec![b'a'; 4096]);
+        create_basin_and_stream_with_record(&app, "resp-comp", "compressible", compressible).await;
 
         // Baseline uncompressed JSON read sets `Vary: accept-encoding` without `Content-Encoding`.
         let identity_resp = send(
@@ -384,42 +441,6 @@ mod tests {
         assert_eq!(identity_resp.headers()[header::VARY], "accept-encoding");
         let identity_body = body_bytes(identity_resp).await;
         assert!(identity_body.len() >= s2_api::compression::THRESHOLD_BYTES);
-
-        // Negotiated compression: zstd > gzip unconditionally when accepted, q=0 exclusion, x-gzip.
-        for (ae, expected_ce) in [
-            ("zstd", "zstd"),
-            ("gzip", "gzip"),
-            ("gzip, zstd", "zstd"),
-            ("gzip;q=0.9, zstd;q=0.5", "zstd"),
-            ("zstd;q=0, gzip", "gzip"),
-            ("x-gzip", "gzip"),
-        ] {
-            let resp = send(
-                &app,
-                read_req("resp-comp", "compressible", "application/json", Some(ae)),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::OK, "ae={ae}");
-            assert_eq!(
-                resp.headers()[header::CONTENT_ENCODING],
-                expected_ce,
-                "ae={ae}"
-            );
-            assert_eq!(resp.headers()[header::VARY], "accept-encoding", "ae={ae}");
-            let content_length: usize = resp.headers()[header::CONTENT_LENGTH]
-                .to_str()
-                .unwrap()
-                .parse()
-                .unwrap();
-            let body = body_bytes(resp).await;
-            assert_eq!(content_length, body.len(), "ae={ae}");
-            assert!(body.len() < identity_body.len(), "ae={ae}");
-            assert_eq!(
-                decode_http_response_body(expected_ce, body).await,
-                identity_body,
-                "ae={ae}"
-            );
-        }
 
         // HEAD skips compression and returns empty body with uncompressed Content-Length and Vary.
         let head_resp = send(
@@ -486,8 +507,16 @@ mod tests {
         assert_eq!(small_resp.status(), StatusCode::OK);
         assert!(!small_resp.headers().contains_key(header::CONTENT_ENCODING));
         assert!(!small_resp.headers().contains_key(header::VARY));
+    }
 
-        // Incompressible protobuf payload falls back to uncompressed while setting `Vary`.
+    #[rstest]
+    #[case("zstd")]
+    #[case("gzip")]
+    #[tokio::test]
+    async fn v1_router_incompressible_protobuf_falls_back_with_vary(#[case] accept_encoding: &str) {
+        use prost::Message as _;
+
+        let app = setup_app().await;
         let incompressible = bytes::Bytes::from(incompressible_bytes(4096));
         create_basin_and_stream_with_record(
             &app,
@@ -496,60 +525,63 @@ mod tests {
             incompressible.clone(),
         )
         .await;
-        for ae in ["zstd", "gzip"] {
-            let resp = send(
-                &app,
-                read_req(
-                    "resp-incomp",
-                    "incompressible",
-                    "application/protobuf",
-                    Some(ae),
-                ),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::OK, "ae={ae}");
-            assert!(
-                !resp.headers().contains_key(header::CONTENT_ENCODING),
-                "incompressible protobuf should fall back for ae={ae}"
-            );
-            assert_eq!(resp.headers()[header::VARY], "accept-encoding", "ae={ae}");
-            let body = body_bytes(resp).await;
-            let batch = s2_api::v1::stream::proto::ReadBatch::decode(body.as_ref()).unwrap();
-            assert_eq!(batch.records.len(), 1);
-            assert_eq!(batch.records[0].body, incompressible);
-        }
+
+        let resp = send(
+            &app,
+            read_req(
+                "resp-incomp",
+                "incompressible",
+                "application/protobuf",
+                Some(accept_encoding),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(resp.headers()[header::VARY], "accept-encoding");
+        let body = body_bytes(resp).await;
+        let batch = s2_api::v1::stream::proto::ReadBatch::decode(body.as_ref()).unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].body, incompressible);
+    }
+
+    #[rstest]
+    #[case("zstd")]
+    #[case("identity;q=0")]
+    #[tokio::test]
+    async fn v1_router_skips_http_compression_for_sse(#[case] accept_encoding: &str) {
+        let app = setup_app().await;
+        let payload = bytes::Bytes::from(vec![b'z'; 4096]);
+        create_basin_and_stream_with_record(&app, "stream-comp", "s", payload).await;
+
+        let resp = send(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/streams/s/records?seq_num=0&wait=0")
+                .header("s2-basin", "stream-comp")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::ACCEPT_ENCODING, accept_encoding)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert!(!resp.headers().contains_key(header::VARY));
+        let body = body_bytes(resp).await;
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("event: batch"));
+        assert!(text.contains("[DONE]"));
     }
 
     #[tokio::test]
-    async fn v1_router_skips_http_compression_for_sse_and_s2s() {
+    async fn v1_router_skips_http_compression_for_s2s() {
         use tokio_util::codec::Decoder as _;
 
         let app = setup_app().await;
         let payload = bytes::Bytes::from(vec![b'z'; 4096]);
         create_basin_and_stream_with_record(&app, "stream-comp", "s", payload.clone()).await;
-
-        // SSE passes through uncompressed without `Vary`, even with `zstd` or `identity;q=0`.
-        for ae in ["zstd", "identity;q=0"] {
-            let resp = send(
-                &app,
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/streams/s/records?seq_num=0&wait=0")
-                    .header("s2-basin", "stream-comp")
-                    .header(header::ACCEPT, "text/event-stream")
-                    .header(header::ACCEPT_ENCODING, ae)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::OK, "sse ae={ae}");
-            assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
-            assert!(!resp.headers().contains_key(header::VARY));
-            let body = body_bytes(resp).await;
-            let text = std::str::from_utf8(&body).unwrap();
-            assert!(text.contains("event: batch"), "sse ae={ae}");
-            assert!(text.contains("[DONE]"), "sse ae={ae}");
-        }
 
         // `s2s/proto` passes through without HTTP `Content-Encoding` or `Vary`, while still using
         // `Accept-Encoding` for message-level S2S frame compression, and `*;q=0` is not rejected
@@ -592,44 +624,50 @@ mod tests {
         assert_eq!(send(&app, s2s_req("*;q=0")).await.status(), StatusCode::OK);
     }
 
+    #[rstest]
+    #[case::identity_zero("never-created-identity", "identity;q=0")]
+    #[case::star_zero("never-created-star", "*;q=0")]
     #[tokio::test]
-    async fn v1_router_rejects_unsatisfiable_accept_encoding_before_handler() {
+    async fn v1_router_rejects_unsatisfiable_accept_encoding_before_handler(
+        #[case] basin: &str,
+        #[case] accept_encoding: &str,
+    ) {
         let app = setup_app().await;
 
-        for (basin, ae) in [
-            ("never-created-identity", "identity;q=0"),
-            ("never-created-star", "*;q=0"),
-        ] {
-            let resp = send(
-                &app,
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/basins")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::ACCEPT_ENCODING, ae)
-                    .body(Body::from(format!(r#"{{"basin":"{basin}"}}"#)))
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE, "ae={ae}");
-            assert_eq!(resp.headers()[header::VARY], "accept-encoding", "ae={ae}");
-            assert!(body_bytes(resp).await.is_empty(), "ae={ae}");
+        let resp = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/basins")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT_ENCODING, accept_encoding)
+                .body(Body::from(format!(r#"{{"basin":"{basin}"}}"#)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(resp.headers()[header::VARY], "accept-encoding");
+        assert!(body_bytes(resp).await.is_empty());
 
-            let check = send(
-                &app,
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/v1/basins/{basin}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(
-                check.status(),
-                StatusCode::NOT_FOUND,
-                "406 must short-circuit before creating basin {basin}"
-            );
-        }
+        let check = send(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/basins/{basin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            check.status(),
+            StatusCode::NOT_FOUND,
+            "406 must short-circuit before creating basin {basin}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_router_rejects_406_before_415() {
+        let app = setup_app().await;
 
         // Layer ordering: outer response compression rejects 406 before inner request
         // decompression returns 415 when both headers are invalid.
