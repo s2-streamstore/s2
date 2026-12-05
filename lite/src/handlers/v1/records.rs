@@ -2409,6 +2409,7 @@ mod tests {
         while backend.clone().tick_stream_trim().await.expect("trim tick") {}
 
         // Poll through lag recovery; must remain parked rather than returning early.
+        let lag_recovered_at = tokio::time::Instant::now();
         assert_pending_for(
             &mut read_fut,
             Duration::from_millis(50),
@@ -2447,7 +2448,56 @@ mod tests {
                 "expected wait=5s expiry, finished after {:?}",
                 finished_at - started
             );
+            assert!(
+                finished_at < lag_recovered_at + Duration::from_secs(5),
+                "trimmed lag recovery must not reset the 5s wait budget, finished {:?} after lag recovery",
+                finished_at - lag_recovered_at
+            );
             assert_empty_unary_with_tail(resp, trim_ack.end, "unary trimmed lag expiry").await;
         }
+    }
+
+    #[rstest::rstest]
+    #[case::trailing_heartbeat(true)]
+    #[case::bounded_eof_clears_stale_tail(false)]
+    #[tokio::test]
+    async fn merge_read_session_accumulates_multiple_tailless_batches(
+        #[case] emit_trailing_heartbeat: bool,
+    ) {
+        let sequenced = |seq_num, timestamp, body: &'static [u8]| {
+            Metered::from(Record::try_from_parts(vec![], bytes::Bytes::from_static(body)).unwrap())
+                .sequenced(StreamPosition { seq_num, timestamp })
+        };
+        let batch_of = |rec| {
+            let mut records = Metered::with_capacity(1);
+            records.push(rec);
+            ReadSessionOutput::Batch(super::ReadBatch {
+                records,
+                tail: None,
+            })
+        };
+        let final_tail = StreamPosition {
+            seq_num: 2,
+            timestamp: 2000,
+        };
+        let mut items = vec![
+            Ok(ReadSessionOutput::Heartbeat(StreamPosition::MIN)),
+            Ok(batch_of(sequenced(0, 1000, b"first"))),
+            Ok(batch_of(sequenced(1, 2000, b"second"))),
+        ];
+        if emit_trailing_heartbeat {
+            items.push(Ok(ReadSessionOutput::Heartbeat(final_tail)));
+        }
+
+        let merged = super::merge_read_session(futures::stream::iter(items))
+            .await
+            .expect("merge should succeed");
+        let seq_nums: Vec<u64> = merged
+            .records
+            .iter()
+            .map(|r| r.position().seq_num)
+            .collect();
+        assert_eq!(seq_nums, vec![0, 1]);
+        assert_eq!(merged.tail, emit_trailing_heartbeat.then_some(final_tail));
     }
 }

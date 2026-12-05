@@ -150,29 +150,39 @@ async fn read_session<C: ReadStreamerClient>(
     let session = async_stream::try_stream! {
         'session: loop {
             // 1. Catch up from DB through `state.tail`.
+            let mut empty_scan = false;
             if state.start_seq_num < state.tail.seq_num {
+                let mut delivered = false;
                 let mut scan =
                     DbScan::open(&db, stream_id, state.start_seq_num, state.tail.seq_num).await?;
-                while let EvaluatedReadLimit::Remaining(limit) = state.limit {
-                    let (records, end) = scan.next_batch(limit, state.until).await?;
+                loop {
+                    let EvaluatedReadLimit::Remaining(limit) = state.limit else {
+                        break 'session;
+                    };
+                    let (records, scan_end) = scan.next_batch(limit, state.until).await?;
                     if !records.is_empty() {
+                        delivered = true;
                         yield state.on_batch(StoredReadBatch { records, tail: None });
                     }
-                    match end {
+                    match scan_end {
                         ScanEnd::More => {}
                         ScanEnd::ReachedTail => break,
                         ScanEnd::Stopped => break 'session,
                     }
                 }
-                debug_assert_ne!(state.limit, EvaluatedReadLimit::Exhausted);
                 state.start_seq_num = state.tail.seq_num;
+                empty_scan = !delivered;
             }
 
             // 2. Hand off to live follow, or stop cleanly with a tail heartbeat.
-            let follow_rx = match state.try_follow(&client).await? {
-                FollowTransition::CatchUp => continue 'session,
-                FollowTransition::Live(rx) => Some(rx),
-                FollowTransition::Stop => None,
+            let follow_rx = if empty_scan && state.wait.is_expired() {
+                None
+            } else {
+                match state.try_follow(&client).await? {
+                    FollowTransition::CatchUp => continue 'session,
+                    FollowTransition::Live(rx) => Some(rx),
+                    FollowTransition::Stop => None,
+                }
             };
             yield StoredReadSessionOutput::Heartbeat(state.tail);
             let Some(mut follow_rx) = follow_rx else {
@@ -416,13 +426,10 @@ impl WaitBudget {
         self.deadline.is_some_and(|d| d <= Instant::now())
     }
 
-    fn expired(&self) -> impl Future<Output = ()> + 'static {
-        let deadline = self.deadline;
-        async move {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
+    async fn expired(&self) {
+        match self.deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -464,7 +471,7 @@ impl ReadSessionState {
         client: &impl ReadStreamerClient,
     ) -> Result<FollowTransition, StreamerMissingInActionError> {
         assert_eq!(self.start_seq_num, self.tail.seq_num);
-        if !self.may_follow || self.until.deny(self.tail.timestamp) || self.wait.is_expired() {
+        if !self.may_follow || self.until.deny(self.tail.timestamp) {
             return Ok(FollowTransition::Stop);
         }
 
@@ -472,17 +479,9 @@ impl ReadSessionState {
         // Only a delivered batch resets the wait budget.
         self.wait.arm_if_unset();
 
-        if self.wait.is_expired() {
-            if let Err(tail) = follow_res {
-                assert!(self.tail.seq_num < tail.seq_num, "tail cannot regress");
-            }
-            // Keep `self.tail` at the already-scanned position so the terminal heartbeat
-            // never skips unscanned records.
-            return Ok(FollowTransition::Stop);
-        }
-
         match follow_res {
-            Ok(rx) => Ok(FollowTransition::Live(rx)),
+            Ok(rx) if !self.wait.is_expired() => Ok(FollowTransition::Live(rx)),
+            Ok(_) => Ok(FollowTransition::Stop),
             Err(tail) => {
                 self.advance_tail(tail);
                 Ok(FollowTransition::CatchUp)
@@ -1649,8 +1648,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty_chase_unset_deadline(false, 10, FollowStep::ErrGap, 6, StreamPosition { seq_num: 6, timestamp: 1500 })]
-    #[case::empty_chase_armed_by_db_batch(true, 20, FollowStep::ErrGap, 3, StreamPosition { seq_num: 3, timestamp: 1200 })]
+    #[case::empty_chase_unset_deadline(false, 10, FollowStep::ErrGap, 6, StreamPosition { seq_num: 7, timestamp: 1600 })]
+    #[case::empty_chase_armed_by_db_batch(true, 20, FollowStep::ErrGap, 3, StreamPosition { seq_num: 4, timestamp: 1300 })]
     #[case::ok_expires_during_follow(true, 60, FollowStep::Ok, 1, StreamPosition { seq_num: 1, timestamp: 1000 })]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn read_follow_respects_wait_budget(
@@ -1732,7 +1731,7 @@ mod tests {
         );
 
         // Each of the 3 `Err(tail)` catch-ups sleeps 20ms (< 30ms wait) and yields a real record,
-        // resetting `wait_deadline` each time so total catch-up time (60ms+) exceeds `wait` (30ms)
+        // resetting the wait budget each time so total catch-up time (60ms+) exceeds `wait` (30ms)
         // without prematurely terminating the session.
         let outputs: Vec<_> = read_session(
             db,
@@ -1767,10 +1766,13 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::durable_record(false)]
+    #[case::deleted_gap(true)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn read_wait_elapsed_at_scan_end_heartbeats_scanned_tail() {
+    async fn read_wait_elapsed_at_scan_end_handles_new_tail(#[case] delete_new_record: bool) {
         let (backend, basin, stream) = setup_stream().await;
-        let ack0 = append_body(&backend, &basin, &stream, b"first".as_slice()).await;
+        append_body(&backend, &basin, &stream, b"first".as_slice()).await;
 
         let wait = Duration::from_millis(30);
         let mut session = Box::pin(
@@ -1783,50 +1785,46 @@ mod tests {
                 .unwrap(),
         );
 
-        // First pull delivers record 0 and arms `wait_deadline`.
+        // First pull delivers record 0 and arms the wait budget.
         let first = session.next().await.unwrap().unwrap();
         assert!(matches!(first, ReadSessionOutput::Batch(ref b) if b.records.len() == 1));
 
-        // Append record 1 (NOT deleted) and park past `wait` before pulling again.
-        append_body(&backend, &basin, &stream, b"second".as_slice()).await;
+        // Append record 1 (optionally deleting it) and park past `wait` before pulling again.
+        let ack1 = append_body(&backend, &basin, &stream, b"second".as_slice()).await;
+        if delete_new_record {
+            let stream_id = StreamId::new(&basin, &stream);
+            let mut del = WriteBatch::new();
+            del.delete(kv::stream_record_data::ser_key(stream_id, ack1.start));
+            backend.db.write(del).assert_durable().await;
+        }
         tokio::time::advance(wait + Duration::from_millis(10)).await;
         tokio::task::yield_now().await;
+        let resumed_at = Instant::now();
 
-        // Trailing heartbeat must advertise the scanned tail `ack0.end` (seq_num=1), NOT seq_num=2,
-        // so resuming from `tail.seq_num` does not silently skip record 1.
-        let ReadSessionOutput::Heartbeat(hb_tail) = session.next().await.unwrap().unwrap() else {
-            panic!("expected trailing heartbeat");
-        };
-        assert_eq!(hb_tail, ack0.end);
-        assert!(session.next().await.is_none());
-
-        // Resuming from `hb_tail.seq_num` delivers record 1.
-        let resumed: Vec<_> = backend
-            .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
-            .await
-            .unwrap()
-            .read(
-                read_from_seq(hb_tail.seq_num),
-                ReadEnd {
-                    limit: ReadLimit::Count(10),
-                    until: ReadUntil::Unbounded,
-                    wait: None,
-                },
-            )
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let seq_nums: Vec<u64> = resumed
-            .iter()
-            .filter_map(|o| match o {
-                ReadSessionOutput::Batch(b) => Some(b.records.iter().map(|r| r.position().seq_num)),
-                ReadSessionOutput::Heartbeat(_) => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(seq_nums, vec![1]);
+        if delete_new_record {
+            // Empty catch-up scan with an expired wait budget emits the scanned tail heartbeat
+            // and closes cleanly without sleeping.
+            let ReadSessionOutput::Heartbeat(hb_tail) = session.next().await.unwrap().unwrap()
+            else {
+                panic!("expected trailing heartbeat");
+            };
+            assert_eq!(hb_tail, ack1.end);
+            assert!(session.next().await.is_none());
+            assert_eq!(Instant::now(), resumed_at);
+        } else {
+            // Durable record appended while parked is still delivered (resetting the wait budget),
+            // followed by the catching-up heartbeat at `ack1.end`.
+            let ReadSessionOutput::Batch(batch) = session.next().await.unwrap().unwrap() else {
+                panic!("expected catch-up batch for record 1");
+            };
+            let seq_nums: Vec<u64> = batch.records.iter().map(|r| r.position().seq_num).collect();
+            assert_eq!(seq_nums, vec![1]);
+            assert!(batch.tail.is_none());
+            assert!(matches!(
+                session.next().await.unwrap().unwrap(),
+                ReadSessionOutput::Heartbeat(tail) if tail == ack1.end
+            ));
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1875,19 +1873,47 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exact_limit_omits_heartbeat(ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 1), false)]
-    #[case::higher_limit_reaches_tail(ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 2), true)]
+    #[case::count_exact_limit_omits_heartbeat(
+        caps::RECORD_BATCH_MAX.count as u64 + 1,
+        1,
+        ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 1),
+        vec![caps::RECORD_BATCH_MAX.count, 1],
+        false,
+    )]
+    #[case::count_higher_limit_reaches_tail(
+        caps::RECORD_BATCH_MAX.count as u64 + 1,
+        1,
+        ReadLimit::Count(caps::RECORD_BATCH_MAX.count as u64 + 2),
+        vec![caps::RECORD_BATCH_MAX.count, 1],
+        true,
+    )]
+    #[case::bytes_exact_limit_omits_heartbeat(
+        3,
+        400 * 1024,
+        ReadLimit::Count(3),
+        vec![2, 1],
+        false,
+    )]
+    #[case::bytes_higher_limit_reaches_tail(
+        3,
+        400 * 1024,
+        ReadLimit::Count(4),
+        vec![2, 1],
+        true,
+    )]
     #[tokio::test]
     async fn read_db_scan_splits_across_batch_max(
+        #[case] total: u64,
+        #[case] body_len: usize,
         #[case] limit: ReadLimit,
+        #[case] expected_batch_lens: Vec<usize>,
         #[case] expect_heartbeat: bool,
     ) {
         let db = create_empty_test_db().await;
         let stream_id: StreamId = [11u8; 32].into();
-        let total = caps::RECORD_BATCH_MAX.count as u64 + 1;
         let stored: Metered<s2_storage::record::StoredRecord> =
             s2_storage::record::StoredRecord::Plaintext(
-                Record::try_from_parts(vec![], bytes::Bytes::from_static(b"x")).unwrap(),
+                Record::try_from_parts(vec![], bytes::Bytes::from(vec![b'x'; body_len])).unwrap(),
             )
             .into();
         let val = kv::stream_record_data::ser_value(stored.as_ref());
@@ -1941,7 +1967,7 @@ mod tests {
                 StoredReadSessionOutput::Heartbeat(_) => None,
             })
             .collect();
-        assert_eq!(batch_lens, vec![caps::RECORD_BATCH_MAX.count, 1]);
+        assert_eq!(batch_lens, expected_batch_lens);
         let heartbeats: Vec<StreamPosition> = outputs
             .iter()
             .filter_map(|o| match o {
