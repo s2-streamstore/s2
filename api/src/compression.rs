@@ -1,6 +1,7 @@
-//! Internal compression and buffer helpers shared across workspace crates.
+//! Internal compression and buffer helpers shared across S2 crates.
 //!
-//! No semver guarantees are provided outside lockstep workspace releases (`s2-sdk`).
+//! No semver guarantees are provided outside lockstep S2 releases (`s2-sdk`, `s2-lite`,
+//! `s2-cloud`).
 
 #[cfg(feature = "axum")]
 mod http;
