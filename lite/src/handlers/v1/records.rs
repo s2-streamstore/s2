@@ -136,9 +136,8 @@ pub async fn check_tail(
         stream_config: HeaderOpt(stream_config),
     }: CheckTailArgs,
 ) -> Result<Json<v1t::stream::TailResponse>, ServiceError> {
-    let stream_config = stream_config.map(|h| h.0).unwrap_or_default();
     let tail = backend
-        .open_for_check_tail(&basin, &stream, stream_config)
+        .open_for_check_tail(&basin, &stream, stream_config.map_or_default(|h| h.0))
         .await?
         .check_tail()
         .await?;
@@ -518,7 +517,7 @@ mod tests {
         stream::{
             proto,
             s2s::{self, FrameDecoder, SessionMessage},
-            sse::LastEventId,
+            sse::{LAST_EVENT_ID_HEADER, LastEventId},
         },
     };
     use s2_common::{
@@ -1224,9 +1223,10 @@ mod tests {
         let (app, backend, basin, stream) =
             setup_app_without_stream("check-tail-create-config", basin_config).await;
 
+        let tail_uri = format!("/v1/streams/{stream}/records/tail");
         let bad_response = send(
             &app,
-            request_builder("GET", format!("/v1/streams/{stream}/records/tail"), &basin)
+            request_builder("GET", tail_uri.clone(), &basin)
                 .header(
                     STREAM_CONFIG_HEADER.as_str(),
                     r#"{"retention_policy":{"age":0}}"#,
@@ -1242,7 +1242,7 @@ mod tests {
 
         let response = send(
             &app,
-            request_builder("GET", format!("/v1/streams/{stream}/records/tail"), &basin)
+            request_builder("GET", tail_uri, &basin)
                 .header(STREAM_CONFIG_HEADER.as_str(), STREAM_CONFIG_HEADER_VALUE)
                 .body(Body::empty())
                 .unwrap(),
@@ -1864,7 +1864,7 @@ mod tests {
             &app,
             request_builder("GET", records_uri(&stream, "seq_num=0&clamp=true"), &basin)
                 .header(header::ACCEPT, "text/event-stream")
-                .header("last-event-id", "10,1,10")
+                .header(LAST_EVENT_ID_HEADER.as_str(), "10,1,10")
                 .body(Body::empty())
                 .unwrap(),
         )
