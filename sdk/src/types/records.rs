@@ -1120,10 +1120,9 @@ pub struct ReadBatch {
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of
     /// the last record.
     ///
-    /// Always reported when a read reaches the tail without hitting its effective `count` or
-    /// `bytes` limit, and also included on non-empty batches serving recent records. On a
-    /// [`read`](crate::S2Stream::read) operation, an empty batch carries `tail` only when the
-    /// read reached the tail.
+    /// Included whenever a read reaches the tail without hitting a `count` or `bytes` limit (for
+    /// read sessions, on the batch or via `last_observed_tail`), as well as on non-empty batches
+    /// serving recent records.
     pub tail: Option<StreamPosition>,
 }
 

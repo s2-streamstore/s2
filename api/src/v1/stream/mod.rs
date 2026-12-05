@@ -470,7 +470,7 @@ pub struct ReadBatch {
     /// Never empty on an SSE `batch` event. On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
-    /// Always reported when a read reaches the tail without hitting its effective `count` or `bytes` limit—on the batch for single-batch reads, and via a batch with `tail.seq_num` one past its last record or a `ping` event for read sessions. Also included on non-empty batches serving recent records; an empty single-batch read carries `tail` only when the read reached the tail.
+    /// Included whenever a read reaches the tail without hitting a `count` or `bytes` limit (for read sessions, on the batch or a `ping` event), as well as on non-empty batches serving recent records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<StreamPosition>,
 }
