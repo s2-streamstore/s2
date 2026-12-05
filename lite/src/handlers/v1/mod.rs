@@ -421,7 +421,7 @@ mod tests {
             );
         }
 
-        // HEAD request skips compression and returns empty body with uncompressed Content-Length.
+        // HEAD skips compression and returns empty body with uncompressed Content-Length and Vary.
         let head_resp = send(
             &app,
             Request::builder()
@@ -436,11 +436,40 @@ mod tests {
         .await;
         assert_eq!(head_resp.status(), StatusCode::OK);
         assert!(!head_resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(head_resp.headers()[header::VARY], "accept-encoding");
         assert_eq!(
             head_resp.headers()[header::CONTENT_LENGTH],
             identity_body.len().to_string().as_str()
         );
         assert!(body_bytes(head_resp).await.is_empty());
+
+        // Outer CorsLayer (as wired in `server.rs`) preserves `Vary: accept-encoding`.
+        let cors_app = app
+            .clone()
+            .layer(tower_http::cors::CorsLayer::very_permissive());
+        let cors_resp = send(
+            &cors_app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/streams/compressible/records?seq_num=0")
+                .header("s2-basin", "resp-comp")
+                .header(header::ORIGIN, "https://example.com")
+                .header(header::ACCEPT, "application/json")
+                .header(header::ACCEPT_ENCODING, "zstd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cors_resp.status(), StatusCode::OK);
+        assert_eq!(cors_resp.headers()[header::CONTENT_ENCODING], "zstd");
+        assert!(
+            cors_resp
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .any(|v| v == "accept-encoding"),
+            "CorsLayer must preserve Vary: accept-encoding"
+        );
 
         // Small response (< THRESHOLD_BYTES) skips compression and omits `Vary`.
         let small_resp = send(
@@ -601,5 +630,22 @@ mod tests {
                 "406 must short-circuit before creating basin {basin}"
             );
         }
+
+        // Layer ordering: outer response compression rejects 406 before inner request
+        // decompression returns 415 when both headers are invalid.
+        let both_bad = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/basins")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "br")
+                .header(header::ACCEPT_ENCODING, "identity;q=0")
+                .body(Body::from(r#"{"basin":"never-created-both"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(both_bad.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(both_bad.headers()[header::VARY], "accept-encoding");
     }
 }

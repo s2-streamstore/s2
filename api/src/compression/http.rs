@@ -298,10 +298,7 @@ impl IntoResponse for NotAcceptable {
 /// service.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResponseCompressionRequest {
-    encoding: Option<Encoding>,
-    is_head: bool,
-}
+pub struct ResponseCompressionRequest(Option<Encoding>);
 
 fn is_event_stream_request(headers: &http::HeaderMap) -> bool {
     crate::mime::accept(headers)
@@ -313,7 +310,6 @@ impl<S: Send + Sync> FromRequestParts<S> for ResponseCompressionRequest {
     type Rejection = NotAcceptable;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let is_head = parts.method == Method::HEAD;
         let encoding = match negotiate_accept_encoding(&parts.headers) {
             Ok(encoding) => encoding,
             // `s2s/proto` negotiates per-frame compression and `text/event-stream` is never
@@ -325,7 +321,13 @@ impl<S: Send + Sync> FromRequestParts<S> for ResponseCompressionRequest {
             }
             Err(()) => return Err(NotAcceptable),
         };
-        Ok(Self { encoding, is_head })
+        // `HEAD` skips response-body compression while still setting `Vary: accept-encoding` on
+        // otherwise-eligible responses to match `GET` (RFC 9110 §9.3.2).
+        Ok(Self(if parts.method == Method::HEAD {
+            None
+        } else {
+            encoding
+        }))
     }
 }
 
@@ -343,18 +345,21 @@ pub type ResponseCompressionLayer = axum::middleware::MapResponseLayer<
 /// `gzip` based on `Accept-Encoding` negotiation (RFC 9110 §12.5.3), always preferring
 /// `zstd > gzip > identity` whenever acceptable (`q > 0`).
 ///
-/// - Only buffered responses whose `body.size_hint().exact()` is at least
-///   [`super::THRESHOLD_BYTES`] are compressed; unknown-size streaming bodies pass through
-///   untouched without buffering.
-/// - Skips `HEAD` requests, bodyless statuses (`1xx`, `204`, `304`), responses that already carry
+/// - Only responses whose `body.size_hint().exact()` is at least [`super::THRESHOLD_BYTES`] are
+///   buffered and compressed; unknown-size streaming bodies pass through untouched without
+///   buffering. HTTP trailers on buffered responses are not forwarded.
+/// - Skips compressing `HEAD` requests (still appending `Vary: accept-encoding` when otherwise
+///   eligible), bodyless statuses (`1xx`, `204`, `304`), responses that already carry
 ///   `Content-Encoding` or `Content-Range`, and `text/event-stream` / `s2s/proto` responses.
 /// - Sets `Vary: accept-encoding` (appending without duplicating case-insensitively) on every
 ///   compression-eligible response, including `identity` and incompressible fallbacks.
 /// - Rejects unsatisfiable `Accept-Encoding` (e.g. `identity;q=0` or `*;q=0`) with `406 Not
-///   Acceptable` before invoking the inner service (except for `s2s/proto` and `text/event-stream`
-///   requests).
-/// - Falls back to the uncompressed response if compression does not strictly reduce size or fails
-///   (e.g. out of memory).
+///   Acceptable` before invoking the inner service (bypassed for `Content-Type: s2s/proto` and
+///   `Accept: text/event-stream` requests). Once an encoding is negotiated, small or incompressible
+///   responses still fall back to uncompressed rather than failing post-handler.
+/// - Apply inside tracing, metrics, and CORS layers on an Axum router whose inner service returns
+///   `Response<axum::body::Body>` with `Error = Infallible`, so outer layers observe `406`
+///   responses and `size_hint().exact()` reaches this layer intact.
 pub fn response_compression_layer() -> ResponseCompressionLayer {
     axum::middleware::map_response(compress_response_layer_fn as _)
 }
@@ -383,12 +388,8 @@ fn append_vary_accept_encoding(headers: &mut http::HeaderMap) {
     }
 }
 
-fn response_exact_compressible_len(
-    req: ResponseCompressionRequest,
-    res: &Response,
-) -> Option<usize> {
-    if req.is_head
-        || status_has_no_body(res.status())
+fn response_exact_compressible_len(res: &Response) -> Option<usize> {
+    if status_has_no_body(res.status())
         || res.headers().contains_key(header::CONTENT_ENCODING)
         || res.headers().contains_key(header::CONTENT_RANGE)
         || is_streaming_content_type(res.headers())
@@ -403,17 +404,17 @@ fn response_exact_compressible_len(
 }
 
 fn compress_response_layer_fn(
-    req: ResponseCompressionRequest,
+    ResponseCompressionRequest(encoding): ResponseCompressionRequest,
     res: Response,
 ) -> Either<Ready<Response>, BoxFuture<'static, Response>> {
-    let Some(exact_len) = response_exact_compressible_len(req, &res) else {
+    let Some(exact_len) = response_exact_compressible_len(&res) else {
         return Either::Left(ready(res));
     };
 
     let (mut parts, body) = res.into_parts();
     append_vary_accept_encoding(&mut parts.headers);
 
-    let Some(encoding) = req.encoding else {
+    let Some(encoding) = encoding else {
         return Either::Left(ready(Response::from_parts(parts, body)));
     };
 
@@ -1028,7 +1029,8 @@ mod tests {
             (&["zstd;q=0.5, gzip;q=0.5, *;q=0.8"], ZSTD),
             (&["gzip;q=0.8, *;q=0.5"], ZSTD),
             (&["br, *;q=0"], NOT_ACCEPTABLE),
-            // Malformed q-values / parameters are ignored without crashing or defaulting to 1.0.
+            // Malformed q-values / parameters on compression codings act as refusals (even with
+            // `*`), while malformed `identity`/`*` weights are ignored rather than returning 406.
             (&["zstd;q=1.001"], IDENTITY),
             (&["zstd;q=1.5"], IDENTITY),
             (&["zstd;q=-0.5"], IDENTITY),
@@ -1040,6 +1042,12 @@ mod tests {
             (&["zstd;foo=bar"], IDENTITY),
             (&["zstd;"], IDENTITY),
             (&["zstd;q=bad, gzip"], GZIP),
+            (&["zstd;q=0.0000, *"], GZIP),
+            (&["zstd; q = 0, *"], GZIP),
+            (&["zstd;q=0.0000, gzip;q=0.0000, *"], IDENTITY),
+            (&["zstd;q=bad, zstd"], ZSTD),
+            (&["identity;q=bad"], IDENTITY),
+            (&["*;q=bad"], IDENTITY),
             // Multiple `Accept-Encoding` header lines combine as comma-separated entries.
             (&["gzip;q=0.5", "zstd;q=0.8"], ZSTD),
             (&["br", "identity;q=0"], NOT_ACCEPTABLE),
@@ -1403,20 +1411,29 @@ mod tests {
             assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
             assert!(!out.headers().contains_key(header::VARY));
 
-            // HEAD request skips compression even if the inner response still carries a body.
-            let head_req = Request::builder()
-                .method(Method::HEAD)
-                .uri("/test")
-                .header(header::ACCEPT_ENCODING, "zstd")
-                .body(Body::empty())
-                .unwrap();
+            // HEAD skips compression while still setting `Vary: accept-encoding` on eligible
+            // responses (matching GET per RFC 9110 §9.3.2), and omits `Vary` below threshold.
+            let head_req = || {
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/test")
+                    .header(header::ACCEPT_ENCODING, "zstd")
+                    .body(Body::empty())
+                    .unwrap()
+            };
             let out =
-                run_response_compression(head_req, Response::new(Body::from(payload.clone())))
+                run_response_compression(head_req(), Response::new(Body::from(payload.clone())))
                     .await
                     .unwrap();
             assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
-            assert!(!out.headers().contains_key(header::VARY));
+            assert_eq!(vary_values(&out), vec!["accept-encoding"]);
             assert_eq!(read_response_body(out).await.as_ref(), payload.as_slice());
+
+            let small_head = run_response_compression(head_req(), Response::new(Body::empty()))
+                .await
+                .unwrap();
+            assert!(!small_head.headers().contains_key(header::CONTENT_ENCODING));
+            assert!(!small_head.headers().contains_key(header::VARY));
 
             // Bodyless status codes (1xx, 204, 304) skip compression.
             for status in [

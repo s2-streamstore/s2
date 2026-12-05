@@ -96,26 +96,28 @@ pub(crate) fn negotiate_accept_encoding(
         };
         for item in value.split(',') {
             let (coding, accepted) = match item.split_once(';') {
-                Some((coding, param)) => {
-                    let Some(accepted) = parse_qvalue_accepted(param.trim_ascii()) else {
-                        continue;
-                    };
-                    (coding.trim_ascii(), accepted)
-                }
-                None => (item.trim_ascii(), true),
+                Some((coding, param)) => (
+                    coding.trim_ascii(),
+                    parse_qvalue_accepted(param.trim_ascii()),
+                ),
+                None => (item.trim_ascii(), Some(true)),
             };
-            let slot = if coding.eq_ignore_ascii_case("zstd") {
-                &mut zstd
+            // Treat a malformed weight on `zstd` / `gzip` / `x-gzip` as explicitly refused so a
+            // sibling `*` wildcard cannot re-enable a coding the client tried to exclude. Ignore
+            // malformed weights on `identity` and `*` to avoid spurious 406 responses.
+            if coding.eq_ignore_ascii_case("zstd") {
+                zstd = zstd.max(Some(accepted.unwrap_or(false)));
             } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-                &mut gzip
+                gzip = gzip.max(Some(accepted.unwrap_or(false)));
             } else if coding.eq_ignore_ascii_case("identity") {
-                &mut identity
-            } else if coding == "*" {
-                &mut wildcard
-            } else {
-                continue;
-            };
-            *slot = (*slot).max(Some(accepted));
+                if let Some(accepted) = accepted {
+                    identity = identity.max(Some(accepted));
+                }
+            } else if coding == "*"
+                && let Some(accepted) = accepted
+            {
+                wildcard = wildcard.max(Some(accepted));
+            }
         }
     }
 

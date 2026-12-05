@@ -901,6 +901,8 @@ mod test {
     #[case("zstd;q=0.001", CompressionAlgorithm::Zstd)]
     #[case("gzip;q=0.9, zstd;q=0.5", CompressionAlgorithm::Zstd)]
     #[case("x-gzip", CompressionAlgorithm::Gzip)]
+    #[case("*", CompressionAlgorithm::Zstd)]
+    #[case("zstd;q=0.0000, *", CompressionAlgorithm::Gzip)]
     #[case("identity;q=0", CompressionAlgorithm::None)]
     #[case("*;q=0", CompressionAlgorithm::None)]
     fn from_accept_encoding_skips_refused_codings(
