@@ -1437,13 +1437,11 @@ pub struct GetStreamMetricsArgs {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use clap::{CommandFactory, Parser, Subcommand};
+    use clap::{Parser, Subcommand};
 
     use super::{
         AccessTokenCommand, COMMAND_GROUPS, Cli, Command, DiffArgs, DiffOutput, DiffResourceKind,
-        EncryptionKeyArgs, IssueAccessTokenArgs,
+        IssueAccessTokenArgs,
     };
 
     fn issue_access_token_args_from<I, T>(args: I) -> IssueAccessTokenArgs
@@ -1679,55 +1677,5 @@ mod tests {
         ]);
 
         assert!(err.is_err());
-    }
-
-    fn encryption_key_args_from(args: &[&str]) -> EncryptionKeyArgs {
-        match Cli::try_parse_from(args).expect("cli parses").command {
-            Some(Command::Trim(args)) => args.encryption_key,
-            Some(Command::Fence(args)) => args.encryption_key,
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[rstest::rstest]
-    #[case::trim(&["s2", "trim", "s2://my-basin/my-stream", "10"])]
-    #[case::fence(&["s2", "fence", "s2://my-basin/my-stream", "tok"])]
-    fn trim_and_fence_parse_encryption_key_flags(#[case] base: &[&'static str]) {
-        const KEY_B64: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
-        let with = |extra: &[&'static str]| [base, extra].concat();
-
-        for flag in ["-k", "--encryption-key"] {
-            let parsed = encryption_key_args_from(&with(&[flag, KEY_B64]));
-            assert!(parsed.key.is_some());
-            assert!(parsed.key_file.is_none());
-        }
-
-        let parsed = encryption_key_args_from(&with(&["--encryption-key-file", "/tmp/key"]));
-        assert!(parsed.key.is_none());
-        assert_eq!(parsed.key_file, Some(PathBuf::from("/tmp/key")));
-
-        assert!(
-            Cli::try_parse_from(with(&[
-                "--encryption-key",
-                KEY_B64,
-                "--encryption-key-file",
-                "/tmp/key",
-            ]))
-            .is_err()
-        );
-
-        let cmd = Cli::command();
-        let sub = cmd
-            .find_subcommand(base[1])
-            .unwrap_or_else(|| panic!("missing subcommand {}", base[1]));
-        let key_arg = sub
-            .get_arguments()
-            .find(|arg| arg.get_long() == Some("encryption-key"))
-            .unwrap_or_else(|| panic!("{} missing --encryption-key", base[1]));
-        assert_eq!(
-            key_arg.get_env().and_then(std::ffi::OsStr::to_str),
-            Some("S2_ENCRYPTION_KEY")
-        );
-        assert_eq!(key_arg.get_short(), Some('k'));
     }
 }

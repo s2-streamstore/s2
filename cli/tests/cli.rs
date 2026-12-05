@@ -1127,30 +1127,53 @@ fn trim_and_fence_on_encrypted_stream_require_and_accept_encryption_key() {
     );
 }
 
-#[test]
-fn append_mid_stream_parse_error_flushes_preceding_records_and_reports_parse_error() {
+#[rstest::rstest]
+#[case::parse(
+    "json",
+    b"{\"body\":\"first\"}\n{\"body\":\"second\"}\nnot-json\n{\"body\":\"after\"}\n".to_vec(),
+    "✓ [APPENDED] 0..2",
+    "Failed to parse input record",
+    "first\nsecond\n",
+)]
+#[case::io(
+    "text",
+    b"first\n\xff\xfe\nafter\n".to_vec(),
+    "✓ [APPENDED] 0..1",
+    "Failed to read input record",
+    "first\n",
+)]
+#[case::validation(
+    "text",
+    [b"first\n".as_slice(), &vec![b'x'; 2 * 1024 * 1024], b"\nafter\n".as_slice()].concat(),
+    "✓ [APPENDED] 0..1",
+    "Failed to append",
+    "first\n",
+)]
+fn append_mid_stream_error_flushes_preceding_records(
+    #[case] format: &str,
+    #[case] input: Vec<u8>,
+    #[case] expected_ack: &str,
+    #[case] expected_err: &str,
+    #[case] expected_stdout: &str,
+) {
     let endpoint = shared_in_process_lite_endpoint();
     let env = TestEnv::new();
     let s2 = || env.s2_at(endpoint);
 
-    let basin = unique_test_basin("parse-cli");
+    let basin = unique_test_basin("append-err");
     let uri = format!("s2://{basin}/events");
     s2().args(["basin", "create", &basin]).assert().success();
     s2().args(["stream", "create", &uri]).assert().success();
 
-    let input_path = env.home.path().join("records.jsonl");
-    std::fs::write(
-        &input_path,
-        "{\"body\":\"first\"}\n{\"body\":\"second\"}\nnot-json\n{\"body\":\"after\"}\n",
-    )
-    .expect("write input");
+    let input_path = env.home.path().join("records.in");
+    std::fs::write(&input_path, input).expect("write input");
 
     let started = std::time::Instant::now();
     s2().args([
         "append",
         &uri,
         "--format",
-        "json",
+        format,
         "--linger",
         "5s",
         "-i",
@@ -1159,19 +1182,19 @@ fn append_mid_stream_parse_error_flushes_preceding_records_and_reports_parse_err
     .assert()
     .failure()
     .stderr(
-        predicate::str::contains("✓ [APPENDED] 0..2")
-            .and(predicate::str::contains("Failed to parse input record"))
+        predicate::str::contains(expected_ack)
+            .and(predicate::str::contains(expected_err))
             .and(predicate::str::contains("Record Reader").not()),
     );
     assert!(
         started.elapsed() < Duration::from_secs(4),
-        "append should flush lingering records immediately on mid-stream parse error"
+        "append should flush lingering records immediately on mid-stream error"
     );
 
     s2().args(["read", &uri, "--seq-num", "0", "--count", "10"])
         .assert()
         .success()
-        .stdout("first\nsecond\n");
+        .stdout(expected_stdout.to_owned());
 }
 
 #[cfg(unix)]
