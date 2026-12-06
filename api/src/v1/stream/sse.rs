@@ -229,7 +229,7 @@ impl TryFrom<ErrorResponse> for ErrorEventData {
 }
 
 /// Heartbeat carrying the tail, sent only when the server has nothing earlier to send.
-/// Emitted when caught up at the tail (guaranteed if the last `batch` did not already report it) and at least every 15 seconds while waiting for new records.
+/// Emitted on catching up (if the last `batch` did not already signal it) and at least every 15 seconds while waiting for new records.
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
