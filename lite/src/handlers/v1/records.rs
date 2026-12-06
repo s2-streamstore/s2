@@ -14,7 +14,7 @@ use s2_common::{
     ValidationError,
     basin::BasinName,
     caps::RECORD_BATCH_MAX,
-    http::extract::Header,
+    http::extract::{Header, HeaderOpt},
     read_extent::ReadLimit,
     record::{Metered, MeteredSize as _},
     stream::{ReadBatch, ReadEnd, ReadFrom, ReadSessionOutput, ReadStart, StreamName},
@@ -50,9 +50,9 @@ struct SseDelivered {
     bytes: u64,
 }
 
-/// Adjusts the read bounds to resume after `last_event_id`, and returns the
-/// count/bytes already delivered so emitted event ids stay cumulative across
-/// reconnects.
+/// Adjusts the read bounds to resume after `last_event_id` (clearing `clamp` so resuming from a
+/// delivered position cannot silently clamp if the tail regressed), and returns the count/bytes
+/// already delivered so emitted event ids stay cumulative across reconnects.
 fn apply_last_event_id(
     mut start: ReadStart,
     mut end: v1t::stream::ReadEnd,
@@ -66,6 +66,7 @@ fn apply_last_event_id(
     }) = last_event_id
     {
         start.from = ReadFrom::SeqNum(seq_num.saturating_add(1));
+        start.clamp = false;
         end.count = end.count.map(|c| c.saturating_sub(count));
         end.bytes = end.bytes.map(|c| c.saturating_sub(bytes));
         delivered = SseDelivered { count, bytes };
@@ -99,9 +100,12 @@ pub struct CheckTailArgs {
     basin: BasinName,
     #[from_request(via(Path))]
     stream: StreamName,
+    stream_config: HeaderOpt<v1t::config::StreamConfigHeader>,
 }
 
 /// Check the tail.
+///
+/// Creates a missing stream if `create_stream_on_read` is enabled, applying `s2-stream-config`.
 #[cfg_attr(feature = "utoipa", utoipa::path(
     get,
     path = super::paths::streams::records::CHECK_TAIL,
@@ -113,8 +117,9 @@ pub struct CheckTailArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
-    params(v1t::StreamNamePathSegment),
+    params(v1t::StreamNamePathSegment, s2_api::data::S2StreamConfigHeader),
     servers(
         (url = super::paths::cloud_endpoints::BASIN, variables(
             ("basin" = (
@@ -125,10 +130,14 @@ pub struct CheckTailArgs {
 ))]
 pub async fn check_tail(
     State(backend): State<Backend>,
-    CheckTailArgs { basin, stream }: CheckTailArgs,
+    CheckTailArgs {
+        basin,
+        stream,
+        stream_config: HeaderOpt(stream_config),
+    }: CheckTailArgs,
 ) -> Result<Json<v1t::stream::TailResponse>, ServiceError> {
     let tail = backend
-        .open_for_check_tail(&basin, &stream)
+        .open_for_check_tail(&basin, &stream, stream_config.map_or_default(|h| h.0))
         .await?
         .check_tail()
         .await?;
@@ -171,12 +180,14 @@ pub struct ReadArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
     params(
         v1t::StreamNamePathSegment,
         s2_api::data::S2FormatHeader,
         s2_api::data::S2EncryptionKeyHeader,
         s2_api::data::S2StreamConfigHeader,
+        v1t::stream::sse::LastEventIdHeader,
         v1t::stream::ReadStart,
         v1t::stream::ReadEnd,
     ),
@@ -199,6 +210,7 @@ pub async fn read(
     }: ReadArgs,
 ) -> Result<Response, ServiceError> {
     let start: ReadStart = start.try_into()?;
+    end.validate()?;
     match request {
         v1t::stream::ReadRequest::Unary {
             encryption_key,
@@ -388,6 +400,7 @@ pub struct AppendArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
     params(
         v1t::StreamNamePathSegment,
@@ -506,7 +519,7 @@ mod tests {
         stream::{
             proto,
             s2s::{self, FrameDecoder, SessionMessage},
-            sse::LastEventId,
+            sse::{LAST_EVENT_ID_HEADER, LastEventId},
         },
     };
     use s2_common::{
@@ -1115,56 +1128,57 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::count("count=0")]
-    #[case::bytes("bytes=0")]
+    #[case::count("count=0", "`count` must be at least 1")]
+    #[case::bytes("bytes=0", "`bytes` must be at least 1")]
     #[tokio::test]
-    async fn unary_read_with_zero_limit_returns_empty(
+    async fn read_with_zero_limit_returns_422_without_auto_creating(
         #[case] bound: &str,
-        #[values(
-            "timestamp=0",
-            "seq_num=0",
-            "tail_offset=0",
-            "timestamp=1",
-            "seq_num=1"
-        )]
-        start: &str,
-        #[values(0, 60)] wait: u32,
+        #[case] expected_message: &str,
     ) {
-        let (app, _backend, basin, stream) = setup_app_with_config(
-            "read-zero-limit",
-            BasinConfig::default(),
-            OptionalStreamConfig::default(),
-        )
-        .await;
+        let basin_config = BasinConfig {
+            create_stream_on_read: true,
+            ..Default::default()
+        };
+        let (app, backend, basin, stream) =
+            setup_app_without_stream("read-zero-limit", basin_config).await;
 
-        let response = tokio::time::timeout(
-            Duration::from_secs(2),
-            send(
-                &app,
-                request_builder(
-                    "GET",
-                    format!("/v1/streams/{stream}/records?{start}&{bound}&wait={wait}"),
-                    &basin,
-                )
-                .body(Body::empty())
-                .unwrap(),
+        for (label, extra_headers) in [
+            ("unary", vec![]),
+            ("s2s", vec![(header::CONTENT_TYPE.as_str(), "s2s/proto")]),
+            ("sse", vec![(header::ACCEPT.as_str(), "text/event-stream")]),
+            (
+                "sse-last-event-id",
+                vec![
+                    (header::ACCEPT.as_str(), "text/event-stream"),
+                    (LAST_EVENT_ID_HEADER.as_str(), "0,1,10"),
+                ],
             ),
-        )
-        .await
-        .expect("a zero limit should complete without waiting for records");
-
-        let status = response.status();
-        let body = response_json(response, "read zero-limit response").await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "{start}&{bound}&wait={wait}: {body}"
-        );
-        assert_eq!(body["records"], serde_json::json!([]));
-        assert!(
-            body.get("tail").is_none(),
-            "{start}&{bound}&wait={wait}: zero limit should omit tail, got {body}"
-        );
+        ] {
+            let mut req = request_builder(
+                "GET",
+                format!("/v1/streams/{stream}/records?seq_num=0&{bound}"),
+                &basin,
+            );
+            for (k, v) in extra_headers {
+                req = req.header(k, v);
+            }
+            let response = send(&app, req.body(Body::empty()).unwrap()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{label} {bound}"
+            );
+            let info = response_json(response, "read zero-limit error").await;
+            assert_eq!(info["code"], "invalid", "{label} {bound}: {info}");
+            assert!(
+                info["message"]
+                    .as_str()
+                    .expect("error message string")
+                    .contains(expected_message),
+                "{label} {bound}: {info}"
+            );
+        }
+        assert_no_streams(&backend, &basin).await;
     }
 
     #[tokio::test]
@@ -1195,6 +1209,54 @@ mod tests {
             "read auto-create empty stream",
         )
         .await;
+        let config = backend
+            .get_stream_config(basin, stream)
+            .await
+            .expect("get stream config");
+        assert_eq!(config, expected_auto_created_config());
+    }
+
+    #[tokio::test]
+    async fn check_tail_auto_creates_stream_with_stream_config_header() {
+        let basin_config = BasinConfig {
+            create_stream_on_append: false,
+            create_stream_on_read: true,
+            ..basin_config_with_create_stream_on_append()
+        };
+        let (app, backend, basin, stream) =
+            setup_app_without_stream("check-tail-create-config", basin_config).await;
+
+        let tail_uri = format!("/v1/streams/{stream}/records/tail");
+        let bad_response = send(
+            &app,
+            request_builder("GET", tail_uri.clone(), &basin)
+                .header(
+                    STREAM_CONFIG_HEADER.as_str(),
+                    r#"{"retention_policy":{"age":0}}"#,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_response.status(), StatusCode::BAD_REQUEST);
+        let bad_body = response_json(bad_response, "invalid check-tail header response").await;
+        assert_eq!(bad_body["code"], "bad_header");
+        assert_no_streams(&backend, &basin).await;
+
+        let response = send(
+            &app,
+            request_builder("GET", tail_uri, &basin)
+                .header(STREAM_CONFIG_HEADER.as_str(), STREAM_CONFIG_HEADER_VALUE)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response, "check-tail auto-create response").await;
+        assert_eq!(
+            body,
+            serde_json::json!({"tail": {"seq_num": 0, "timestamp": 0}})
+        );
         let config = backend
             .get_stream_config(basin, stream)
             .await
@@ -1800,6 +1862,22 @@ mod tests {
         )
         .await;
         assert_416(sse_resp, ack.end, "SSE beyond tail").await;
+
+        let sse_resumed_resp = send(
+            &app,
+            request_builder("GET", records_uri(&stream, "seq_num=0&clamp=true"), &basin)
+                .header(header::ACCEPT, "text/event-stream")
+                .header(LAST_EVENT_ID_HEADER.as_str(), "10,1,10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_416(
+            sse_resumed_resp,
+            ack.end,
+            "SSE Last-Event-Id beyond tail clears clamp",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1832,6 +1910,16 @@ mod tests {
             assert!(resumed.seq_nums.is_empty(), "query={query}");
             assert!(resumed.last_id.is_none(), "query={query}");
             assert_eq!(resumed.pings, vec![ack.end], "query={query}");
+        }
+
+        // Valid count/bytes reduced to 0 by Last-Event-Id subtraction still end cleanly with
+        // `[DONE]` and no heartbeat.
+        let exhausted_bytes = format!("seq_num=0&bytes={}", per_record * 2);
+        for query in ["seq_num=0&count=2", exhausted_bytes.as_str()] {
+            let resumed = sse_read_query(&app, &basin, &stream, query, Some(at_tail_id)).await;
+            assert!(resumed.seq_nums.is_empty(), "query={query}");
+            assert!(resumed.last_id.is_none(), "query={query}");
+            assert!(resumed.pings.is_empty(), "query={query}");
         }
     }
 
@@ -1959,13 +2047,8 @@ mod tests {
             assert_416(resp, ack.end, &format!("unary beyond tail `{query}`")).await;
         }
 
-        // Pre-tail cutoffs or zero limits (including at tail) -> 200 OK empty without `tail`.
-        for query in [
-            "seq_num=0&until=500",
-            "seq_num=0&bytes=1",
-            "seq_num=2&count=0",
-            "seq_num=2&bytes=0",
-        ] {
+        // Pre-tail cutoffs -> 200 OK empty without `tail`.
+        for query in ["seq_num=0&until=500", "seq_num=0&bytes=1"] {
             let resp = send(
                 &app,
                 request_builder("GET", records_uri(&stream, query), &basin)

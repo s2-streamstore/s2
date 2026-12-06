@@ -405,8 +405,8 @@ impl From<s2_common::config::StreamConfig> for StreamConfig {
 pub static STREAM_CONFIG_HEADER: HeaderName = HeaderName::from_static("s2-stream-config");
 
 /// Value of the `s2-stream-config` header: a JSON-encoded [`StreamConfig`] to apply over the
-/// basin's default stream config if the stream is created on append or read. Ignored if the
-/// stream already exists.
+/// basin's default stream config if the stream is created on append, read, or check-tail. Ignored
+/// if the stream already exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfigHeader(pub s2_common::config::OptionalStreamConfig);
 

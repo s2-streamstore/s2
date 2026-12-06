@@ -181,24 +181,41 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
-    /// Record count limit.
-    /// Single-batch reads are capped at 1000 records.
-    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
+    /// Record count limit (must be at least 1).
+    /// Single-batch reads cap values at 1000 records.
+    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false, minimum = 1))]
     pub count: Option<u64>,
-    /// Metered bytes limit.
-    /// Single-batch reads are capped at 1 MiB.
-    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
+    /// Metered bytes limit (must be at least 1).
+    /// Single-batch reads cap values at 1 MiB.
+    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false, minimum = 1))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
     /// Since record timestamps never decrease, a read at the tail stops without waiting once `tail.timestamp >= until`.
+    /// When starting by `timestamp`, `timestamp >= until` is rejected with `422` (`invalid`).
     #[cfg_attr(feature = "utoipa", param(value_type = record::Timestamp, required = false))]
     pub until: Option<record::Timestamp>,
     /// Duration in seconds to wait for new records at the tail.
     /// Defaults to 0 when bounded by `count`, `bytes`, or `until`, and infinite otherwise.
-    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds.
+    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds (larger values are capped).
     /// Read sessions (SSE or S2S) apply `wait` as the maximum idle time between records across the session.
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,
+}
+
+impl ReadEnd {
+    pub fn validate(&self) -> Result<(), s2_common::ValidationError> {
+        if self.count == Some(0) {
+            return Err(s2_common::ValidationError::new(
+                "`count` must be at least 1",
+            ));
+        }
+        if self.bytes == Some(0) {
+            return Err(s2_common::ValidationError::new(
+                "`bytes` must be at least 1",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl From<ReadEnd> for s2_common::stream::ReadEnd {
