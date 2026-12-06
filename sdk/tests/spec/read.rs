@@ -1760,14 +1760,18 @@ async fn spec_r2_r6_empty_frame_protocol_error_zero_limits_and_r9_close_boundary
         );
         assert!(empty_sess.next().await.is_none());
 
-        // 1b. R2 + R5: count = 0 and bytes = 0 fail immediately with ValidationError when opening
-        //     ReadSession or ReadBatchSession, sending zero requests.
+        // 1b. R2 + R5: count = 0 and bytes = 0 fail immediately with ValidationError on unary
+        //     read(), ReadSession, and ReadBatchSession, sending zero requests.
         let before = empty_server.request_count();
         let stream = empty_server.stream(no_retry_config());
         for bad_input in [
             ReadInput::new(ReadStart::SeqNum(0)).with_count(0),
             ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0),
         ] {
+            assert!(matches!(
+                stream.read(bad_input).await,
+                Err(ReadError::Validation(_))
+            ));
             assert!(matches!(
                 stream.read_session(bad_input),
                 Err(ReadError::Validation(_))

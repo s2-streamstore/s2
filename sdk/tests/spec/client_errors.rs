@@ -794,6 +794,18 @@ async fn spec_c12_client_close_aborts_inflight_and_sessions_and_rejects_new_call
         Err(AppendError::Validation(_))
     ));
     assert!(matches!(
+        stream
+            .read(ReadInput::new(ReadStart::TAIL).with_count(0))
+            .await,
+        Err(ReadError::Validation(_))
+    ));
+    assert!(matches!(
+        stream
+            .read(ReadInput::new(ReadStart::TAIL).with_bytes(0))
+            .await,
+        Err(ReadError::Validation(_))
+    ));
+    assert!(matches!(
         stream.read_session(ReadInput::new(ReadStart::TAIL).with_count(0)),
         Err(ReadError::Validation(_))
     ));
