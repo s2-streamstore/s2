@@ -181,23 +181,22 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
-    /// Record count limit (must be at least 1).
-    /// Single-batch reads cap values at 1000 records.
+    /// Record count limit.
+    /// Single-batch reads cap at 1000 records.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false, minimum = 1))]
     pub count: Option<u64>,
-    /// Metered bytes limit (must be at least 1).
-    /// Single-batch reads cap values at 1 MiB.
+    /// Metered bytes limit.
+    /// Single-batch reads cap at 1 MiB.
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false, minimum = 1))]
     pub bytes: Option<u64>,
-    /// Exclusive timestamp to read until.
+    /// Exclusive timestamp to read until (must exceed `timestamp` when both are set).
     /// Since record timestamps never decrease, a read at the tail stops without waiting once `tail.timestamp >= until`.
-    /// When starting by `timestamp`, `timestamp >= until` is rejected with `422` (`invalid`).
     #[cfg_attr(feature = "utoipa", param(value_type = record::Timestamp, required = false))]
     pub until: Option<record::Timestamp>,
     /// Duration in seconds to wait for new records at the tail.
     /// Defaults to 0 when bounded by `count`, `bytes`, or `until`, and infinite otherwise.
-    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds (larger values are capped).
-    /// Read sessions (SSE or S2S) apply `wait` as the maximum idle time between records across the session.
+    /// Single-batch reads are always bounded and support long polling with `wait` capped at 60 seconds.
+    /// Read sessions apply `wait` as the maximum idle time between records.
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,
 }
@@ -484,7 +483,7 @@ pub enum AppendConditionFailed {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-    /// Never empty on an SSE `batch` event. On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
+    /// Never empty on an SSE `batch` event. On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `bytes` or `until` bound.
     pub records: Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.
     /// Included whenever a read reaches the tail without hitting a `count` or `bytes` limit (for read sessions, on the batch or a `ping` event), as well as on non-empty batches serving recent records.

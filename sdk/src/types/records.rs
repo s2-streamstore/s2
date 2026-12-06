@@ -900,15 +900,12 @@ impl ReadInput {
         Self { clamp, ..self }
     }
 
-    /// Set the limit on number of records.
+    /// Set the limit on number of records (must be at least `1`).
     ///
-    /// Defaults to `1000` for single-batch [`read`](crate::S2Stream::read).
-    ///
-    /// For [`read_session`](crate::S2Stream::read_session) and
-    /// [`read_batch_session`](crate::S2Stream::read_batch_session), `count` must be at least `1`
-    /// when set (`0` fails with
-    /// [`ReadError::Validation`](crate::error::ReadError::Validation) when the
-    /// session is opened).
+    /// Single-batch [`read`](crate::S2Stream::read) defaults to and caps at `1000` records.
+    /// [`read_session`](crate::S2Stream::read_session) and
+    /// [`read_batch_session`](crate::S2Stream::read_batch_session) reject `0` locally with
+    /// [`ReadError::Validation`](crate::error::ReadError::Validation) when opened.
     pub fn with_count(self, count: u64) -> Self {
         Self {
             count: Some(count),
@@ -916,15 +913,12 @@ impl ReadInput {
         }
     }
 
-    /// Set the limit on total metered bytes of records.
+    /// Set the limit on total metered bytes of records (must be at least `1`).
     ///
-    /// Defaults to `1 MiB` for single-batch [`read`](crate::S2Stream::read).
-    ///
-    /// For [`read_session`](crate::S2Stream::read_session) and
-    /// [`read_batch_session`](crate::S2Stream::read_batch_session), `bytes` must be at least `1`
-    /// when set (`0` fails with
-    /// [`ReadError::Validation`](crate::error::ReadError::Validation) when the
-    /// session is opened).
+    /// Single-batch [`read`](crate::S2Stream::read) defaults to and caps at `1 MiB`.
+    /// [`read_session`](crate::S2Stream::read_session) and
+    /// [`read_batch_session`](crate::S2Stream::read_batch_session) reject `0` locally with
+    /// [`ReadError::Validation`](crate::error::ReadError::Validation) when opened.
     pub fn with_bytes(self, bytes: u64) -> Self {
         Self {
             bytes: Some(bytes),
