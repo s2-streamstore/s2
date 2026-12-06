@@ -84,8 +84,8 @@ pub struct SequencedRecord {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadBatch {
     /// Records that are durably sequenced on the stream, retrieved based on the requested criteria.
-    /// On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `count`, `bytes`, or `until` bound.
-    /// On a session, empty only as a heartbeat carrying `tail`—emitted when caught up at the tail (guaranteed if the last batch did not already report it) and at least every 15 seconds while waiting.
+    /// On a single-batch read, empty when no records match before reaching the tail (including after `wait` elapses) or hitting a `bytes` or `until` bound.
+    /// On a session, empty only as a heartbeat carrying `tail`—emitted on catching up (if the last batch did not already signal it) and at least every 15 seconds while waiting.
     #[prost(message, repeated, tag = "1")]
     pub records: ::prost::alloc::vec::Vec<SequencedRecord>,
     /// Sequence number that will be assigned to the next record on the stream, and timestamp of the last record.

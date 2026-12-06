@@ -547,18 +547,28 @@ async fn spec_vectors_numbers() {
                         };
                     match raw.parse::<u64>() {
                         Ok(v) => {
-                            assert!(expect_valid, "{label}");
                             let input = apply_limit(ReadInput::new(ReadStart::TAIL), v);
                             seen_query.lock().unwrap().clear();
-                            stream
-                                .read(input)
-                                .await
-                                .unwrap_or_else(|e| panic!("{label}: unary read failed: {e:?}"));
-                            assert_eq!(
-                                seen_query.lock().unwrap().get(param).map(String::as_str),
-                                Some(raw.as_str()),
-                                "{label}: unary read query param `{param}`"
-                            );
+                            let before = unary_server.request_count();
+                            let res = stream.read(input).await;
+                            if expect_valid {
+                                res.unwrap_or_else(|e| panic!("{label}: unary read failed: {e:?}"));
+                                assert_eq!(
+                                    seen_query.lock().unwrap().get(param).map(String::as_str),
+                                    Some(raw.as_str()),
+                                    "{label}: unary read query param `{param}`"
+                                );
+                            } else {
+                                assert!(
+                                    matches!(res, Err(ReadError::Validation(_))),
+                                    "{label}: expected ValidationError, got {res:?}"
+                                );
+                                assert_eq!(
+                                    unary_server.request_count(),
+                                    before,
+                                    "{label}: invalid unary read must not send a request"
+                                );
+                            }
                         }
                         Err(_) => skip_unrepresentable(),
                     }

@@ -1120,9 +1120,11 @@ impl S2Stream {
     /// Accepts a [`ReadInput`] or a [`ReadStart`](crate::types::ReadStart).
     pub async fn read(&self, input: impl Into<ReadInput>) -> Result<ReadBatch, ReadError> {
         let input = input.into();
+        let scope = self.client.stream_scope("read", &self.name, true);
+        // Validate inputs before sending (`R2`, `C12`).
+        input.validate().map_err(|e| scope.validation(e))?;
         let retry_policy = input.retry_policy();
         let (start, end) = input.into_api_parts();
-        let scope = self.client.stream_scope("read", &self.name, true);
         let mut builder = self
             .client
             .base()
