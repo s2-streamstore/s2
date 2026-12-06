@@ -12,8 +12,9 @@ pub(crate) use append::{AppendPermit, SessionKind, SessionShared};
 pub use append::{AppendSession, AppendSessionConfig, BatchPermit, BatchTicket, SubmitTicket};
 pub use read::{ReadBatchSession, ReadSession, UntilCaughtUp};
 
-/// Pre-encoded per-stream options sent as request headers on unary stream calls and every
-/// (re)connect of a session.
+/// Pre-encoded per-stream options sent as request headers (`s2-encryption-key` on appends and
+/// reads; `s2-stream-config` on appends, reads, and `check_tail`, including every session
+/// (re)connect).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StreamHeaders {
     /// `s2-encryption-key`

@@ -151,7 +151,7 @@ pub struct ReadStart {
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub tail_offset: Option<u64>,
     /// Start reading from the tail if the requested position is beyond it (`seq_num > tail.seq_num` or `timestamp > tail.timestamp`).
-    /// Without `clamp`, such a request returns `416 Range Not Satisfiable` (unless `count=0` or `bytes=0`, which completes immediately with an empty response and no `tail`).
+    /// Without `clamp`, such a request returns `416 Range Not Satisfiable` (unless `count=0` or `bytes=0`, which returns an empty response without waiting and omits `tail`).
     #[cfg_attr(feature = "utoipa", param(value_type = bool, required = false))]
     pub clamp: Option<bool>,
 }
@@ -182,23 +182,23 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
     /// Record count limit.
-    /// Single-batch reads clamp values above 1000 records.
-    /// A value of 0 completes immediately with an empty response and no `tail`.
+    /// Single-batch reads cap values at 1000 records.
+    /// A value of 0 returns an empty response without waiting (no `416`, no `tail`).
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub count: Option<u64>,
     /// Metered bytes limit.
-    /// Single-batch reads clamp values above 1 MiB.
-    /// A value of 0 completes immediately with an empty response and no `tail`.
+    /// Single-batch reads cap values at 1 MiB.
+    /// A value of 0 returns an empty response without waiting (no `416`, no `tail`).
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
     /// Since record timestamps never decrease, a read at the tail stops without waiting once `tail.timestamp >= until`.
-    /// When starting by `timestamp`, `timestamp >= until` is rejected with `422 invalid`.
+    /// When starting by `timestamp`, `timestamp >= until` is rejected with `422` (`invalid`).
     #[cfg_attr(feature = "utoipa", param(value_type = record::Timestamp, required = false))]
     pub until: Option<record::Timestamp>,
     /// Duration in seconds to wait for new records at the tail.
     /// Defaults to 0 when bounded by `count`, `bytes`, or `until`, and infinite otherwise.
-    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds (larger values are clamped).
+    /// Single-batch reads are always bounded by `count` and `bytes`, and support long polling with `wait` up to 60 seconds (larger values are capped).
     /// Read sessions (SSE or S2S) apply `wait` as the maximum idle time between records across the session.
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,

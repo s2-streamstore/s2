@@ -987,6 +987,7 @@ async fn basin_default_and_auto_create_stream_config() -> Result<(), Box<dyn std
     assert_eq!(tail.seq_num, 0);
     assert_eq!(tail.timestamp, 0);
     let config = basin.get_stream_config(tail_stream).await?;
+    assert_eq!(config.storage_class(), Some("standard"));
     assert_eq!(
         config.retention_policy(),
         Some(&RetentionPolicy::AgeSecs(3600))

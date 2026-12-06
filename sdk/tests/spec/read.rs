@@ -38,7 +38,7 @@ async fn poll_until_tail_observed(
     }
 }
 
-// spec: r1 R1, R2, R3, R4
+// spec: r1 C4, R1, R2, R3, R4
 #[tokio::test]
 async fn spec_r2_r3_r4_unary_read_stop_options_empty_batch_416_and_check_tail() {
     let captured = Arc::new(Mutex::new(Vec::<(

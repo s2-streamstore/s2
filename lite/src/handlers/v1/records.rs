@@ -399,6 +399,7 @@ pub struct AppendArgs {
         (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (status = StatusCode::UNPROCESSABLE_ENTITY, body = v1t::error::ErrorInfo),
     ),
     params(
         v1t::StreamNamePathSegment,
