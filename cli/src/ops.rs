@@ -905,10 +905,11 @@ pub fn tail(
     let follow = args.follow;
     Ok(Box::pin(async_stream::stream! {
         let Some(mut records) = records else {
-            // Use a unary `count = 0` read rather than `check_tail()` so `-n 0` requires the
-            // same `read` permission and validates encryption keys and stream existence
-            // (matching GNU `tail -n 0`).
-            let input = ReadInput::new(ReadStart::TAIL).with_count(0);
+            // Use a unary `until = 0` read at the tail rather than `check_tail()` so `-n 0`
+            // requires the same `read` permission and validates encryption keys and stream
+            // existence (matching GNU `tail -n 0`), while never returning records (since `until` is
+            // exclusive on `u64` timestamps and `wait` defaults to 0).
+            let input = ReadInput::new(ReadStart::TAIL).with_until(0);
             match stream.read(input).await {
                 Ok(_) | Err(sdk::error::ReadError::ReadUnwritten(_)) => {}
                 Err(e) => yield Err(CliError::op(OpKind::Tail, e)),
