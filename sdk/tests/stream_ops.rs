@@ -39,22 +39,6 @@ fn assert_empty_at_tail(
     }
 }
 
-/// Assert that a zero-limit unary read returns `422 invalid` (newer servers) or `200` with
-/// empty records (older servers during rollout).
-fn assert_empty_or_zero_limit_invalid(result: Result<ReadBatch, ReadError>) {
-    match result {
-        Ok(batch) => assert!(
-            batch.records.is_empty(),
-            "expected empty batch, got {batch:?}"
-        ),
-        Err(ReadError::Server(ServerError { status, code, .. })) => {
-            assert_eq!(status, 422);
-            assert_eq!(code.as_deref(), Some("invalid"));
-        }
-        Err(other) => panic!("expected empty batch or 422 invalid, got {other:?}"),
-    }
-}
-
 #[test_context(S2Stream)]
 #[tokio_shared_rt::test(shared)]
 async fn append_and_check_tail(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>> {
@@ -343,12 +327,15 @@ async fn read_limits(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>
     let all = stream.read(ReadInput::new(ReadStart::SeqNum(0))).await?;
     assert_eq!(all.records.len(), 4);
 
-    // Count limits: zero (422 invalid on newer servers, empty 200 on older servers during rollout),
-    // partial from offset, exact, and exceeds.
-    assert_empty_or_zero_limit_invalid(
+    // Count limits: zero rejected by server (422 invalid), partial from offset, exact, and exceeds.
+    assert_matches!(
         stream
             .read(ReadInput::new(ReadStart::SeqNum(0)).with_count(0))
             .await,
+        Err(ReadError::Server(ServerError { status, code, .. })) => {
+            assert_eq!(status, 422);
+            assert_eq!(code.as_deref(), Some("invalid"));
+        }
     );
 
     let partial_count = stream
@@ -370,12 +357,15 @@ async fn read_limits(stream: &S2Stream) -> Result<(), Box<dyn std::error::Error>
         .await?;
     assert_eq!(exceeds_count.records.len(), 4);
 
-    // Bytes limits: zero (422 invalid on newer servers, empty 200 on older servers during rollout),
-    // exact single record, partial from offset, partial from start, exceeds.
-    assert_empty_or_zero_limit_invalid(
+    // Bytes limits: zero rejected by server (422 invalid), exact single record, partial, exceeds.
+    assert_matches!(
         stream
             .read(ReadInput::new(ReadStart::SeqNum(0)).with_bytes(0))
             .await,
+        Err(ReadError::Server(ServerError { status, code, .. })) => {
+            assert_eq!(status, 422);
+            assert_eq!(code.as_deref(), Some("invalid"));
+        }
     );
 
     let exact_bytes = stream

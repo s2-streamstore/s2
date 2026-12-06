@@ -151,7 +151,7 @@ pub struct ReadStart {
     #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
     pub tail_offset: Option<u64>,
     /// Start reading from the tail if the requested position is beyond it (`seq_num > tail.seq_num` or `timestamp > tail.timestamp`).
-    /// Without `clamp`, such a request returns `416 Range Not Satisfiable` (unless `count=0` or `bytes=0`, which returns an empty response without waiting and omits `tail`).
+    /// Without `clamp`, such a request returns `416 Range Not Satisfiable`.
     #[cfg_attr(feature = "utoipa", param(value_type = bool, required = false))]
     pub clamp: Option<bool>,
 }
@@ -181,15 +181,13 @@ impl TryFrom<ReadStart> for s2_common::stream::ReadStart {
 #[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
 pub struct ReadEnd {
-    /// Record count limit.
+    /// Record count limit (must be at least 1).
     /// Single-batch reads cap values at 1000 records.
-    /// A value of 0 returns an empty response without waiting (no `416`, no `tail`).
-    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
+    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false, minimum = 1))]
     pub count: Option<u64>,
-    /// Metered bytes limit.
+    /// Metered bytes limit (must be at least 1).
     /// Single-batch reads cap values at 1 MiB.
-    /// A value of 0 returns an empty response without waiting (no `416`, no `tail`).
-    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false))]
+    #[cfg_attr(feature = "utoipa", param(value_type = u64, required = false, minimum = 1))]
     pub bytes: Option<u64>,
     /// Exclusive timestamp to read until.
     /// Since record timestamps never decrease, a read at the tail stops without waiting once `tail.timestamp >= until`.
@@ -202,6 +200,22 @@ pub struct ReadEnd {
     /// Read sessions (SSE or S2S) apply `wait` as the maximum idle time between records across the session.
     #[cfg_attr(feature = "utoipa", param(value_type = u32, required = false))]
     pub wait: Option<u32>,
+}
+
+impl ReadEnd {
+    pub fn validate(&self) -> Result<(), s2_common::ValidationError> {
+        if self.count == Some(0) {
+            return Err(s2_common::ValidationError::new(
+                "`count` must be at least 1",
+            ));
+        }
+        if self.bytes == Some(0) {
+            return Err(s2_common::ValidationError::new(
+                "`bytes` must be at least 1",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl From<ReadEnd> for s2_common::stream::ReadEnd {
