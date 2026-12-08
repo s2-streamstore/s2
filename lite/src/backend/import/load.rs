@@ -330,7 +330,11 @@ fn stored_record(row: &RecordRow) -> eyre::Result<Metered<StoredRecord>> {
     Ok(Metered::with_size(metered_size, record))
 }
 
-async fn write(db: &slatedb::Db, batch: WriteBatch) -> Result<(), slatedb::Error> {
+async fn write(db: &slatedb::Db, batch: WriteBatch, bytes: usize) -> Result<(), slatedb::Error> {
+    // SlateDB rejects an empty batch.
+    if bytes == 0 {
+        return Ok(());
+    }
     // Durability is awaited once, when the basin row is committed.
     db.write(batch).await?;
     Ok(())
@@ -369,7 +373,7 @@ async fn load_rows(
         let value = kv::stream_record_data::ser_value(record.as_ref());
         if !target.mark_loaded(row.seq_num) {
             // Data objects can overlap. Every copy of a position must be the same record.
-            write(db, std::mem::take(&mut batch)).await?;
+            write(db, std::mem::take(&mut batch), batch_bytes).await?;
             batch_bytes = 0;
             if db.get(&key).await?.as_ref() != Some(&value) {
                 eyre::bail!("{}: two copies of the record differ", context());
@@ -383,11 +387,11 @@ async fn load_rows(
             kv::stream_record_timestamp::ser_value(),
         );
         if batch_bytes >= WRITE_BATCH_BYTES {
-            write(db, std::mem::take(&mut batch)).await?;
+            write(db, std::mem::take(&mut batch), batch_bytes).await?;
             batch_bytes = 0;
         }
     }
-    write(db, batch).await?;
+    write(db, batch, batch_bytes).await?;
     Ok(())
 }
 
