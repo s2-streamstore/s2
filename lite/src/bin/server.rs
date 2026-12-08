@@ -31,7 +31,9 @@ async fn main() -> eyre::Result<()> {
     let mut args = Args::parse().lite;
     match args.command.take() {
         Some(s2_lite::server::LiteCommand::Import(import)) => {
-            s2_lite::server::import(args, import).await
+            s2_lite::server::import(args, import, Default::default())
+                .await
+                .map(drop)
         }
         None => s2_lite::server::run(args).await,
     }
