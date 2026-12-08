@@ -5238,6 +5238,7 @@ dependencies = [
  "eyre",
  "futures",
  "http",
+ "humantime",
  "include_dir",
  "indexmap 2.14.2",
  "itertools 0.15.0",

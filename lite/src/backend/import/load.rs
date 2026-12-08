@@ -5,14 +5,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use s2_common::{
     basin::BasinName,
-    config::{BasinConfig, OptionalStreamConfig},
+    config::{BasinConfig, OptionalStreamConfig, RetentionPolicy},
     encryption::EncryptionAlgorithm,
     record::{FencingToken, Metered, MeteredSize, Record, SeqNum, StreamPosition, Timestamp},
     stream::{StreamName, StreamNamePrefix},
@@ -20,6 +20,7 @@ use s2_common::{
 use s2_storage::record::{EncryptedRecord, StoredRecord};
 use slatedb::{
     IsolationLevel, WriteBatch,
+    config::{PutOptions, Ttl},
     object_store::{ObjectStore, ObjectStoreExt, path::Path},
 };
 use tokio::sync::mpsc;
@@ -54,6 +55,15 @@ pub struct ImportOptions {
     /// Data objects fetched and decoded at once. Memory use grows with it: each holds its
     /// compressed bytes and a few batches of decoded records.
     pub data_concurrency: usize,
+    /// Retention age for every restored stream, counted from the start of the import: the
+    /// imported records expire that long after it, and later appends that long after they are
+    /// written, so records expire in order.
+    ///
+    /// Without it the restored streams keep their records forever, whatever retention they
+    /// were exported with. Lite fixes a record's expiry when it is written and the export does
+    /// not say when that was, so the exported retention cannot be resumed. The basin's default
+    /// stream configuration is restored as exported either way.
+    pub retention: Option<Duration>,
     /// Counters the import updates as it runs, for the caller to show progress from.
     pub progress: Arc<ImportProgress>,
 }
@@ -144,6 +154,10 @@ pub struct ImportReport {
     pub mode: CatalogMode,
     /// The basin configuration object that was restored.
     pub config_key: String,
+    /// The retention age given to every restored stream. Without one their records never
+    /// expire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_secs: Option<u64>,
     /// Every stream name the export holds a live stream for, by name.
     pub streams: Vec<StreamReport>,
     pub stats: ImportStats,
@@ -179,6 +193,10 @@ pub enum StreamOutcome {
         base: SeqNum,
         start: SeqNum,
         end: SeqNum,
+        /// The retention age the stream was exported with, if it had one. The restored stream
+        /// has the import's retention instead.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exported_retention_secs: Option<u64>,
         /// How far `end` falls short of the position the export promised when it stopped.
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_shortfall: Option<u64>,
@@ -253,6 +271,17 @@ pub async fn import(
     options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let started = Instant::now();
+    let ttl = match options.retention {
+        Some(age) => {
+            let age = i64::try_from(age.as_millis()).unwrap_or(i64::MAX);
+            Ttl::ExpireAtMillis(jiff::Timestamp::now().as_millisecond().saturating_add(age))
+        }
+        None => Ttl::NoExpiry,
+    };
+    let retention_policy = match options.retention {
+        Some(age) => RetentionPolicy::Age(age),
+        None => RetentionPolicy::Infinite(),
+    };
     let progress = options.progress.clone();
     let generation_prefix = Path::from(generation_prefix);
     let (index, data_sizes) = read_index(source, &generation_prefix).await?;
@@ -354,12 +383,15 @@ pub async fn import(
     };
     tokio::try_join!(
         decode,
-        load_entries(db, &mut targets, entries_rx, &options.progress)
+        load_entries(db, &mut targets, entries_rx, ttl, &options.progress)
     )?;
 
-    for target in targets.values() {
+    let mut exported_retention = HashMap::new();
+    for (source_stream_id, target) in &targets {
         verify_records(db, target).await?;
-        write_stream_meta(db, &basin, &basin_config, target).await?;
+        let exported =
+            write_stream_meta(db, &basin, &basin_config, retention_policy, target).await?;
+        exported_retention.insert((*source_stream_id).clone(), exported);
     }
 
     // The basin row makes the streams visible, so it goes last.
@@ -387,6 +419,10 @@ pub async fn import(
                     base: point.base,
                     start: point.start,
                     end: point.end,
+                    exported_retention_secs: exported_retention
+                        .get(&stream.stream_id)
+                        .and_then(|policy| policy.age())
+                        .map(|age| age.as_secs()),
                     stop_shortfall: point.stop_shortfall,
                 },
                 StreamState::Pending(reason) => StreamOutcome::Pending {
@@ -400,6 +436,7 @@ pub async fn import(
         basin,
         mode: options.mode,
         config_key,
+        retention_secs: options.retention.map(|age| age.as_secs()),
         streams,
         stats: ImportStats {
             data_objects: options.progress.data_objects.load(Ordering::Relaxed),
@@ -573,8 +610,10 @@ async fn load_entries(
     db: &slatedb::Db,
     targets: &mut HashMap<&SourceStreamId, Target<'_>>,
     mut entries: mpsc::Receiver<Vec<Entry>>,
+    ttl: Ttl,
     progress: &ImportProgress,
 ) -> Result<(), ImportError> {
+    let put_options = PutOptions { ttl };
     let mut batch = WriteBatch::new();
     let mut batch_bytes = 0;
     while let Some(entries) = entries.recv().await {
@@ -607,10 +646,11 @@ async fn load_entries(
                 .record_bytes
                 .fetch_add(value.len() as u64, Ordering::Relaxed);
             batch_bytes += key.len() + value.len();
-            batch.put(key, value);
-            batch.put(
+            batch.put_with_options(key, value, &put_options);
+            batch.put_with_options(
                 kv::stream_record_timestamp::ser_key(target.stream_id, position),
                 kv::stream_record_timestamp::ser_value(),
+                &put_options,
             );
             if batch_bytes >= WRITE_BATCH_BYTES {
                 write(db, std::mem::take(&mut batch), batch_bytes).await?;
@@ -682,15 +722,19 @@ async fn write_stream_meta(
     db: &slatedb::Db,
     basin: &BasinName,
     basin_config: &BasinConfig,
+    retention_policy: RetentionPolicy,
     target: &Target<'_>,
-) -> Result<(), ImportError> {
+) -> Result<RetentionPolicy, ImportError> {
     let stream = target.plan;
     let subject = stream_subject(&stream.stream_id);
     let config: s2_api::v1::config::StreamConfig = serde_json::from_str(&stream.config_json)
         .map_err(|e| ImportError::invalid(&subject, "config", e))?;
     let config = OptionalStreamConfig::try_from(config)
         .map_err(|e| ImportError::invalid(&subject, "config", e))?;
-    let config = resolve_stream_config(config, basin_config.default_stream_config.clone());
+    let mut config = resolve_stream_config(config, basin_config.default_stream_config.clone());
+    // The imported records carry the import's expiry, and the stream's later appends must
+    // expire no earlier, or the stream would end up with a gap.
+    let exported_retention = std::mem::replace(&mut config.retention_policy, retention_policy);
     let cipher = stream
         .cipher
         .as_deref()
@@ -750,5 +794,5 @@ async fn write_stream_meta(
         doe::schedule(&txn, stream_id, TimestampSecs::after(min_age)).await?;
     }
     txn.commit().await?;
-    Ok(())
+    Ok(exported_retention)
 }
