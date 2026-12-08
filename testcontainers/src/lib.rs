@@ -244,15 +244,29 @@ mod tests {
     #[test]
     fn parses_http_health_status_lines() {
         assert!(is_success_status_line(b"HTTP/1.1 200 OK\r\n\r\nOK"));
+        assert!(is_success_status_line(b"HTTP/1.1 200\r\n"));
         assert!(is_success_status_line(b"HTTP/1.0 204 No Content\r\n"));
         assert!(!is_success_status_line(
             b"HTTP/1.1 503 Service Unavailable\r\n"
         ));
         assert!(!is_success_status_line(b"HTTP/1.1 404 Not Found\r\n"));
         assert!(!is_success_status_line(b"HTTP/1.1 200"));
+        assert!(!is_success_status_line(b"HTTP/1.1 200OK\r\n"));
+        assert!(!is_success_status_line(b"HTTP/1.1  200 OK\r\n"));
         assert!(!is_success_status_line(b"HTTP/1.1 +200 OK\r\n"));
         assert!(!is_success_status_line(b"NOT_HTTP 200 OK\r\n"));
         assert!(!is_success_status_line(b""));
+    }
+
+    async fn read_http_request(socket: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF before end of HTTP request");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8(buf).unwrap()
     }
 
     #[tokio::test]
@@ -265,9 +279,7 @@ mod tests {
         let server = tokio::spawn(async move {
             // First probe: 503 Service Unavailable.
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut req = [0u8; 256];
-            let n = socket.read(&mut req).await.unwrap();
-            let req_text = std::str::from_utf8(&req[..n]).unwrap();
+            let req_text = read_http_request(&mut socket).await;
             assert!(req_text.starts_with("GET /health HTTP/1.1\r\n"));
             assert!(req_text.contains(&format!("Host: {addr}\r\n")));
             socket
@@ -278,8 +290,9 @@ mod tests {
 
             // Second probe: fragmented 200 OK across two writes.
             let (mut socket, _) = listener.accept().await.unwrap();
-            let _ = socket.read(&mut req).await.unwrap();
+            let _ = read_http_request(&mut socket).await;
             socket.write_all(b"HTTP/1.1 ").await.unwrap();
+            sleep(Duration::from_millis(10)).await;
             socket
                 .write_all(b"200 OK\r\nContent-Length: 2\r\n\r\nOK")
                 .await

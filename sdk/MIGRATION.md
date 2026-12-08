@@ -1,6 +1,6 @@
 # Migrating to `s2-sdk` `0.50+` (Spec Revision 1)
 
-Starting in `0.50.0` (and finalized across `0.50`–`0.54`), `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). This guide highlights the breaking changes and subtle behavioral shifts when upgrading from `0.3x` / `0.4x`.
+Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). This guide highlights the breaking changes and subtle behavioral shifts when upgrading from `0.3x` / `0.4x`.
 
 ## Client, Endpoints & Configuration
 
@@ -8,7 +8,7 @@ Starting in `0.50.0` (and finalized across `0.50`–`0.54`), `s2-sdk` was aligne
 - **Strict config validation**: `S2::new` validates all bounds eagerly and returns `ValidationError`. In particular:
   - `connection_timeout` and `request_timeout` must be strictly greater than `Duration::ZERO`.
   - `RetryConfig::with_max_attempts` must be at least `1`, and `min_base_delay <= max_base_delay`.
-  - Call `.validate()` on `RetryConfig`, `ProducerConfig`, `AppendRecord`, `AppendInput`, `List*Input`, or `ListAll*Input` if you want to fail fast on parsed configuration before opening a handle or making a request.
+  - Call `.validate()` on config and input types (`S2Config`, `RetryConfig`, `Http2Config`, `TlsConfig`, `ProducerConfig`, `AppendSessionConfig`, `BatchingConfig`, `AppendRecord`, `AppendInput`, `List*Input`, `ListAll*Input`) if you want to fail fast on parsed configuration before opening a handle or making a request.
 - **Shared connection pools & per-handle retries**: `S2::with_retry`, `S2Basin::with_retry`, and `S2Stream::with_retry` borrow `&self` and derive a handle sharing the parent client's HTTP/2 pool and lifecycle. You no longer need separate `S2` clients for different retry profiles.
 - **Explicit teardown**: Call `client.close()` on shutdown to abort active sessions and in-flight requests and close pooled connections immediately.
 - **TLS**: TLS settings moved into `TlsConfig` (`S2Config::with_tls(...)`). For HTTPS endpoints, `s2-sdk` now resolves a rustls `CryptoProvider` automatically (explicit `TlsConfig` provider -> process-global `CryptoProvider::install_default()` -> compile-time feature fallback), so callers no longer need a manual `install_default()` workaround when both `aws-lc-rs` and `ring` are present in a workspace.
@@ -23,7 +23,7 @@ Starting in `0.50.0` (and finalized across `0.50`–`0.54`), `s2-sdk` was aligne
 - **Removal of `ReadInput::with_ignore_command_records`**:
   - Server reads always return command records (`fence`, `trim`, and any future commands). Filter them client-side with `!record.is_command()` **after** advancing your resume cursor (`seq_num + 1` or `session.next_seq_num()`). Filtering before advancing your cursor can stall on command-only batches, and skipping the filter can pass command payloads to application decoders.
 - **Non-zero read limits (`0.54.0+`)**:
-  - Passing `count(0)` or `bytes(0)` on `ReadInput` now fails client-side validation with `ReadError::Validation` on both unary `read()` and continuous read sessions.
+  - Passing `with_count(0)` or `with_bytes(0)` on `ReadInput` now fails client-side validation with `ReadError::Validation` on both unary `read()` and continuous read sessions.
 
 ## Appending & `Producer`
 
@@ -45,10 +45,10 @@ Starting in `0.50.0` (and finalized across `0.50`–`0.54`), `s2-sdk` was aligne
 
 ## Error Types
 
-- `AppendSessionError` and `ReadSessionError` were folded into `AppendError` and `ReadError`. Every operation now returns one of `RequestError`, `ReadError`, `AppendError`, or `ValidationError` (all convertible into `S2Error`).
+- `ClientError`, `ProducerError`, and `AppendConditionFailed` (as well as `0.50`–`0.52`'s `AppendSessionError` and `ReadSessionError`) were replaced by four flat error types: `RequestError`, `ReadError`, `AppendError`, and `ValidationError` (all convertible into a unified `S2Error`).
 - Use `.is_retryable()`, `.has_no_side_effects()`, `.server_error()`, `.error_code()`, `.has_error_code(...)`, and `.root_cause()` on errors instead of matching transport internals.
 
 ## `s2-testcontainers`
 
 - Upgraded to `testcontainers 0.28`. Workspaces that also depend directly on `testcontainers 0.27` must bump to `0.28` in lockstep due to `bollard-stubs` exact-version pinning.
-- `S2Lite::client(&self) -> S2` and `S2Lite::config(&self, access_token) -> S2Config` are infallible (no longer return `Result`).
+- Starting in `0.55.0+`, `S2Lite::client(&self) -> S2` and `S2Lite::config(&self, access_token) -> S2Config` are infallible (no longer return `Result`).
