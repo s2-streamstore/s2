@@ -41,7 +41,7 @@ Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specif
 - **Plain strings for list filters & cursors**:
   - `*Prefix` and `*StartAfter` newtypes (such as `StreamNamePrefix`) were removed from `s2_sdk::types`; `BasinName`, `StreamName`, `AccessTokenId`, and `NetworkPolicySlug` remain strongly typed.
   - Validate user-supplied prefixes or cursors eagerly via `ListStreamsInput::new().with_prefix(p).validate()` (or the corresponding `List*Input::validate()` / `ListAll*Input::validate()`).
-  - Single-page listings return `Page<T>` with `.next_start_after()`, and reject malformed empty pages with `has_more` set as `ProtocolError`.
+  - Single-page listings return `Page<T>` with `.next_start_after()`, and (starting in `0.55.0+`) reject malformed empty pages with `has_more` set as `ProtocolError`.
 
 ## Error Types
 

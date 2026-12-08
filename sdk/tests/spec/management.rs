@@ -950,6 +950,15 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
 // spec: r1 E7, M6, M7
 #[tokio::test]
 async fn spec_m6_m7_empty_page_with_has_more_fails_with_protocol_error() {
+    fn assert_protocol_err(err: &RequestError, needles: &[&str]) {
+        assert!(
+            matches!(err, RequestError::Protocol(e) if needles.iter().all(|n| e.to_string().contains(n))),
+            "{err:?}"
+        );
+        assert!(err.has_no_side_effects());
+        assert!(!err.is_retryable());
+    }
+
     let (basin_name, _) = test_basin_and_stream();
     let retry_cfg = s2_sdk::types::RetryConfig::new()
         .with_max_attempts(3)
@@ -973,65 +982,33 @@ async fn spec_m6_m7_empty_page_with_has_more_fails_with_protocol_error() {
     .await;
     let s2 = m6_server.client(retry_cfg);
 
-    let err = s2.list_basins(ListBasinsInput::new()).await.unwrap_err();
-    assert!(
-        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_basins")),
-        "{err:?}"
+    assert_protocol_err(
+        &s2.list_basins(ListBasinsInput::new()).await.unwrap_err(),
+        &["list_basins"],
     );
-    assert!(err.has_no_side_effects());
-    assert!(!err.is_retryable());
-
-    let err = s2
-        .basin(basin_name.clone())
-        .list_streams(ListStreamsInput::new())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            RequestError::Protocol(ref e)
-                if e.to_string().contains("list_streams")
-                    && e.to_string().contains(basin_name.as_ref())
-        ),
-        "{err:?}"
+    assert_protocol_err(
+        &s2.basin(basin_name.clone())
+            .list_streams(ListStreamsInput::new())
+            .await
+            .unwrap_err(),
+        &["list_streams", basin_name.as_ref()],
     );
-    assert!(err.has_no_side_effects());
-    assert!(!err.is_retryable());
-
-    let err = s2
-        .list_access_tokens(ListAccessTokensInput::new())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_access_tokens")),
-        "{err:?}"
+    assert_protocol_err(
+        &s2.list_access_tokens(ListAccessTokensInput::new())
+            .await
+            .unwrap_err(),
+        &["list_access_tokens"],
     );
-    assert!(err.has_no_side_effects());
-    assert!(!err.is_retryable());
-
-    let err = s2
-        .list_network_policies(ListNetworkPoliciesInput::new())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_network_policies")),
-        "{err:?}"
+    assert_protocol_err(
+        &s2.list_network_policies(ListNetworkPoliciesInput::new())
+            .await
+            .unwrap_err(),
+        &["list_network_policies"],
     );
-    assert!(err.has_no_side_effects());
-    assert!(!err.is_retryable());
-
-    let err = s2.list_basins(ListBasinsInput::new()).await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            RequestError::Protocol(ref e)
-                if e.to_string().contains("list_basins")
-                    && e.to_string().contains("after 2 attempts")
-        ),
-        "{err:?}"
+    assert_protocol_err(
+        &s2.list_basins(ListBasinsInput::new()).await.unwrap_err(),
+        &["list_basins", "after 2 attempts"],
     );
-    assert!(err.has_no_side_effects());
-    assert!(!err.is_retryable());
 
     let empty_ok = s2.list_basins(ListBasinsInput::new()).await.unwrap();
     assert!(empty_ok.values.is_empty());
@@ -1061,43 +1038,32 @@ async fn spec_m6_m7_empty_page_with_has_more_fails_with_protocol_error() {
         basins.next().await.unwrap().unwrap().name.as_ref(),
         "basin-0001"
     );
-    let err = basins.next().await.unwrap().unwrap_err();
-    assert!(
-        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_basins")),
-        "{err:?}"
+    assert_protocol_err(
+        &basins.next().await.unwrap().unwrap_err(),
+        &["list_all_basins"],
     );
-    assert!(err.has_no_side_effects());
-    assert!(!err.is_retryable());
     assert!(basins.next().await.is_none());
 
     let mut streams = s2
         .basin(basin_name.clone())
         .list_all_streams(ListAllStreamsInput::new());
-    let err = streams.next().await.unwrap().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            RequestError::Protocol(ref e)
-                if e.to_string().contains("list_all_streams")
-                    && e.to_string().contains(basin_name.as_ref())
-        ),
-        "{err:?}"
+    assert_protocol_err(
+        &streams.next().await.unwrap().unwrap_err(),
+        &["list_all_streams", basin_name.as_ref()],
     );
     assert!(streams.next().await.is_none());
 
     let mut tokens = s2.list_all_access_tokens(ListAllAccessTokensInput::new());
-    let err = tokens.next().await.unwrap().unwrap_err();
-    assert!(
-        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_access_tokens")),
-        "{err:?}"
+    assert_protocol_err(
+        &tokens.next().await.unwrap().unwrap_err(),
+        &["list_all_access_tokens"],
     );
     assert!(tokens.next().await.is_none());
 
     let mut policies = s2.list_all_network_policies(ListAllNetworkPoliciesInput::new());
-    let err = policies.next().await.unwrap().unwrap_err();
-    assert!(
-        matches!(err, RequestError::Protocol(ref e) if e.to_string().contains("list_all_network_policies")),
-        "{err:?}"
+    assert_protocol_err(
+        &policies.next().await.unwrap().unwrap_err(),
+        &["list_all_network_policies"],
     );
     assert!(policies.next().await.is_none());
 

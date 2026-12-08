@@ -76,7 +76,7 @@ impl S2Lite {
         let authority = format!("{host}:{port}");
         let endpoint = format!("http://{authority}");
 
-        wait_until_healthy(&authority, &endpoint).await?;
+        wait_until_healthy(&authority).await?;
 
         let endpoints = S2Endpoints::single(&endpoint)?;
         let client =
@@ -145,10 +145,9 @@ pub fn s2_config_for_endpoint(
     Ok(S2Config::new(access_token).with_endpoints(endpoints))
 }
 
-async fn wait_until_healthy(authority: &str, endpoint: &str) -> Result<()> {
+async fn wait_until_healthy(authority: &str) -> Result<()> {
     wait_until_healthy_with(
         authority,
-        endpoint,
         HEALTH_TIMEOUT,
         HEALTH_POLL_INTERVAL,
         HEALTH_REQUEST_TIMEOUT,
@@ -158,35 +157,30 @@ async fn wait_until_healthy(authority: &str, endpoint: &str) -> Result<()> {
 
 async fn wait_until_healthy_with(
     authority: &str,
-    endpoint: &str,
     total_timeout: Duration,
     poll_interval: Duration,
     request_timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + total_timeout;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
 
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::NotHealthy {
-                endpoint: endpoint.to_string(),
-            });
-        }
-
-        let attempt_timeout = request_timeout.min(deadline - now);
-        if let Ok(Ok(true)) = timeout(attempt_timeout, probe_health(authority)).await {
+    while let Some(rem) = remaining() {
+        if let Ok(Ok(true)) = timeout(request_timeout.min(rem), probe_health(authority)).await {
             return Ok(());
         }
-
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(Error::NotHealthy {
-                endpoint: endpoint.to_string(),
-            });
-        }
-
-        sleep(poll_interval.min(deadline - now)).await;
+        let Some(rem) = remaining() else {
+            break;
+        };
+        sleep(poll_interval.min(rem)).await;
     }
+
+    Err(Error::NotHealthy {
+        endpoint: format!("http://{authority}"),
+    })
 }
 
 async fn probe_health(authority: &str) -> std::io::Result<bool> {
@@ -217,20 +211,14 @@ fn is_success_status_line(response: &[u8]) -> bool {
     let line = response[..line_end]
         .strip_suffix(b"\r")
         .unwrap_or(&response[..line_end]);
-    let Ok(line) = std::str::from_utf8(line) else {
+    let Some(rest) = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
+    else {
         return false;
     };
-    let mut parts = line.split(' ');
-    let Some(version) = parts.next() else {
-        return false;
-    };
-    let Some(status) = parts.next() else {
-        return false;
-    };
-    (version == "HTTP/1.1" || version == "HTTP/1.0")
-        && status.len() == 3
-        && status.bytes().all(|b| b.is_ascii_digit())
-        && matches!(status.parse::<u16>(), Ok(200..=299))
+    let status = rest.split(|&b| b == b' ').next().unwrap_or_default();
+    matches!(status, [b'2', b'0'..=b'9', b'0'..=b'9'])
 }
 
 #[cfg(test)]
@@ -274,7 +262,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let authority = addr.to_string();
-        let endpoint = format!("http://{authority}");
 
         let server = tokio::spawn(async move {
             // First probe: 503 Service Unavailable.
@@ -301,7 +288,6 @@ mod tests {
 
         wait_until_healthy_with(
             &authority,
-            &endpoint,
             Duration::from_secs(2),
             Duration::from_millis(10),
             Duration::from_millis(500),
@@ -331,7 +317,6 @@ mod tests {
 
         let err = wait_until_healthy_with(
             &authority,
-            &endpoint,
             Duration::from_millis(60),
             Duration::from_millis(10),
             Duration::from_millis(20),
