@@ -28,6 +28,11 @@ async fn main() -> eyre::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let args = Args::parse();
-    s2_lite::server::run(args.lite).await
+    let mut args = Args::parse().lite;
+    match args.command.take() {
+        Some(s2_lite::server::LiteCommand::Import(import)) => {
+            s2_lite::server::import(args, import).await
+        }
+        None => s2_lite::server::run(args).await,
+    }
 }

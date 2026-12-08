@@ -174,6 +174,11 @@ impl GuardedStreamerClient {
         self.client.cipher
     }
 
+    /// Associated data that authenticates the stream's encrypted records.
+    pub(super) fn encryption_aad(&self) -> bytes::Bytes {
+        self.client.encryption_aad.clone()
+    }
+
     pub(super) async fn check_tail(&self) -> Result<StreamPosition, StreamerMissingInActionError> {
         self.client.check_tail().await
     }
@@ -213,6 +218,7 @@ pub(super) struct Spawner {
     pub config: StreamConfig,
     pub config_seq: u64,
     pub cipher: Option<EncryptionAlgorithm>,
+    pub encryption_aad: Option<bytes::Bytes>,
     pub tail_pos: StreamPosition,
     pub last_tail_write_timestamp: TimestampSecs,
     pub fencing_token: FencingToken,
@@ -235,6 +241,7 @@ impl Spawner {
             config,
             config_seq,
             cipher,
+            encryption_aad,
             tail_pos,
             last_tail_write_timestamp,
             fencing_token,
@@ -282,6 +289,8 @@ impl Spawner {
             generation_id,
             stream_id,
             cipher,
+            encryption_aad: encryption_aad
+                .unwrap_or_else(|| bytes::Bytes::copy_from_slice(stream_id.as_bytes())),
             msg_tx,
             append_inflight_bytes: append_inflight_bytes_sema,
             lease_state: client_lease_state,
@@ -810,6 +819,7 @@ pub(super) struct StreamerClient {
     generation_id: StreamerGenerationId,
     stream_id: StreamId,
     cipher: Option<EncryptionAlgorithm>,
+    encryption_aad: bytes::Bytes,
     msg_tx: mpsc::UnboundedSender<Message>,
     append_inflight_bytes: Arc<Semaphore>,
     lease_state: StreamerClientLeaseState,

@@ -172,6 +172,7 @@ impl Backend {
                     created_at: existing.created_at,
                     deleted_at: None,
                     creation_idempotency_key: existing.creation_idempotency_key,
+                    encryption_aad: existing.encryption_aad,
                 };
                 if config_unchanged {
                     ProvisionResult::Noop(meta)
@@ -189,6 +190,7 @@ impl Backend {
                     created_at: Timestamp::now(),
                     deleted_at: None,
                     creation_idempotency_key: new_creation_idempotency_key,
+                    encryption_aad: None,
                 })
             }
             (None, ProvisionMode::Ensure) => {
@@ -198,6 +200,7 @@ impl Backend {
                     created_at: Timestamp::now(),
                     deleted_at: None,
                     creation_idempotency_key: None,
+                    encryption_aad: None,
                 })
             }
         };

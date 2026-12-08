@@ -259,7 +259,7 @@ pub fn key_type_range(key_type: KeyType) -> Range<Bytes> {
     start..end
 }
 
-fn increment_bytes(mut buf: BytesMut) -> Option<Bytes> {
+pub(crate) fn increment_bytes(mut buf: BytesMut) -> Option<Bytes> {
     for i in (0..buf.len()).rev() {
         if buf[i] < 0xFF {
             buf[i] += 1;

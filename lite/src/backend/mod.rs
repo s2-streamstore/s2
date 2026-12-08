@@ -10,6 +10,7 @@ pub mod bgtasks;
 mod core;
 mod doe;
 mod durability_notifier;
+pub mod import;
 mod read;
 mod store;
 mod streamer;
@@ -30,6 +31,7 @@ pub struct StreamHandle {
     db: slatedb::Db,
     client: streamer::GuardedStreamerClient,
     encryption: EncryptionSpec,
+    encryption_aad: bytes::Bytes,
 }
 
 pub const FOLLOWER_MAX_LAG: usize = 25;
