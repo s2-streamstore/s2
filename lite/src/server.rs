@@ -346,6 +346,15 @@ pub struct ImportArgs {
     /// Data files to fetch and decode at once.
     #[arg(long, default_value_t = crate::backend::import::DEFAULT_DATA_CONCURRENCY)]
     pub concurrency: usize,
+
+    /// Retention age for every restored stream, counted from the import, such as `7d`.
+    ///
+    /// The imported records expire this long after the import starts, and later appends this
+    /// long after they are written. Without this flag the restored streams keep their records
+    /// forever, whatever retention they were exported with: to retain less, reconfigure the
+    /// stream and trim the imported records. Must be long enough for the import to finish.
+    #[arg(long, value_name = "AGE", value_parser = humantime::parse_duration)]
+    pub retention: Option<std::time::Duration>,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -404,6 +413,7 @@ pub async fn import(
         },
         basin: import.basin,
         data_concurrency: import.concurrency,
+        retention: import.retention,
         progress,
     };
     let result =

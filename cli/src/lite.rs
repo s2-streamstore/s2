@@ -4,7 +4,7 @@ use std::{
 };
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use s2_lite::backend::import::{ImportProgress, ImportReport};
+use s2_lite::backend::import::{ImportProgress, ImportReport, StreamOutcome};
 pub use s2_lite::server::LiteArgs;
 
 use crate::error::CliError;
@@ -80,9 +80,34 @@ fn import_summary(report: &ImportReport) -> String {
     let stats = &report.stats;
     let elapsed = stats.elapsed_ms as f64 / 1000.0;
     let rate = |count: u64| count as f64 / elapsed.max(0.001);
+    let retention = match report.retention_secs {
+        Some(secs) => format!(
+            "Imported records expire {} after the import started",
+            humantime::format_duration(std::time::Duration::from_secs(secs))
+        ),
+        None => {
+            let finite = report
+                .streams
+                .iter()
+                .filter(|stream| {
+                    matches!(
+                        stream.outcome,
+                        StreamOutcome::Restored {
+                            exported_retention_secs: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            format!(
+                "Restored streams keep their records forever ({finite} were exported with a \
+                 retention age, listed in the report)"
+            )
+        }
+    };
     format!(
         "Imported basin {}: {} records ({:.2} MiB) from {} data files ({:.2} MiB) in {elapsed:.1}s: \
-         {:.0} records/s, {:.2} MiB/s, {} duplicate records skipped",
+         {:.0} records/s, {:.2} MiB/s, {} duplicate records skipped\n{retention}",
         report.basin,
         stats.records,
         stats.record_bytes as f64 / MIB,

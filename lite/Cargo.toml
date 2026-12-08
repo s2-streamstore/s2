@@ -37,6 +37,7 @@ dashmap = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+humantime.workspace = true
 include_dir = "0.7.4"
 indexmap = { workspace = true }
 itertools = { workspace = true }
