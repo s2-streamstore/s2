@@ -9,10 +9,11 @@ use s2_sdk::{
     types::{
         AccessTokenId, AccessTokenScope, AppendRetryPolicy, BasinReconfiguration,
         CreateNetworkPolicyInput, DeleteOnEmptyReconfiguration, EnsureBasinInput, EnsureOutput,
-        EnsureStreamInput, IssueAccessTokenInput, ListAllAccessTokensInput, ListAllBasinsInput,
-        ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput, ListStreamsInput,
-        NetworkPolicy, Operation, OperationGroupPermissions, PublicNetPolicy, Reconfigure,
-        RetentionPolicy, StreamReconfiguration, TimestampingMode, TimestampingReconfiguration,
+        EnsureStreamInput, IssueAccessTokenInput, ListAccessTokensInput, ListAllAccessTokensInput,
+        ListAllBasinsInput, ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput,
+        ListNetworkPoliciesInput, ListStreamsInput, NetworkPolicy, Operation,
+        OperationGroupPermissions, PublicNetPolicy, Reconfigure, RetentionPolicy,
+        StreamReconfiguration, TimestampingMode, TimestampingReconfiguration,
     },
 };
 
@@ -338,10 +339,8 @@ async fn spec_m5_m6_m7_m8_issue_token_and_list_pagination() {
                             "basins": [
                                 {"name":"basin-0003","created_at":"2026-01-01T00:00:00Z"}
                             ],
-                            "has_more": true
+                            "has_more": false
                         }"#,
-                        // Empty page with has_more=true MUST terminate iteration (M7)!
-                        Some("basin-0003") => br#"{"basins":[],"has_more":true}"#,
                         _ => br#"{"basins":[],"has_more":false}"#,
                     }
                 } else {
@@ -371,8 +370,8 @@ async fn spec_m5_m6_m7_m8_issue_token_and_list_pagination() {
     assert!(page.has_more);
     assert!(page.values.iter().all(|b| b.deleted_at.is_some()));
 
-    // M7 + M8: list_all_basins excludes deleting by default, advances start_after from the
-    // unfiltered last item (`basin-0002`), and stops on empty page with `has_more = true`.
+    // M7 + M8: list_all_basins excludes deleting by default and advances start_after from the
+    // unfiltered last item (`basin-0002`).
     seen_start_after.lock().unwrap().clear();
     let active: Vec<String> = s2
         .list_all_basins(ListAllBasinsInput::new())
@@ -382,11 +381,7 @@ async fn spec_m5_m6_m7_m8_issue_token_and_list_pagination() {
     assert_eq!(active, vec!["basin-0003"]);
     assert_eq!(
         *seen_start_after.lock().unwrap(),
-        vec![
-            None,
-            Some("basin-0002".to_owned()),
-            Some("basin-0003".to_owned())
-        ]
+        vec![None, Some("basin-0002".to_owned())]
     );
 
     // M8: with include_deleted = true, yields deleting basins too.
@@ -781,7 +776,7 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     assert!(iter.next().await.is_none());
 
     // 4. Caller-supplied non-empty initial `start_after` is checked on page 1 (even with `has_more
-    //    = false`), while an empty page with `has_more = true` terminates cleanly.
+    //    = false`), and an empty page with `has_more = true` fails with `ProtocolError` (M6/M7).
     let initial_cursor_server = MockH2Server::from_responses([
         CannedResponse::new(
             200,
@@ -809,6 +804,22 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     let mut empty_iter = s2
         .basin(basin_name.clone())
         .list_all_streams(ListAllStreamsInput::new().with_start_after("s-b"));
+    let err = empty_iter
+        .next()
+        .await
+        .expect("empty page with has_more=true must fail with ProtocolError")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RequestError::Protocol(ref e)
+                if e.to_string().contains("list_all_streams")
+                    && e.to_string().contains(basin_name.as_ref())
+        ),
+        "{err:?}"
+    );
+    assert!(err.has_no_side_effects());
+    assert!(!err.is_retryable());
     assert!(empty_iter.next().await.is_none());
 
     // 5. M8 interaction: the check uses the unfiltered server page's last key, so a non-advancing
@@ -934,6 +945,129 @@ async fn spec_m7_list_all_cursor_monotonicity_and_utf8_order() {
     assert!(!err.is_retryable());
     assert!(iter.next().await.is_none());
     assert_eq!(retry_then_stuck.request_count(), 3);
+}
+
+// spec: r1 E7, M6, M7
+#[tokio::test]
+async fn spec_m6_m7_empty_page_with_has_more_fails_with_protocol_error() {
+    fn assert_protocol_err(err: &RequestError, needles: &[&str]) {
+        assert!(
+            matches!(err, RequestError::Protocol(e) if needles.iter().all(|n| e.to_string().contains(n))),
+            "{err:?}"
+        );
+        assert!(err.has_no_side_effects());
+        assert!(!err.is_retryable());
+    }
+
+    let (basin_name, _) = test_basin_and_stream();
+    let retry_cfg = s2_sdk::types::RetryConfig::new()
+        .with_max_attempts(3)
+        .with_min_base_delay(Duration::ZERO)
+        .with_max_base_delay(Duration::ZERO);
+
+    // 1. M6: all four single-page list operations fail with non-retryable, definite ProtocolError
+    //    on an empty page with `has_more = true` (and do not retry).
+    let m6_server = MockH2Server::from_responses([
+        CannedResponse::new(200, r#"{"basins":[],"has_more":true}"#),
+        CannedResponse::new(200, r#"{"streams":[],"has_more":true}"#),
+        CannedResponse::new(200, r#"{"access_tokens":[],"has_more":true}"#),
+        CannedResponse::new(200, r#"{"network_policies":[],"has_more":true}"#),
+        // Retryable 503 followed by empty `has_more = true` surfaces `after 2 attempts` without
+        // attempting a 3rd request.
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"retry me"}"#),
+        CannedResponse::new(200, r#"{"basins":[],"has_more":true}"#),
+        // Valid empty page with `has_more = false` still succeeds.
+        CannedResponse::new(200, r#"{"basins":[],"has_more":false}"#),
+    ])
+    .await;
+    let s2 = m6_server.client(retry_cfg);
+
+    assert_protocol_err(
+        &s2.list_basins(ListBasinsInput::new()).await.unwrap_err(),
+        &["list_basins"],
+    );
+    assert_protocol_err(
+        &s2.basin(basin_name.clone())
+            .list_streams(ListStreamsInput::new())
+            .await
+            .unwrap_err(),
+        &["list_streams", basin_name.as_ref()],
+    );
+    assert_protocol_err(
+        &s2.list_access_tokens(ListAccessTokensInput::new())
+            .await
+            .unwrap_err(),
+        &["list_access_tokens"],
+    );
+    assert_protocol_err(
+        &s2.list_network_policies(ListNetworkPoliciesInput::new())
+            .await
+            .unwrap_err(),
+        &["list_network_policies"],
+    );
+    assert_protocol_err(
+        &s2.list_basins(ListBasinsInput::new()).await.unwrap_err(),
+        &["list_basins", "after 2 attempts"],
+    );
+
+    let empty_ok = s2.list_basins(ListBasinsInput::new()).await.unwrap();
+    assert!(empty_ok.values.is_empty());
+    assert!(!empty_ok.has_more);
+    assert_eq!(m6_server.request_count(), 7);
+
+    // 2. M7: all four `list_all_*` iterators fail with ProtocolError on an empty page with
+    //    `has_more = true` (including on page 2 after yielding page 1), then terminate.
+    let m7_server = MockH2Server::from_responses([
+        CannedResponse::new(
+            200,
+            r#"{
+                "basins": [{"name":"basin-0001","created_at":"2026-01-01T00:00:00Z"}],
+                "has_more": true
+            }"#,
+        ),
+        CannedResponse::new(200, r#"{"basins":[],"has_more":true}"#),
+        CannedResponse::new(200, r#"{"streams":[],"has_more":true}"#),
+        CannedResponse::new(200, r#"{"access_tokens":[],"has_more":true}"#),
+        CannedResponse::new(200, r#"{"network_policies":[],"has_more":true}"#),
+    ])
+    .await;
+    let s2 = m7_server.client(retry_cfg);
+
+    let mut basins = s2.list_all_basins(ListAllBasinsInput::new());
+    assert_eq!(
+        basins.next().await.unwrap().unwrap().name.as_ref(),
+        "basin-0001"
+    );
+    assert_protocol_err(
+        &basins.next().await.unwrap().unwrap_err(),
+        &["list_all_basins"],
+    );
+    assert!(basins.next().await.is_none());
+
+    let mut streams = s2
+        .basin(basin_name.clone())
+        .list_all_streams(ListAllStreamsInput::new());
+    assert_protocol_err(
+        &streams.next().await.unwrap().unwrap_err(),
+        &["list_all_streams", basin_name.as_ref()],
+    );
+    assert!(streams.next().await.is_none());
+
+    let mut tokens = s2.list_all_access_tokens(ListAllAccessTokensInput::new());
+    assert_protocol_err(
+        &tokens.next().await.unwrap().unwrap_err(),
+        &["list_all_access_tokens"],
+    );
+    assert!(tokens.next().await.is_none());
+
+    let mut policies = s2.list_all_network_policies(ListAllNetworkPoliciesInput::new());
+    assert_protocol_err(
+        &policies.next().await.unwrap().unwrap_err(),
+        &["list_all_network_policies"],
+    );
+    assert!(policies.next().await.is_none());
+
+    assert_eq!(m7_server.request_count(), 5);
 }
 
 // spec: r1 C4, C12, E7, F2

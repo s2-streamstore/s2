@@ -12,11 +12,10 @@ categories = ["development-tools::testing", "database"]
 readme = "README.md"
 
 [dependencies]
-reqwest = { workspace = true }
 s2-sdk = { workspace = true }
 testcontainers = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

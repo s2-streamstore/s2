@@ -204,6 +204,7 @@ issue.
 
 * [S2 Website](https://s2.dev)
 * [S2 Documentation](https://s2.dev/docs)
+* [Migration Guide](https://github.com/s2-streamstore/s2/blob/main/sdk/MIGRATION.md)
 * [CHANGELOG](https://github.com/s2-streamstore/s2/blob/main/sdk/CHANGELOG.md)
 */
 

@@ -5,7 +5,7 @@ use s2_testcontainers::S2Lite;
 async fn main() -> s2_testcontainers::Result<()> {
     let s2 = S2Lite::start().await?;
 
-    let client = s2.client()?;
+    let client = s2.client();
     let basin_name: BasinName = "test-basin".parse()?;
     client.ensure_basin(basin_name.clone()).await?;
 

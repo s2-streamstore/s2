@@ -193,7 +193,35 @@ fn endpoint_validation_edge_cases() {
         S2Endpoints::single("http://localhost:8080").unwrap().scheme,
         Scheme::HTTP
     );
-    assert!(S2Endpoints::single("not a valid endpoint").is_err());
+    let err = S2Endpoints::single("not a valid endpoint").unwrap_err();
+    assert!(
+        err.message.starts_with("invalid endpoint host"),
+        "expected generic endpoint error, got: {}",
+        err.message
+    );
+    assert!(!err.message.contains("account"));
+
+    let scheme_err = S2Endpoints::single("ftp://localhost:8080").unwrap_err();
+    assert!(
+        scheme_err.message.starts_with("invalid endpoint scheme"),
+        "expected generic endpoint scheme error, got: {}",
+        scheme_err.message
+    );
+    assert!(!scheme_err.message.contains("account"));
+
+    let path_err = S2Endpoints::single("http://localhost:8080/v1").unwrap_err();
+    assert!(
+        path_err.message.starts_with("invalid endpoint authority"),
+        "expected generic endpoint authority error, got: {}",
+        path_err.message
+    );
+    assert!(!path_err.message.contains("account"));
+
+    // S2Endpoints::new retains distinct account/basin labels.
+    let acct_err = S2Endpoints::new("not a valid endpoint", "localhost:8080").unwrap_err();
+    assert!(acct_err.message.starts_with("invalid account endpoint"));
+    let basin_err = S2Endpoints::new("localhost:8080", "not a valid endpoint").unwrap_err();
+    assert!(basin_err.message.starts_with("invalid basin endpoint"));
 }
 
 #[cfg(feature = "_hidden")]
