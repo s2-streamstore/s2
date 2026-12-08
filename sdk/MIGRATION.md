@@ -1,0 +1,54 @@
+# Migrating to `s2-sdk` `0.50+` (Spec Revision 1)
+
+Starting in `0.50.0` (and finalized across `0.50`–`0.54`), `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md). This guide highlights the breaking changes and subtle behavioral shifts when upgrading from `0.3x` / `0.4x`.
+
+## Client, Endpoints & Configuration
+
+- **Endpoints**: `AccountEndpoint` and `BasinEndpoint` were removed. Construct endpoints directly via `S2Endpoints::new(account, basin)?`, or `S2Endpoints::single(endpoint)?` when one URL serves both account and basin APIs (such as `s2-lite`).
+- **Strict config validation**: `S2::new` validates all bounds eagerly and returns `ValidationError`. In particular:
+  - `connection_timeout` and `request_timeout` must be strictly greater than `Duration::ZERO`.
+  - `RetryConfig::with_max_attempts` must be at least `1`, and `min_base_delay <= max_base_delay`.
+  - Call `.validate()` on `RetryConfig`, `ProducerConfig`, `AppendRecord`, `AppendInput`, `List*Input`, or `ListAll*Input` if you want to fail fast on parsed configuration before opening a handle or making a request.
+- **Shared connection pools & per-handle retries**: `S2::with_retry`, `S2Basin::with_retry`, and `S2Stream::with_retry` borrow `&self` and derive a handle sharing the parent client's HTTP/2 pool and lifecycle. You no longer need separate `S2` clients for different retry profiles.
+- **Explicit teardown**: Call `client.close()` on shutdown to abort active sessions and in-flight requests and close pooled connections immediately.
+- **TLS**: TLS settings moved into `TlsConfig` (`S2Config::with_tls(...)`). For HTTPS endpoints, `s2-sdk` now resolves a rustls `CryptoProvider` automatically (explicit `TlsConfig` provider -> process-global `CryptoProvider::install_default()` -> compile-time feature fallback), so callers no longer need a manual `install_default()` workaround when both `aws-lc-rs` and `ring` are present in a workspace.
+
+## Reading & Command Records
+
+- **`read_session` vs `read_batch_session` (now synchronous)**:
+  - `S2Stream::read_session` now yields individual `SequencedRecord`s; use `S2Stream::read_batch_session` if you want whole non-empty `ReadBatch`es.
+  - Both methods are synchronous, return `Result<_, ReadError>` (validating options and client state without sending a request until the first pull), and expose an inherent `.next().await` method so you do not need `StreamExt`.
+  - Both accept `impl Into<ReadInput>` (so a `ReadStart` can be passed directly) and share `ReadInput::with_retry_policy(ReadRetryPolicy::Budgeted | ReadRetryPolicy::Unbounded)`.
+  - `ReadSession::next_seq_num()` / `ReadBatchSession::next_seq_num()` track delivered progress cleanly across reconnects and reopens; `.until_caught_up()` replaces out-of-band catch-up futures.
+- **Removal of `ReadInput::with_ignore_command_records`**:
+  - Server reads always return command records (`fence`, `trim`, and any future commands). Filter them client-side with `!record.is_command()` **after** advancing your resume cursor (`seq_num + 1` or `session.next_seq_num()`). Filtering before advancing your cursor can stall on command-only batches, and skipping the filter can pass command payloads to application decoders.
+- **Non-zero read limits (`0.54.0+`)**:
+  - Passing `count(0)` or `bytes(0)` on `ReadInput` now fails client-side validation with `ReadError::Validation` on both unary `read()` and continuous read sessions.
+
+## Appending & `Producer`
+
+- **Infallible `AppendRecord` and no `AppendRecordBatch`**:
+  - `AppendRecord::new(body)` and `.with_headers(...)` are infallible; size (`1 MiB`) and fencing-token (`36` bytes) limits are validated on write or eagerly via `record.validate()`.
+  - `AppendRecordBatch` was removed. Pass records, arrays, `Vec<AppendRecord>`, or `AppendInput` directly to `stream.append(...)`.
+  - `AppendRecord::body()` now returns `&Bytes` (matching `SequencedRecord.body` and `Header`), enabling zero-copy cloning; update byte-array literal assertions such as `assert_eq!(record.body(), b"...")` to `assert_eq!(record.body().as_ref(), b"...")`.
+- **`Producer` lifecycle and durability barriers**:
+  - `S2Stream::producer(ProducerConfig::new()...)` returns `Result<Producer, AppendError>`.
+  - `Producer::flush(&self)` immediately flushes any lingering partial batch (bypassing `linger`) and waits until all previously accepted records are durable, replacing manual `RecordTicket` queues for checkpoint-style sinks.
+  - `Producer::close(&self)` drains accepted records cleanly; `is_open()`, `unacked_bytes()`, `unacked_records()`, `acked_records()`, and `last_ack()` expose live state without tracking tickets manually.
+
+## Listing & Resource Types
+
+- **Plain strings for list filters & cursors**:
+  - `*Prefix` and `*StartAfter` newtypes (such as `StreamNamePrefix`) were removed from `s2_sdk::types`; `BasinName`, `StreamName`, `AccessTokenId`, and `NetworkPolicySlug` remain strongly typed.
+  - Validate user-supplied prefixes or cursors eagerly via `ListStreamsInput::new().with_prefix(p).validate()` (or the corresponding `List*Input::validate()` / `ListAll*Input::validate()`).
+  - Single-page listings return `Page<T>` with `.next_start_after()`. Note that `next_start_after()` returns `None` when `has_more` is `false` **or** `values` is empty; check `page.has_more` separately if you need to distinguish a clean end from a malformed empty page.
+
+## Error Types
+
+- `AppendSessionError` and `ReadSessionError` were folded into `AppendError` and `ReadError`. Every operation now returns one of `RequestError`, `ReadError`, `AppendError`, or `ValidationError` (all convertible into `S2Error`).
+- Use `.is_retryable()`, `.has_no_side_effects()`, `.server_error()`, `.error_code()`, `.has_error_code(...)`, and `.root_cause()` on errors instead of matching transport internals.
+
+## `s2-testcontainers`
+
+- Upgraded to `testcontainers 0.28`. Workspaces that also depend directly on `testcontainers 0.27` must bump to `0.28` in lockstep due to `bollard-stubs` exact-version pinning.
+- `S2Lite::client(&self) -> S2` and `S2Lite::config(&self, access_token) -> S2Config` are infallible (no longer return `Result`).

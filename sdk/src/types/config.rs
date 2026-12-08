@@ -173,7 +173,7 @@ pub(crate) enum BasinAuthority {
 
 fn parse_endpoint_scheme_and_rest<'a>(
     s: &'a str,
-    kind: &str,
+    label: &str,
 ) -> Result<(Scheme, &'a str), ValidationError> {
     let (scheme, rest) = match s.find("://") {
         Some(idx) => {
@@ -183,10 +183,9 @@ fn parse_endpoint_scheme_and_rest<'a>(
             } else if raw_scheme.eq_ignore_ascii_case("https") {
                 Scheme::HTTPS
             } else {
-                return Err(format!(
-                    "invalid {kind} endpoint scheme: only http and https are supported"
-                )
-                .into());
+                return Err(
+                    format!("invalid {label} scheme: only http and https are supported").into(),
+                );
             };
             (scheme, &s[idx + 3..])
         }
@@ -200,17 +199,17 @@ fn parse_endpoint_scheme_and_rest<'a>(
 /// is_dns)`.
 fn parse_endpoint_authority(
     authority: &str,
-    kind: &str,
+    label: &str,
 ) -> Result<(String, bool), ValidationError> {
     if authority.is_empty() {
-        return Err(format!("invalid {kind} endpoint authority: empty").into());
+        return Err(format!("invalid {label} authority: empty").into());
     }
     if authority.contains('@') {
-        return Err(format!("invalid {kind} endpoint authority: user info is not allowed").into());
+        return Err(format!("invalid {label} authority: user info is not allowed").into());
     }
     if authority.contains(['/', '?', '#']) {
         return Err(format!(
-            "invalid {kind} endpoint authority: path, query, and fragment are not allowed"
+            "invalid {label} authority: path, query, and fragment are not allowed"
         )
         .into());
     }
@@ -218,7 +217,7 @@ fn parse_endpoint_authority(
     let (host, port_str) = if authority.starts_with('[') {
         let Some(end) = authority.find(']') else {
             return Err(format!(
-                "invalid {kind} endpoint host `{authority}`: malformed bracketed IPv6 literal"
+                "invalid {label} host `{authority}`: malformed bracketed IPv6 literal"
             )
             .into());
         };
@@ -230,7 +229,7 @@ fn parse_endpoint_authority(
             Some(p)
         } else {
             return Err(format!(
-                "invalid {kind} endpoint authority `{authority}`: unexpected characters after host"
+                "invalid {label} authority `{authority}`: unexpected characters after host"
             )
             .into());
         };
@@ -238,7 +237,7 @@ fn parse_endpoint_authority(
     } else {
         if !authority.contains('[') && authority.matches(':').count() > 1 {
             return Err(format!(
-                "invalid {kind} endpoint authority: IPv6 addresses must be enclosed in brackets, \
+                "invalid {label} authority: IPv6 addresses must be enclosed in brackets, \
                  e.g. [::1]:8080"
             )
             .into());
@@ -250,13 +249,13 @@ fn parse_endpoint_authority(
     };
 
     if host.is_empty() {
-        return Err(format!("invalid {kind} endpoint authority: empty host").into());
+        return Err(format!("invalid {label} authority: empty host").into());
     }
 
     let is_dns = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         inner.parse::<Ipv6Addr>().map_err(|_| {
             ValidationError::new(format!(
-                "invalid {kind} endpoint host `{host}`: invalid IPv6 address"
+                "invalid {label} host `{host}`: invalid IPv6 address"
             ))
         })?;
         false
@@ -265,24 +264,22 @@ fn parse_endpoint_authority(
     } else if is_valid_dns_name(host) {
         true
     } else {
-        return Err(format!(
-            "invalid {kind} endpoint host `{host}`: must be a DNS name or IP address"
-        )
-        .into());
+        return Err(
+            format!("invalid {label} host `{host}`: must be a DNS name or IP address").into(),
+        );
     };
 
     let host = host.to_ascii_lowercase();
     let canonical = match port_str {
         None => host,
         Some("") => {
-            return Err(format!("invalid {kind} endpoint authority: port cannot be empty").into());
+            return Err(format!("invalid {label} authority: port cannot be empty").into());
         }
         Some(port_str) => {
             if !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!(
-                    "invalid {kind} endpoint authority: port must be between 1 and 65535"
-                )
-                .into());
+                return Err(
+                    format!("invalid {label} authority: port must be between 1 and 65535").into(),
+                );
             }
             let port = port_str
                 .parse::<u16>()
@@ -290,7 +287,7 @@ fn parse_endpoint_authority(
                 .filter(|&p| p != 0)
                 .ok_or_else(|| {
                     ValidationError::new(format!(
-                        "invalid {kind} endpoint authority: port must be between 1 and 65535"
+                        "invalid {label} authority: port must be between 1 and 65535"
                     ))
                 })?;
             format!("{host}:{port}")
@@ -326,16 +323,20 @@ fn is_valid_dns_name(host: &str) -> bool {
     })
 }
 
-fn parse_account_endpoint(s: &str) -> Result<(Scheme, String), ValidationError> {
-    let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "account")?;
-    let (canonical, _) = parse_endpoint_authority(authority, "account")?;
+fn parse_direct_endpoint(s: &str, label: &str) -> Result<(Scheme, String), ValidationError> {
+    let (scheme, authority) = parse_endpoint_scheme_and_rest(s, label)?;
+    let (canonical, _) = parse_endpoint_authority(authority, label)?;
     Ok((scheme, canonical))
 }
 
+fn parse_account_endpoint(s: &str) -> Result<(Scheme, String), ValidationError> {
+    parse_direct_endpoint(s, "account endpoint")
+}
+
 fn parse_basin_endpoint(s: &str) -> Result<(Scheme, BasinAuthority), ValidationError> {
-    let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "basin")?;
+    let (scheme, authority) = parse_endpoint_scheme_and_rest(s, "basin endpoint")?;
     let authority = if let Some(rest) = authority.strip_prefix("{basin}.") {
-        let (zone, is_dns) = parse_endpoint_authority(rest, "basin")?;
+        let (zone, is_dns) = parse_endpoint_authority(rest, "basin endpoint")?;
         if !is_dns {
             return Err(format!(
                 "invalid basin endpoint: the {{basin}}. placeholder requires a DNS name, but \
@@ -355,7 +356,7 @@ fn parse_basin_endpoint(s: &str) -> Result<(Scheme, BasinAuthority), ValidationE
         }
         BasinAuthority::ParentZone(zone)
     } else {
-        let (direct, _) = parse_endpoint_authority(authority, "basin")?;
+        let (direct, _) = parse_endpoint_authority(authority, "basin endpoint")?;
         BasinAuthority::Direct(direct)
     };
     Ok((scheme, authority))
@@ -422,7 +423,7 @@ impl S2Endpoints {
     ///
     /// Returns [`ValidationError`] if `endpoint` is not a valid endpoint.
     pub fn single(endpoint: impl AsRef<str>) -> Result<Self, ValidationError> {
-        let (scheme, authority) = parse_account_endpoint(endpoint.as_ref())?;
+        let (scheme, authority) = parse_direct_endpoint(endpoint.as_ref(), "endpoint")?;
         Ok(Self {
             scheme,
             account_authority: authority.clone(),

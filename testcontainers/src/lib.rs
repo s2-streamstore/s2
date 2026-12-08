@@ -11,7 +11,11 @@ use testcontainers::{
     ContainerAsync, ContainerRequest, GenericImage, ImageExt, TestcontainersError,
     core::IntoContainerPort, runners::AsyncRunner,
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{Instant, sleep, timeout},
+};
 
 /// Image repository for the S2 Docker image.
 pub const IMAGE: &str = "ghcr.io/s2-streamstore/s2";
@@ -54,6 +58,7 @@ pub enum Error {
 pub struct S2Lite {
     container: ContainerAsync<GenericImage>,
     endpoint: String,
+    endpoints: S2Endpoints,
     client: S2,
 }
 
@@ -68,35 +73,42 @@ impl S2Lite {
         let container = s2_lite_image_with_tag(tag).start().await?;
         let host = container.get_host().await?;
         let port = container.get_host_port_ipv4(PORT).await?;
-        let endpoint = format!("http://{host}:{port}");
+        let authority = format!("{host}:{port}");
+        let endpoint = format!("http://{authority}");
 
-        wait_until_healthy(&endpoint).await?;
+        wait_until_healthy(&authority, &endpoint).await?;
 
-        let client = S2::new(s2_config_for_endpoint(&endpoint, DEFAULT_ACCESS_TOKEN)?)?;
+        let endpoints = S2Endpoints::single(&endpoint)?;
+        let client =
+            S2::new(S2Config::new(DEFAULT_ACCESS_TOKEN).with_endpoints(endpoints.clone()))?;
 
         Ok(Self {
             container,
             endpoint,
+            endpoints,
             client,
         })
     }
 
     /// Return the mapped HTTP endpoint for this s2-lite instance.
+    #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
     /// Build an [`S2Config`] for this s2-lite instance with the provided access token.
-    pub fn config(&self, access_token: impl Into<String>) -> Result<S2Config> {
-        s2_config_for_endpoint(&self.endpoint, access_token)
+    pub fn config(&self, access_token: impl Into<String>) -> S2Config {
+        S2Config::new(access_token).with_endpoints(self.endpoints.clone())
     }
 
-    /// Build an [`S2`] client for this s2-lite instance.
-    pub fn client(&self) -> Result<S2> {
-        Ok(self.client.clone())
+    /// Return an [`S2`] client for this s2-lite instance.
+    #[must_use]
+    pub fn client(&self) -> S2 {
+        self.client.clone()
     }
 
     /// Return the underlying Testcontainers container.
+    #[must_use]
     pub fn container(&self) -> &ContainerAsync<GenericImage> {
         &self.container
     }
@@ -133,10 +145,25 @@ pub fn s2_config_for_endpoint(
     Ok(S2Config::new(access_token).with_endpoints(endpoints))
 }
 
-async fn wait_until_healthy(endpoint: &str) -> Result<()> {
-    let client = reqwest::Client::new();
-    let health_url = format!("{endpoint}/health");
-    let deadline = Instant::now() + HEALTH_TIMEOUT;
+async fn wait_until_healthy(authority: &str, endpoint: &str) -> Result<()> {
+    wait_until_healthy_with(
+        authority,
+        endpoint,
+        HEALTH_TIMEOUT,
+        HEALTH_POLL_INTERVAL,
+        HEALTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+async fn wait_until_healthy_with(
+    authority: &str,
+    endpoint: &str,
+    total_timeout: Duration,
+    poll_interval: Duration,
+    request_timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + total_timeout;
 
     loop {
         let now = Instant::now();
@@ -146,10 +173,8 @@ async fn wait_until_healthy(endpoint: &str) -> Result<()> {
             });
         }
 
-        let request_timeout = HEALTH_REQUEST_TIMEOUT.min(deadline - now);
-        if let Ok(Ok(response)) = timeout(request_timeout, client.get(&health_url).send()).await
-            && response.status().is_success()
-        {
+        let attempt_timeout = request_timeout.min(deadline - now);
+        if let Ok(Ok(true)) = timeout(attempt_timeout, probe_health(authority)).await {
             return Ok(());
         }
 
@@ -160,16 +185,150 @@ async fn wait_until_healthy(endpoint: &str) -> Result<()> {
             });
         }
 
-        sleep(HEALTH_POLL_INTERVAL.min(deadline - now)).await;
+        sleep(poll_interval.min(deadline - now)).await;
     }
+}
+
+async fn probe_health(authority: &str) -> std::io::Result<bool> {
+    let mut stream = TcpStream::connect(authority).await?;
+    let request = format!("GET /health HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut buf = [0u8; 256];
+    let mut len = 0;
+    while len < buf.len() {
+        let n = stream.read(&mut buf[len..]).await?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+        if buf[..len].contains(&b'\n') {
+            break;
+        }
+    }
+
+    Ok(is_success_status_line(&buf[..len]))
+}
+
+fn is_success_status_line(response: &[u8]) -> bool {
+    let Some(line_end) = response.iter().position(|&b| b == b'\n') else {
+        return false;
+    };
+    let line = response[..line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&response[..line_end]);
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let mut parts = line.split(' ');
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(status) = parts.next() else {
+        return false;
+    };
+    (version == "HTTP/1.1" || version == "HTTP/1.0")
+        && status.len() == 3
+        && status.bytes().all(|b| b.is_ascii_digit())
+        && matches!(status.parse::<u16>(), Ok(200..=299))
 }
 
 #[cfg(test)]
 mod tests {
     use s2_sdk::types::{BasinName, StreamName};
     use testcontainers::Image;
+    use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn parses_http_health_status_lines() {
+        assert!(is_success_status_line(b"HTTP/1.1 200 OK\r\n\r\nOK"));
+        assert!(is_success_status_line(b"HTTP/1.0 204 No Content\r\n"));
+        assert!(!is_success_status_line(
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+        ));
+        assert!(!is_success_status_line(b"HTTP/1.1 404 Not Found\r\n"));
+        assert!(!is_success_status_line(b"HTTP/1.1 200"));
+        assert!(!is_success_status_line(b"HTTP/1.1 +200 OK\r\n"));
+        assert!(!is_success_status_line(b"NOT_HTTP 200 OK\r\n"));
+        assert!(!is_success_status_line(b""));
+    }
+
+    #[tokio::test]
+    async fn wait_until_healthy_retries_until_200() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let authority = addr.to_string();
+        let endpoint = format!("http://{authority}");
+
+        let server = tokio::spawn(async move {
+            // First probe: 503 Service Unavailable.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 256];
+            let n = socket.read(&mut req).await.unwrap();
+            let req_text = std::str::from_utf8(&req[..n]).unwrap();
+            assert!(req_text.starts_with("GET /health HTTP/1.1\r\n"));
+            assert!(req_text.contains(&format!("Host: {addr}\r\n")));
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            drop(socket);
+
+            // Second probe: fragmented 200 OK across two writes.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut req).await.unwrap();
+            socket.write_all(b"HTTP/1.1 ").await.unwrap();
+            socket
+                .write_all(b"200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .unwrap();
+        });
+
+        wait_until_healthy_with(
+            &authority,
+            &endpoint,
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_until_healthy_times_out_when_unhealthy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let authority = addr.to_string();
+        let endpoint = format!("http://{authority}");
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 256];
+                let _ = socket.read(&mut req).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let err = wait_until_healthy_with(
+            &authority,
+            &endpoint,
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::NotHealthy { endpoint: ref ep } if ep == &endpoint));
+
+        server.abort();
+    }
 
     #[test]
     fn s2_image_defaults_to_versioned_docker_image() {
@@ -201,7 +360,8 @@ mod tests {
     async fn starts_s2_lite_and_ensures_resources() {
         let s2 = S2Lite::start().await.unwrap();
 
-        let client = s2.client().unwrap();
+        let client = s2.client();
+        S2::new(s2.config(DEFAULT_ACCESS_TOKEN)).unwrap();
         let basin_name = "test-basin".parse::<BasinName>().unwrap();
         let basin_out = client.ensure_basin(basin_name.clone()).await.unwrap();
         assert!(matches!(
