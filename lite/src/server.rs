@@ -342,6 +342,10 @@ pub struct ImportArgs {
     /// Name of the basin to create [default: the exported basin's name]
     #[arg(long)]
     pub basin: Option<s2_common::basin::BasinName>,
+
+    /// Data files to fetch and decode at once.
+    #[arg(long, default_value_t = crate::backend::import::DEFAULT_DATA_CONCURRENCY)]
+    pub concurrency: usize,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -393,6 +397,7 @@ pub async fn import(args: LiteArgs, import: ImportArgs) -> eyre::Result<()> {
             CatalogMode::Unconfirmed
         },
         basin: import.basin,
+        data_concurrency: import.concurrency,
     };
     let result =
         crate::backend::import::import(&db, source.as_ref(), &import.prefix, options).await;
