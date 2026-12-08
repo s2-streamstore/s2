@@ -183,6 +183,7 @@ mod tests {
             created_at: Timestamp::now(),
             deleted_at,
             creation_idempotency_key: None,
+            encryption_aad: None,
         }
     }
 

@@ -27,6 +27,9 @@ pub struct StreamMeta {
     pub created_at: Timestamp,
     pub deleted_at: Option<Timestamp>,
     pub creation_idempotency_key: Option<Bash>,
+    /// Associated data that authenticates the stream's encrypted records, when it is not the
+    /// stream ID. Set for an imported stream whose records were encrypted under another ID.
+    pub encryption_aad: Option<Bytes>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,6 +40,8 @@ struct StreamMetaSerde {
     #[serde(default)]
     deleted_at: Option<Timestamp>,
     creation_idempotency_key: Option<Bash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encryption_aad: Option<Vec<u8>>,
 }
 
 impl From<StreamMeta> for StreamMetaSerde {
@@ -47,6 +52,7 @@ impl From<StreamMeta> for StreamMetaSerde {
             created_at: meta.created_at,
             deleted_at: meta.deleted_at,
             creation_idempotency_key: meta.creation_idempotency_key,
+            encryption_aad: meta.encryption_aad.map(Vec::from),
         }
     }
 }
@@ -66,6 +72,7 @@ impl TryFrom<StreamMetaSerde> for StreamMeta {
             created_at: serde.created_at,
             deleted_at: serde.deleted_at,
             creation_idempotency_key: serde.creation_idempotency_key,
+            encryption_aad: serde.encryption_aad.map(Bytes::from),
         })
     }
 }
@@ -185,6 +192,7 @@ mod tests {
                 b"test-stream",
                 b"request-token-456",
             ])),
+            encryption_aad: None,
         };
 
         let bytes = super::ser_value(&stream_meta);
@@ -215,6 +223,7 @@ mod tests {
                 b"my-stream",
                 b"req-abc",
             ])),
+            encryption_aad: None,
         };
         let bytes = Bytes::from(serde_json::to_vec(&serde_value).unwrap());
         let decoded = super::deser_value(bytes).unwrap();

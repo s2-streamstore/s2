@@ -183,6 +183,7 @@ impl Backend {
             config: meta.config,
             config_seq,
             cipher: meta.cipher,
+            encryption_aad: meta.encryption_aad,
             tail_pos,
             last_tail_write_timestamp,
             fencing_token,
@@ -456,6 +457,7 @@ impl Backend {
         Ok(StreamHandle {
             db: self.db.clone(),
             encryption: resolve_encryption(client.cipher())?,
+            encryption_aad: client.encryption_aad(),
             client,
         })
     }
@@ -541,6 +543,7 @@ mod tests {
             created_at: Timestamp::now(),
             deleted_at: None,
             creation_idempotency_key: None,
+            encryption_aad: None,
         };
 
         let tail_pos = StreamPosition {

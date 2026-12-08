@@ -134,6 +134,9 @@ pub struct LiteArgs {
     #[arg(long, env = "S2LITE_INIT_FILE")]
     pub init_file: Option<PathBuf>,
 
+    #[command(subcommand)]
+    pub command: Option<LiteCommand>,
+
     /// Maximum in-flight append metered bytes across all streams before admission blocks.
     #[arg(long, default_value = "128MiB")]
     pub append_inflight_bytes: ByteSize,
@@ -248,6 +251,156 @@ fn cli_env_hint(protocol: ServerProtocol, ip: IpAddr, port: u16, dashboard: bool
     lines.join("\n")
 }
 
+/// The object stores and database settings that `args` selects.
+struct Stores {
+    store_type: StoreType,
+    object_store: Arc<dyn object_store::ObjectStore>,
+    wal_store_type: Option<StoreType>,
+    wal_object_store: Option<Arc<dyn object_store::ObjectStore>>,
+    db_settings: slatedb::Settings,
+}
+
+impl Stores {
+    async fn open(args: &LiteArgs) -> eyre::Result<Self> {
+        let store_type = if let Some(bucket) = args.bucket.clone() {
+            StoreType::S3Bucket(bucket)
+        } else if let Some(local_root) = args.local_root.clone() {
+            StoreType::LocalFileSystem(local_root)
+        } else {
+            StoreType::InMemory
+        };
+
+        let object_store = init_object_store(&store_type, None).await?;
+        let wal_store_type = if let Some(bucket) = args.wal_bucket.clone() {
+            Some(StoreType::S3Bucket(bucket))
+        } else {
+            args.wal_local_root.clone().map(StoreType::LocalFileSystem)
+        };
+        let wal_object_store = match &wal_store_type {
+            Some(wal_store_type) => {
+                let s3_overrides = match wal_store_type {
+                    StoreType::S3Bucket(_) => Some(WalS3Overrides::from_env()?),
+                    StoreType::LocalFileSystem(_) | StoreType::InMemory => None,
+                };
+                Some(init_object_store(wal_store_type, s3_overrides).await?)
+            }
+            None => None,
+        };
+
+        let db_settings = slatedb::Settings::from_env_with_default(
+            "SL8_",
+            slatedb::Settings {
+                flush_interval: Some(
+                    wal_store_type
+                        .as_ref()
+                        .unwrap_or(&store_type)
+                        .default_flush_interval(),
+                ),
+                ..Default::default()
+            },
+        )?;
+
+        Ok(Self {
+            store_type,
+            object_store,
+            wal_store_type,
+            wal_object_store,
+            db_settings,
+        })
+    }
+}
+
+/// Where `s2 lite import` reads an export from.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ImportArgs {
+    /// Name of the S3 bucket that holds the export.
+    ///
+    /// Uses the standard AWS configuration for the endpoint, region and credentials.
+    #[arg(
+        long,
+        group = "import_source",
+        required_unless_present = "from_local_root"
+    )]
+    pub from_bucket: Option<String>,
+
+    /// Root directory of an export copied to the local filesystem.
+    #[arg(long, value_name = "DIR", group = "import_source")]
+    pub from_local_root: Option<PathBuf>,
+
+    /// Prefix of the export generation to import, ending in `basin=<basin>/gen=<generation>`.
+    #[arg(long)]
+    pub prefix: String,
+
+    /// The export was reported as delivered before it was copied or read.
+    ///
+    /// Every file of a delivered export is present, so anything missing is an error. Without
+    /// this flag the export is treated as possibly incomplete: each stream is restored to the
+    /// last position the files certify, and streams without one are skipped.
+    #[arg(long)]
+    pub finished: bool,
+
+    /// Name of the basin to create [default: the exported basin's name]
+    #[arg(long)]
+    pub basin: Option<s2_common::basin::BasinName>,
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum LiteCommand {
+    /// Create a basin from a bucket export, with the exported records at their original
+    /// sequence numbers and timestamps.
+    ///
+    /// Writes to the database selected by --bucket or --local-root, which must not be in use
+    /// by a running server and must not already hold the basin. Prints a JSON report of the
+    /// position each stream was restored to.
+    Import(ImportArgs),
+}
+
+/// Imports an export into the database that `args` selects, then closes it.
+pub async fn import(args: LiteArgs, import: ImportArgs) -> eyre::Result<()> {
+    use crate::backend::import::{CatalogMode, ImportOptions};
+
+    let Stores {
+        store_type,
+        object_store,
+        wal_object_store,
+        db_settings,
+        ..
+    } = Stores::open(&args).await?;
+    if matches!(store_type, StoreType::InMemory) {
+        eyre::bail!("import needs a database to write to: pass --bucket or --local-root");
+    }
+    let source_type = match (import.from_bucket, import.from_local_root) {
+        (Some(bucket), _) => StoreType::S3Bucket(bucket),
+        (None, Some(root)) => {
+            if !root.is_dir() {
+                eyre::bail!("{} is not a directory", root.display());
+            }
+            StoreType::LocalFileSystem(root)
+        }
+        (None, None) => unreachable!("clap requires a source"),
+    };
+    let source = init_object_store(&source_type, None).await?;
+
+    let mut builder = slatedb::Db::builder(args.path, object_store).with_settings(db_settings);
+    if let Some(wal_object_store) = wal_object_store {
+        builder = builder.with_wal_object_store(wal_object_store);
+    }
+    let db = builder.build().await?;
+    let options = ImportOptions {
+        mode: if import.finished {
+            CatalogMode::Finished
+        } else {
+            CatalogMode::Unconfirmed
+        },
+        basin: import.basin,
+    };
+    let result =
+        crate::backend::import::import(&db, source.as_ref(), &import.prefix, options).await;
+    db.close().await?;
+    println!("{}", serde_json::to_string_pretty(&result?)?);
+    Ok(())
+}
+
 pub async fn run(args: LiteArgs) -> eyre::Result<()> {
     info!(?args);
 
@@ -261,43 +414,13 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
     let addr = socket.addr;
     let cli_hint = cli_env_hint(protocol, addr.ip(), port, !args.no_dashboard);
 
-    let store_type = if let Some(bucket) = args.bucket {
-        StoreType::S3Bucket(bucket)
-    } else if let Some(local_root) = args.local_root {
-        StoreType::LocalFileSystem(local_root)
-    } else {
-        StoreType::InMemory
-    };
-
-    let object_store = init_object_store(&store_type, None).await?;
-    let wal_store_type = if let Some(bucket) = args.wal_bucket {
-        Some(StoreType::S3Bucket(bucket))
-    } else {
-        args.wal_local_root.map(StoreType::LocalFileSystem)
-    };
-    let wal_object_store = match &wal_store_type {
-        Some(wal_store_type) => {
-            let s3_overrides = match wal_store_type {
-                StoreType::S3Bucket(_) => Some(WalS3Overrides::from_env()?),
-                StoreType::LocalFileSystem(_) | StoreType::InMemory => None,
-            };
-            Some(init_object_store(wal_store_type, s3_overrides).await?)
-        }
-        None => None,
-    };
-
-    let db_settings = slatedb::Settings::from_env_with_default(
-        "SL8_",
-        slatedb::Settings {
-            flush_interval: Some(
-                wal_store_type
-                    .as_ref()
-                    .unwrap_or(&store_type)
-                    .default_flush_interval(),
-            ),
-            ..Default::default()
-        },
-    )?;
+    let Stores {
+        store_type,
+        object_store,
+        wal_store_type,
+        wal_object_store,
+        db_settings,
+    } = Stores::open(&args).await?;
 
     let manifest_poll_interval = db_settings.manifest_poll_interval;
 
