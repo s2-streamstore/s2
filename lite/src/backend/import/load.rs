@@ -1,10 +1,11 @@
 use std::{
     collections::{BTreeMap, HashMap},
     str::FromStr,
+    sync::Arc,
 };
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use s2_common::{
     basin::BasinName,
     config::{BasinConfig, OptionalStreamConfig},
@@ -17,6 +18,7 @@ use slatedb::{
     IsolationLevel, WriteBatch,
     object_store::{ObjectStore, ObjectStoreExt, path::Path},
 };
+use tokio::sync::mpsc;
 
 use super::{
     format::{self, RecordBody, RecordRow, SourceStreamId},
@@ -32,12 +34,21 @@ use crate::{
 /// Record bytes buffered before they are written to the database.
 const WRITE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Rows of a data object decoded at once. A record is at most 1 MiB, so this bounds what one
+/// data object holds decoded, on top of its compressed bytes.
+const DECODE_BATCH_ROWS: usize = 128;
+
+pub const DEFAULT_DATA_CONCURRENCY: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     /// Whether the exporting service reported the generation as delivered.
     pub mode: CatalogMode,
     /// Name of the basin to create. Defaults to the exported basin's name.
     pub basin: Option<BasinName>,
+    /// Data objects fetched and decoded at once. Memory use grows with it: each holds its
+    /// compressed bytes and a few batches of decoded records.
+    pub data_concurrency: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,6 +128,22 @@ struct Target<'a> {
     loaded: BTreeMap<SeqNum, SeqNum>,
 }
 
+/// What decoding needs to know of a stream being restored.
+struct Route {
+    stream_id: StreamId,
+    stream_name: String,
+    start: SeqNum,
+    end: SeqNum,
+}
+
+/// A record ready to be written.
+struct Entry {
+    source: SourceStreamId,
+    position: StreamPosition,
+    key: Bytes,
+    value: Bytes,
+}
+
 impl Target<'_> {
     /// Records `seq_num` as loaded. Returns false if it already was.
     fn mark_loaded(&mut self, seq_num: SeqNum) -> bool {
@@ -174,6 +201,7 @@ pub async fn import(
     ensure_output_empty(db, &basin).await?;
 
     let mut targets: HashMap<&SourceStreamId, Target<'_>> = HashMap::new();
+    let mut routes = HashMap::new();
     let mut data_files = std::collections::BTreeSet::new();
     for stream in &plan.streams {
         let StreamState::Ready(point) = &stream.state else {
@@ -182,6 +210,15 @@ pub async fn import(
         let name = StreamName::from_str(&stream.stream_name)
             .map_err(|e| eyre::eyre!("stream name {:?}: {e}", stream.stream_name))?;
         data_files.extend(&point.data_files);
+        routes.insert(
+            stream.stream_id.clone(),
+            Route {
+                stream_id: StreamId::new(&basin, &name),
+                stream_name: stream.stream_name.clone(),
+                start: point.start,
+                end: point.end,
+            },
+        );
         targets.insert(
             &stream.stream_id,
             Target {
@@ -194,13 +231,31 @@ pub async fn import(
         );
     }
 
-    for data_file in data_files {
-        let rows = format::decode_records(get(source, data_file).await?)
-            .map_err(|e| e.wrap_err(format!("data object {data_file}")))?;
-        load_rows(db, &mut targets, rows)
+    // Data objects are fetched and decoded concurrently, on blocking threads since decoding is
+    // CPU-bound. A single writer applies their records, so that it alone tracks what is loaded;
+    // the bounded channel holds decoding back when the database is the slower side.
+    let concurrency = options.data_concurrency.max(1);
+    let routes = Arc::new(routes);
+    let (entries_tx, entries_rx) = mpsc::channel(concurrency);
+    let decode = async move {
+        futures::stream::iter(data_files)
+            .map(|data_file| {
+                let (routes, entries_tx) = (routes.clone(), entries_tx.clone());
+                async move {
+                    let bytes = get(source, data_file).await?;
+                    tokio::task::spawn_blocking(move || decode_rows(bytes, &routes, &entries_tx))
+                        .await
+                        .map_err(eyre::Report::from)
+                        .and_then(|decoded| decoded)
+                        .map_err(|e| e.wrap_err(format!("data object {data_file}")))?;
+                    Ok::<(), ImportError>(())
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<()>()
             .await
-            .map_err(|e| e.wrap_err(format!("data object {data_file}")))?;
-    }
+    };
+    tokio::try_join!(decode, load_entries(db, &mut targets, entries_rx))?;
 
     for target in targets.values() {
         verify_records(db, target).await?;
@@ -340,55 +395,89 @@ async fn write(db: &slatedb::Db, batch: WriteBatch, bytes: usize) -> Result<(), 
     Ok(())
 }
 
-/// Writes the rows of one data object that fall within a target's range.
-async fn load_rows(
+/// Turns the rows of one data object that fall within a restored range into database entries.
+fn decode_rows(
+    bytes: Bytes,
+    routes: &HashMap<SourceStreamId, Route>,
+    entries: &mpsc::Sender<Vec<Entry>>,
+) -> eyre::Result<()> {
+    for rows in format::decode_records(bytes, DECODE_BATCH_ROWS)? {
+        let mut batch = Vec::new();
+        for row in rows? {
+            let Some(route) = routes.get(&row.stream_id) else {
+                continue;
+            };
+            if row.seq_num < route.start || row.seq_num >= route.end {
+                continue;
+            }
+            let context = || format!("stream {} seq {}", row.stream_id, row.seq_num);
+            if *row.stream_name != *route.stream_name {
+                eyre::bail!(
+                    "{}: recorded under the name {:?} but the stream is {:?}",
+                    context(),
+                    row.stream_name,
+                    route.stream_name
+                );
+            }
+            let record = stored_record(&row).map_err(|e| e.wrap_err(context()))?;
+            let position = StreamPosition {
+                seq_num: row.seq_num,
+                timestamp: row.timestamp,
+            };
+            batch.push(Entry {
+                source: row.stream_id,
+                position,
+                key: kv::stream_record_data::ser_key(route.stream_id, position),
+                value: kv::stream_record_data::ser_value(record.as_ref()),
+            });
+        }
+        if !batch.is_empty() && entries.blocking_send(batch).is_err() {
+            // The writer failed, and reports why.
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+async fn load_entries(
     db: &slatedb::Db,
     targets: &mut HashMap<&SourceStreamId, Target<'_>>,
-    rows: Vec<RecordRow>,
-) -> eyre::Result<()> {
+    mut entries: mpsc::Receiver<Vec<Entry>>,
+) -> Result<(), ImportError> {
     let mut batch = WriteBatch::new();
     let mut batch_bytes = 0;
-    for row in rows {
-        let Some(target) = targets.get_mut(&row.stream_id) else {
-            continue;
-        };
-        if row.seq_num < target.point.start || row.seq_num >= target.point.end {
-            continue;
-        }
-        let context = || format!("stream {} seq {}", row.stream_id, row.seq_num);
-        if *row.stream_name != *target.plan.stream_name {
-            eyre::bail!(
-                "{}: recorded under the name {:?} but the stream is {:?}",
-                context(),
-                row.stream_name,
-                target.plan.stream_name
-            );
-        }
-        let record = stored_record(&row).map_err(|e| e.wrap_err(context()))?;
-        let position = StreamPosition {
-            seq_num: row.seq_num,
-            timestamp: row.timestamp,
-        };
-        let key = kv::stream_record_data::ser_key(target.stream_id, position);
-        let value = kv::stream_record_data::ser_value(record.as_ref());
-        if !target.mark_loaded(row.seq_num) {
-            // Data objects can overlap. Every copy of a position must be the same record.
-            write(db, std::mem::take(&mut batch), batch_bytes).await?;
-            batch_bytes = 0;
-            if db.get(&key).await?.as_ref() != Some(&value) {
-                eyre::bail!("{}: two copies of the record differ", context());
+    while let Some(entries) = entries.recv().await {
+        for entry in entries {
+            let Entry {
+                source,
+                position,
+                key,
+                value,
+            } = entry;
+            let target = targets.get_mut(&source).expect("routed to a target");
+            if !target.mark_loaded(position.seq_num) {
+                // Data objects can overlap. Every copy of a position must be the same record.
+                write(db, std::mem::take(&mut batch), batch_bytes).await?;
+                batch_bytes = 0;
+                if db.get(&key).await?.as_ref() != Some(&value) {
+                    return Err(eyre::eyre!(
+                        "stream {source} seq {}: two copies of the record differ",
+                        position.seq_num
+                    )
+                    .into());
+                }
+                continue;
             }
-            continue;
-        }
-        batch_bytes += key.len() + value.len();
-        batch.put(key, value);
-        batch.put(
-            kv::stream_record_timestamp::ser_key(target.stream_id, position),
-            kv::stream_record_timestamp::ser_value(),
-        );
-        if batch_bytes >= WRITE_BATCH_BYTES {
-            write(db, std::mem::take(&mut batch), batch_bytes).await?;
-            batch_bytes = 0;
+            batch_bytes += key.len() + value.len();
+            batch.put(key, value);
+            batch.put(
+                kv::stream_record_timestamp::ser_key(target.stream_id, position),
+                kv::stream_record_timestamp::ser_value(),
+            );
+            if batch_bytes >= WRITE_BATCH_BYTES {
+                write(db, std::mem::take(&mut batch), batch_bytes).await?;
+                batch_bytes = 0;
+            }
         }
     }
     write(db, batch, batch_bytes).await?;
@@ -396,6 +485,9 @@ async fn load_rows(
 }
 
 /// Checks that the database holds exactly the records of the target's range, in order.
+///
+/// It scans the timestamp index, which is ordered by timestamp and then sequence number and has
+/// no values, so the records themselves are not read back.
 async fn verify_records(db: &slatedb::Db, target: &Target<'_>) -> Result<(), ImportError> {
     let point = target.point;
     let source_id = &target.plan.stream_id;
@@ -413,24 +505,21 @@ async fn verify_records(db: &slatedb::Db, target: &Target<'_>) -> Result<(), Imp
         .into());
     }
 
-    let prefix = kv::stream_record_data::ser_key_prefix(target.stream_id);
+    let prefix = kv::stream_record_timestamp::ser_key_prefix(target.stream_id);
     let end = kv::increment_bytes(prefix.clone().into()).expect("non-empty");
     let mut records = db.scan(prefix..end).await?;
     let mut expected = point.start;
     let mut last_timestamp: Option<Timestamp> = None;
     while let Some(entry) = records.next().await? {
-        let (_, position) = kv::stream_record_data::deser_key(entry.key)?;
+        let (_, position) = kv::stream_record_timestamp::deser_key(entry.key)?;
         if position.seq_num != expected || expected >= point.end {
             return Err(eyre::eyre!(
-                "stream {source_id}: found seq {} where [{expected}, {}) was expected",
+                "stream {source_id}: found seq {} at timestamp {} where seq {expected} of [{}, \
+                 {}) was expected; timestamps must not go backwards",
                 position.seq_num,
+                position.timestamp,
+                point.start,
                 point.end
-            )
-            .into());
-        }
-        if last_timestamp.is_some_and(|last| position.timestamp < last) {
-            return Err(eyre::eyre!(
-                "stream {source_id}: the timestamp of seq {expected} goes backwards"
             )
             .into());
         }
