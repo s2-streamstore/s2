@@ -43,8 +43,7 @@ impl Backend {
 
 impl StreamHandle {
     pub async fn append(self, input: AppendInput) -> Result<AppendAck, AppendError> {
-        let input =
-            encrypt_append_input(input, &self.encryption, self.client.stream_id().as_bytes());
+        let input = encrypt_append_input(input, &self.encryption, &self.encryption_aad);
         let ack = self.client.append_permit(input).await?.submit().await?;
         Ok(ack)
     }
@@ -53,9 +52,11 @@ impl StreamHandle {
     where
         S: Stream<Item = AppendInput>,
     {
-        let stream_id = self.client.stream_id();
         let StreamHandle {
-            client, encryption, ..
+            client,
+            encryption,
+            encryption_aad,
+            ..
         } = self;
         let session = SessionHandle::new();
         async_stream::stream! {
@@ -66,7 +67,7 @@ impl StreamHandle {
                 tokio::select! {
                     Some(input) = inputs.next(), if permit_opt.is_none() => {
                         permit_opt = Some(Box::pin(client.append_permit(
-                            encrypt_append_input(input, &encryption, stream_id.as_bytes()),
+                            encrypt_append_input(input, &encryption, &encryption_aad),
                         )));
                     }
                     Some(res) = OptionFuture::from(permit_opt.as_mut()) => {
