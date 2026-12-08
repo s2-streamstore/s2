@@ -210,8 +210,7 @@ impl Page<AccessTokenInfo> {
     /// Return the `start_after` cursor for fetching the next page, if more pages remain.
     ///
     /// Returns `None` when [`has_more`](Self::has_more) is `false` or [`values`](Self::values) is
-    /// empty; callers that need to distinguish a clean end of listing from a malformed empty page
-    /// with `has_more == true` should also check [`has_more`](Self::has_more).
+    /// empty.
     #[must_use]
     pub fn next_start_after(&self) -> Option<String> {
         self.has_more

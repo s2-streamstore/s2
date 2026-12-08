@@ -50,6 +50,23 @@ async fn fetch_metrics(
     Ok(response.values.into_iter().map(Metric::from_api).collect())
 }
 
+fn validate_list_page<T>(
+    page: Page<T>,
+    scope: OpScope<'_>,
+    attempts: u32,
+) -> Result<(Page<T>, u32), RequestError> {
+    if page.has_more && page.values.is_empty() {
+        return Err(RequestError::Protocol(
+            ProtocolError::new_with_context(
+                "list page has_more is true with no items",
+                scope.context(attempts),
+            )
+            .into_read_only(),
+        ));
+    }
+    Ok((page, attempts))
+}
+
 fn paginate_list<Item, Cursor, Fetch, Fut, Keep>(
     mut cursor: Cursor,
     context: ErrorContext,
@@ -273,10 +290,11 @@ impl S2 {
             .unary(self.get("/v1/basins").query(&req).build(), scope)
             .send_json_with_attempts()
             .await?;
-        Ok((
+        validate_list_page(
             Page::from_api(response.basins, response.has_more, BasinInfo::from_api),
+            scope,
             attempts,
-        ))
+        )
     }
 
     /// List all basins, paginating automatically.
@@ -426,14 +444,15 @@ impl S2 {
             .unary(self.get("/v1/access-tokens").query(&req).build(), scope)
             .send_json_with_attempts()
             .await?;
-        Ok((
+        validate_list_page(
             Page::from_api(
                 response.access_tokens,
                 response.has_more,
                 AccessTokenInfo::from_api,
             ),
+            scope,
             attempts,
-        ))
+        )
     }
 
     /// List all access tokens, paginating automatically.
@@ -515,14 +534,15 @@ impl S2 {
             .unary(self.get("/v1/network-policies").query(&req).build(), scope)
             .send_json_with_attempts()
             .await?;
-        Ok((
+        validate_list_page(
             Page::from_api(
                 response.network_policies,
                 response.has_more,
                 NetworkPolicyInfo::from_api,
             ),
+            scope,
             attempts,
-        ))
+        )
     }
 
     /// List all network policies, paginating automatically.
@@ -793,10 +813,11 @@ impl S2Basin {
             .unary(self.client.get("/v1/streams").query(&req).build(), scope)
             .send_json_with_attempts()
             .await?;
-        Ok((
+        validate_list_page(
             Page::from_api(response.streams, response.has_more, StreamInfo::from_api),
+            scope,
             attempts,
-        ))
+        )
     }
 
     /// List all streams, paginating automatically.
