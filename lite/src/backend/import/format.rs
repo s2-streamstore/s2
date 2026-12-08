@@ -168,8 +168,14 @@ pub struct CatalogRow {
     pub has_data: bool,
 }
 
-fn batches(bytes: Bytes) -> eyre::Result<impl Iterator<Item = eyre::Result<RecordBatch>>> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+/// Rows of a catalog or checkpoint object decoded at once. They are small.
+const INDEX_BATCH_ROWS: usize = 1024;
+
+fn batches(
+    bytes: Bytes,
+    batch_rows: usize,
+) -> eyre::Result<impl Iterator<Item = eyre::Result<RecordBatch>>> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?.with_batch_size(batch_rows);
     let version = builder
         .metadata()
         .file_metadata()
@@ -223,10 +229,18 @@ fn headers_of(list: &ListArray, i: usize) -> eyre::Result<Option<Vec<Header>>> {
     ))
 }
 
-pub fn decode_records(bytes: Bytes) -> eyre::Result<Vec<RecordRow>> {
-    let mut out = Vec::new();
-    for batch in batches(bytes)? {
-        let batch = batch?;
+/// Decodes a data object `batch_rows` rows at a time, so that a large object is never held
+/// decoded in full.
+pub fn decode_records(
+    bytes: Bytes,
+    batch_rows: usize,
+) -> eyre::Result<impl Iterator<Item = eyre::Result<Vec<RecordRow>>>> {
+    Ok(batches(bytes, batch_rows)?.map(|batch| record_rows(batch?)))
+}
+
+fn record_rows(batch: RecordBatch) -> eyre::Result<Vec<RecordRow>> {
+    let mut out = Vec::with_capacity(batch.num_rows());
+    {
         let stream_names = column::<StringArray>(&batch, "stream_name")?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
         let seq_nums = column::<UInt64Array>(&batch, "seq_num")?;
@@ -286,7 +300,7 @@ pub fn decode_records(bytes: Bytes) -> eyre::Result<Vec<RecordRow>> {
 
 pub fn decode_checkpoints(bytes: Bytes) -> eyre::Result<Vec<CheckpointRow>> {
     let mut out = Vec::new();
-    for batch in batches(bytes)? {
+    for batch in batches(bytes, INDEX_BATCH_ROWS)? {
         let batch = batch?;
         let stream_names = column::<StringArray>(&batch, "stream_name")?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
@@ -345,7 +359,7 @@ pub fn decode_checkpoints(bytes: Bytes) -> eyre::Result<Vec<CheckpointRow>> {
 
 pub fn decode_catalog(bytes: Bytes) -> eyre::Result<Vec<CatalogRow>> {
     let mut out = Vec::new();
-    for batch in batches(bytes)? {
+    for batch in batches(bytes, INDEX_BATCH_ROWS)? {
         let batch = batch?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
         let stream_names = column::<StringArray>(&batch, "stream_name")?;

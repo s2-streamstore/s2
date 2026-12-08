@@ -7,5 +7,8 @@ pub mod format;
 mod load;
 pub mod plan;
 
-pub use load::{ImportError, ImportOptions, ImportReport, StreamOutcome, StreamReport, import};
+pub use load::{
+    DEFAULT_DATA_CONCURRENCY, ImportError, ImportOptions, ImportReport, StreamOutcome,
+    StreamReport, import,
+};
 pub use plan::CatalogMode;
