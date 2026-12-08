@@ -4,7 +4,10 @@
 //! the stream that holds it and the position that stream can be restored to, and names the
 //! `data/` objects needed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeTo,
+};
 
 use s2_common::record::{SeqNum, Timestamp};
 
@@ -71,7 +74,7 @@ pub struct StreamPlan {
     pub cipher: Option<String>,
     pub created_at: u32,
     pub config_json: String,
-    pub stop_target: Option<SeqNum>,
+    pub stop_target: Option<RangeTo<SeqNum>>,
     pub state: StreamState,
 }
 
@@ -88,7 +91,7 @@ pub struct RestorePlan {
 
 struct Holder<'a> {
     tombstoned: bool,
-    stop_target: Option<SeqNum>,
+    stop_target: Option<RangeTo<SeqNum>>,
     has_data: bool,
     /// The row with the highest config version.
     descriptor: &'a CatalogRow,
@@ -127,7 +130,7 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
             CatalogEvent::Stop { stop_target } => {
                 if holder.stop_target.is_some_and(|seen| seen != stop_target) {
                     inconsistencies.push(format!(
-                        "stream {} has two stop targets: {:?} and {stop_target}",
+                        "stream {} has two stop targets: {:?} and {stop_target:?}",
                         row.stream_id, holder.stop_target
                     ));
                 }
@@ -253,7 +256,7 @@ fn position(
         .max_by_key(|(end, ..)| *end);
 
     let Some((end, tail_timestamp, command_state)) = certificate else {
-        return match holder.stop_target {
+        return match holder.stop_target.map(|target| target.end) {
             // The stop sampled an empty stream. Data a later catalog row observed is past what
             // this generation owes.
             Some(0) => StreamState::Ready(empty_prefix()),
@@ -280,7 +283,7 @@ fn position(
         };
     };
 
-    let start = base.max(command_state.explicit_trim_point).min(end);
+    let start = base.max(command_state.explicit_trim_point.end).min(end);
     let mut data_files = BTreeSet::new();
     let mut at = start;
     while at < end {
@@ -296,7 +299,7 @@ fn position(
 
     let stop_shortfall = holder
         .stop_target
-        .and_then(|target| target.checked_sub(end))
+        .and_then(|target| target.end.checked_sub(end))
         .filter(|shortfall| *shortfall > 0);
     if let Some(shortfall) = stop_shortfall
         && mode == CatalogMode::Finished
