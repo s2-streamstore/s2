@@ -360,7 +360,13 @@ pub enum LiteCommand {
 }
 
 /// Imports an export into the database that `args` selects, then closes it.
-pub async fn import(args: LiteArgs, import: ImportArgs) -> eyre::Result<()> {
+///
+/// `progress` is updated as the import runs. Prints the report to stdout as JSON.
+pub async fn import(
+    args: LiteArgs,
+    import: ImportArgs,
+    progress: std::sync::Arc<crate::backend::import::ImportProgress>,
+) -> eyre::Result<crate::backend::import::ImportReport> {
     use crate::backend::import::{CatalogMode, ImportOptions};
 
     let Stores {
@@ -398,12 +404,14 @@ pub async fn import(args: LiteArgs, import: ImportArgs) -> eyre::Result<()> {
         },
         basin: import.basin,
         data_concurrency: import.concurrency,
+        progress,
     };
     let result =
         crate::backend::import::import(&db, source.as_ref(), &import.prefix, options).await;
     db.close().await?;
-    println!("{}", serde_json::to_string_pretty(&result?)?);
-    Ok(())
+    let report = result?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(report)
 }
 
 pub async fn run(args: LiteArgs) -> eyre::Result<()> {

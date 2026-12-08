@@ -1,18 +1,57 @@
 //! The Cloud bucket export format, version 1: basin config snapshots and the `catalog/`,
 //! `checkpoints/` and `data/` Parquet files of one generation.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::{Range, RangeTo},
+    sync::Arc,
+};
 
 use arrow_array::{
     Array, BinaryArray, BooleanArray, ListArray, RecordBatch, StringArray, StructArray,
     UInt32Array, UInt64Array,
 };
 use bytes::Bytes;
-use eyre::{bail, eyre};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use s2_common::record::{Header, SeqNum, Timestamp};
+use s2_common::{
+    base32::{CrockfordDecodeError, decode_crockford_lower},
+    record::{Header, SeqNum, Timestamp},
+};
 
+/// The version of the format this importer reads.
+///
+/// The exporter bumps it only for a change that a reader of the previous version would get
+/// wrong, such as a column changing meaning. Additions do not bump it: columns are read by
+/// name and unknown columns, JSON fields and footer entries are ignored, so a reader of
+/// version N reads every export of version N, however much newer.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// Why an object of the export could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum FormatError {
+    #[error("unsupported export format version {0}, this importer reads {FORMAT_VERSION}")]
+    UnsupportedVersion(String),
+    #[error("Parquet file without {FORMAT_VERSION_METADATA_KEY}")]
+    MissingVersion,
+    #[error("missing or mistyped {0} column")]
+    Column(&'static str),
+    /// A row whose columns contradict each other.
+    #[error("{0}")]
+    Row(String),
+    #[error(transparent)]
+    Parquet(#[from] parquet::errors::ParquetError),
+    #[error(transparent)]
+    Arrow(#[from] arrow_schema::ArrowError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+type Result<T> = std::result::Result<T, FormatError>;
+
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return Err(FormatError::Row(format!($($arg)*)))
+    };
+}
 
 /// Footer key-value entry that every exported Parquet file carries.
 const FORMAT_VERSION_METADATA_KEY: &str = "s2.export.format_version";
@@ -22,31 +61,9 @@ const FORMAT_VERSION_METADATA_KEY: &str = "s2.export.format_version";
 pub struct SourceStreamId(Arc<str>);
 
 impl SourceStreamId {
-    const LEN: usize = 20;
-
-    /// Decodes the ID's bytes from lowercase Crockford base32.
-    pub fn to_bytes(&self) -> eyre::Result<Bytes> {
-        const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
-        let text = self.0.as_bytes();
-        if text.len() != Self::LEN * 8 / 5 {
-            bail!("stream ID {self} is not {} characters", Self::LEN * 8 / 5);
-        }
-        let mut out = Vec::with_capacity(Self::LEN);
-        let (mut acc, mut bits) = (0u16, 0u8);
-        for byte in text {
-            let symbol = ALPHABET
-                .iter()
-                .position(|candidate| candidate == byte)
-                .ok_or_else(|| eyre!("stream ID {self} is not Crockford base32"))?;
-            acc = (acc << 5) | symbol as u16;
-            bits += 5;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((acc >> bits) as u8);
-                acc &= (1 << bits) - 1;
-            }
-        }
-        Ok(out.into())
+    /// The ID's bytes: 20 of them, as lowercase Crockford base32.
+    pub fn to_bytes(&self) -> std::result::Result<Bytes, CrockfordDecodeError> {
+        decode_crockford_lower(&self.0).map(Bytes::from)
     }
 }
 
@@ -72,13 +89,12 @@ pub struct BasinConfigSnapshot {
     pub config: s2_api::v1::config::BasinConfig,
 }
 
-pub fn decode_basin_config(bytes: &[u8]) -> eyre::Result<BasinConfigSnapshot> {
+pub fn decode_basin_config(bytes: &[u8]) -> Result<BasinConfigSnapshot> {
     let snapshot: BasinConfigSnapshot = serde_json::from_slice(bytes)?;
     if snapshot.format_version != FORMAT_VERSION {
-        bail!(
-            "unsupported export format version {}",
-            snapshot.format_version
-        );
+        return Err(FormatError::UnsupportedVersion(
+            snapshot.format_version.to_string(),
+        ));
     }
     Ok(snapshot)
 }
@@ -110,11 +126,23 @@ pub enum RecordBody {
 }
 
 /// The command state of a stream at a position.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandState {
-    pub applied_point: SeqNum,
+    /// The commands before this position are reflected in the state.
+    pub applied_point: RangeTo<SeqNum>,
     pub fencing_token: Bytes,
-    pub explicit_trim_point: SeqNum,
+    /// The records before this position were trimmed by command.
+    pub explicit_trim_point: RangeTo<SeqNum>,
+}
+
+impl Default for CommandState {
+    fn default() -> Self {
+        Self {
+            applied_point: ..0,
+            fencing_token: Bytes::new(),
+            explicit_trim_point: ..0,
+        }
+    }
 }
 
 /// What a checkpoint row says about its range.
@@ -148,8 +176,8 @@ pub enum CatalogEvent {
     Snapshot,
     /// The stream was deleted.
     Deleted,
-    /// The generation stopped and covers the stream through at least `stop_target`.
-    Stop { stop_target: SeqNum },
+    /// The generation stopped and covers at least the stream's records before `stop_target`.
+    Stop { stop_target: RangeTo<SeqNum> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,10 +199,7 @@ pub struct CatalogRow {
 /// Rows of a catalog or checkpoint object decoded at once. They are small.
 const INDEX_BATCH_ROWS: usize = 1024;
 
-fn batches(
-    bytes: Bytes,
-    batch_rows: usize,
-) -> eyre::Result<impl Iterator<Item = eyre::Result<RecordBatch>>> {
+fn batches(bytes: Bytes, batch_rows: usize) -> Result<impl Iterator<Item = Result<RecordBatch>>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?.with_batch_size(batch_rows);
     let version = builder
         .metadata()
@@ -184,25 +209,25 @@ fn batches(
         .flatten()
         .find(|kv| kv.key == FORMAT_VERSION_METADATA_KEY)
         .and_then(|kv| kv.value.as_deref())
-        .ok_or_else(|| eyre!("Parquet file without {FORMAT_VERSION_METADATA_KEY}"))?;
+        .ok_or(FormatError::MissingVersion)?;
     if version != FORMAT_VERSION.to_string() {
-        bail!("unsupported export format version {version}");
+        return Err(FormatError::UnsupportedVersion(version.to_owned()));
     }
     Ok(builder.build()?.map(|batch| Ok(batch?)))
 }
 
-fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> eyre::Result<&'a T> {
+fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &'static str) -> Result<&'a T> {
     batch
         .column_by_name(name)
         .and_then(|column| column.as_any().downcast_ref::<T>())
-        .ok_or_else(|| eyre!("missing or mistyped {name} column"))
+        .ok_or(FormatError::Column(name))
 }
 
 fn optional<T>(array: &impl Array, i: usize, value: impl FnOnce() -> T) -> Option<T> {
     (!array.is_null(i)).then(value)
 }
 
-fn headers_of(list: &ListArray, i: usize) -> eyre::Result<Option<Vec<Header>>> {
+fn headers_of(list: &ListArray, i: usize) -> Result<Option<Vec<Header>>> {
     if list.is_null(i) {
         return Ok(None);
     }
@@ -210,13 +235,13 @@ fn headers_of(list: &ListArray, i: usize) -> eyre::Result<Option<Vec<Header>>> {
     let structs = item
         .as_any()
         .downcast_ref::<StructArray>()
-        .ok_or_else(|| eyre!("headers item is not a struct"))?;
+        .ok_or(FormatError::Column("headers"))?;
     let field = |index: usize| {
         structs
             .columns()
             .get(index)
             .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
-            .ok_or_else(|| eyre!("header field {index} is not binary"))
+            .ok_or(FormatError::Column("headers"))
     };
     let (names, values) = (field(0)?, field(1)?);
     Ok(Some(
@@ -234,11 +259,11 @@ fn headers_of(list: &ListArray, i: usize) -> eyre::Result<Option<Vec<Header>>> {
 pub fn decode_records(
     bytes: Bytes,
     batch_rows: usize,
-) -> eyre::Result<impl Iterator<Item = eyre::Result<Vec<RecordRow>>>> {
+) -> Result<impl Iterator<Item = Result<Vec<RecordRow>>>> {
     Ok(batches(bytes, batch_rows)?.map(|batch| record_rows(batch?)))
 }
 
-fn record_rows(batch: RecordBatch) -> eyre::Result<Vec<RecordRow>> {
+fn record_rows(batch: RecordBatch) -> Result<Vec<RecordRow>> {
     let mut out = Vec::with_capacity(batch.num_rows());
     {
         let stream_names = column::<StringArray>(&batch, "stream_name")?;
@@ -298,7 +323,7 @@ fn record_rows(batch: RecordBatch) -> eyre::Result<Vec<RecordRow>> {
     Ok(out)
 }
 
-pub fn decode_checkpoints(bytes: Bytes) -> eyre::Result<Vec<CheckpointRow>> {
+pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
     let mut out = Vec::new();
     for batch in batches(bytes, INDEX_BATCH_ROWS)? {
         let batch = batch?;
@@ -333,9 +358,9 @@ pub fn decode_checkpoints(bytes: Bytes) -> eyre::Result<Vec<CheckpointRow>> {
                 ) => CheckpointEvidence::Certified {
                     tail_timestamp,
                     command_state: CommandState {
-                        applied_point,
+                        applied_point: ..applied_point,
                         fencing_token,
-                        explicit_trim_point,
+                        explicit_trim_point: ..explicit_trim_point,
                     },
                 },
                 _ => bail!("checkpoint row of {stream_id} is partly certified"),
@@ -357,7 +382,7 @@ pub fn decode_checkpoints(bytes: Bytes) -> eyre::Result<Vec<CheckpointRow>> {
     Ok(out)
 }
 
-pub fn decode_catalog(bytes: Bytes) -> eyre::Result<Vec<CatalogRow>> {
+pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
     let mut out = Vec::new();
     for batch in batches(bytes, INDEX_BATCH_ROWS)? {
         let batch = batch?;
@@ -382,7 +407,9 @@ pub fn decode_catalog(bytes: Bytes) -> eyre::Result<Vec<CatalogRow>> {
             ) {
                 ("snapshot", true, None) => CatalogEvent::Snapshot,
                 ("deleted", false, None) => CatalogEvent::Deleted,
-                ("stop", true, Some(stop_target)) => CatalogEvent::Stop { stop_target },
+                ("stop", true, Some(stop_target)) => CatalogEvent::Stop {
+                    stop_target: ..stop_target,
+                },
                 (kind, ..) => bail!(
                     "catalog row of {stream_id}: kind {kind:?} does not match its seal_point \
                      and stop_target columns"

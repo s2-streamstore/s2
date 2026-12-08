@@ -1,7 +1,11 @@
 use std::{
     collections::{BTreeMap, HashMap},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -21,12 +25,13 @@ use slatedb::{
 use tokio::sync::mpsc;
 
 use super::{
-    format::{self, RecordBody, RecordRow, SourceStreamId},
+    format::{self, FormatError, RecordBody, RecordRow, SourceStreamId},
     plan::{self, ArchiveIndex, CatalogMode, RestorePoint, StreamPlan, StreamState},
 };
 use crate::{
     backend::{
-        doe, kv, resolve_stream_config, store::db_txn_commit_durable, timestamp::TimestampSecs,
+        doe, error::StorageError, kv, resolve_stream_config, store::db_txn_commit_durable,
+        timestamp::TimestampSecs,
     },
     stream_id::StreamId,
 };
@@ -49,6 +54,24 @@ pub struct ImportOptions {
     /// Data objects fetched and decoded at once. Memory use grows with it: each holds its
     /// compressed bytes and a few batches of decoded records.
     pub data_concurrency: usize,
+    /// Counters the import updates as it runs, for the caller to show progress from.
+    pub progress: Arc<ImportProgress>,
+}
+
+/// How far a running import has got. Every counter only grows.
+#[derive(Debug, Default)]
+pub struct ImportProgress {
+    /// Data objects to read and their total size. Zero until planning is done.
+    pub data_objects: AtomicU64,
+    pub data_bytes: AtomicU64,
+    /// Data objects fully decoded so far, and their total size.
+    pub data_objects_read: AtomicU64,
+    pub data_bytes_read: AtomicU64,
+    /// Records written to the database so far, and their size as stored.
+    pub records: AtomicU64,
+    pub record_bytes: AtomicU64,
+    /// Records found in more than one data object and written once.
+    pub duplicate_records: AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,25 +84,59 @@ pub enum ImportError {
     /// The database already holds the basin, or part of an earlier import of it.
     #[error("basin `{0}` already has data in the database; import into an empty database")]
     OutputNotEmpty(BasinName),
-    #[error(transparent)]
-    Other(#[from] eyre::Report),
+    /// An object of the export could not be decoded.
+    #[error("object {key}: {source}")]
+    Object {
+        key: String,
+        #[source]
+        source: FormatError,
+    },
+    /// The export holds a value that Lite does not accept.
+    #[error("{subject}: invalid {field}: {reason}")]
+    Invalid {
+        subject: String,
+        field: &'static str,
+        reason: String,
+    },
+    /// The data objects do not hold the records that the checkpoints describe.
+    #[error("stream {stream}: {problem}")]
+    Records {
+        stream: SourceStreamId,
+        problem: String,
+    },
+    #[error("reading the export: {0}")]
+    Source(#[from] slatedb::object_store::Error),
+    #[error("writing the database: {0}")]
+    Database(#[from] StorageError),
+    #[error("decoding task: {0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
-macro_rules! other_error_from {
-    ($($ty:ty),*) => {$(
-        impl From<$ty> for ImportError {
-            fn from(error: $ty) -> Self {
-                Self::Other(error.into())
-            }
+impl ImportError {
+    fn invalid(
+        subject: impl std::fmt::Display,
+        field: &'static str,
+        reason: impl std::fmt::Display,
+    ) -> Self {
+        Self::Invalid {
+            subject: subject.to_string(),
+            field,
+            reason: reason.to_string(),
         }
-    )*};
+    }
 }
-other_error_from!(
-    slatedb::Error,
-    slatedb::object_store::Error,
-    crate::backend::error::StorageError,
-    kv::DeserializationError
-);
+
+impl From<slatedb::Error> for ImportError {
+    fn from(error: slatedb::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+impl From<kv::DeserializationError> for ImportError {
+    fn from(error: kv::DeserializationError) -> Self {
+        Self::Database(error.into())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ImportReport {
@@ -89,6 +146,20 @@ pub struct ImportReport {
     pub config_key: String,
     /// Every stream name the export holds a live stream for, by name.
     pub streams: Vec<StreamReport>,
+    pub stats: ImportStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ImportStats {
+    /// Data objects read, and their total size.
+    pub data_objects: u64,
+    pub data_bytes: u64,
+    /// Records written, and their size as stored.
+    pub records: u64,
+    pub record_bytes: u64,
+    /// Records found in more than one data object and written once.
+    pub duplicate_records: u64,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -181,22 +252,29 @@ pub async fn import(
     generation_prefix: &str,
     options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
+    let started = Instant::now();
+    let progress = options.progress.clone();
     let generation_prefix = Path::from(generation_prefix);
-    let index = read_index(source, &generation_prefix).await?;
+    let (index, data_sizes) = read_index(source, &generation_prefix).await?;
     let plan = plan::plan(options.mode, &index);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
     }
     let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
-    let snapshot = format::decode_basin_config(&get(source, &config_key).await?)
-        .map_err(|e| e.wrap_err(format!("basin config {config_key}")))?;
+    let snapshot =
+        format::decode_basin_config(&get(source, &config_key).await?).map_err(|source| {
+            ImportError::Object {
+                key: config_key.clone(),
+                source,
+            }
+        })?;
     let basin = match options.basin {
         Some(basin) => basin,
         None => BasinName::from_str(&snapshot.basin)
-            .map_err(|e| eyre::eyre!("basin name {:?}: {e}", snapshot.basin))?,
+            .map_err(|e| ImportError::invalid(&config_key, "basin name", e))?,
     };
     let basin_config = BasinConfig::try_from(snapshot.config)
-        .map_err(|e| eyre::eyre!("basin config {config_key}: {e}"))?;
+        .map_err(|e| ImportError::invalid(&config_key, "config", e))?;
 
     ensure_output_empty(db, &basin).await?;
 
@@ -208,7 +286,7 @@ pub async fn import(
             continue;
         };
         let name = StreamName::from_str(&stream.stream_name)
-            .map_err(|e| eyre::eyre!("stream name {:?}: {e}", stream.stream_name))?;
+            .map_err(|e| ImportError::invalid(stream_subject(&stream.stream_id), "name", e))?;
         data_files.extend(&point.data_files);
         routes.insert(
             stream.stream_id.clone(),
@@ -234,20 +312,39 @@ pub async fn import(
     // Data objects are fetched and decoded concurrently, on blocking threads since decoding is
     // CPU-bound. A single writer applies their records, so that it alone tracks what is loaded;
     // the bounded channel holds decoding back when the database is the slower side.
+    let data_files: Vec<(&String, u64)> = data_files
+        .into_iter()
+        .map(|key| (key, data_sizes[key]))
+        .collect();
+    let data_bytes = data_files.iter().map(|(_, size)| size).sum();
+    progress.data_bytes.store(data_bytes, Ordering::Relaxed);
+    progress
+        .data_objects
+        .store(data_files.len() as u64, Ordering::Relaxed);
+
     let concurrency = options.data_concurrency.max(1);
     let routes = Arc::new(routes);
     let (entries_tx, entries_rx) = mpsc::channel(concurrency);
     let decode = async move {
         futures::stream::iter(data_files)
-            .map(|data_file| {
+            .map(|(data_file, size)| {
                 let (routes, entries_tx) = (routes.clone(), entries_tx.clone());
+                let progress = &progress;
                 async move {
                     let bytes = get(source, data_file).await?;
                     tokio::task::spawn_blocking(move || decode_rows(bytes, &routes, &entries_tx))
-                        .await
-                        .map_err(eyre::Report::from)
-                        .and_then(|decoded| decoded)
-                        .map_err(|e| e.wrap_err(format!("data object {data_file}")))?;
+                        .await?
+                        .map_err(|error| match error {
+                            DecodeError::Format(source) => ImportError::Object {
+                                key: data_file.clone(),
+                                source,
+                            },
+                            DecodeError::Records { stream, problem } => {
+                                ImportError::Records { stream, problem }
+                            }
+                        })?;
+                    progress.data_objects_read.fetch_add(1, Ordering::Relaxed);
+                    progress.data_bytes_read.fetch_add(size, Ordering::Relaxed);
                     Ok::<(), ImportError>(())
                 }
             })
@@ -255,7 +352,10 @@ pub async fn import(
             .try_collect::<()>()
             .await
     };
-    tokio::try_join!(decode, load_entries(db, &mut targets, entries_rx))?;
+    tokio::try_join!(
+        decode,
+        load_entries(db, &mut targets, entries_rx, &options.progress)
+    )?;
 
     for target in targets.values() {
         verify_records(db, target).await?;
@@ -301,6 +401,14 @@ pub async fn import(
         mode: options.mode,
         config_key,
         streams,
+        stats: ImportStats {
+            data_objects: options.progress.data_objects.load(Ordering::Relaxed),
+            data_bytes,
+            records: options.progress.records.load(Ordering::Relaxed),
+            record_bytes: options.progress.record_bytes.load(Ordering::Relaxed),
+            duplicate_records: options.progress.duplicate_records.load(Ordering::Relaxed),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
     })
 }
 
@@ -308,12 +416,18 @@ async fn get(source: &dyn ObjectStore, key: &str) -> Result<Bytes, ImportError> 
     Ok(source.get(&Path::from(key)).await?.bytes().await?)
 }
 
-/// Lists the generation and reads its catalog and checkpoint objects.
+fn stream_subject(stream_id: &SourceStreamId) -> String {
+    format!("stream {stream_id}")
+}
+
+/// Lists the generation and reads its catalog and checkpoint objects. Also returns the size of
+/// each data object.
 async fn read_index(
     source: &dyn ObjectStore,
     generation_prefix: &Path,
-) -> Result<ArchiveIndex, ImportError> {
+) -> Result<(ArchiveIndex, HashMap<String, u64>), ImportError> {
     let mut index = ArchiveIndex::default();
+    let mut data_sizes = HashMap::new();
     let objects: Vec<_> = source.list(Some(generation_prefix)).try_collect().await?;
     for object in objects {
         let key = object.location.to_string();
@@ -329,22 +443,27 @@ async fn read_index(
                 index.config_keys.insert(key);
             }
             "data" => {
+                data_sizes.insert(key.clone(), object.size);
                 index.data_keys.insert(key);
             }
             "catalog" => {
-                let rows = format::decode_catalog(get(source, &key).await?)
-                    .map_err(|e| e.wrap_err(format!("catalog object {key}")))?;
+                let rows = match format::decode_catalog(get(source, &key).await?) {
+                    Ok(rows) => rows,
+                    Err(source) => return Err(ImportError::Object { key, source }),
+                };
                 index.catalog.insert(key, rows);
             }
             "checkpoints" => {
-                let rows = format::decode_checkpoints(get(source, &key).await?)
-                    .map_err(|e| e.wrap_err(format!("checkpoints object {key}")))?;
+                let rows = match format::decode_checkpoints(get(source, &key).await?) {
+                    Ok(rows) => rows,
+                    Err(source) => return Err(ImportError::Object { key, source }),
+                };
                 index.checkpoints.insert(key, rows);
             }
             _ => {}
         }
     }
-    Ok(index)
+    Ok((index, data_sizes))
 }
 
 /// Lite derives a stream's ID from its name, so anything left under the basin's names by an
@@ -360,26 +479,27 @@ async fn ensure_output_empty(db: &slatedb::Db, basin: &BasinName) -> Result<(), 
     Ok(())
 }
 
-fn stored_record(row: &RecordRow) -> eyre::Result<Metered<StoredRecord>> {
+fn stored_record(row: &RecordRow) -> Result<Metered<StoredRecord>, String> {
     let metered_size = row.metered_size as usize;
     let record = match &row.body {
         RecordBody::Envelope { headers, body } | RecordBody::Command { headers, body } => {
-            let record = Record::try_from_parts(headers.clone(), body.clone())?;
+            let record =
+                Record::try_from_parts(headers.clone(), body.clone()).map_err(|e| e.to_string())?;
             let is_command = matches!(record, Record::Command(_));
             if is_command != matches!(row.body, RecordBody::Command { .. }) {
-                eyre::bail!("the record's kind does not match its headers");
+                return Err("the record's kind does not match its headers".to_owned());
             }
             if record.metered_size() != metered_size {
-                eyre::bail!(
+                return Err(format!(
                     "the record's metered size is {} but the export says {metered_size}",
                     record.metered_size()
-                );
+                ));
             }
             StoredRecord::Plaintext(record)
         }
         RecordBody::Encrypted { ciphertext } => StoredRecord::Encrypted {
             metered_size,
-            record: EncryptedRecord::try_from(ciphertext.clone())?,
+            record: EncryptedRecord::try_from(ciphertext.clone()).map_err(|e| e.to_string())?,
         },
     };
     Ok(Metered::with_size(metered_size, record))
@@ -395,31 +515,41 @@ async fn write(db: &slatedb::Db, batch: WriteBatch, bytes: usize) -> Result<(), 
     Ok(())
 }
 
+enum DecodeError {
+    Format(FormatError),
+    Records {
+        stream: SourceStreamId,
+        problem: String,
+    },
+}
+
 /// Turns the rows of one data object that fall within a restored range into database entries.
 fn decode_rows(
     bytes: Bytes,
     routes: &HashMap<SourceStreamId, Route>,
     entries: &mpsc::Sender<Vec<Entry>>,
-) -> eyre::Result<()> {
-    for rows in format::decode_records(bytes, DECODE_BATCH_ROWS)? {
+) -> Result<(), DecodeError> {
+    let batches = format::decode_records(bytes, DECODE_BATCH_ROWS).map_err(DecodeError::Format)?;
+    for rows in batches {
         let mut batch = Vec::new();
-        for row in rows? {
+        for row in rows.map_err(DecodeError::Format)? {
             let Some(route) = routes.get(&row.stream_id) else {
                 continue;
             };
             if row.seq_num < route.start || row.seq_num >= route.end {
                 continue;
             }
-            let context = || format!("stream {} seq {}", row.stream_id, row.seq_num);
+            let problem = |problem: String| DecodeError::Records {
+                stream: row.stream_id.clone(),
+                problem: format!("seq {}: {problem}", row.seq_num),
+            };
             if *row.stream_name != *route.stream_name {
-                eyre::bail!(
-                    "{}: recorded under the name {:?} but the stream is {:?}",
-                    context(),
-                    row.stream_name,
-                    route.stream_name
-                );
+                return Err(problem(format!(
+                    "recorded under the name {:?} but the stream is {:?}",
+                    row.stream_name, route.stream_name
+                )));
             }
-            let record = stored_record(&row).map_err(|e| e.wrap_err(context()))?;
+            let record = stored_record(&row).map_err(problem)?;
             let position = StreamPosition {
                 seq_num: row.seq_num,
                 timestamp: row.timestamp,
@@ -443,6 +573,7 @@ async fn load_entries(
     db: &slatedb::Db,
     targets: &mut HashMap<&SourceStreamId, Target<'_>>,
     mut entries: mpsc::Receiver<Vec<Entry>>,
+    progress: &ImportProgress,
 ) -> Result<(), ImportError> {
     let mut batch = WriteBatch::new();
     let mut batch_bytes = 0;
@@ -460,14 +591,21 @@ async fn load_entries(
                 write(db, std::mem::take(&mut batch), batch_bytes).await?;
                 batch_bytes = 0;
                 if db.get(&key).await?.as_ref() != Some(&value) {
-                    return Err(eyre::eyre!(
-                        "stream {source} seq {}: two copies of the record differ",
-                        position.seq_num
-                    )
-                    .into());
+                    return Err(ImportError::Records {
+                        stream: source,
+                        problem: format!(
+                            "seq {}: two copies of the record differ",
+                            position.seq_num
+                        ),
+                    });
                 }
+                progress.duplicate_records.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            progress.records.fetch_add(1, Ordering::Relaxed);
+            progress
+                .record_bytes
+                .fetch_add(value.len() as u64, Ordering::Relaxed);
             batch_bytes += key.len() + value.len();
             batch.put(key, value);
             batch.put(
@@ -490,19 +628,20 @@ async fn load_entries(
 /// no values, so the records themselves are not read back.
 async fn verify_records(db: &slatedb::Db, target: &Target<'_>) -> Result<(), ImportError> {
     let point = target.point;
-    let source_id = &target.plan.stream_id;
+    let problem = |problem: String| ImportError::Records {
+        stream: target.plan.stream_id.clone(),
+        problem,
+    };
     let missing = match target.loaded.first_key_value() {
         None => (point.start < point.end).then_some(point.start),
         Some((start, _)) if *start != point.start => Some(point.start),
         Some((_, end)) => (*end != point.end).then_some(*end),
     };
     if let Some(missing) = missing {
-        return Err(eyre::eyre!(
-            "stream {source_id}: seq {missing} of [{}, {}) is in no data object",
-            point.start,
-            point.end
-        )
-        .into());
+        return Err(problem(format!(
+            "seq {missing} of [{}, {}) is in no data object",
+            point.start, point.end
+        )));
     }
 
     let prefix = kv::stream_record_timestamp::ser_key_prefix(target.stream_id);
@@ -513,36 +652,28 @@ async fn verify_records(db: &slatedb::Db, target: &Target<'_>) -> Result<(), Imp
     while let Some(entry) = records.next().await? {
         let (_, position) = kv::stream_record_timestamp::deser_key(entry.key)?;
         if position.seq_num != expected || expected >= point.end {
-            return Err(eyre::eyre!(
-                "stream {source_id}: found seq {} at timestamp {} where seq {expected} of [{}, \
-                 {}) was expected; timestamps must not go backwards",
-                position.seq_num,
-                position.timestamp,
-                point.start,
-                point.end
-            )
-            .into());
+            return Err(problem(format!(
+                "found seq {} at timestamp {} where seq {expected} of [{}, {}) was expected; \
+                 timestamps must not go backwards",
+                position.seq_num, position.timestamp, point.start, point.end
+            )));
         }
         last_timestamp = Some(position.timestamp);
         expected += 1;
     }
     if expected != point.end {
-        return Err(eyre::eyre!(
-            "stream {source_id}: loaded through {expected} of [{}, {})",
-            point.start,
-            point.end
-        )
-        .into());
+        return Err(problem(format!(
+            "loaded through {expected} of [{}, {})",
+            point.start, point.end
+        )));
     }
     if let Some(last) = last_timestamp
         && point.tail_timestamp != Some(last)
     {
-        return Err(eyre::eyre!(
-            "stream {source_id}: its last record has timestamp {last} but its checkpoint says \
-             {:?}",
+        return Err(problem(format!(
+            "its last record has timestamp {last} but its checkpoint says {:?}",
             point.tail_timestamp
-        )
-        .into());
+        )));
     }
     Ok(())
 }
@@ -554,28 +685,33 @@ async fn write_stream_meta(
     target: &Target<'_>,
 ) -> Result<(), ImportError> {
     let stream = target.plan;
-    let context = |what: &str| format!("stream {}: {what}", stream.stream_id);
+    let subject = stream_subject(&stream.stream_id);
     let config: s2_api::v1::config::StreamConfig = serde_json::from_str(&stream.config_json)
-        .map_err(|e| eyre::eyre!("{}: {e}", context("config")))?;
+        .map_err(|e| ImportError::invalid(&subject, "config", e))?;
     let config = OptionalStreamConfig::try_from(config)
-        .map_err(|e| eyre::eyre!("{}: {e}", context("config")))?;
+        .map_err(|e| ImportError::invalid(&subject, "config", e))?;
     let config = resolve_stream_config(config, basin_config.default_stream_config.clone());
     let cipher = stream
         .cipher
         .as_deref()
         .map(EncryptionAlgorithm::from_str)
         .transpose()
-        .map_err(|e| eyre::eyre!("{}: {e}", context("cipher")))?;
+        .map_err(|e| ImportError::invalid(&subject, "cipher", e))?;
     // The records stay encrypted as they were, authenticated by the ID the stream had then.
     let encryption_aad = match cipher {
-        Some(_) => Some(stream.stream_id.to_bytes()?),
+        Some(_) => Some(
+            stream
+                .stream_id
+                .to_bytes()
+                .map_err(|e| ImportError::invalid(&subject, "ID", e))?,
+        ),
         None => None,
     };
     let fencing_token = std::str::from_utf8(&target.point.command_state.fencing_token)
-        .map_err(|e| eyre::eyre!("{}: {e}", context("fencing token")))
+        .map_err(|e| ImportError::invalid(&subject, "fencing token", e))
         .and_then(|token| {
             FencingToken::from_str(token)
-                .map_err(|e| eyre::eyre!("{}: {e}", context("fencing token")))
+                .map_err(|e| ImportError::invalid(&subject, "fencing token", e))
         })?;
     let tail = StreamPosition {
         seq_num: target.point.end,
