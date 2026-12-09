@@ -335,6 +335,7 @@ impl BaseClient {
         retry: RetryConfig,
         scope: OpScope<'_>,
     ) -> Result<Self, ValidationError> {
+        let retry = retry.inherit(self.retry);
         retry.validate().map_err(|err| scope.validation(err))?;
         Ok(Self {
             retry,
@@ -680,7 +681,7 @@ impl<'a> UnaryCall<'a> {
     }
 
     pub(crate) fn append_retry_policy(mut self) -> Self {
-        self.retry_safety = RetrySafety::Append(self.client.retry_config().append_retry_policy);
+        self.retry_safety = RetrySafety::Append(self.client.retry_config().append_retry_policy());
         self
     }
 
@@ -1895,6 +1896,42 @@ mod tests {
         SessionMessage::regular(CompressionAlgorithm::None, batch)
             .unwrap()
             .encode()
+    }
+
+    // spec: r1 C13
+    #[test]
+    fn with_retry_keeps_unset_settings_from_the_parent() {
+        let parent = RetryConfig::new()
+            .with_max_attempts(10)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO)
+            .with_append_retry_policy(AppendRetryPolicy::NoSideEffects);
+        let config = S2Config::new("test-token")
+            .with_endpoints(crate::types::S2Endpoints::single("http://localhost:8080").unwrap())
+            .with_retry(parent);
+        let client = BaseClient::init(&config).unwrap();
+        let scope = OpScope::account("with_retry", true);
+
+        let derived = client
+            .with_retry(RetryConfig::new().with_max_attempts(2), scope)
+            .unwrap()
+            .retry_config();
+        assert_eq!(derived.max_attempts(), 2);
+        assert_eq!(derived.min_base_delay(), Duration::ZERO);
+        assert_eq!(derived.max_base_delay(), Duration::ZERO);
+        assert_eq!(
+            derived.append_retry_policy(),
+            AppendRetryPolicy::NoSideEffects
+        );
+
+        assert!(
+            client
+                .with_retry(
+                    RetryConfig::new().with_min_base_delay(Duration::from_secs(1)),
+                    scope
+                )
+                .is_err()
+        );
     }
 
     fn test_base_client() -> BaseClient {
