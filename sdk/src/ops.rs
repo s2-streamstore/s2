@@ -224,13 +224,14 @@ impl S2 {
     /// Return a clone of this client configured with a different [`RetryConfig`] while sharing the
     /// same underlying connection pool and [`close`](Self::close) lifecycle.
     ///
-    /// Handles and sessions subsequently opened from the returned client inherit `retry`; sibling
-    /// handles and already-opened sessions keep their own retry settings.
+    /// Settings left unset in `retry` keep this client's values. Handles and sessions subsequently
+    /// opened from the returned client inherit `retry`; sibling handles and already-opened sessions
+    /// keep their own retry settings.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
-    /// `retry.min_base_delay() > retry.max_base_delay()`.
+    /// Returns [`ValidationError`] if the resulting settings have `max_attempts() == 0` or
+    /// `min_base_delay() > max_base_delay()`.
     pub fn with_retry(&self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let base = self
             .base
@@ -748,13 +749,14 @@ impl S2Basin {
     /// Return a clone of this basin handle configured with a different [`RetryConfig`] while
     /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
     ///
-    /// Stream handles and sessions subsequently opened from the returned handle inherit `retry`;
-    /// sibling handles and already-opened sessions keep their own retry settings.
+    /// Settings left unset in `retry` keep this handle's values. Stream handles and sessions
+    /// subsequently opened from the returned handle inherit `retry`; sibling handles and
+    /// already-opened sessions keep their own retry settings.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
-    /// `retry.min_base_delay() > retry.max_base_delay()`.
+    /// Returns [`ValidationError`] if the resulting settings have `max_attempts() == 0` or
+    /// `min_base_delay() > max_base_delay()`.
     pub fn with_retry(&self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let client = self.client.with_retry(retry, "S2Basin::with_retry", None)?;
         Ok(Self { client })
@@ -1022,13 +1024,14 @@ impl S2Stream {
     /// Return a clone of this stream handle configured with a different [`RetryConfig`] while
     /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
     ///
-    /// Operations and sessions subsequently opened from the returned handle use `retry`; sibling
-    /// handles and already-opened sessions keep their own retry settings.
+    /// Settings left unset in `retry` keep this handle's values. Operations and sessions
+    /// subsequently opened from the returned handle use `retry`; sibling handles and
+    /// already-opened sessions keep their own retry settings.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError`] if `retry.max_attempts() == 0` or
-    /// `retry.min_base_delay() > retry.max_base_delay()`.
+    /// Returns [`ValidationError`] if the resulting settings have `max_attempts() == 0` or
+    /// `min_base_delay() > max_base_delay()`.
     pub fn with_retry(&self, retry: RetryConfig) -> Result<Self, ValidationError> {
         let client = self
             .client

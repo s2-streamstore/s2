@@ -1929,7 +1929,7 @@ impl AppendSessionTask {
 
                     if should_retry_append_session(
                         &err,
-                        retry_config.append_retry_policy,
+                        retry_config.append_retry_policy(),
                         attempt_may_have_side_effects,
                         refreshes_tokens,
                     ) && let Some(backoff) = retry_backoff.next()

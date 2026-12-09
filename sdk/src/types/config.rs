@@ -737,24 +737,13 @@ impl fmt::Display for ReadRetryPolicy {
 ///     jitter = rand[0, base_delay]
 ///     delay  = base_delay + jitter
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct RetryConfig {
-    pub(crate) max_attempts: u32,
-    pub(crate) min_base_delay: Duration,
-    pub(crate) max_base_delay: Duration,
-    pub(crate) append_retry_policy: AppendRetryPolicy,
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: 3,
-            min_base_delay: Duration::from_millis(100),
-            max_base_delay: Duration::from_secs(1),
-            append_retry_policy: AppendRetryPolicy::All,
-        }
-    }
+    max_attempts: Option<u32>,
+    min_base_delay: Option<Duration>,
+    max_base_delay: Option<Duration>,
+    append_retry_policy: Option<AppendRetryPolicy>,
 }
 
 impl RetryConfig {
@@ -763,32 +752,42 @@ impl RetryConfig {
         Self::default()
     }
 
+    /// Fill settings left unset here from `parent` (`C13`).
+    pub(crate) fn inherit(self, parent: Self) -> Self {
+        Self {
+            max_attempts: self.max_attempts.or(parent.max_attempts),
+            min_base_delay: self.min_base_delay.or(parent.min_base_delay),
+            max_base_delay: self.max_base_delay.or(parent.max_base_delay),
+            append_retry_policy: self.append_retry_policy.or(parent.append_retry_policy),
+        }
+    }
+
     pub(crate) fn max_retries(&self) -> u32 {
-        self.max_attempts.saturating_sub(1)
+        self.max_attempts().saturating_sub(1)
     }
 
     /// Return the total number of attempts including the initial try.
     #[must_use]
     pub fn max_attempts(&self) -> u32 {
-        self.max_attempts
+        self.max_attempts.unwrap_or(3)
     }
 
     /// Return the minimum base delay for retries.
     #[must_use]
     pub fn min_base_delay(&self) -> Duration {
-        self.min_base_delay
+        self.min_base_delay.unwrap_or(Duration::from_millis(100))
     }
 
     /// Return the maximum base delay for retries.
     #[must_use]
     pub fn max_base_delay(&self) -> Duration {
-        self.max_base_delay
+        self.max_base_delay.unwrap_or(Duration::from_secs(1))
     }
 
     /// Return the retry policy for append operations.
     #[must_use]
     pub fn append_retry_policy(&self) -> AppendRetryPolicy {
-        self.append_retry_policy
+        self.append_retry_policy.unwrap_or_default()
     }
 
     /// Set the total number of attempts including the initial try.
@@ -801,7 +800,7 @@ impl RetryConfig {
     /// Defaults to `3`.
     pub fn with_max_attempts(self, max_attempts: u32) -> Self {
         Self {
-            max_attempts,
+            max_attempts: Some(max_attempts),
             ..self
         }
     }
@@ -811,7 +810,7 @@ impl RetryConfig {
     /// Defaults to `100ms`.
     pub fn with_min_base_delay(self, min_base_delay: Duration) -> Self {
         Self {
-            min_base_delay,
+            min_base_delay: Some(min_base_delay),
             ..self
         }
     }
@@ -821,7 +820,7 @@ impl RetryConfig {
     /// Defaults to `1s`.
     pub fn with_max_base_delay(self, max_base_delay: Duration) -> Self {
         Self {
-            max_base_delay,
+            max_base_delay: Some(max_base_delay),
             ..self
         }
     }
@@ -833,7 +832,7 @@ impl RetryConfig {
     /// Defaults to [`AppendRetryPolicy::All`].
     pub fn with_append_retry_policy(self, append_retry_policy: AppendRetryPolicy) -> Self {
         Self {
-            append_retry_policy,
+            append_retry_policy: Some(append_retry_policy),
             ..self
         }
     }
@@ -848,10 +847,10 @@ impl RetryConfig {
     /// Returns [`ValidationError`] if `max_attempts` is zero or `min_base_delay` exceeds
     /// `max_base_delay`.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.max_attempts == 0 {
+        if self.max_attempts() == 0 {
             return Err("max_attempts must be at least 1".into());
         }
-        if self.min_base_delay > self.max_base_delay {
+        if self.min_base_delay() > self.max_base_delay() {
             return Err("min_base_delay must not exceed max_base_delay".into());
         }
         Ok(())
