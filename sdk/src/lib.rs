@@ -159,17 +159,18 @@ documentation.
 
 # Compression features
 
-By default, `s2-sdk` enables `zstd` (for [`Compression::Zstd`](types::Compression::Zstd)), while
-the default runtime setting is [`Compression::None`](types::Compression::None). Because
-`Compression::None` sends `Accept-Encoding: identity` and accepts only uncompressed responses and
-session frames, builds that do not need compression can drop all codec dependencies with
-`default-features = false` (enabling only the TLS features needed).
+By default, `s2-sdk` enables `zstd` (for `Compression::Zstd`), while the default runtime setting is
+[`Compression::None`](types::Compression::None). Because `Compression::None` sends
+`Accept-Encoding: identity` and accepts only uncompressed responses and session frames, builds that
+do not need compression can drop all codec dependencies with `default-features = false` (enabling
+only the TLS features needed).
 
-* `zstd` (default): enables [`Compression::Zstd`](types::Compression::Zstd) (`zstd` / `zstd-sys`).
-* `gzip`: enables [`Compression::Gzip`](types::Compression::Gzip) (`flate2`).
+* `zstd` (default): enables `Compression::Zstd` (`zstd` / `zstd-sys`).
+* `gzip`: enables `Compression::Gzip` (`flate2`).
 
-Selecting a [`Compression`](types::Compression) algorithm whose Cargo feature is disabled fails
-with [`ValidationError`](error::ValidationError) in [`S2Config::validate`] / [`S2::new`].
+The `Compression::Gzip` and `Compression::Zstd` variants are gated behind those Cargo features, and
+parsing a disabled algorithm with [`FromStr`](std::str::FromStr) returns
+[`ValidationError`](error::ValidationError).
 
 # TLS features
 

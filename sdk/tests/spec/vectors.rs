@@ -1807,9 +1807,10 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         &ResourceSet::Unknown("tag".to_owned())
     );
 
-    // F3: Client-sent-only enums are closed (no Unknown variant). Compression and ReadStart are
-    // exhaustive; metric-set enums are `#[non_exhaustive]` for semver evolution while remaining
-    // closed (verified exhaustively in `sdk/src/types/tests.rs`).
+    // F3: Client-sent-only enums are closed (no Unknown variant). ReadStart is exhaustive;
+    // Compression (whose codec variants are Cargo-feature-gated) and metric-set enums are
+    // `#[non_exhaustive]` while remaining closed (verified exhaustively in
+    // `sdk/src/types/tests.rs`).
     fn check_closed_request_enums(
         c: Compression,
         f: ReadStart,
@@ -1818,7 +1819,12 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         sm: StreamMetricSet,
     ) {
         match c {
-            Compression::None | Compression::Gzip | Compression::Zstd => {}
+            Compression::None => {}
+            #[cfg(feature = "gzip")]
+            Compression::Gzip => {}
+            #[cfg(feature = "zstd")]
+            Compression::Zstd => {}
+            _ => {}
         }
         match f {
             ReadStart::SeqNum(_) | ReadStart::Timestamp(_) | ReadStart::TailOffset(_) => {}

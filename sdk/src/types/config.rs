@@ -530,15 +530,21 @@ impl S2Endpoints {
 /// Requests advertise only the configured encoding in `Accept-Encoding`
 /// (`identity`, `gzip`, or `zstd`), and responses and session frames accept
 /// only uncompressed (`identity`) payloads plus the configured algorithm.
+///
+/// `Gzip` and `Zstd` are gated behind the `gzip` (optional) and `zstd`
+/// (default) Cargo features on `s2-sdk`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Compression {
     /// No compression (`Accept-Encoding: identity`; only uncompressed responses
     /// and session frames are accepted).
     #[default]
     None,
     /// Gzip compression (requires the optional `gzip` Cargo feature).
+    #[cfg(feature = "gzip")]
     Gzip,
     /// Zstd compression (requires the default `zstd` Cargo feature).
+    #[cfg(feature = "zstd")]
     Zstd,
 }
 
@@ -548,29 +554,19 @@ impl Compression {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Gzip => "gzip",
-            Self::Zstd => "zstd",
-        }
-    }
-
-    pub(crate) fn validate(self) -> Result<(), ValidationError> {
-        match self {
-            Self::None => Ok(()),
             #[cfg(feature = "gzip")]
-            Self::Gzip => Ok(()),
+            Self::Gzip => "gzip",
             #[cfg(feature = "zstd")]
-            Self::Zstd => Ok(()),
-            #[cfg(not(all(feature = "gzip", feature = "zstd")))]
-            other => Err(ValidationError::new(format!(
-                "{other} compression requires the `{other}` feature on `s2-sdk`"
-            ))),
+            Self::Zstd => "zstd",
         }
     }
 
     pub(crate) fn into_api(self) -> CompressionAlgorithm {
         match self {
             Self::None => CompressionAlgorithm::None,
+            #[cfg(feature = "gzip")]
             Self::Gzip => CompressionAlgorithm::Gzip,
+            #[cfg(feature = "zstd")]
             Self::Zstd => CompressionAlgorithm::Zstd,
         }
     }
@@ -588,8 +584,18 @@ impl FromStr for Compression {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "none" => Ok(Self::None),
+            #[cfg(feature = "gzip")]
             "gzip" => Ok(Self::Gzip),
+            #[cfg(not(feature = "gzip"))]
+            "gzip" => Err(ValidationError::new(
+                "gzip compression requires the `gzip` feature on `s2-sdk`",
+            )),
+            #[cfg(feature = "zstd")]
             "zstd" => Ok(Self::Zstd),
+            #[cfg(not(feature = "zstd"))]
+            "zstd" => Err(ValidationError::new(
+                "zstd compression requires the `zstd` feature on `s2-sdk`",
+            )),
             _ => Err(ValidationError::new(format!(
                 "invalid compression `{s}`: expected `none`, `gzip`, or `zstd`"
             ))),
@@ -1342,8 +1348,7 @@ impl S2Config {
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `connection_timeout` or `request_timeout` is zero, the
-    /// static access token is empty or contains invalid HTTP header characters, the configured
-    /// [`compression`](Self::compression) codec's Cargo feature is disabled, or
+    /// static access token is empty or contains invalid HTTP header characters, or
     /// [`retry`](Self::retry), [`http2`](Self::http2), or [`tls`](Self::tls) is invalid.
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.validate_and_parse_user_agent()?;
@@ -1403,7 +1408,6 @@ impl S2Config {
             Cow::Owned(s) => HeaderValue::from_str(s)
                 .map_err(|e| ValidationError::new(format!("invalid user agent: {e}")))?,
         };
-        self.compression.validate()?;
         self.retry.validate()?;
         self.http2.validate()?;
         self.tls.validate()?;
@@ -1496,10 +1500,8 @@ impl S2Config {
 
     /// Set the compression algorithm for requests and responses (`C6`).
     ///
-    /// Selecting [`Compression::Gzip`] or [`Compression::Zstd`] requires the corresponding
-    /// Cargo feature (`gzip` or `zstd`) to be enabled on `s2-sdk`; otherwise
-    /// [`S2::new`](crate::S2::new) and [`S2Config::validate`](Self::validate) fail with
-    /// [`ValidationError`].
+    /// `Compression::Gzip` and `Compression::Zstd` are gated behind the `gzip`
+    /// (optional) and `zstd` (default) Cargo features on `s2-sdk`.
     ///
     /// Defaults to [`Compression::None`].
     pub fn with_compression(self, compression: Compression) -> Self {

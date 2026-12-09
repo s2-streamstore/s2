@@ -1181,25 +1181,28 @@ fn compress_body(
     body: Bytes,
     algorithm: Compression,
 ) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
-    if body.len() < compression::THRESHOLD_BYTES || matches!(algorithm, Compression::None) {
+    if body.len() < compression::THRESHOLD_BYTES {
         return Ok((body, None));
     }
-    let result: Result<(Option<Vec<u8>>, HeaderValue), HttpError> = match algorithm {
-        Compression::None => unreachable!(),
+    let result: Option<(std::io::Result<Option<Vec<u8>>>, HeaderValue)> = match algorithm {
+        Compression::None => None,
         #[cfg(feature = "gzip")]
-        Compression::Gzip => compression::gzip_if_smaller(&body, &[])
-            .map(|c| (c, HeaderValue::from_static("gzip")))
-            .map_err(|e| HttpError::RequestCompression(e.to_string())),
+        Compression::Gzip => Some((
+            compression::gzip_if_smaller(&body, &[]),
+            HeaderValue::from_static("gzip"),
+        )),
         #[cfg(feature = "zstd")]
-        Compression::Zstd => compression::zstd_if_smaller(&body, &[])
-            .map(|c| (c, HeaderValue::from_static("zstd")))
-            .map_err(|e| HttpError::RequestCompression(e.to_string())),
-        #[cfg(not(all(feature = "gzip", feature = "zstd")))]
-        other => Err(HttpError::RequestCompression(format!(
-            "{other} compression requires the `{other}` feature on `s2-sdk`"
-        ))),
+        Compression::Zstd => Some((
+            compression::zstd_if_smaller(&body, &[]),
+            HeaderValue::from_static("zstd"),
+        )),
     };
-    let (Some(mut compressed), encoding) = result? else {
+    let Some((compressed, encoding)) = result else {
+        return Ok((body, None));
+    };
+    let Some(mut compressed) =
+        compressed.map_err(|e| HttpError::RequestCompression(e.to_string()))?
+    else {
         return Ok((body, None));
     };
     compression::trim_excess_capacity(&mut compressed, HTTP_BODY_MIN_SLACK_BYTES);

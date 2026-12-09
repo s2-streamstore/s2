@@ -653,7 +653,9 @@ fn apply_standard_default_headers(
     default_headers.insert(http::header::USER_AGENT, user_agent);
     let accept_encoding = match compression {
         Compression::None => HeaderValue::from_static("identity"),
+        #[cfg(feature = "gzip")]
         Compression::Gzip => HeaderValue::from_static("gzip"),
+        #[cfg(feature = "zstd")]
         Compression::Zstd => HeaderValue::from_static("zstd"),
     };
     default_headers.insert(http::header::ACCEPT_ENCODING, accept_encoding);

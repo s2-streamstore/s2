@@ -74,7 +74,7 @@ By default, `s2-sdk` enables `zstd` (for `Compression::Zstd`), while the default
 - `zstd` (default): enables `Compression::Zstd` (`zstd` / `zstd-sys`).
 - `gzip`: enables `Compression::Gzip` (`flate2`).
 
-Selecting a `Compression` algorithm whose Cargo feature is disabled fails with `ValidationError` in `S2Config::validate()` / `S2::new()`.
+The `Compression::Gzip` and `Compression::Zstd` variants are gated behind those Cargo features, and parsing a disabled algorithm with `FromStr` returns `ValidationError`.
 
 ## TLS Features
 
