@@ -676,7 +676,7 @@ impl SessionShared {
             ),
         };
         let op = session_op_name(is_producer);
-        let context = ErrorContext::stream(op, basin.as_ref(), stream.as_ref());
+        let context = ErrorContext::for_stream(op, &basin, &stream);
         let (progress, _) = watch::channel(SessionProgress::default());
         let abort_token = client.shutdown_token().child_token();
         let runtime = tokio::runtime::Handle::try_current().ok();

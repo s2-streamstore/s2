@@ -3859,7 +3859,7 @@ async fn spec_t11_on_retry_callback_unary_inheritance_and_panics() {
 
     // list_streams: exhausted after 3 attempts -> events for attempts 1 and 2 only
     assert_eq!(recorded[2].operation(), "list_streams");
-    assert_eq!(recorded[2].basin(), Some(basin_name.as_ref()));
+    assert_eq!(recorded[2].basin(), Some(&basin_name));
     assert_eq!(recorded[2].stream(), None);
     assert_eq!(recorded[2].attempt(), 1);
     assert_eq!(recorded[2].max_attempts(), Some(3));
@@ -3869,8 +3869,8 @@ async fn spec_t11_on_retry_callback_unary_inheritance_and_panics() {
     // unbounded unary read: 4 retry events with max_attempts == None and attempt 1..=4
     for (idx, ev) in recorded[4..8].iter().enumerate() {
         assert_eq!(ev.operation(), "read");
-        assert_eq!(ev.basin(), Some(basin_name.as_ref()));
-        assert_eq!(ev.stream(), Some(stream_name.as_ref()));
+        assert_eq!(ev.basin(), Some(&basin_name));
+        assert_eq!(ev.stream(), Some(&stream_name));
         assert_eq!(ev.attempt(), (idx + 1) as u32);
         assert_eq!(ev.max_attempts(), None);
         assert!(ev.error().has_no_side_effects());
@@ -4056,8 +4056,8 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
     let recorded = read_events.lock().unwrap().clone();
     assert_eq!(recorded.len(), 3, "read session events: {recorded:?}");
     assert_eq!(recorded[0].operation(), "read_session");
-    assert_eq!(recorded[0].basin(), Some(basin_name.as_ref()));
-    assert_eq!(recorded[0].stream(), Some(stream_name.as_ref()));
+    assert_eq!(recorded[0].basin(), Some(&basin_name));
+    assert_eq!(recorded[0].stream(), Some(&stream_name));
     assert_eq!(recorded[0].attempt(), 1);
     assert_eq!(recorded[0].max_attempts(), None);
     assert_eq!(recorded[1].attempt(), 2);
@@ -4248,8 +4248,8 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
     assert_eq!(recorded.len(), 2, "producer events: {recorded:?}");
     for ev in &recorded {
         assert_eq!(ev.operation(), "producer");
-        assert_eq!(ev.basin(), Some(basin_name.as_ref()));
-        assert_eq!(ev.stream(), Some(stream_name.as_ref()));
+        assert_eq!(ev.basin(), Some(&basin_name));
+        assert_eq!(ev.stream(), Some(&stream_name));
         assert_eq!(ev.attempt(), 1);
         assert_eq!(ev.max_attempts(), Some(3));
     }

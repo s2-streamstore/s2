@@ -694,8 +694,8 @@ impl<'a> UnaryCall<'a> {
         let span = debug_span!(
             "unary",
             op = self.scope.operation,
-            basin = self.scope.basin,
-            stream = self.scope.stream,
+            basin = self.scope.basin.map(AsRef::<str>::as_ref),
+            stream = self.scope.stream.map(AsRef::<str>::as_ref),
         );
         self.send_raw_inner::<E>().instrument(span).await
     }
@@ -979,8 +979,8 @@ impl BasinClient {
         stream: Option<&StreamName>,
     ) -> Result<Self, ValidationError> {
         let scope = match stream {
-            Some(stream) => OpScope::stream(op, self.name.as_ref(), stream.as_ref(), true),
-            None => OpScope::basin(op, self.name.as_ref(), true),
+            Some(stream) => OpScope::stream(op, &self.name, stream, true),
+            None => OpScope::basin(op, &self.name, true),
         };
         let base = self.base.with_retry(retry, scope)?;
         Ok(Self {
@@ -1022,7 +1022,7 @@ impl BasinClient {
     }
 
     pub(crate) fn basin_scope(&self, op: &'static str, read_only: bool) -> OpScope<'_> {
-        OpScope::basin(op, self.name.as_ref(), read_only)
+        OpScope::basin(op, &self.name, read_only)
     }
 
     pub(crate) fn stream_scope<'a>(
@@ -1031,7 +1031,7 @@ impl BasinClient {
         stream: &'a StreamName,
         read_only: bool,
     ) -> OpScope<'a> {
-        OpScope::stream(op, self.name.as_ref(), stream.as_ref(), read_only)
+        OpScope::stream(op, &self.name, stream, read_only)
     }
 
     fn apply_basin_header(&self, request: &mut client::Request) {
@@ -1370,7 +1370,7 @@ mod tests {
         let _: s2_api::v1::stream::ListStreamsResponse = basin
             .unary(
                 basin.get("v1/streams").build(),
-                OpScope::basin("list_streams", basin.name.as_ref(), true),
+                OpScope::basin("list_streams", &basin.name, true),
             )
             .send_json()
             .await
@@ -2000,7 +2000,9 @@ mod tests {
         );
 
         let client = test_base_client();
-        let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream_name: StreamName = "test-stream".parse().unwrap();
+        let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
         let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>| {
             client.decode_s2s_stream::<ReadBatch, ReadError, _>(
                 futures_util::stream::iter(chunks),
@@ -2073,7 +2075,9 @@ mod tests {
         wire.extend_from_slice(&f2);
 
         let client = test_base_client();
-        let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream_name: StreamName = "test-stream".parse().unwrap();
+        let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
         let truncated = vec![Ok(Bytes::copy_from_slice(&wire[..wire.len() - 3]))];
         let mut stream = client.decode_s2s_stream::<ReadBatch, ReadError, _>(
             futures_util::stream::iter(truncated),

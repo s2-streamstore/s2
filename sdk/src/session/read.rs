@@ -206,7 +206,7 @@ impl ReadSessionCore {
         op_name: &'static str,
     ) -> Result<Self, ReadError> {
         let basin = client.name.clone();
-        let context = ErrorContext::stream(op_name, basin.as_ref(), name.as_ref());
+        let context = ErrorContext::for_stream(op_name, &basin, &name);
         input.validate().map_err(|e| context.format_validation(e))?;
         if client.is_closed() {
             return Err(ClientClosedError::new_with_context(context).into());

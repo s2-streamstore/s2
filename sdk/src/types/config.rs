@@ -14,7 +14,7 @@ use base64ct::{Base64, Encoding};
 use http::{HeaderMap, header::HeaderValue, uri::Scheme};
 use rustls::{RootCertStore, crypto::CryptoProvider};
 use s2_api::v1::stream::s2s::CompressionAlgorithm;
-use s2_common::basin::BasinName;
+use s2_common::{basin::BasinName, stream::StreamName};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 
 use crate::error::{ErrorContext, S2Error, ValidationError};
@@ -766,14 +766,14 @@ impl RetryEvent {
 
     /// Basin name for basin- and stream-scoped operations, if applicable.
     #[must_use]
-    pub fn basin(&self) -> Option<&str> {
-        self.context.basin_name()
+    pub fn basin(&self) -> Option<&BasinName> {
+        self.context.basin()
     }
 
     /// Stream name for stream-scoped operations, if applicable.
     #[must_use]
-    pub fn stream(&self) -> Option<&str> {
-        self.context.stream_name()
+    pub fn stream(&self) -> Option<&StreamName> {
+        self.context.stream()
     }
 
     /// 1-based attempt number that failed in the current retry budget (`T4`, `T5a`).
@@ -807,10 +807,10 @@ impl fmt::Debug for RetryEvent {
         let mut ds = f.debug_struct("RetryEvent");
         ds.field("operation", &self.operation());
         if let Some(basin) = self.basin() {
-            ds.field("basin", &basin);
+            ds.field("basin", &basin.as_ref());
         }
         if let Some(stream) = self.stream() {
-            ds.field("stream", &stream);
+            ds.field("stream", &stream.as_ref());
         }
         ds.field("attempt", &self.attempt)
             .field("max_attempts", &self.max_attempts)
