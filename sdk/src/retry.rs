@@ -122,8 +122,8 @@ impl RetryBackoff {
 
     fn with_max_retries(config: &RetryConfig, max_retries: Option<u32>) -> Self {
         Self {
-            min_base_delay: config.min_base_delay,
-            max_base_delay: config.max_base_delay,
+            min_base_delay: config.min_base_delay(),
+            max_base_delay: config.max_base_delay(),
             max_retries,
             cur_retry: 0,
         }
