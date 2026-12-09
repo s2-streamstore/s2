@@ -230,14 +230,10 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
     let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
     let base = || S2Config::new("token").with_endpoints(http_endpoints.clone());
 
-    let err = crate::S2::new(
-        base()
-            .with_compression(Compression::Gzip)
-            .with_default_headers(HeaderMap::from_iter([(
-                http::header::CONTENT_ENCODING,
-                HeaderValue::from_static("gzip"),
-            )])),
-    )
+    let err = crate::S2::new(base().with_default_headers(HeaderMap::from_iter([(
+        http::header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip"),
+    )])))
     .unwrap_err();
     assert!(err.message.contains("Content-Encoding") && err.message.contains("with_compression"));
 
@@ -297,6 +293,46 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
     let err = crate::S2::new(base().with_user_agent("bad\r\nagent")).unwrap_err();
     assert!(err.message.contains("invalid user agent"), "{err}");
     assert!(crate::S2::new(base().with_user_agent("custom-agent/1.0")).is_ok());
+}
+
+// spec: r1 C2, C6
+#[test]
+fn compression_feature_validation() {
+    let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
+    let cfg = |compression| {
+        S2Config::new("token")
+            .with_endpoints(http_endpoints.clone())
+            .with_compression(compression)
+    };
+
+    assert!(cfg(Compression::None).validate().is_ok());
+    assert!(crate::S2::new(cfg(Compression::None)).is_ok());
+
+    #[cfg(feature = "gzip")]
+    {
+        assert!(cfg(Compression::Gzip).validate().is_ok());
+        assert!(crate::S2::new(cfg(Compression::Gzip)).is_ok());
+    }
+    #[cfg(not(feature = "gzip"))]
+    {
+        let err = cfg(Compression::Gzip).validate().unwrap_err();
+        assert!(err.message.contains("gzip"), "{err}");
+        let err = crate::S2::new(cfg(Compression::Gzip)).unwrap_err();
+        assert!(err.message.contains("gzip"), "{err}");
+    }
+
+    #[cfg(feature = "zstd")]
+    {
+        assert!(cfg(Compression::Zstd).validate().is_ok());
+        assert!(crate::S2::new(cfg(Compression::Zstd)).is_ok());
+    }
+    #[cfg(not(feature = "zstd"))]
+    {
+        let err = cfg(Compression::Zstd).validate().unwrap_err();
+        assert!(err.message.contains("zstd"), "{err}");
+        let err = crate::S2::new(cfg(Compression::Zstd)).unwrap_err();
+        assert!(err.message.contains("zstd"), "{err}");
+    }
 }
 
 // spec: r1 R1

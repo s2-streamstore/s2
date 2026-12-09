@@ -67,9 +67,18 @@ the [S2 SDK Specification](https://github.com/s2-streamstore/s2-specs/blob/main/
 - **Reconfiguration**: `BasinReconfiguration` and `StreamReconfiguration` use `Reconfigure<T>` (`Unchanged` / `Set` / `Reset`) with `with_*` and `reset_*` builders.
 - **Integration testing**: Use [`s2-testcontainers`](https://crates.io/crates/s2-testcontainers) to run local `s2-lite` containers in tests without manual Docker or endpoint plumbing.
 
+## Compression Features
+
+By default, `s2-sdk` enables `zstd` (for `Compression::Zstd`). `Compression::None` is the default runtime setting—it sends `Accept-Encoding: identity` and accepts only uncompressed responses and session frames—so builds that do not need compression can disable codec dependencies with `default-features = false` (enabling only the desired TLS features):
+
+- `zstd` (default): enables `Compression::Zstd` (`zstd` / `zstd-sys`).
+- `gzip`: enables `Compression::Gzip` (`flate2`).
+
+Configuring a `Compression` variant whose Cargo feature is disabled fails with `ValidationError` in `S2Config::validate()` / `S2::new()`.
+
 ## TLS Features
 
-By default, `s2-sdk` enables `rustls-aws-lc-rs` and `rustls-native-roots` (host OS trust store).
+By default, `s2-sdk` enables `rustls-aws-lc-rs`, `rustls-native-roots` (host OS trust store), and `zstd`.
 
 - `rustls-ring`: use `ring` instead of `aws-lc-rs` (`default-features = false, features = ["rustls-ring", "rustls-native-roots"]`).
 - `rustls-webpki-roots`: bundle Mozilla's root CA certificates for minimal containers (`FROM scratch`, distroless) without system CA bundles. When enabled alongside `rustls-native-roots`, native roots are tried first with automatic fallback to `webpki-roots`.

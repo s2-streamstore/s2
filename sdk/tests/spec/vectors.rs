@@ -1131,9 +1131,27 @@ async fn spec_vectors_s2s_frames() {
         }
     })
     .await;
-    let stream = server.stream(no_retry_config());
+    let stream_none = server.stream(no_retry_config());
+    #[cfg(feature = "gzip")]
+    let stream_gzip = server.stream_with(|cfg| {
+        cfg.with_compression(Compression::Gzip)
+            .with_retry(no_retry_config())
+    });
+    #[cfg(feature = "zstd")]
+    let stream_zstd = server.stream_with(|cfg| {
+        cfg.with_compression(Compression::Zstd)
+            .with_retry(no_retry_config())
+    });
 
     for case in &file.cases {
+        #[cfg(not(feature = "gzip"))]
+        if case.name.contains("gzip") {
+            continue;
+        }
+        #[cfg(not(feature = "zstd"))]
+        if case.name.contains("zstd") {
+            continue;
+        }
         let label = format!("[{}] {}", case.rule, case.name);
         let mut wire = Vec::new();
         for piece in &case.bytes {
@@ -1205,8 +1223,39 @@ async fn spec_vectors_s2s_frames() {
 
         // 2. Replay the ending bytes through a real ReadSession so terminal/error parsing goes
         //    through the SDK's real ReadError::from_terminal_message & stream decoder!
+        #[allow(clippy::needless_late_init)]
+        let replay_stream;
+        #[cfg(feature = "gzip")]
+        if case.name.contains("gzip") {
+            replay_stream = &stream_gzip;
+        } else {
+            #[cfg(feature = "zstd")]
+            if case.name.contains("zstd") {
+                replay_stream = &stream_zstd;
+            } else {
+                replay_stream = &stream_none;
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                replay_stream = &stream_none;
+            }
+        }
+        #[cfg(not(feature = "gzip"))]
+        {
+            #[cfg(feature = "zstd")]
+            if case.name.contains("zstd") {
+                replay_stream = &stream_zstd;
+            } else {
+                replay_stream = &stream_none;
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                replay_stream = &stream_none;
+            }
+        }
+
         *pending_wire.lock().unwrap() = Bytes::copy_from_slice(&wire[end_slice_offset..]);
-        let mut sess = stream
+        let mut sess = replay_stream
             .read_session(ReadInput::new(ReadStart::TAIL).with_count(1))
             .unwrap();
         let outcome = sess.next().await;

@@ -1,7 +1,9 @@
+#[cfg(any(feature = "gzip", feature = "zstd"))]
+use std::io::Read as _;
 use std::{
     collections::HashMap,
     future::Future,
-    io::{Read as _, Write as _},
+    io::Write as _,
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, RwLock as StdRwLock, Weak,
@@ -12,7 +14,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use flate2::bufread::MultiGzDecoder;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use http::{
@@ -548,9 +549,11 @@ pub(crate) struct StreamingResponse {
     permit: Arc<RequestPermit>,
     retire_handle: RetireHandle,
     deadline: Option<Instant>,
+    compression: Compression,
 }
 
 impl StreamingResponse {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         status: StatusCode,
         headers: HeaderMap,
@@ -559,6 +562,7 @@ impl StreamingResponse {
         permit: RequestPermit,
         retire_handle: RetireHandle,
         deadline: Option<Instant>,
+        compression: Compression,
     ) -> Self {
         let permit = Arc::new(permit);
         let send = send.map(|s| H2SendStream::new(s, permit.clone()));
@@ -570,6 +574,7 @@ impl StreamingResponse {
             permit,
             retire_handle,
             deadline,
+            compression,
         }
     }
 
@@ -598,15 +603,22 @@ impl StreamingResponse {
             mut send,
             retire_handle,
             deadline,
+            compression,
         } = self;
         if let Some(ref mut send_stream) = send {
             // Bidi requests carry no `Content-Length` and send no bytes before 200; half-close
             // cleanly while retaining `ResetOnDrop` until after the error body is collected.
             send_stream.close_gracefully();
         }
-        let bytes =
-            collect_and_decompress_error_body(status, &headers, recv, deadline, &retire_handle)
-                .await;
+        let bytes = collect_and_decompress_error_body(
+            status,
+            &headers,
+            recv,
+            deadline,
+            &retire_handle,
+            compression,
+        )
+        .await;
         drop(send);
         (bytes, retire_handle)
     }
@@ -714,6 +726,7 @@ async fn collect_and_decompress_error_body(
     recv: h2::RecvStream,
     deadline: Option<Instant>,
     retire_handle: &RetireHandle,
+    compression: Compression,
 ) -> Bytes {
     let bytes = match collect_h2_recv_body(recv, MAX_ERROR_RESPONSE_BYTES, deadline).await {
         Ok(bytes) => bytes,
@@ -747,7 +760,7 @@ async fn collect_and_decompress_error_body(
             return Bytes::new();
         }
     };
-    match decompress_body(headers, bytes, MAX_ERROR_RESPONSE_BYTES) {
+    match decompress_body(headers, bytes, MAX_ERROR_RESPONSE_BYTES, compression) {
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::debug!(
@@ -1166,6 +1179,7 @@ fn with_origin_key<R>(uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
     f(&owned)
 }
 
+#[cfg(any(feature = "gzip", feature = "zstd"))]
 fn compress_body(
     body: Bytes,
     algorithm: Compression,
@@ -1175,14 +1189,28 @@ fn compress_body(
     }
     let (compressed, encoding) = match algorithm {
         Compression::None => unreachable!(),
+        #[cfg(feature = "gzip")]
         Compression::Gzip => (
             compression::gzip_if_smaller(&body, &[]),
             HeaderValue::from_static("gzip"),
         ),
+        #[cfg(not(feature = "gzip"))]
+        Compression::Gzip => {
+            return Err(HttpError::RequestCompression(
+                "gzip compression requires the `gzip` feature on `s2-sdk`".to_owned(),
+            ));
+        }
+        #[cfg(feature = "zstd")]
         Compression::Zstd => (
             compression::zstd_if_smaller(&body, &[]),
             HeaderValue::from_static("zstd"),
         ),
+        #[cfg(not(feature = "zstd"))]
+        Compression::Zstd => {
+            return Err(HttpError::RequestCompression(
+                "zstd compression requires the `zstd` feature on `s2-sdk`".to_owned(),
+            ));
+        }
     };
     let Some(mut compressed) =
         compressed.map_err(|e| HttpError::RequestCompression(e.to_string()))?
@@ -1193,6 +1221,23 @@ fn compress_body(
     Ok((Bytes::from(compressed), Some(encoding)))
 }
 
+#[cfg(not(any(feature = "gzip", feature = "zstd")))]
+fn compress_body(
+    body: Bytes,
+    algorithm: Compression,
+) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
+    match algorithm {
+        Compression::None => Ok((body, None)),
+        Compression::Gzip => Err(HttpError::RequestCompression(
+            "gzip compression requires the `gzip` feature on `s2-sdk`".to_owned(),
+        )),
+        Compression::Zstd => Err(HttpError::RequestCompression(
+            "zstd compression requires the `zstd` feature on `s2-sdk`".to_owned(),
+        )),
+    }
+}
+
+#[cfg(any(feature = "gzip", feature = "zstd"))]
 fn read_bounded(
     reader: impl std::io::Read,
     initial_capacity: usize,
@@ -1211,26 +1256,33 @@ fn read_bounded(
     Ok(Bytes::from(decompressed))
 }
 
-fn decompress_single(encoding: &str, bytes: Bytes, max_bytes: usize) -> Result<Bytes, HttpError> {
+fn decompress_single(
+    encoding: &str,
+    bytes: Bytes,
+    max_bytes: usize,
+    allowed: Compression,
+) -> Result<Bytes, HttpError> {
+    #[cfg(any(feature = "gzip", feature = "zstd"))]
     let initial_capacity = bytes.len().saturating_mul(2).min(max_bytes);
-    match encoding {
-        "" | "identity" => Ok(bytes),
-        "gzip" => read_bounded(
-            MultiGzDecoder::new(bytes.as_ref()),
+    #[cfg(not(any(feature = "gzip", feature = "zstd")))]
+    let _ = max_bytes;
+    match (encoding, allowed) {
+        ("" | "identity", _) => Ok(bytes),
+        #[cfg(feature = "gzip")]
+        ("gzip", Compression::Gzip) => read_bounded(
+            compression::GzipDecoder::new(bytes.as_ref()),
             initial_capacity,
             max_bytes,
         ),
-        "zstd" => {
+        #[cfg(feature = "zstd")]
+        ("zstd", Compression::Zstd) => {
             let decoder = compression::ZstdDecoder::new(bytes.as_ref())
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             read_bounded(decoder, initial_capacity, max_bytes)
         }
-        other => {
-            let _ = other;
-            Err(HttpError::ResponseCompression(
-                "unsupported content-encoding".to_owned(),
-            ))
-        }
+        _ => Err(HttpError::ResponseCompression(
+            "unsupported content-encoding".to_owned(),
+        )),
     }
 }
 
@@ -1238,6 +1290,7 @@ fn decompress_body(
     headers: &HeaderMap,
     mut bytes: Bytes,
     max_bytes: usize,
+    allowed: Compression,
 ) -> Result<Bytes, HttpError> {
     let mut encodings = Vec::new();
     for raw in headers.get_all(CONTENT_ENCODING) {
@@ -1252,7 +1305,7 @@ fn decompress_body(
         }
     }
     for encoding in encodings.into_iter().rev() {
-        bytes = decompress_single(&encoding, bytes, max_bytes)?;
+        bytes = decompress_single(&encoding, bytes, max_bytes, allowed)?;
     }
     Ok(bytes)
 }
@@ -1505,6 +1558,7 @@ fn try_checkout_existing(connections: &[PooledConnection]) -> Option<Checkout> {
 struct PoolInner {
     connection_timeout: Duration,
     http2: Http2Config,
+    compression: Compression,
     hosts: StdRwLock<HashMap<Arc<str>, Vec<PooledConnection>>>,
     connector: BoxConnect,
     shutdown: CancellationToken,
@@ -1926,12 +1980,14 @@ impl Pool {
         connector: C,
         connection_timeout: Duration,
         http2: Http2Config,
+        compression: Compression,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 connection_timeout,
                 http2,
+                compression,
                 hosts: StdRwLock::new(HashMap::new()),
                 connector: box_connector(connector),
                 shutdown,
@@ -2061,11 +2117,12 @@ impl Pool {
             request.headers,
             content_length,
         )?;
+        let compression = self.inner.compression;
         self.run_guarded(async {
             let sent_stream = self
                 .checkout_and_send(http_request, end_of_stream, request.timeout)
                 .await?;
-            execute_unary_on_stream(sent_stream, remaining).await
+            execute_unary_on_stream(sent_stream, remaining, compression).await
         })
         .await
     }
@@ -2080,11 +2137,12 @@ impl Pool {
             "streaming requests do not carry a unary body"
         );
         let http_request = build_http_request(request.method, &request.uri, request.headers, None)?;
+        let compression = self.inner.compression;
         self.run_guarded(async {
             let sent_stream = self
                 .checkout_and_send(http_request, !bidi, request.timeout)
                 .await?;
-            init_streaming_on_stream(sent_stream).await
+            init_streaming_on_stream(sent_stream, compression).await
         })
         .await
     }
@@ -2175,6 +2233,7 @@ where
 async fn execute_unary_on_stream(
     sent_stream: SentStream,
     mut remaining: Bytes,
+    compression: Compression,
 ) -> Result<UnaryResponse, HttpError> {
     // Declare `_permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
     // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
@@ -2224,7 +2283,7 @@ async fn execute_unary_on_stream(
         // flushed (`h2 0.4.21` `send.rs:245`), and clears any still-queued outbound `DATA` if the
         // peer completed an early 2xx response (`T10`).
         drop(send_stream);
-        decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES)?
+        decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES, compression)?
     } else {
         // Non-2xx headers already received (`E2`): stop uploading without sending a short
         // `END_STREAM` (which would violate `Content-Length` under RFC 9113 §8.1.1 and cause the
@@ -2237,6 +2296,7 @@ async fn execute_unary_on_stream(
             recv,
             deadline,
             &retire_handle,
+            compression,
         )
         .await;
         drop(send_stream);
@@ -2251,7 +2311,10 @@ async fn execute_unary_on_stream(
     })
 }
 
-async fn init_streaming_on_stream(sent_stream: SentStream) -> Result<StreamingResponse, HttpError> {
+async fn init_streaming_on_stream(
+    sent_stream: SentStream,
+    compression: Compression,
+) -> Result<StreamingResponse, HttpError> {
     // Declare `permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
     // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
     let SentStream {
@@ -2273,6 +2336,7 @@ async fn init_streaming_on_stream(sent_stream: SentStream) -> Result<StreamingRe
         permit,
         retire_handle,
         deadline,
+        compression,
     ))
 }
 
@@ -2434,6 +2498,7 @@ mod tests {
             connector,
             Duration::from_secs(3),
             http2,
+            Compression::None,
             CancellationToken::new(),
         )
     }
@@ -2921,6 +2986,7 @@ mod tests {
             connector,
             Duration::from_secs(1),
             Http2Config::new(),
+            Compression::None,
             CancellationToken::new(),
         );
         let req = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
@@ -2938,6 +3004,7 @@ mod tests {
             slow_connector,
             Duration::from_millis(100),
             Http2Config::new(),
+            Compression::None,
             CancellationToken::new(),
         );
         let req = RequestBuilder::get("http://localhost:8080/test".parse().unwrap())
@@ -3070,6 +3137,7 @@ mod tests {
             connector,
             Duration::from_secs(30),
             Http2Config::new(),
+            Compression::None,
             CancellationToken::new(),
         );
         let req = RequestBuilder::get("http://localhost:8080/ok".parse().unwrap())
@@ -3111,7 +3179,48 @@ mod tests {
         let compressible = b"hello world ".repeat(128);
         assert!(compressible.len() >= compression::THRESHOLD_BYTES);
 
-        for compression in [Compression::Gzip, Compression::Zstd] {
+        // Compression::None leaves body uncompressed and accepts identity only.
+        let (body, enc) =
+            compress_body(Bytes::from(compressible.clone()), Compression::None).unwrap();
+        assert!(enc.is_none());
+        assert_eq!(body.as_ref(), compressible.as_slice());
+        let mut identity_headers = HeaderMap::new();
+        identity_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert_eq!(
+            decompress_body(
+                &identity_headers,
+                Bytes::from(compressible.clone()),
+                MAX_RESPONSE_BYTES,
+                Compression::None
+            )
+            .unwrap()
+            .as_ref(),
+            compressible.as_slice()
+        );
+        for unexpected in ["gzip", "zstd", "br"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_ENCODING, HeaderValue::from_static(unexpected));
+            let err = decompress_body(
+                &headers,
+                Bytes::from_static(b"payload"),
+                MAX_RESPONSE_BYTES,
+                Compression::None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, HttpError::ResponseCompression(_)),
+                "expected ResponseCompression for {unexpected} under None, got {err:?}"
+            );
+        }
+
+        let enabled: Vec<(Compression, &str)> = vec![
+            #[cfg(feature = "gzip")]
+            (Compression::Gzip, "zstd"),
+            #[cfg(feature = "zstd")]
+            (Compression::Zstd, "gzip"),
+        ];
+
+        for (compression, other_encoding) in enabled {
             let (body, enc) = compress_body(Bytes::new(), compression).unwrap();
             assert!(enc.is_none());
             assert!(body.is_empty());
@@ -3134,22 +3243,51 @@ mod tests {
             );
             assert_eq!(body.as_ref(), incompressible.as_slice());
 
-            // >= 1 KiB compressible body compresses and round-trips.
+            // >= 1 KiB compressible body compresses and round-trips when matching algorithm is
+            // allowed.
             let (compressed, enc) =
                 compress_body(Bytes::from(compressible.clone()), compression).unwrap();
             let enc = enc.expect("encoding header");
             assert!(compressed.len() < compressible.len());
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_ENCODING, enc);
-            let decoded =
-                decompress_body(&headers, compressed.clone(), MAX_RESPONSE_BYTES).unwrap();
+            let decoded = decompress_body(
+                &headers,
+                compressed.clone(),
+                MAX_RESPONSE_BYTES,
+                compression,
+            )
+            .unwrap();
             assert_eq!(decoded.as_ref(), compressible.as_slice());
 
-            let err = decompress_body(&headers, compressed, compressible.len() - 1).unwrap_err();
+            let err = decompress_body(
+                &headers,
+                compressed.clone(),
+                compressible.len() - 1,
+                compression,
+            )
+            .unwrap_err();
             assert!(matches!(err, HttpError::ResponseTooLarge(n) if n == compressible.len() - 1));
+
+            // Strict C6: rejecting the other codec and rejecting under None.
+            let err = decompress_body(&headers, compressed, MAX_RESPONSE_BYTES, Compression::None)
+                .unwrap_err();
+            assert!(matches!(err, HttpError::ResponseCompression(_)));
+
+            let mut other_headers = HeaderMap::new();
+            other_headers.insert(CONTENT_ENCODING, HeaderValue::from_static(other_encoding));
+            let err = decompress_body(
+                &other_headers,
+                Bytes::from_static(b"payload"),
+                MAX_RESPONSE_BYTES,
+                compression,
+            )
+            .unwrap_err();
+            assert!(matches!(err, HttpError::ResponseCompression(_)));
         }
     }
 
+    #[cfg(feature = "zstd")]
     #[test]
     fn decompress_zstd_enforces_window_log_max() {
         assert_eq!(compression::ZSTD_MAX_WINDOW_LOG, 23);
@@ -3165,11 +3303,23 @@ mod tests {
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
 
         let within_limit = encode_with_window_log(compression::ZSTD_MAX_WINDOW_LOG, payload);
-        let decoded = decompress_body(&headers, within_limit, MAX_RESPONSE_BYTES).unwrap();
+        let decoded = decompress_body(
+            &headers,
+            within_limit,
+            MAX_RESPONSE_BYTES,
+            Compression::Zstd,
+        )
+        .unwrap();
         assert_eq!(decoded.as_ref(), payload);
 
         let exceeds_limit = encode_with_window_log(compression::ZSTD_MAX_WINDOW_LOG + 1, payload);
-        let err = decompress_body(&headers, exceeds_limit, MAX_RESPONSE_BYTES).unwrap_err();
+        let err = decompress_body(
+            &headers,
+            exceeds_limit,
+            MAX_RESPONSE_BYTES,
+            Compression::Zstd,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),
             "expected ResponseCompression error for window_log={}, got {err:?}",
@@ -3179,8 +3329,13 @@ mod tests {
         let mut legacy = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x40, 0x00, 0x02];
         legacy.extend_from_slice(b"{}");
         legacy.extend_from_slice(&[0xC0, 0x00, 0x00]);
-        let err =
-            decompress_body(&headers, Bytes::from(legacy.clone()), MAX_RESPONSE_BYTES).unwrap_err();
+        let err = decompress_body(
+            &headers,
+            Bytes::from(legacy.clone()),
+            MAX_RESPONSE_BYTES,
+            Compression::Zstd,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, HttpError::ResponseCompression(_)),
             "expected ResponseCompression error for legacy zstd frame, got {err:?}"
@@ -3192,6 +3347,7 @@ mod tests {
             &headers,
             Bytes::from(legacy_after_modern),
             MAX_RESPONSE_BYTES,
+            Compression::Zstd,
         )
         .unwrap_err();
         assert!(
@@ -3748,6 +3904,7 @@ mod tests {
             connector,
             dial_delay + Duration::from_secs(5),
             Http2Config::new(),
+            Compression::None,
             CancellationToken::new(),
         );
         let req = RequestBuilder::get(format!("{TEST_ORIGIN}/stall").parse().unwrap())
@@ -3896,6 +4053,7 @@ mod tests {
                 connector,
                 Duration::from_secs(5),
                 Http2Config::new(),
+                Compression::None,
                 CancellationToken::new(),
             ));
 

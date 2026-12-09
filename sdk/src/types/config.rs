@@ -525,15 +525,21 @@ impl S2Endpoints {
     }
 }
 
-/// Compression algorithm for request and response bodies.
+/// Compression algorithm for request and response bodies (`C6`).
+///
+/// Each setting governs both directions: requests advertise only the configured
+/// encoding in `Accept-Encoding` (`identity`, `gzip`, or `zstd`), and responses
+/// and session frames accept only uncompressed (`identity`) payloads plus the
+/// configured algorithm.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Compression {
-    /// No compression.
+    /// No compression (`Accept-Encoding: identity`; only uncompressed responses
+    /// and session frames are accepted).
     #[default]
     None,
-    /// Gzip compression.
+    /// Gzip compression. Requires the optional `gzip` Cargo feature on `s2-sdk`.
     Gzip,
-    /// Zstd compression.
+    /// Zstd compression. Requires the `zstd` Cargo feature on `s2-sdk` (enabled by default).
     Zstd,
 }
 
@@ -545,6 +551,24 @@ impl Compression {
             Self::None => "none",
             Self::Gzip => "gzip",
             Self::Zstd => "zstd",
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), ValidationError> {
+        match self {
+            Self::None => Ok(()),
+            #[cfg(feature = "gzip")]
+            Self::Gzip => Ok(()),
+            #[cfg(not(feature = "gzip"))]
+            Self::Gzip => Err(ValidationError::new(
+                "gzip compression requires the `gzip` feature on `s2-sdk`",
+            )),
+            #[cfg(feature = "zstd")]
+            Self::Zstd => Ok(()),
+            #[cfg(not(feature = "zstd"))]
+            Self::Zstd => Err(ValidationError::new(
+                "zstd compression requires the `zstd` feature on `s2-sdk`",
+            )),
         }
     }
 
@@ -1323,7 +1347,8 @@ impl S2Config {
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `connection_timeout` or `request_timeout` is zero, the
-    /// static access token is empty or contains invalid HTTP header characters, or
+    /// static access token is empty or contains invalid HTTP header characters, the configured
+    /// [`compression`](Self::compression) codec's Cargo feature is disabled, or
     /// [`retry`](Self::retry), [`http2`](Self::http2), or [`tls`](Self::tls) is invalid.
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.validate_and_parse_user_agent()?;
@@ -1383,6 +1408,7 @@ impl S2Config {
             Cow::Owned(s) => HeaderValue::from_str(s)
                 .map_err(|e| ValidationError::new(format!("invalid user agent: {e}")))?,
         };
+        self.compression.validate()?;
         self.retry.validate()?;
         self.http2.validate()?;
         self.tls.validate()?;
@@ -1407,12 +1433,9 @@ impl S2Config {
     ///
     /// These headers apply to account, basin, and stream operations, including
     /// retries and streaming requests. SDK-generated headers, such as
-    /// authorization and basin routing, take precedence over these defaults.
-    /// Calling this method again replaces the previous set of default headers.
-    ///
-    /// `Accept-Encoding` defaults are used only when [`Compression::None`] is
-    /// configured; otherwise the SDK sets the header to the configured
-    /// compression algorithm.
+    /// authorization, `Accept-Encoding`, and basin routing, take precedence
+    /// over these defaults. Calling this method again replaces the previous
+    /// set of default headers.
     ///
     /// Headers are sent to all configured S2 endpoints. Use
     /// [`HeaderValue::set_sensitive`] for values that should be redacted in debug
@@ -1476,7 +1499,12 @@ impl S2Config {
         Self { retry, ..self }
     }
 
-    /// Set the compression algorithm for requests and responses.
+    /// Set the compression algorithm for requests and responses (`C6`).
+    ///
+    /// Selecting [`Compression::Gzip`] or [`Compression::Zstd`] requires the corresponding
+    /// Cargo feature (`gzip` or `zstd`) to be enabled on `s2-sdk`; otherwise
+    /// [`S2::new`](crate::S2::new) and [`S2Config::validate`](Self::validate) fail with
+    /// [`ValidationError`].
     ///
     /// Defaults to [`Compression::None`].
     pub fn with_compression(self, compression: Compression) -> Self {

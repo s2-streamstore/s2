@@ -13,26 +13,29 @@ categories = ["api-bindings", "database"]
 [package.metadata.docs.rs]
 cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
 features = [
+    "gzip",
     "rustls-aws-lc-rs",
     "rustls-native-roots",
     "rustls-ring",
     "rustls-webpki-roots",
+    "zstd",
 ]
 
 [features]
-default = ["rustls-aws-lc-rs", "rustls-native-roots"]
+default = ["rustls-aws-lc-rs", "rustls-native-roots", "zstd"]
 _hidden = ["dep:async-trait"]
+gzip = ["s2-api/gzip"]
 rustls-aws-lc-rs = ["hyper-rustls/aws-lc-rs", "rustls/aws-lc-rs"]
 rustls-native-roots = ["hyper-rustls/native-tokio"]
 rustls-ring = ["hyper-rustls/ring", "rustls/ring"]
 rustls-webpki-roots = ["hyper-rustls/webpki-tokio"]
+zstd = ["s2-api/zstd"]
 
 [dependencies]
 async-stream = { workspace = true }
 async-trait = { workspace = true, optional = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
-flate2.workspace = true
 futures-core = { workspace = true }
 futures-util = { workspace = true }
 h2 = "0.4.21"
@@ -45,7 +48,7 @@ pin-project-lite = "0.2"
 prost = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
-s2-api = { workspace = true }
+s2-api = { workspace = true, default-features = false }
 s2-common = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -58,16 +61,17 @@ tower-service = "0.3.3"
 tracing = { workspace = true }
 urlencoding = "2"
 uuid = { workspace = true, features = ["v4", "fast-rng"] }
-zstd.workspace = true
 
 [dev-dependencies]
 assert_matches = "1.5"
+flate2.workspace = true
 rstest = { workspace = true }
 sha2 = "0.11"
 test-context = { version = "0.5" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-shared-rt = "0.1"
 tokio-util = { workspace = true, features = ["codec"] }
+zstd.workspace = true
 
 [[example]]
 # `doc-scrape-examples` requires *any* one example to specify the option.

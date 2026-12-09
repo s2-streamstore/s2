@@ -780,7 +780,14 @@ async fn append_session_and_producer_roundtrip(
 #[test_context(SharedS2Basin)]
 #[tokio_shared_rt::test(shared)]
 async fn compression_roundtrip(basin: &SharedS2Basin) -> Result<(), Box<dyn std::error::Error>> {
-    for compression in [Compression::Gzip, Compression::Zstd] {
+    let compressions: Vec<Compression> = vec![
+        #[cfg(feature = "gzip")]
+        Compression::Gzip,
+        #[cfg(feature = "zstd")]
+        Compression::Zstd,
+    ];
+
+    for compression in compressions {
         let client = s2_sdk::S2::new(s2_config(compression).expect("valid S2 config"))?;
         let compressed_basin = client.basin(basin.basin_name().clone());
 

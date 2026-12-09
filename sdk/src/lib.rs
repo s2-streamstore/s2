@@ -157,10 +157,24 @@ This documentation is generated using
 so you will be able to see snippets from examples right here in the
 documentation.
 
+# Compression features
+
+By default, `s2-sdk` enables `zstd` (for [`Compression::Zstd`](types::Compression::Zstd)).
+[`Compression::None`](types::Compression::None) is the default runtime setting, sends
+`Accept-Encoding: identity`, and accepts only uncompressed responses and session frames, so builds
+that do not need compression can drop all codec dependencies via `default-features = false`
+(enabling only the desired TLS features).
+
+* `zstd` (default): enables [`Compression::Zstd`](types::Compression::Zstd) (pulls `zstd` / `zstd-sys`).
+* `gzip`: enables [`Compression::Gzip`](types::Compression::Gzip) (pulls `flate2`).
+
+Configuring a [`Compression`](types::Compression) variant whose Cargo feature is not enabled fails
+with [`ValidationError`](error::ValidationError) in [`S2Config::validate`] / [`S2::new`].
+
 # TLS features
 
-By default, `s2-sdk` enables `rustls-aws-lc-rs` and `rustls-native-roots` (using the host OS trust
-store). Optional features:
+By default, `s2-sdk` enables `rustls-aws-lc-rs`, `rustls-native-roots` (using the host OS trust
+store), and `zstd`. Optional TLS features:
 
 * `rustls-ring`: use `ring` instead of `aws-lc-rs`
   (`default-features = false, features = ["rustls-ring", "rustls-native-roots"]`).

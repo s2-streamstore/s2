@@ -308,6 +308,7 @@ impl BaseClient {
             connector,
             config.connection_timeout,
             config.http2,
+            config.compression,
             // Give the pool a child token so `S2::close()` cancels both client sessions and pool
             // tasks, while dropping the last client handle (`Pool::drop`) tears down pool tasks
             // without falsely signalling `S2::close()` to a finished session that already
@@ -600,6 +601,18 @@ impl BaseClient {
     {
         match msg {
             SessionMessage::Regular(data) => {
+                let frame_compression = data.compression();
+                if frame_compression != s2_api::v1::stream::s2s::CompressionAlgorithm::None
+                    && frame_compression != self.inner.compression.into_api()
+                {
+                    return Err(E::from(ProtocolError::new_with_context(
+                        format!(
+                            "unexpected s2s frame compression {frame_compression:?} for configured compression `{}`",
+                            self.inner.compression
+                        ),
+                        ctx.clone(),
+                    )));
+                }
                 let reconnect_advised = data.reconnect_advised();
                 if reconnect_advised {
                     retire_handle.retire();
@@ -638,21 +651,12 @@ fn apply_standard_default_headers(
     compression: Compression,
 ) {
     default_headers.insert(http::header::USER_AGENT, user_agent);
-    match compression {
-        Compression::Gzip => {
-            default_headers.insert(
-                http::header::ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip"),
-            );
-        }
-        Compression::Zstd => {
-            default_headers.insert(
-                http::header::ACCEPT_ENCODING,
-                HeaderValue::from_static("zstd"),
-            );
-        }
-        Compression::None => {}
-    }
+    let accept_encoding = match compression {
+        Compression::None => HeaderValue::from_static("identity"),
+        Compression::Gzip => HeaderValue::from_static("gzip"),
+        Compression::Zstd => HeaderValue::from_static("zstd"),
+    };
+    default_headers.insert(http::header::ACCEPT_ENCODING, accept_encoding);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1329,7 +1333,7 @@ mod tests {
         ]);
         let config = S2Config::new("actual-token")
             .with_endpoints(crate::types::S2Endpoints::single("http://example.test").unwrap())
-            .with_compression(Compression::Gzip)
+            .with_compression(Compression::None)
             .with_default_headers(headers);
         let executor = Arc::new(HeaderCapture::default());
         let retry = RetryConfig::new()
@@ -1411,7 +1415,7 @@ mod tests {
             assert_eq!(headers[AUTHORIZATION], "Bearer actual-token");
             assert!(headers[AUTHORIZATION].is_sensitive());
             assert_eq!(headers[http::header::USER_AGENT], &*config.user_agent);
-            assert_eq!(headers[http::header::ACCEPT_ENCODING], "gzip");
+            assert_eq!(headers[http::header::ACCEPT_ENCODING], "identity");
             assert!(!headers.contains_key(http::header::CONTENT_ENCODING));
         }
         assert!(!unary[0].contains_key(&BASIN_HEADER));
@@ -1424,56 +1428,58 @@ mod tests {
     }
 
     #[cfg(feature = "_hidden")]
-    #[rstest::rstest]
-    #[case::none(Compression::None, None, "gzip, zstd")]
-    #[case::gzip(Compression::Gzip, Some("gzip"), "gzip")]
-    #[case::zstd(Compression::Zstd, Some("zstd"), "zstd")]
     #[test]
-    fn default_accept_encoding_respects_configured_compression(
-        #[case] compression: Compression,
-        #[case] content_encoding: Option<&str>,
-        #[case] accept_encoding: &str,
-    ) {
-        let config = S2Config::new("token")
-            .with_compression(compression)
-            .with_default_headers(HeaderMap::from_iter([(
-                http::header::ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip, zstd"),
-            )]));
-        let client = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
-        // Below 1 KiB stays uncompressed (`Content-Encoding` omitted) while `Accept-Encoding`
-        // still advertises the configured compression algorithm (`C6`).
-        let mut small = client
-            .post("http://example.test/v1/basins".parse().unwrap())
-            .json(&serde_json::json!({"name": "test-basin"}))
-            .build()
-            .unwrap()
-            .compress(client.compression())
-            .unwrap();
-        assert_eq!(
-            small.headers_mut().get(http::header::CONTENT_ENCODING),
-            None
-        );
-        assert_eq!(
-            small.headers_mut()[http::header::ACCEPT_ENCODING],
-            accept_encoding
-        );
+    fn default_accept_encoding_respects_configured_compression() {
+        let cases: Vec<(Compression, Option<&str>, &str)> = vec![
+            (Compression::None, None, "identity"),
+            #[cfg(feature = "gzip")]
+            (Compression::Gzip, Some("gzip"), "gzip"),
+            #[cfg(feature = "zstd")]
+            (Compression::Zstd, Some("zstd"), "zstd"),
+        ];
 
-        let mut large = client
-            .post("http://example.test/v1/basins".parse().unwrap())
-            .json(&serde_json::json!({"name": "a".repeat(2048)}))
-            .build()
-            .unwrap()
-            .compress(client.compression())
-            .unwrap();
-        let headers = large.headers_mut();
-        assert_eq!(
-            headers
-                .get(http::header::CONTENT_ENCODING)
-                .map(|value| value.to_str().unwrap()),
-            content_encoding
-        );
-        assert_eq!(headers[http::header::ACCEPT_ENCODING], accept_encoding);
+        for (compression, content_encoding, accept_encoding) in cases {
+            let config = S2Config::new("token")
+                .with_compression(compression)
+                .with_default_headers(HeaderMap::from_iter([(
+                    http::header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("gzip, zstd"),
+                )]));
+            let client = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
+            // Below 1 KiB stays uncompressed (`Content-Encoding` omitted) while `Accept-Encoding`
+            // still advertises only the configured encoding (`C6`).
+            let mut small = client
+                .post("http://example.test/v1/basins".parse().unwrap())
+                .json(&serde_json::json!({"name": "test-basin"}))
+                .build()
+                .unwrap()
+                .compress(client.compression())
+                .unwrap();
+            assert_eq!(
+                small.headers_mut().get(http::header::CONTENT_ENCODING),
+                None
+            );
+            assert_eq!(
+                small.headers_mut()[http::header::ACCEPT_ENCODING],
+                accept_encoding
+            );
+
+            let mut large = client
+                .post("http://example.test/v1/basins".parse().unwrap())
+                .json(&serde_json::json!({"name": "a".repeat(2048)}))
+                .build()
+                .unwrap()
+                .compress(client.compression())
+                .unwrap();
+            let headers = large.headers_mut();
+            assert_eq!(
+                headers
+                    .get(http::header::CONTENT_ENCODING)
+                    .map(|value| value.to_str().unwrap()),
+                content_encoding
+            );
+            assert_eq!(headers[http::header::ACCEPT_ENCODING], accept_encoding);
+        }
     }
 
     #[cfg(feature = "_hidden")]
