@@ -665,7 +665,7 @@ async fn spec_t7d_read_session_heartbeat_timeout_and_backpressure_pause() {
     .await;
 
     let mut session = server
-        .stream(fast_retry_2)
+        .stream(fast_retry_2.clone())
         .read_session(ReadInput::new(ReadStart::SeqNum(0)))
         .unwrap();
 
@@ -769,7 +769,7 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
     .await;
 
     let mut session = server
-        .stream(fast_retry_2)
+        .stream(fast_retry_2.clone())
         .read_session(
             ReadInput::new(ReadStart::TailOffset(2))
                 .with_clamp(true)
@@ -871,7 +871,10 @@ async fn spec_r10_t5_t5b_read_session_resume_clamp_wait_416_and_unbounded() {
         })
         .await;
 
-        let mut neg_sess = neg_server.stream(fast_retry_2).read_session(input).unwrap();
+        let mut neg_sess = neg_server
+            .stream(fast_retry_2.clone())
+            .read_session(input)
+            .unwrap();
         assert_eq!(neg_sess.next().await.unwrap().unwrap().seq_num, 0);
         neg_break.notify_one();
         let err = neg_sess.next().await.unwrap().unwrap_err();
@@ -957,7 +960,7 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
     .await;
 
     let batch = server
-        .stream(retry_1)
+        .stream(retry_1.clone())
         .read(
             ReadInput::new(ReadStart::SeqNum(7))
                 .with_wait_secs(5)
@@ -1002,7 +1005,7 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
     .await;
 
     let err = non_retryable_server
-        .stream(retry_1)
+        .stream(retry_1.clone())
         .read(ReadInput::new(ReadStart::SeqNum(0)).with_retry_policy(ReadRetryPolicy::Unbounded))
         .await
         .unwrap_err();
@@ -1045,7 +1048,7 @@ async fn spec_t5b_unary_read_unbounded_retry_policy() {
 
     // 3a. T8: dropping future during the 80 ms retry-after backoff cancels cleanly and emits no
     //     second request even after waiting past the 80 ms retry deadline.
-    let cancel_stream = backoff_server.stream(retry_1);
+    let cancel_stream = backoff_server.stream(retry_1.clone());
     let mut read_fut =
         Box::pin(cancel_stream.read(
             ReadInput::new(ReadStart::SeqNum(0)).with_retry_policy(ReadRetryPolicy::Unbounded),

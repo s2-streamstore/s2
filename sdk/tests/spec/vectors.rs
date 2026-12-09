@@ -3762,7 +3762,7 @@ async fn spec_vectors_retry_after() {
     let page = tokio::time::timeout(
         Duration::from_secs(10),
         unary_server
-            .client(zero_retry)
+            .client(zero_retry.clone())
             .list_basins(s2_sdk::types::ListBasinsInput::new()),
     )
     .await

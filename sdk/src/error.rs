@@ -106,6 +106,18 @@ impl ErrorContext {
         OpScope::stream(operation, basin, stream, false).context(1)
     }
 
+    pub(crate) fn operation(&self) -> &str {
+        self.0.as_deref().map_or("", |inner| inner.operation)
+    }
+
+    pub(crate) fn basin_name(&self) -> Option<&str> {
+        self.0.as_deref().and_then(|inner| inner.basin.as_deref())
+    }
+
+    pub(crate) fn stream_name(&self) -> Option<&str> {
+        self.0.as_deref().and_then(|inner| inner.stream.as_deref())
+    }
+
     pub(crate) fn with_attempts(mut self, attempts: u32) -> Self {
         if let Some(inner) = self.0.as_mut()
             && inner.attempts != attempts
@@ -1648,6 +1660,8 @@ pub(crate) trait TransportError:
         classify_http_error(err, context)
     }
 
+    fn into_s2_error(self) -> S2Error;
+
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self;
 
     fn from_terminal_message(msg: TerminalMessage, context: ErrorContext) -> Self {
@@ -1782,6 +1796,9 @@ where
 }
 
 impl TransportError for RequestError {
+    fn into_s2_error(self) -> S2Error {
+        self.into()
+    }
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         Self::Server(ServerError::from_response(status, body, context))
     }
@@ -1809,6 +1826,9 @@ impl TransportError for RequestError {
 }
 
 impl TransportError for ReadError {
+    fn into_s2_error(self) -> S2Error {
+        self.into()
+    }
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         parse_read_response(status, body, context)
     }
@@ -1832,6 +1852,9 @@ impl TransportError for ReadError {
 }
 
 impl TransportError for AppendError {
+    fn into_s2_error(self) -> S2Error {
+        self.into()
+    }
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         parse_append_response(status, body, context)
     }

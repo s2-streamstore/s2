@@ -24,7 +24,9 @@ use crate::{
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     timer::ReusableSleep,
-    types::{BasinName, ReadBatch, ReadInput, SequencedRecord, StreamName, StreamPosition},
+    types::{
+        BasinName, ReadBatch, ReadInput, RetryEvent, SequencedRecord, StreamName, StreamPosition,
+    },
 };
 
 /// The server heartbeats a tailing read session at a randomized gap of at most
@@ -211,7 +213,7 @@ impl ReadSessionCore {
         }
         let shutdown = client.shutdown_token();
         let retry_backoff =
-            RetryBackoff::for_read(&client.base().retry_config(), input.retry_policy());
+            RetryBackoff::for_read(client.base().retry_config(), input.retry_policy());
         let refreshes_tokens = client.base().refreshes_tokens();
         let (start, end) = input.into_api_parts();
         debug_assert!(!read_limits_exhausted(&end));
@@ -418,6 +420,7 @@ impl ReadSessionCore {
         err: ReadError,
         retry_after: Option<Duration>,
     ) -> Result<(), TerminalClose> {
+        self.abort_if_shutdown()?;
         let attempts = self.retry_backoff.attempt_number();
         let err = err.with_context(&self.attempt_context());
         if let Some(delay) = retry_delay(
@@ -427,6 +430,26 @@ impl ReadSessionCore {
             self.refreshes_tokens,
             retry_after,
         ) {
+            let max_attempts = self.retry_backoff.max_attempts();
+            let StreamLifecycle::Active(active) = &mut self.lifecycle else {
+                unreachable!("active read session transport accessed after end");
+            };
+            active
+                .transport
+                .get_mut()
+                .client
+                .base()
+                .retry_config()
+                .notify_retry(|| {
+                    RetryEvent::new(
+                        self.context.clone(),
+                        attempts,
+                        max_attempts,
+                        delay,
+                        err.into(),
+                    )
+                });
+            self.abort_if_shutdown()?;
             self.active_mut().phase = DriverPhase::Backoff(RetrySleep::new(delay));
             Ok(())
         } else {

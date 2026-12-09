@@ -35,7 +35,7 @@ use crate::{
     timer::Linger,
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, BasinName, BatchLimits,
-        FencingToken, StreamName,
+        FencingToken, RetryEvent, StreamName,
     },
 };
 
@@ -1863,7 +1863,7 @@ impl AppendSessionTask {
 
     async fn run_until_close(&mut self) -> Option<AppendError> {
         let refreshes_tokens = self.client.base().refreshes_tokens();
-        let retry_config = self.client.base().retry_config();
+        let retry_config = self.client.base().retry_config().clone();
         let mut retry_backoff = RetryBackoff::from_config(&retry_config);
         let mut advised_reconnects = AdvisedReconnects::default();
 
@@ -1943,6 +1943,18 @@ impl AppendSessionTask {
                             retries_remaining = ?retry_backoff.remaining(),
                             "retrying append session"
                         );
+                        if self.shared.abort_token.is_cancelled() {
+                            return None;
+                        }
+                        retry_config.notify_retry(|| {
+                            RetryEvent::new(
+                                self.shared.context.clone(),
+                                attempts,
+                                retry_backoff.max_attempts(),
+                                delay,
+                                err.into(),
+                            )
+                        });
                         tokio::select! {
                             biased;
                             _ = self.shared.abort_token.cancelled() => return None,

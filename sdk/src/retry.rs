@@ -145,6 +145,10 @@ impl RetryBackoff {
         delay
     }
 
+    pub(crate) fn max_attempts(&self) -> Option<u32> {
+        self.max_retries.map(|max| max.saturating_add(1))
+    }
+
     pub(crate) fn remaining(&self) -> Option<u32> {
         self.max_retries
             .map(|max| max.saturating_sub(self.cur_retry))

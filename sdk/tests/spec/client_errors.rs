@@ -578,7 +578,7 @@ async fn spec_e5_e7_indefinite_append_wrapping_and_context() {
         CannedResponse::new(412, r#"{"seq_num_mismatch":5}"#),
     ])
     .await;
-    let stream = server.stream(fast_retry_all);
+    let stream = server.stream(fast_retry_all.clone());
 
     let err = stream.append(sample_append_input()).await.unwrap_err();
     assert!(!err.is_retryable());
@@ -638,7 +638,7 @@ async fn spec_e5_e7_indefinite_append_wrapping_and_context() {
     ])
     .await;
     let err = server
-        .stream(fast_retry_all)
+        .stream(fast_retry_all.clone())
         .append(sample_append_input())
         .await
         .unwrap_err();
@@ -1157,7 +1157,7 @@ async fn spec_t4_s2_attempt_header_unary_and_sessions() {
     .await;
 
     unary_server
-        .client(fast_retry_3)
+        .client(fast_retry_3.clone())
         .list_basins(ListBasinsInput::new())
         .await
         .expect("unary succeeds on attempt 3");
@@ -1234,7 +1234,11 @@ async fn spec_t4_s2_attempt_header_unary_and_sessions() {
     .await;
 
     let session = append_server
-        .stream(fast_retry_3.with_append_retry_policy(AppendRetryPolicy::All))
+        .stream(
+            fast_retry_3
+                .clone()
+                .with_append_retry_policy(AppendRetryPolicy::All),
+        )
         .append_session(AppendSessionConfig::new())
         .expect("open session");
 
@@ -1376,7 +1380,7 @@ async fn spec_t6_connection_retirement_on_server_draining_and_hot_server() {
 
     // 1. Unary server_draining retires connection -> retry opens a new connection.
     let conns = run_unary_retirement_case(
-        fast_retry_2,
+        fast_retry_2.clone(),
         503,
         br#"{"code":"server_draining","message":"draining"}"#,
     )
@@ -1389,7 +1393,7 @@ async fn spec_t6_connection_retirement_on_server_draining_and_hot_server() {
 
     // 2. Unary hot_server retires connection -> retry opens a new connection.
     let conns = run_unary_retirement_case(
-        fast_retry_2,
+        fast_retry_2.clone(),
         502,
         br#"{"code":"hot_server","message":"hot"}"#,
     )
@@ -1402,7 +1406,7 @@ async fn spec_t6_connection_retirement_on_server_draining_and_hot_server() {
 
     // 3. Ordinary retryable 503 unavailable keeps using the same pooled connection.
     let conns = run_unary_retirement_case(
-        fast_retry_2,
+        fast_retry_2.clone(),
         503,
         br#"{"code":"unavailable","message":"busy"}"#,
     )
@@ -1938,7 +1942,7 @@ async fn spec_t2_t7_t7b_m1_retry_safety_request_tokens_and_timeouts() {
     })
     .await;
 
-    let s2 = server.client(fast_retry_3);
+    let s2 = server.client(fast_retry_3.clone());
     let created_basin = s2
         .create_basin(CreateBasinInput::new(basin_name.clone()))
         .await
@@ -2668,11 +2672,16 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     let dummy_s2 = dummy_server.client(no_retry_config());
     let dummy_basin = dummy_s2.basin(basin_name.clone());
     let dummy_stream = dummy_basin.stream(stream_name.clone());
-    assert!(dummy_s2.clone().with_retry(bad_retry).is_err());
-    assert!(dummy_basin.clone().with_retry(bad_retry).is_err());
+    assert!(dummy_s2.clone().with_retry(bad_retry.clone()).is_err());
+    assert!(dummy_basin.clone().with_retry(bad_retry.clone()).is_err());
     assert!(dummy_stream.clone().with_retry(bad_retry).is_err());
-    assert!(dummy_s2.clone().with_retry(zero_attempts).is_err());
-    assert!(dummy_basin.clone().with_retry(zero_attempts).is_err());
+    assert!(dummy_s2.clone().with_retry(zero_attempts.clone()).is_err());
+    assert!(
+        dummy_basin
+            .clone()
+            .with_retry(zero_attempts.clone())
+            .is_err()
+    );
     assert!(dummy_stream.with_retry(zero_attempts).is_err());
 
     // 2. Unary op + backoff + sibling isolation + single shared HTTP/2 connection pool.
@@ -2847,7 +2856,9 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
         .with_min_base_delay(Duration::from_millis(1))
         .with_max_base_delay(Duration::from_millis(1))
         .with_append_retry_policy(AppendRetryPolicy::NoSideEffects);
-    let all_3 = no_side_effects_3.with_append_retry_policy(AppendRetryPolicy::All);
+    let all_3 = no_side_effects_3
+        .clone()
+        .with_append_retry_policy(AppendRetryPolicy::All);
     // Call #0 -> 503 (body sent = indefinite): NoSideEffects must NOT retry.
     let nse_stream = base_stream.clone().with_retry(no_side_effects_3).unwrap();
     assert!(nse_stream.append(AppendRecord::new("a")).await.is_err());
@@ -2855,7 +2866,7 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     // Call #1 succeeds? Wait: call #1 is success, call #2 -> 503 then call #3 succeeds.
     // Let's consume call #1 with base_stream, then verify all_3 retries call #2 -> #3.
     base_stream.append(AppendRecord::new("b")).await.unwrap();
-    let all_stream = base_stream.clone().with_retry(all_3).unwrap();
+    let all_stream = base_stream.clone().with_retry(all_3.clone()).unwrap();
     all_stream.append(AppendRecord::new("c")).await.unwrap();
     assert_eq!(append_calls.load(Ordering::SeqCst), 4);
 
@@ -3158,7 +3169,7 @@ async fn spec_t3_session_handshakes_honor_retry_after_ms_above_max_base_delay() 
     .await;
 
     let mut rs = read_server
-        .stream(retry_cfg)
+        .stream(retry_cfg.clone())
         .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
@@ -3405,8 +3416,8 @@ async fn handle_ergonomics_from_name_borrow_modifiers_and_read_input() {
 
     // 2. `&self` on with_retry and with_encryption_key leaves parent handles usable.
     let retry2 = RetryConfig::new().with_max_attempts(2);
-    let _client2 = client.with_retry(retry2).unwrap();
-    let _basin2 = basin.with_retry(retry2).unwrap();
+    let _client2 = client.with_retry(retry2.clone()).unwrap();
+    let _basin2 = basin.with_retry(retry2.clone()).unwrap();
     let _stream2 = stream.with_retry(retry2).unwrap();
     let key = EncryptionKey::from_bytes(&[7u8; 32]).unwrap();
     let enc_stream = stream.with_encryption_key(key);
@@ -3765,4 +3776,530 @@ async fn spec_c4_stream_handle_with_stream_config_headers_and_scoping() {
     // second with_stream_config overrides earlier value
     assert_eq!(entries[8].stream_config.as_deref(), Some(expected_v2));
     assert!(entries[8].encryption_key.is_some());
+}
+
+// spec: r1 T11, C13, T3, T5b
+#[tokio::test]
+async fn spec_t11_on_retry_callback_unary_inheritance_and_panics() {
+    use s2_sdk::types::{ListStreamsInput, ReadRetryPolicy, RetryEvent};
+
+    let (basin_name, stream_name) = test_basin_and_stream();
+
+    // 1. Account, basin, and stream unary calls fire on_retry with accurate operation, scope,
+    //    attempt, max_attempts, delay (including retry-after-ms), and error; never fire on the
+    //    final exhausted attempt or non-retryable errors.
+    let server = MockH2Server::from_responses([
+        // list_basins (max_attempts = 3): fails 2x then succeeds -> 2 events
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"busy-1"}"#)
+            .with_header("retry-after-ms", "25"),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"busy-2"}"#),
+        CannedResponse::new(200, r#"{"basins":[],"has_more":false}"#),
+        // list_streams (max_attempts = 3): fails 3x (exhausted) -> only 2 events, not 3
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"s-1"}"#),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"s-2"}"#),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"s-3"}"#),
+        // check_tail: non-retryable 404 -> 0 events
+        CannedResponse::new(404, r#"{"code":"stream_not_found","message":"missing"}"#),
+        // unary read with Unbounded (overrides max_attempts=3 -> max_attempts=None): 4x 503 then
+        // OK
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"u-1"}"#),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"u-2"}"#),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"u-3"}"#),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"u-4"}"#),
+        CannedResponse::new(200, proto_read_batch_records(&[0], Some(1)))
+            .with_header("content-type", "application/protobuf"),
+    ])
+    .await;
+
+    let events = Arc::new(Mutex::new(Vec::<RetryEvent>::new()));
+    let client = server.client(
+        RetryConfig::new()
+            .with_max_attempts(3)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO)
+            .with_on_retry({
+                let events = events.clone();
+                move |e| events.lock().unwrap().push(e.clone())
+            }),
+    );
+
+    client.list_basins(ListBasinsInput::new()).await.unwrap();
+    let basin = client.basin(basin_name.clone());
+    assert!(basin.list_streams(ListStreamsInput::new()).await.is_err());
+    let stream = basin.stream(stream_name.clone());
+    assert!(stream.check_tail().await.is_err());
+    let batch = stream
+        .read(ReadInput::new(ReadStart::SeqNum(0)).with_retry_policy(ReadRetryPolicy::Unbounded))
+        .await
+        .unwrap();
+    assert_eq!(batch.records.len(), 1);
+
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 8, "events: {recorded:?}");
+
+    // list_basins: attempts 1 and 2, retry-after-ms=25ms reflected on attempt 1
+    assert_eq!(recorded[0].operation(), "list_basins");
+    assert_eq!(recorded[0].basin(), None);
+    assert_eq!(recorded[0].stream(), None);
+    assert_eq!(recorded[0].attempt(), 1);
+    assert_eq!(recorded[0].max_attempts(), Some(3));
+    assert_eq!(recorded[0].delay(), Duration::from_millis(25));
+    assert!(recorded[0].error().is_retryable());
+    assert!(recorded[0].error().has_no_side_effects());
+    assert_eq!(
+        recorded[0].error().server_error().unwrap().message,
+        "busy-1"
+    );
+    assert!(format!("{:?}", recorded[0]).contains("list_basins"));
+
+    assert_eq!(recorded[1].operation(), "list_basins");
+    assert_eq!(recorded[1].attempt(), 2);
+    assert_eq!(recorded[1].max_attempts(), Some(3));
+    assert_eq!(recorded[1].delay(), Duration::ZERO);
+
+    // list_streams: exhausted after 3 attempts -> events for attempts 1 and 2 only
+    assert_eq!(recorded[2].operation(), "list_streams");
+    assert_eq!(recorded[2].basin(), Some(basin_name.as_ref()));
+    assert_eq!(recorded[2].stream(), None);
+    assert_eq!(recorded[2].attempt(), 1);
+    assert_eq!(recorded[2].max_attempts(), Some(3));
+    assert_eq!(recorded[3].operation(), "list_streams");
+    assert_eq!(recorded[3].attempt(), 2);
+
+    // unbounded unary read: 4 retry events with max_attempts == None and attempt 1..=4
+    for (idx, ev) in recorded[4..8].iter().enumerate() {
+        assert_eq!(ev.operation(), "read");
+        assert_eq!(ev.basin(), Some(basin_name.as_ref()));
+        assert_eq!(ev.stream(), Some(stream_name.as_ref()));
+        assert_eq!(ev.attempt(), (idx + 1) as u32);
+        assert_eq!(ev.max_attempts(), None);
+        assert!(ev.error().has_no_side_effects());
+    }
+
+    // 2. Derived handle override inherits parent callback when unset, and overrides without
+    //    affecting sibling handles (C13).
+    let inherit_server = MockH2Server::from_responses([
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"p"}"#),
+        CannedResponse::new(200, r#"{"tail":{"seq_num":1,"timestamp":10}}"#),
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"c"}"#),
+        CannedResponse::new(200, r#"{"tail":{"seq_num":2,"timestamp":20}}"#),
+    ])
+    .await;
+    let parent_events = Arc::new(AtomicUsize::new(0));
+    let child_events = Arc::new(AtomicUsize::new(0));
+    let base_stream = inherit_server.stream(
+        RetryConfig::new()
+            .with_max_attempts(3)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO)
+            .with_on_retry({
+                let n = parent_events.clone();
+                move |_| {
+                    n.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+    );
+    let inherited = base_stream
+        .with_retry(RetryConfig::new().with_max_attempts(2))
+        .unwrap();
+    let overridden = base_stream
+        .with_retry(RetryConfig::new().with_on_retry({
+            let n = child_events.clone();
+            move |_| {
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+        }))
+        .unwrap();
+    assert_eq!(inherited.check_tail().await.unwrap().seq_num, 1);
+    assert_eq!(overridden.check_tail().await.unwrap().seq_num, 2);
+    assert_eq!(parent_events.load(Ordering::SeqCst), 1);
+    assert_eq!(child_events.load(Ordering::SeqCst), 1);
+
+    // 3. Panicking callback is caught and ignored; retry still succeeds (T11).
+    let panic_server = MockH2Server::from_responses([
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"transient"}"#),
+        CannedResponse::new(200, r#"{"tail":{"seq_num":42,"timestamp":100}}"#),
+    ])
+    .await;
+    let panic_stream = panic_server.stream(
+        RetryConfig::new()
+            .with_max_attempts(2)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO)
+            .with_on_retry(|_| panic!("observer bug")),
+    );
+    assert_eq!(panic_stream.check_tail().await.unwrap().seq_num, 42);
+
+    // 4. Closing the client inside on_retry aborts immediately without sleeping or retrying.
+    let close_server = MockH2Server::from_responses([CannedResponse::new(
+        503,
+        r#"{"code":"unavailable","message":"close-me"}"#,
+    )
+    .with_header("retry-after-ms", "30000")])
+    .await;
+    let client_slot: Arc<Mutex<Option<S2>>> = Arc::new(Mutex::new(None));
+    let close_client = close_server.client(
+        RetryConfig::new()
+            .with_max_attempts(3)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO)
+            .with_on_retry({
+                let slot = client_slot.clone();
+                move |_| {
+                    if let Some(c) = slot.lock().unwrap().as_ref() {
+                        c.close();
+                    }
+                }
+            }),
+    );
+    *client_slot.lock().unwrap() = Some(close_client.clone());
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        close_client
+            .basin(basin_name)
+            .stream(stream_name)
+            .check_tail(),
+    )
+    .await
+    .expect("closing client inside on_retry must abort without sleeping")
+    .unwrap_err();
+    assert!(matches!(err, ReadError::Aborted(_)), "{err:?}");
+    assert_eq!(close_server.request_count(), 1);
+}
+
+// spec: r1 T11, T5a, T5b, T6, T9
+#[tokio::test]
+async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
+    use s2_sdk::types::{ReadRetryPolicy, RetryEvent};
+
+    let (basin_name, stream_name) = test_basin_and_stream();
+
+    // 1. ReadSession with Unbounded: fires on transient errors (max_attempts == None), resets
+    //    attempt counter after progress (T5a), never fires on T6a reconnect advice or T6b
+    //    server_draining after progress, and DOES fire on server_draining without progress (T6).
+    let read_req_num = Arc::new(AtomicUsize::new(0));
+    let read_server = MockH2Server::start({
+        let n = read_req_num.clone();
+        move |_conn_id, _req, respond| {
+            let n = n.clone();
+            async move {
+                match n.fetch_add(1, Ordering::SeqCst) + 1 {
+                    // Req 1 & 2: 503 unavailable -> on_retry attempts 1, 2
+                    1 | 2 => send_json(respond, 503, r#"{"code":"unavailable","message":"down"}"#),
+                    // Req 3: progress (seq 0) + reconnect_advised -> T6a planned handover (NO
+                    // event)
+                    3 => {
+                        if let Some(mut s2s) = S2sResponder::open(respond) {
+                            s2s.send_regular(&proto_read_batch_records(&[0], Some(1)), true, true);
+                        }
+                    }
+                    // Req 4: progress (seq 1) + server_draining -> T6b planned handover (NO event)
+                    4 => {
+                        if let Some(mut s2s) = S2sResponder::open(respond) {
+                            s2s.send_regular(
+                                &proto_read_batch_records(&[1], Some(2)),
+                                false,
+                                false,
+                            );
+                            s2s.send_terminal(
+                                503,
+                                br#"{"code":"server_draining","message":"draining"}"#,
+                            );
+                        }
+                    }
+                    // Req 5: immediate server_draining without progress -> counts as retry (attempt
+                    // 1)
+                    5 => {
+                        if let Some(mut s2s) = S2sResponder::open(respond) {
+                            s2s.send_terminal(
+                                503,
+                                br#"{"code":"server_draining","message":"draining-no-progress"}"#,
+                            );
+                        }
+                    }
+                    // Req 6: deliver seq 2 and finish bounded count=3
+                    _ => {
+                        if let Some(mut s2s) = S2sResponder::open(respond) {
+                            s2s.send_regular(&proto_read_batch_records(&[2], Some(3)), false, true);
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let read_events = Arc::new(Mutex::new(Vec::<RetryEvent>::new()));
+    let mut rs = read_server
+        .stream(
+            RetryConfig::new()
+                .with_max_attempts(2)
+                .with_min_base_delay(Duration::ZERO)
+                .with_max_base_delay(Duration::ZERO)
+                .with_on_retry({
+                    let events = read_events.clone();
+                    move |e| events.lock().unwrap().push(e.clone())
+                }),
+        )
+        .read_session(
+            ReadInput::new(ReadStart::SeqNum(0))
+                .with_count(3)
+                .with_retry_policy(ReadRetryPolicy::Unbounded),
+        )
+        .unwrap();
+
+    for expected_seq in 0u64..3 {
+        assert_eq!(rs.next().await.unwrap().unwrap().seq_num, expected_seq);
+    }
+    assert!(rs.next().await.is_none());
+
+    let recorded = read_events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3, "read session events: {recorded:?}");
+    assert_eq!(recorded[0].operation(), "read_session");
+    assert_eq!(recorded[0].basin(), Some(basin_name.as_ref()));
+    assert_eq!(recorded[0].stream(), Some(stream_name.as_ref()));
+    assert_eq!(recorded[0].attempt(), 1);
+    assert_eq!(recorded[0].max_attempts(), None);
+    assert_eq!(recorded[1].attempt(), 2);
+    assert_eq!(recorded[1].max_attempts(), None);
+    // After progress + planned handovers, immediate server_draining resets to attempt 1.
+    assert_eq!(recorded[2].attempt(), 1);
+    assert_eq!(recorded[2].max_attempts(), None);
+    assert_eq!(
+        recorded[2].error().server_error().unwrap().code.as_deref(),
+        Some("server_draining")
+    );
+
+    // 2. ReadSession: closing client inside on_retry aborts immediately without sleeping; panicking
+    //    callback still retries.
+    let rs_panic_server = MockH2Server::from_responses([
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"retry"}"#),
+        CannedResponse::new(
+            200,
+            encode_s2s_regular_frame(&proto_read_batch(0, 1), false),
+        )
+        .with_header("content-type", "s2s/proto"),
+    ])
+    .await;
+    let mut rs_panic = rs_panic_server
+        .stream(
+            RetryConfig::new()
+                .with_max_attempts(2)
+                .with_min_base_delay(Duration::ZERO)
+                .with_max_base_delay(Duration::ZERO)
+                .with_on_retry(|_| panic!("read observer panic")),
+        )
+        .read_batch_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
+        .unwrap();
+    assert_eq!(rs_panic.next().await.unwrap().unwrap().records.len(), 1);
+
+    let rs_close_server = MockH2Server::from_responses([CannedResponse::new(
+        503,
+        r#"{"code":"unavailable","message":"close"}"#,
+    )
+    .with_header("retry-after-ms", "30000")])
+    .await;
+    let rs_client_slot: Arc<Mutex<Option<S2>>> = Arc::new(Mutex::new(None));
+    let rs_close_client = rs_close_server.client(
+        RetryConfig::new()
+            .with_max_attempts(3)
+            .with_min_base_delay(Duration::ZERO)
+            .with_max_base_delay(Duration::ZERO)
+            .with_on_retry({
+                let slot = rs_client_slot.clone();
+                move |_| {
+                    if let Some(c) = slot.lock().unwrap().as_ref() {
+                        c.close();
+                    }
+                }
+            }),
+    );
+    *rs_client_slot.lock().unwrap() = Some(rs_close_client.clone());
+    let mut rs_close = rs_close_client
+        .basin(basin_name.clone())
+        .stream(stream_name.clone())
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), rs_close.next())
+        .await
+        .expect("closing client in read session on_retry must abort immediately")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, ReadError::Aborted(_)), "{err:?}");
+    assert_eq!(rs_close_server.request_count(), 1);
+
+    // 3. AppendSession & Producer: fires with operation == "producer" / "append_session", resets
+    //    attempt on ack (T5a), never fires on T6a handover, T6b draining-with-progress, or T9
+    //    dropped idle ending.
+    let append_req_num = Arc::new(AtomicUsize::new(0));
+    let append_server = MockH2Server::start({
+        let n = append_req_num.clone();
+        move |_conn_id, req, respond| {
+            let n = n.clone();
+            async move {
+                match n.fetch_add(1, Ordering::SeqCst) + 1 {
+                    // Req 1: 503 unavailable -> on_retry attempt 1
+                    1 => send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#),
+                    // Req 2: ack batch 0, then drop idle stream (T9 dropped idle ending -> NO
+                    // event)
+                    2 => {
+                        let Some(mut s2s) = S2sResponder::open(respond) else {
+                            return;
+                        };
+                        let mut body = req.into_body();
+                        let _ = body.data().await;
+                        s2s.send_ack(0, 1, false, false);
+                        // Wait briefly so client observes ack with no batch in flight, then EOF.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        s2s.send_eof();
+                    }
+                    // Req 3: ack batch 1 with reconnect_advised -> T6a handover (NO event)
+                    3 => {
+                        let Some(mut s2s) = S2sResponder::open(respond) else {
+                            return;
+                        };
+                        let mut body = req.into_body();
+                        let _ = body.data().await;
+                        s2s.send_ack(1, 2, true, true);
+                    }
+                    // Req 4: 503 unavailable -> on_retry attempt 1 (budget reset by prior acks)
+                    4 => send_json(respond, 503, r#"{"code":"unavailable","message":"busy-2"}"#),
+                    // Req 5: ack batch 2 and finish
+                    _ => {
+                        let Some(mut s2s) = S2sResponder::open(respond) else {
+                            return;
+                        };
+                        let mut body = req.into_body();
+                        let _ = body.data().await;
+                        s2s.send_ack(2, 3, false, false);
+                        let _ = drain_body(&mut body).await;
+                        s2s.send_eof();
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let prod_events = Arc::new(Mutex::new(Vec::<RetryEvent>::new()));
+    let producer = append_server
+        .stream(
+            RetryConfig::new()
+                .with_max_attempts(3)
+                .with_min_base_delay(Duration::ZERO)
+                .with_max_base_delay(Duration::ZERO)
+                .with_on_retry({
+                    let events = prod_events.clone();
+                    move |e| events.lock().unwrap().push(e.clone())
+                }),
+        )
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+
+    let t0 = producer.submit(AppendRecord::new("r0")).await.unwrap();
+    assert_eq!(t0.await.unwrap().seq_num, 0);
+    // Let req 2's idle EOF land (T9 dropped idle ending).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t1 = producer.submit(AppendRecord::new("r1")).await.unwrap();
+    assert_eq!(t1.await.unwrap().seq_num, 1);
+    let t2 = producer.submit(AppendRecord::new("r2")).await.unwrap();
+    assert_eq!(t2.await.unwrap().seq_num, 2);
+    producer.close().await.unwrap();
+
+    let recorded = prod_events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "producer events: {recorded:?}");
+    for ev in &recorded {
+        assert_eq!(ev.operation(), "producer");
+        assert_eq!(ev.basin(), Some(basin_name.as_ref()));
+        assert_eq!(ev.stream(), Some(stream_name.as_ref()));
+        assert_eq!(ev.attempt(), 1);
+        assert_eq!(ev.max_attempts(), Some(3));
+    }
+
+    // 4. Producer: panicking callback does not kill background worker; callback inspecting session
+    //    state and calling `producer.abort()` does not deadlock and aborts immediately.
+    let panic_append_server = MockH2Server::start({
+        let count = Arc::new(AtomicUsize::new(0));
+        move |_conn_id, req, respond| {
+            let count = count.clone();
+            async move {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#);
+                } else if let Some(mut s2s) = S2sResponder::open(respond) {
+                    let mut body = req.into_body();
+                    let _ = body.data().await;
+                    s2s.send_ack(0, 1, false, true);
+                }
+            }
+        }
+    })
+    .await;
+    let panic_sess = panic_append_server
+        .stream(
+            RetryConfig::new()
+                .with_max_attempts(2)
+                .with_min_base_delay(Duration::ZERO)
+                .with_max_base_delay(Duration::ZERO)
+                .with_on_retry(|_| panic!("append worker observer panic")),
+        )
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let ack = panic_sess
+        .submit(sample_append_input())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(ack.end.seq_num, 1);
+    panic_sess.close().await.unwrap();
+
+    let abort_server = MockH2Server::start(|_conn_id, _req, mut respond| async move {
+        let resp = http::Response::builder()
+            .status(503)
+            .header("content-type", "application/json")
+            .header("retry-after-ms", "30000")
+            .body(())
+            .unwrap();
+        if let Ok(mut send) = respond.send_response(resp, false) {
+            let _ = send.send_data(
+                Bytes::from_static(br#"{"code":"unavailable","message":"abort-me"}"#),
+                true,
+            );
+        }
+    })
+    .await;
+    let prod_slot: Arc<Mutex<Option<Arc<Producer>>>> = Arc::new(Mutex::new(None));
+    let observed_in_cb = Arc::new(Mutex::new(None::<(bool, usize)>));
+    let abort_prod = Arc::new(
+        abort_server
+            .stream(
+                RetryConfig::new()
+                    .with_max_attempts(3)
+                    .with_min_base_delay(Duration::ZERO)
+                    .with_max_base_delay(Duration::ZERO)
+                    .with_on_retry({
+                        let slot = prod_slot.clone();
+                        let obs = observed_in_cb.clone();
+                        move |_| {
+                            if let Some(p) = slot.lock().unwrap().as_ref() {
+                                *obs.lock().unwrap() = Some((p.is_open(), p.unacked_records()));
+                                p.abort();
+                            }
+                        }
+                    }),
+            )
+            .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+            .unwrap(),
+    );
+    *prod_slot.lock().unwrap() = Some(Arc::clone(&abort_prod));
+
+    let ticket = abort_prod.submit(AppendRecord::new("x")).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), abort_prod.flush())
+        .await
+        .expect("aborting producer inside on_retry must not deadlock or sleep")
+        .unwrap_err();
+    assert!(matches!(err, AppendError::Aborted(_)), "{err:?}");
+    assert!(ticket.await.is_err());
+    assert_eq!(*observed_in_cb.lock().unwrap(), Some((true, 1)));
+    assert_eq!(abort_server.request_count(), 1);
 }
