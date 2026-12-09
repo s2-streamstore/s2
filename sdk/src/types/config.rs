@@ -964,15 +964,17 @@ impl RetryConfig {
     /// Applies to unary calls, [`ReadSession`](crate::session::ReadSession),
     /// [`ReadBatchSession`](crate::session::ReadBatchSession),
     /// [`AppendSession`](crate::session::AppendSession), and
-    /// [`Producer`](crate::producer::Producer), and is inherited by derived handles when left
-    /// unset (`C13`).
+    /// [`Producer`](crate::producer::Producer). Inherited by derived handles when left unset
+    /// (`C13`), and replaces (rather than chains) any parent callback when set on a derived
+    /// handle; pass a no-op closure (`|_| {}`) to silence an inherited callback.
     ///
-    /// Invoked before sleeping for the backoff delay with no internal SDK locks held (so the
-    /// callback may inspect session state or close/abort the session or client). Never called for
-    /// final errors, planned handovers (`T6`), dropped idle append endings (`T9`), transparent
-    /// pooled-connection replacement (`C13`), or `wait` continuations (`R10d`). Panics inside the
-    /// callback are caught and ignored so a failing observer never aborts retries or crashes a
-    /// session.
+    /// Invoked inline on the polling or session worker task (including inside
+    /// `ReadSession::poll_next`) before sleeping for the backoff delay, with no internal SDK locks
+    /// held so the callback may inspect session state or close/abort the session or client.
+    /// Callbacks should remain fast and non-blocking. Never called for final errors, planned
+    /// handovers (`T6`), dropped idle append endings (`T9`), transparent pooled-connection
+    /// replacement (`C13`), or `wait` continuations (`R10d`). Panics inside the callback are caught
+    /// and ignored so a failing observer never aborts retries or crashes a session.
     pub fn with_on_retry(self, callback: impl Fn(&RetryEvent) + Send + Sync + 'static) -> Self {
         Self {
             on_retry: Some(Arc::new(callback)),
