@@ -20,7 +20,7 @@ use prost::Message;
 use s2_api::v1::stream::{
     ReadEnd, ReadStart,
     proto::{AppendAck, ReadBatch},
-    s2s::{ChunkFrameDecoder, SessionMessage},
+    s2s::{ChunkFrameDecoder, CompressionAlgorithm, SessionMessage},
 };
 use s2_common::{basin::BASIN_HEADER, resources::PROVISION_RESULT_HEADER};
 use secrecy::ExposeSecret;
@@ -602,7 +602,7 @@ impl BaseClient {
         match msg {
             SessionMessage::Regular(data) => {
                 let frame_compression = data.compression();
-                if frame_compression != s2_api::v1::stream::s2s::CompressionAlgorithm::None
+                if frame_compression != CompressionAlgorithm::None
                     && frame_compression != self.inner.compression.into_api()
                 {
                     return Err(E::from(ProtocolError::new_with_context(

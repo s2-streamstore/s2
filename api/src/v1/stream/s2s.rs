@@ -61,7 +61,6 @@ const FLAG_TERMINAL: u8 = 0b1000_0000;
 const FLAG_COMPRESSION_MASK: u8 = 0b0110_0000;
 const FLAG_COMPRESSION_SHIFT: u8 = 5;
 const FLAG_RECONNECT_ADVISED: u8 = 0b0001_0000;
-#[cfg(any(feature = "gzip", feature = "zstd"))]
 const FRAME_MIN_SLACK_BYTES: usize = 64;
 
 fn check_encode_payload_len(len: usize) -> std::io::Result<()> {
@@ -84,6 +83,19 @@ fn check_decode_payload_len(len: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(all(feature = "gzip", feature = "zstd")))]
+fn unsupported_compression(algorithm: CompressionAlgorithm) -> std::io::Error {
+    let name = match algorithm {
+        CompressionAlgorithm::Gzip => "gzip",
+        CompressionAlgorithm::Zstd => "zstd",
+        CompressionAlgorithm::None => "none",
+    };
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("{name} compression is not enabled"),
+    )
+}
+
 /// Compress `raw` immediately after `prefix` in a single fallibly-allocated output buffer.
 ///
 /// Returns `Ok(Some(out))` with excess pre-allocated capacity trimmed when compression strictly
@@ -97,45 +109,27 @@ fn compress_if_smaller(
     let result: std::io::Result<Option<Vec<u8>>> = match algorithm {
         #[cfg(feature = "gzip")]
         CompressionAlgorithm::Gzip => compression::gzip_if_smaller(raw, prefix),
-        #[cfg(not(feature = "gzip"))]
-        CompressionAlgorithm::Gzip => {
-            let _ = (raw, prefix);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "gzip compression is not enabled",
-            ))
-        }
         #[cfg(feature = "zstd")]
         CompressionAlgorithm::Zstd => compression::zstd_if_smaller(raw, prefix),
-        #[cfg(not(feature = "zstd"))]
-        CompressionAlgorithm::Zstd => {
-            let _ = (raw, prefix);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "zstd compression is not enabled",
-            ))
-        }
         CompressionAlgorithm::None => unreachable!("caller handles uncompressed payloads"),
-    };
-    #[cfg(any(feature = "gzip", feature = "zstd"))]
-    {
-        let mut out = match result {
-            Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        if let Some(buf) = out.as_mut() {
-            debug_assert!(buf.len() - prefix.len() <= MAX_FRAME_PAYLOAD_BYTES);
-            // Trim excess pre-allocated capacity when compression ratio is high so inflight frames
-            // don't pin an uncompressed-sized allocation while awaiting acknowledgement.
-            compression::trim_excess_capacity(buf, FRAME_MIN_SLACK_BYTES);
+        #[cfg(not(all(feature = "gzip", feature = "zstd")))]
+        other => {
+            let _ = (raw, prefix);
+            Err(unsupported_compression(other))
         }
-        Ok(out)
+    };
+    let mut out = match result {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if let Some(buf) = out.as_mut() {
+        debug_assert!(buf.len() - prefix.len() <= MAX_FRAME_PAYLOAD_BYTES);
+        // Trim excess pre-allocated capacity when compression ratio is high so inflight frames
+        // don't pin an uncompressed-sized allocation while awaiting acknowledgement.
+        compression::trim_excess_capacity(buf, FRAME_MIN_SLACK_BYTES);
     }
-    #[cfg(not(any(feature = "gzip", feature = "zstd")))]
-    {
-        result
-    }
+    Ok(out)
 }
 
 #[cfg(any(feature = "gzip", feature = "zstd"))]
@@ -306,11 +300,6 @@ impl CompressedData {
                 let mut decoder = compression::GzipDecoder::new(&self.payload[..]);
                 read_to_end_limited(&mut decoder, fallback_capacity())
             }
-            #[cfg(not(feature = "gzip"))]
-            CompressionAlgorithm::Gzip => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "gzip compression is not enabled",
-            )),
             #[cfg(feature = "zstd")]
             CompressionAlgorithm::Zstd => {
                 if let Some(&first) = self.payload.first() {
@@ -327,11 +316,8 @@ impl CompressedData {
                 let decoder = compression::ZstdDecoder::new(&self.payload[..])?;
                 read_to_end_limited(decoder, capacity)
             }
-            #[cfg(not(feature = "zstd"))]
-            CompressionAlgorithm::Zstd => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "zstd compression is not enabled",
-            )),
+            #[cfg(not(all(feature = "gzip", feature = "zstd")))]
+            other => Err(unsupported_compression(other)),
         }
     }
 
@@ -993,11 +979,35 @@ mod test {
 
         match decoded {
             SessionMessage::Regular(data) => {
-                assert_eq!(data.compression, CompressionAlgorithm::None);
+                assert_eq!(data.compression(), CompressionAlgorithm::None);
                 let restored = data.try_into_proto::<TestProto>().unwrap();
                 assert_eq!(restored, proto);
             }
             SessionMessage::Terminal(_) => panic!("expected regular message"),
+        }
+    }
+
+    #[cfg(not(all(feature = "gzip", feature = "zstd")))]
+    #[test]
+    fn disabled_compression_returns_unsupported() {
+        let proto = TestProto::new(vec![b'a'; COMPRESSION_THRESHOLD_BYTES * 2]);
+        let disabled = vec![
+            #[cfg(not(feature = "gzip"))]
+            CompressionAlgorithm::Gzip,
+            #[cfg(not(feature = "zstd"))]
+            CompressionAlgorithm::Zstd,
+        ];
+        for algo in disabled {
+            let err = encode_regular_frame(algo, &proto).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+            let frame = CompressedData {
+                compression: algo,
+                reconnect_advised: false,
+                payload: Bytes::from_static(b"payload"),
+            };
+            let err = frame.decompressed().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         }
     }
 

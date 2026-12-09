@@ -1223,36 +1223,15 @@ async fn spec_vectors_s2s_frames() {
 
         // 2. Replay the ending bytes through a real ReadSession so terminal/error parsing goes
         //    through the SDK's real ReadError::from_terminal_message & stream decoder!
-        #[allow(clippy::needless_late_init)]
-        let replay_stream;
-        #[cfg(feature = "gzip")]
-        if case.name.contains("gzip") {
-            replay_stream = &stream_gzip;
-        } else {
+        let replay_stream = [
+            #[cfg(feature = "gzip")]
+            ("gzip", &stream_gzip),
             #[cfg(feature = "zstd")]
-            if case.name.contains("zstd") {
-                replay_stream = &stream_zstd;
-            } else {
-                replay_stream = &stream_none;
-            }
-            #[cfg(not(feature = "zstd"))]
-            {
-                replay_stream = &stream_none;
-            }
-        }
-        #[cfg(not(feature = "gzip"))]
-        {
-            #[cfg(feature = "zstd")]
-            if case.name.contains("zstd") {
-                replay_stream = &stream_zstd;
-            } else {
-                replay_stream = &stream_none;
-            }
-            #[cfg(not(feature = "zstd"))]
-            {
-                replay_stream = &stream_none;
-            }
-        }
+            ("zstd", &stream_zstd),
+        ]
+        .into_iter()
+        .find_map(|(needle, s): (&str, &_)| case.name.contains(needle).then_some(s))
+        .unwrap_or(&stream_none);
 
         *pending_wire.lock().unwrap() = Bytes::copy_from_slice(&wire[end_slice_offset..]);
         let mut sess = replay_stream

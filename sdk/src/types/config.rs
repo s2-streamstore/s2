@@ -527,19 +527,18 @@ impl S2Endpoints {
 
 /// Compression algorithm for request and response bodies (`C6`).
 ///
-/// Each setting governs both directions: requests advertise only the configured
-/// encoding in `Accept-Encoding` (`identity`, `gzip`, or `zstd`), and responses
-/// and session frames accept only uncompressed (`identity`) payloads plus the
-/// configured algorithm.
+/// Requests advertise only the configured encoding in `Accept-Encoding`
+/// (`identity`, `gzip`, or `zstd`), and responses and session frames accept
+/// only uncompressed (`identity`) payloads plus the configured algorithm.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Compression {
     /// No compression (`Accept-Encoding: identity`; only uncompressed responses
     /// and session frames are accepted).
     #[default]
     None,
-    /// Gzip compression. Requires the optional `gzip` Cargo feature on `s2-sdk`.
+    /// Gzip compression (requires the optional `gzip` Cargo feature).
     Gzip,
-    /// Zstd compression. Requires the `zstd` Cargo feature on `s2-sdk` (enabled by default).
+    /// Zstd compression (requires the default `zstd` Cargo feature).
     Zstd,
 }
 
@@ -559,16 +558,12 @@ impl Compression {
             Self::None => Ok(()),
             #[cfg(feature = "gzip")]
             Self::Gzip => Ok(()),
-            #[cfg(not(feature = "gzip"))]
-            Self::Gzip => Err(ValidationError::new(
-                "gzip compression requires the `gzip` feature on `s2-sdk`",
-            )),
             #[cfg(feature = "zstd")]
             Self::Zstd => Ok(()),
-            #[cfg(not(feature = "zstd"))]
-            Self::Zstd => Err(ValidationError::new(
-                "zstd compression requires the `zstd` feature on `s2-sdk`",
-            )),
+            #[cfg(not(all(feature = "gzip", feature = "zstd")))]
+            other => Err(ValidationError::new(format!(
+                "{other} compression requires the `{other}` feature on `s2-sdk`"
+            ))),
         }
     }
 

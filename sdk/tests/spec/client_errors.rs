@@ -93,7 +93,8 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
     let zstd_body = zstd_bytes(br#"{"code":"unavailable","message":"busy"}"#);
 
     // 1. Under `Compression::None`, only `identity` is accepted: `identity` error bodies decode,
-    //    while `gzip`, `zstd`, and `br` error bodies fall back to plain `ServerError` (`E2`).
+    //    while `gzip`, `zstd`, and `br` error bodies (on both unary calls and session handshakes)
+    //    fall back to plain `ServerError` (`C6`, `E2`).
     let none_server = MockH2Server::from_responses([
         CannedResponse::new(503, plain_draining.clone())
             .with_header("content-encoding", "identity"),
@@ -101,6 +102,7 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
         CannedResponse::new(503, zstd_body.clone()).with_header("content-encoding", "zstd"),
         CannedResponse::new(502, Bytes::from_static(b"brotli bytes"))
             .with_header("content-encoding", "br"),
+        CannedResponse::new(503, gzip_body.clone()).with_header("content-encoding", "gzip"),
     ])
     .await;
     let none_stream = none_server
@@ -130,121 +132,26 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
         assert!(!err.has_no_side_effects());
     }
 
-    // 2. Under `Compression::Gzip`, `gzip` error bodies decode, while `zstd` and corrupt `gzip`
-    //    fall back to plain `ServerError` (`C6`, `E2`).
-    #[cfg(feature = "gzip")]
-    {
-        let gzip_err_server = MockH2Server::from_responses([
-            CannedResponse::new(503, gzip_body.clone()).with_header("content-encoding", "gzip"),
-            CannedResponse::new(503, zstd_body.clone()).with_header("content-encoding", "zstd"),
-            CannedResponse::new(500, Bytes::from_static(b"not valid gzip bytes"))
-                .with_header("content-encoding", "gzip"),
-        ])
-        .await;
-        let gzip_err_stream = gzip_err_server.stream_with(|cfg| {
-            cfg.with_compression(Compression::Gzip)
-                .with_retry(no_retry_config())
-        });
+    // Non-2xx session handshake with an unconfigured `Content-Encoding` also falls back to plain
+    // `ServerError` (`StreamingResponse::into_bytes_with_retire_handle`).
+    let mut rs = none_stream
+        .read_session(ReadInput::new(ReadStart::TAIL))
+        .unwrap();
+    let err = rs.next().await.unwrap().unwrap_err();
+    let ReadError::Server(se) = &err else {
+        panic!("expected plain ServerError for unconfigured session handshake error, got {err:?}");
+    };
+    assert_eq!(se.status.as_u16(), 503);
+    assert_eq!(se.code, None);
+    assert_eq!(se.message, "503");
 
-        let err = gzip_err_stream
-            .append(sample_append_input())
-            .await
-            .unwrap_err();
-        let AppendError::Server(se) = &err else {
-            panic!("expected ServerError, got {err:?}");
-        };
-        assert_eq!(se.status.as_u16(), 503);
-        assert_eq!(se.code.as_deref(), Some("server_draining"));
-        assert_eq!(se.message, "draining");
-        assert!(err.is_retryable());
-        assert!(err.has_no_side_effects());
-
-        let err = gzip_err_stream
-            .append(sample_append_input())
-            .await
-            .unwrap_err();
-        let AppendError::Server(se) = &err else {
-            panic!("expected plain ServerError for zstd under gzip, got {err:?}");
-        };
-        assert_eq!(se.status.as_u16(), 503);
-        assert_eq!(se.code, None);
-        assert_eq!(se.message, "503");
-
-        let err = gzip_err_stream
-            .append(sample_append_input())
-            .await
-            .unwrap_err();
-        let AppendError::Server(se) = &err else {
-            panic!("expected ServerError on corrupt gzip error body, got {err:?}");
-        };
-        assert_eq!(se.status.as_u16(), 500);
-        assert_eq!(se.code, None);
-        assert_eq!(se.message, "500");
-        assert!(err.is_retryable());
-        assert!(!err.has_no_side_effects());
-    }
-
-    // 3. Under `Compression::Zstd`, `zstd` error bodies decode, while `gzip` and corrupt `zstd`
-    //    fall back to plain `ServerError` (`C6`, `E2`).
-    #[cfg(feature = "zstd")]
-    {
-        let zstd_err_server = MockH2Server::from_responses([
-            CannedResponse::new(503, zstd_body.clone()).with_header("content-encoding", "zstd"),
-            CannedResponse::new(503, gzip_body.clone()).with_header("content-encoding", "gzip"),
-            CannedResponse::new(500, Bytes::from_static(b"not valid zstd bytes"))
-                .with_header("content-encoding", "zstd"),
-        ])
-        .await;
-        let zstd_err_stream = zstd_err_server.stream_with(|cfg| {
-            cfg.with_compression(Compression::Zstd)
-                .with_retry(no_retry_config())
-        });
-
-        let err = zstd_err_stream
-            .append(sample_append_input())
-            .await
-            .unwrap_err();
-        let AppendError::Server(se) = &err else {
-            panic!("expected ServerError, got {err:?}");
-        };
-        assert_eq!(se.status.as_u16(), 503);
-        assert_eq!(se.code.as_deref(), Some("unavailable"));
-        assert_eq!(se.message, "busy");
-        assert!(err.is_retryable());
-        assert!(!err.has_no_side_effects());
-
-        let err = zstd_err_stream
-            .append(sample_append_input())
-            .await
-            .unwrap_err();
-        let AppendError::Server(se) = &err else {
-            panic!("expected plain ServerError for gzip under zstd, got {err:?}");
-        };
-        assert_eq!(se.status.as_u16(), 503);
-        assert_eq!(se.code, None);
-        assert_eq!(se.message, "503");
-
-        let err = zstd_err_stream
-            .append(sample_append_input())
-            .await
-            .unwrap_err();
-        let AppendError::Server(se) = &err else {
-            panic!("expected ServerError on corrupt zstd error body, got {err:?}");
-        };
-        assert_eq!(se.status.as_u16(), 500);
-        assert_eq!(se.code, None);
-        assert_eq!(se.message, "500");
-        assert!(err.is_retryable());
-        assert!(!err.has_no_side_effects());
-    }
-
-    // 4. Strict C6 on 2xx unary responses and s2s session frames: unexpected encodings fail with
+    // 2. Strict C6 on 2xx unary responses and s2s session frames: unexpected encodings fail with
     //    `ProtocolError` (`T9`).
     let proto_ack_bytes = proto_append_ack(0, 1);
     let gzip_ack = gzip_bytes(&proto_ack_bytes);
     let zstd_ack = zstd_bytes(&proto_ack_bytes);
     let strict_unary_server = MockH2Server::from_responses([
-        CannedResponse::new(200, Bytes::from(proto_ack_bytes.clone()))
+        CannedResponse::new(200, Bytes::from(proto_ack_bytes))
             .with_header("content-type", "application/protobuf")
             .with_header("content-encoding", "identity"),
         CannedResponse::new(200, gzip_ack.clone())
@@ -315,23 +222,116 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
         assert!(matches!(rs.next().await, Some(Err(ReadError::Protocol(_)))));
     }
 
-    #[cfg(feature = "gzip")]
-    {
-        let gzip_unary_server = MockH2Server::from_responses([
-            CannedResponse::new(200, gzip_ack.clone())
-                .with_header("content-type", "application/protobuf")
-                .with_header("content-encoding", "gzip"),
-            CannedResponse::new(200, zstd_ack.clone())
-                .with_header("content-type", "application/protobuf")
-                .with_header("content-encoding", "zstd"),
+    // 3. Per-codec strict C6 checks for each enabled codec: matching error bodies, 2xx responses,
+    //    and s2s frames decode; the other codec and corrupt error bodies fail or fall back (`E2`,
+    //    `T9`).
+    #[allow(dead_code)]
+    struct CodecCase {
+        compression: Compression,
+        encoding: &'static str,
+        other_encoding: &'static str,
+        s2s_bits: u8,
+        err_body: Bytes,
+        err_code: &'static str,
+        err_msg: &'static str,
+        err_definite: bool,
+        other_err_body: Bytes,
+        ack_body: Bytes,
+        other_ack_body: Bytes,
+        s2s_frame: Bytes,
+        other_s2s_frame: Bytes,
+    }
+    let enabled_codecs: Vec<CodecCase> = vec![
+        #[cfg(feature = "gzip")]
+        CodecCase {
+            compression: Compression::Gzip,
+            encoding: "gzip",
+            other_encoding: "zstd",
+            s2s_bits: 2,
+            err_body: gzip_body.clone(),
+            err_code: "server_draining",
+            err_msg: "draining",
+            err_definite: true,
+            other_err_body: zstd_body.clone(),
+            ack_body: gzip_ack.clone(),
+            other_ack_body: zstd_ack.clone(),
+            s2s_frame: gzip_s2s_frame.clone(),
+            other_s2s_frame: zstd_s2s_frame.clone(),
+        },
+        #[cfg(feature = "zstd")]
+        CodecCase {
+            compression: Compression::Zstd,
+            encoding: "zstd",
+            other_encoding: "gzip",
+            s2s_bits: 1,
+            err_body: zstd_body.clone(),
+            err_code: "unavailable",
+            err_msg: "busy",
+            err_definite: false,
+            other_err_body: gzip_body.clone(),
+            ack_body: zstd_ack.clone(),
+            other_ack_body: gzip_ack.clone(),
+            s2s_frame: zstd_s2s_frame.clone(),
+            other_s2s_frame: gzip_s2s_frame.clone(),
+        },
+    ];
+    let _ = (&gzip_body, &zstd_body, &gzip_ack, &zstd_ack);
+
+    for case in &enabled_codecs {
+        let err_server = MockH2Server::from_responses([
+            CannedResponse::new(503, case.err_body.clone())
+                .with_header("content-encoding", case.encoding),
+            CannedResponse::new(503, case.other_err_body.clone())
+                .with_header("content-encoding", case.other_encoding),
+            CannedResponse::new(500, Bytes::from_static(b"not valid compressed bytes"))
+                .with_header("content-encoding", case.encoding),
         ])
         .await;
-        let gzip_u = gzip_unary_server.stream_with(|cfg| {
-            cfg.with_compression(Compression::Gzip)
+        let err_stream = err_server.stream_with(|cfg| {
+            cfg.with_compression(case.compression)
+                .with_retry(no_retry_config())
+        });
+
+        let err = err_stream.append(sample_append_input()).await.unwrap_err();
+        let AppendError::Server(se) = &err else {
+            panic!("expected ServerError for {}, got {err:?}", case.encoding);
+        };
+        assert_eq!(se.status.as_u16(), 503);
+        assert_eq!(se.code.as_deref(), Some(case.err_code));
+        assert_eq!(se.message, case.err_msg);
+        assert!(err.is_retryable());
+        assert_eq!(err.has_no_side_effects(), case.err_definite);
+
+        for expected_status in [503u16, 500] {
+            let err = err_stream.append(sample_append_input()).await.unwrap_err();
+            let AppendError::Server(se) = &err else {
+                panic!(
+                    "expected plain ServerError for {}, got {err:?}",
+                    case.encoding
+                );
+            };
+            assert_eq!(se.status.as_u16(), expected_status);
+            assert_eq!(se.code, None);
+            assert_eq!(se.message, expected_status.to_string());
+            assert!(err.is_retryable());
+            assert!(!err.has_no_side_effects());
+        }
+
+        let unary_server = MockH2Server::from_responses([
+            CannedResponse::new(200, case.ack_body.clone())
+                .with_header("content-type", "application/protobuf")
+                .with_header("content-encoding", case.encoding),
+            CannedResponse::new(200, case.other_ack_body.clone())
+                .with_header("content-type", "application/protobuf")
+                .with_header("content-encoding", case.other_encoding),
+        ])
+        .await;
+        let unary_stream = unary_server.stream_with(|cfg| {
+            cfg.with_compression(case.compression)
                 .with_retry(no_retry_config())
         });
         assert_eq!(
-            gzip_u
+            unary_stream
                 .append(sample_append_input())
                 .await
                 .unwrap()
@@ -340,74 +340,28 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
             1
         );
         assert!(matches!(
-            gzip_u.append(sample_append_input()).await,
+            unary_stream.append(sample_append_input()).await,
             Err(AppendError::Protocol(_))
         ));
 
-        let gzip_s2s = strict_s2s_server.stream_with(|cfg| {
-            cfg.with_compression(Compression::Gzip)
+        let s2s_stream = strict_s2s_server.stream_with(|cfg| {
+            cfg.with_compression(case.compression)
                 .with_retry(no_retry_config())
         });
-        *pending_s2s_frame.lock().unwrap() = gzip_s2s_frame.clone();
-        let mut rs = gzip_s2s
+        *pending_s2s_frame.lock().unwrap() = case.s2s_frame.clone();
+        let mut rs = s2s_stream
             .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
             .unwrap();
         assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
 
-        *pending_s2s_frame.lock().unwrap() = zstd_s2s_frame.clone();
-        let mut rs = gzip_s2s
+        *pending_s2s_frame.lock().unwrap() = case.other_s2s_frame.clone();
+        let mut rs = s2s_stream
             .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
             .unwrap();
         assert!(matches!(rs.next().await, Some(Err(ReadError::Protocol(_)))));
     }
 
-    #[cfg(feature = "zstd")]
-    {
-        let zstd_unary_server = MockH2Server::from_responses([
-            CannedResponse::new(200, zstd_ack)
-                .with_header("content-type", "application/protobuf")
-                .with_header("content-encoding", "zstd"),
-            CannedResponse::new(200, gzip_ack)
-                .with_header("content-type", "application/protobuf")
-                .with_header("content-encoding", "gzip"),
-        ])
-        .await;
-        let zstd_u = zstd_unary_server.stream_with(|cfg| {
-            cfg.with_compression(Compression::Zstd)
-                .with_retry(no_retry_config())
-        });
-        assert_eq!(
-            zstd_u
-                .append(sample_append_input())
-                .await
-                .unwrap()
-                .end
-                .seq_num,
-            1
-        );
-        assert!(matches!(
-            zstd_u.append(sample_append_input()).await,
-            Err(AppendError::Protocol(_))
-        ));
-
-        let zstd_s2s = strict_s2s_server.stream_with(|cfg| {
-            cfg.with_compression(Compression::Zstd)
-                .with_retry(no_retry_config())
-        });
-        *pending_s2s_frame.lock().unwrap() = zstd_s2s_frame;
-        let mut rs = zstd_s2s
-            .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
-            .unwrap();
-        assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
-
-        *pending_s2s_frame.lock().unwrap() = gzip_s2s_frame;
-        let mut rs = zstd_s2s
-            .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
-            .unwrap();
-        assert!(matches!(rs.next().await, Some(Err(ReadError::Protocol(_)))));
-    }
-
-    // 5. C6: Unary requests compress with configured encoding & advertise only that encoding
+    // 4. C6: Unary requests compress with configured encoding & advertise only that encoding
     //    (`identity` for `None`); session requests advertise the same `Accept-Encoding` and
     //    compress frames only when payload >= 1 KiB.
     let seen_unary = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
@@ -493,76 +447,38 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
     expected_session_ae.push(Some("identity".to_owned()));
     expected_session_comp.push(0);
 
-    #[cfg(feature = "gzip")]
-    {
-        let gzip_stream = make_compressed_stream(Compression::Gzip);
-        gzip_stream.append(sample_append_input()).await.unwrap();
-        gzip_stream
-            .append(incompressible_input.clone())
-            .await
-            .unwrap();
-        gzip_stream.append(large_input.clone()).await.unwrap();
-        // Gzip: < 1 KiB and incompressible >= 1 KiB omit Content-Encoding while advertising
-        // Accept-Encoding; compressible >= 1 KiB sends gzip.
+    for case in &enabled_codecs {
+        let stream = make_compressed_stream(case.compression);
+        stream.append(sample_append_input()).await.unwrap();
+        stream.append(incompressible_input.clone()).await.unwrap();
+        stream.append(large_input.clone()).await.unwrap();
+        // Below 1 KiB and incompressible >= 1 KiB omit Content-Encoding while advertising
+        // Accept-Encoding; compressible >= 1 KiB sends the configured encoding.
         expected_unary.extend([
-            (None, Some("gzip".to_owned())),
-            (None, Some("gzip".to_owned())),
-            (Some("gzip".to_owned()), Some("gzip".to_owned())),
+            (None, Some(case.encoding.to_owned())),
+            (None, Some(case.encoding.to_owned())),
+            (
+                Some(case.encoding.to_owned()),
+                Some(case.encoding.to_owned()),
+            ),
         ]);
 
-        let gzip_session = gzip_stream
-            .append_session(AppendSessionConfig::new())
-            .unwrap();
-        gzip_session
+        let session = stream.append_session(AppendSessionConfig::new()).unwrap();
+        session
             .submit(sample_append_input())
             .await
             .unwrap()
             .await
             .unwrap();
-        gzip_session
+        session
             .submit(large_input.clone())
             .await
             .unwrap()
             .await
             .unwrap();
-        gzip_session.close().await.unwrap();
-        expected_session_ae.push(Some("gzip".to_owned()));
-        expected_session_comp.extend([0, 2]);
-    }
-
-    #[cfg(feature = "zstd")]
-    {
-        let zstd_stream = make_compressed_stream(Compression::Zstd);
-        zstd_stream.append(sample_append_input()).await.unwrap();
-        zstd_stream
-            .append(incompressible_input.clone())
-            .await
-            .unwrap();
-        zstd_stream.append(large_input.clone()).await.unwrap();
-        expected_unary.extend([
-            (None, Some("zstd".to_owned())),
-            (None, Some("zstd".to_owned())),
-            (Some("zstd".to_owned()), Some("zstd".to_owned())),
-        ]);
-
-        let zstd_session = zstd_stream
-            .append_session(AppendSessionConfig::new())
-            .unwrap();
-        zstd_session
-            .submit(sample_append_input())
-            .await
-            .unwrap()
-            .await
-            .unwrap();
-        zstd_session
-            .submit(large_input.clone())
-            .await
-            .unwrap()
-            .await
-            .unwrap();
-        zstd_session.close().await.unwrap();
-        expected_session_ae.push(Some("zstd".to_owned()));
-        expected_session_comp.extend([0, 1]);
+        session.close().await.unwrap();
+        expected_session_ae.push(Some(case.encoding.to_owned()));
+        expected_session_comp.extend([0, case.s2s_bits]);
     }
     let _ = incompressible_input;
 

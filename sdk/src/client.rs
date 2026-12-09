@@ -553,10 +553,8 @@ pub(crate) struct StreamingResponse {
 }
 
 impl StreamingResponse {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        status: StatusCode,
-        headers: HeaderMap,
+        parts: http::response::Parts,
         recv: h2::RecvStream,
         send: Option<ResetOnDrop>,
         permit: RequestPermit,
@@ -567,8 +565,8 @@ impl StreamingResponse {
         let permit = Arc::new(permit);
         let send = send.map(|s| H2SendStream::new(s, permit.clone()));
         Self {
-            status,
-            headers,
+            status: parts.status,
+            headers: parts.headers,
             recv,
             send,
             permit,
@@ -1179,7 +1177,6 @@ fn with_origin_key<R>(uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
     f(&owned)
 }
 
-#[cfg(any(feature = "gzip", feature = "zstd"))]
 fn compress_body(
     body: Bytes,
     algorithm: Compression,
@@ -1187,54 +1184,26 @@ fn compress_body(
     if body.len() < compression::THRESHOLD_BYTES || matches!(algorithm, Compression::None) {
         return Ok((body, None));
     }
-    let (compressed, encoding) = match algorithm {
+    let result: Result<(Option<Vec<u8>>, HeaderValue), HttpError> = match algorithm {
         Compression::None => unreachable!(),
         #[cfg(feature = "gzip")]
-        Compression::Gzip => (
-            compression::gzip_if_smaller(&body, &[]),
-            HeaderValue::from_static("gzip"),
-        ),
-        #[cfg(not(feature = "gzip"))]
-        Compression::Gzip => {
-            return Err(HttpError::RequestCompression(
-                "gzip compression requires the `gzip` feature on `s2-sdk`".to_owned(),
-            ));
-        }
+        Compression::Gzip => compression::gzip_if_smaller(&body, &[])
+            .map(|c| (c, HeaderValue::from_static("gzip")))
+            .map_err(|e| HttpError::RequestCompression(e.to_string())),
         #[cfg(feature = "zstd")]
-        Compression::Zstd => (
-            compression::zstd_if_smaller(&body, &[]),
-            HeaderValue::from_static("zstd"),
-        ),
-        #[cfg(not(feature = "zstd"))]
-        Compression::Zstd => {
-            return Err(HttpError::RequestCompression(
-                "zstd compression requires the `zstd` feature on `s2-sdk`".to_owned(),
-            ));
-        }
+        Compression::Zstd => compression::zstd_if_smaller(&body, &[])
+            .map(|c| (c, HeaderValue::from_static("zstd")))
+            .map_err(|e| HttpError::RequestCompression(e.to_string())),
+        #[cfg(not(all(feature = "gzip", feature = "zstd")))]
+        other => Err(HttpError::RequestCompression(format!(
+            "{other} compression requires the `{other}` feature on `s2-sdk`"
+        ))),
     };
-    let Some(mut compressed) =
-        compressed.map_err(|e| HttpError::RequestCompression(e.to_string()))?
-    else {
+    let (Some(mut compressed), encoding) = result? else {
         return Ok((body, None));
     };
     compression::trim_excess_capacity(&mut compressed, HTTP_BODY_MIN_SLACK_BYTES);
     Ok((Bytes::from(compressed), Some(encoding)))
-}
-
-#[cfg(not(any(feature = "gzip", feature = "zstd")))]
-fn compress_body(
-    body: Bytes,
-    algorithm: Compression,
-) -> Result<(Bytes, Option<HeaderValue>), HttpError> {
-    match algorithm {
-        Compression::None => Ok((body, None)),
-        Compression::Gzip => Err(HttpError::RequestCompression(
-            "gzip compression requires the `gzip` feature on `s2-sdk`".to_owned(),
-        )),
-        Compression::Zstd => Err(HttpError::RequestCompression(
-            "zstd compression requires the `zstd` feature on `s2-sdk`".to_owned(),
-        )),
-    }
 }
 
 #[cfg(any(feature = "gzip", feature = "zstd"))]
@@ -1266,24 +1235,27 @@ fn decompress_single(
     let initial_capacity = bytes.len().saturating_mul(2).min(max_bytes);
     #[cfg(not(any(feature = "gzip", feature = "zstd")))]
     let _ = max_bytes;
-    match (encoding, allowed) {
-        ("" | "identity", _) => Ok(bytes),
-        #[cfg(feature = "gzip")]
-        ("gzip", Compression::Gzip) => read_bounded(
+    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        return Ok(bytes);
+    }
+    #[cfg(feature = "gzip")]
+    if allowed == Compression::Gzip && encoding.eq_ignore_ascii_case("gzip") {
+        return read_bounded(
             compression::GzipDecoder::new(bytes.as_ref()),
             initial_capacity,
             max_bytes,
-        ),
-        #[cfg(feature = "zstd")]
-        ("zstd", Compression::Zstd) => {
-            let decoder = compression::ZstdDecoder::new(bytes.as_ref())
-                .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
-            read_bounded(decoder, initial_capacity, max_bytes)
-        }
-        _ => Err(HttpError::ResponseCompression(
-            "unsupported content-encoding".to_owned(),
-        )),
+        );
     }
+    #[cfg(feature = "zstd")]
+    if allowed == Compression::Zstd && encoding.eq_ignore_ascii_case("zstd") {
+        let decoder = compression::ZstdDecoder::new(bytes.as_ref())
+            .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
+        return read_bounded(decoder, initial_capacity, max_bytes);
+    }
+    let _ = allowed;
+    Err(HttpError::ResponseCompression(
+        "unsupported content-encoding".to_owned(),
+    ))
 }
 
 fn decompress_body(
@@ -1292,20 +1264,13 @@ fn decompress_body(
     max_bytes: usize,
     allowed: Compression,
 ) -> Result<Bytes, HttpError> {
-    let mut encodings = Vec::new();
-    for raw in headers.get_all(CONTENT_ENCODING) {
+    for raw in headers.get_all(CONTENT_ENCODING).iter().rev() {
         let s = raw.to_str().map_err(|e| {
             HttpError::ResponseCompression(format!("invalid content-encoding: {e}"))
         })?;
-        for part in s.split(',') {
-            let token = part.trim().to_ascii_lowercase();
-            if !token.is_empty() && token != "identity" {
-                encodings.push(token);
-            }
+        for part in s.rsplit(',') {
+            bytes = decompress_single(part.trim(), bytes, max_bytes, allowed)?;
         }
-    }
-    for encoding in encodings.into_iter().rev() {
-        bytes = decompress_single(&encoding, bytes, max_bytes, allowed)?;
     }
     Ok(bytes)
 }
@@ -2329,8 +2294,7 @@ async fn init_streaming_on_stream(
 
     let (parts, recv) = response.into_parts();
     Ok(StreamingResponse::new(
-        parts.status,
-        parts.headers,
+        parts,
         recv,
         send_stream,
         permit,
