@@ -8,8 +8,6 @@ mod http;
 
 #[cfg(any(feature = "gzip", feature = "zstd"))]
 use std::io;
-#[cfg(feature = "gzip")]
-use std::io::Write as _;
 
 #[cfg(feature = "gzip")]
 use flate2::{Compression, write::GzEncoder};
@@ -338,6 +336,8 @@ impl io::Write for CappedWriter {
 /// `raw.len()`.
 #[cfg(feature = "gzip")]
 pub fn gzip_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    use io::Write as _;
+
     let Some(max_payload_len) = raw.len().checked_sub(1) else {
         return Ok(None);
     };
@@ -391,7 +391,7 @@ pub fn zstd_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>>
 #[cfg(test)]
 pub(crate) mod tests {
     #[cfg(any(feature = "gzip", feature = "zstd"))]
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
 
     use ::http::{HeaderMap, HeaderValue, header};
     #[cfg(feature = "gzip")]
@@ -754,7 +754,7 @@ pub(crate) mod tests {
         // Rejects modern frames with window_log > ZSTD_MAX_WINDOW_LOG.
         let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
         enc.window_log(ZSTD_MAX_WINDOW_LOG + 1).unwrap();
-        std::io::Write::write_all(&mut enc, b"over window").unwrap();
+        enc.write_all(b"over window").unwrap();
         let over = enc.finish().unwrap();
         ZstdDecoder::new(over.as_slice())
             .unwrap()

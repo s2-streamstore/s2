@@ -1184,21 +1184,12 @@ fn compress_body(
     if body.len() < compression::THRESHOLD_BYTES {
         return Ok((body, None));
     }
-    let result: Option<(std::io::Result<Option<Vec<u8>>>, HeaderValue)> = match algorithm {
-        Compression::None => None,
+    let compressed: std::io::Result<Option<Vec<u8>>> = match algorithm {
+        Compression::None => Ok(None),
         #[cfg(feature = "gzip")]
-        Compression::Gzip => Some((
-            compression::gzip_if_smaller(&body, &[]),
-            HeaderValue::from_static("gzip"),
-        )),
+        Compression::Gzip => compression::gzip_if_smaller(&body, &[]),
         #[cfg(feature = "zstd")]
-        Compression::Zstd => Some((
-            compression::zstd_if_smaller(&body, &[]),
-            HeaderValue::from_static("zstd"),
-        )),
-    };
-    let Some((compressed, encoding)) = result else {
-        return Ok((body, None));
+        Compression::Zstd => compression::zstd_if_smaller(&body, &[]),
     };
     let Some(mut compressed) =
         compressed.map_err(|e| HttpError::RequestCompression(e.to_string()))?
@@ -1206,7 +1197,10 @@ fn compress_body(
         return Ok((body, None));
     };
     compression::trim_excess_capacity(&mut compressed, HTTP_BODY_MIN_SLACK_BYTES);
-    Ok((Bytes::from(compressed), Some(encoding)))
+    Ok((
+        Bytes::from(compressed),
+        Some(HeaderValue::from_static(algorithm.as_str())),
+    ))
 }
 
 #[cfg(any(feature = "gzip", feature = "zstd"))]
@@ -1234,31 +1228,29 @@ fn decompress_single(
     max_bytes: usize,
     allowed: Compression,
 ) -> Result<Bytes, HttpError> {
-    #[cfg(any(feature = "gzip", feature = "zstd"))]
-    let initial_capacity = bytes.len().saturating_mul(2).min(max_bytes);
-    #[cfg(not(any(feature = "gzip", feature = "zstd")))]
-    let _ = max_bytes;
     if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         return Ok(bytes);
     }
-    #[cfg(feature = "gzip")]
-    if allowed == Compression::Gzip && encoding.eq_ignore_ascii_case("gzip") {
-        return read_bounded(
+    match allowed {
+        #[cfg(feature = "gzip")]
+        Compression::Gzip if encoding.eq_ignore_ascii_case("gzip") => read_bounded(
             compression::GzipDecoder::new(bytes.as_ref()),
-            initial_capacity,
+            bytes.len().saturating_mul(2),
             max_bytes,
-        );
+        ),
+        #[cfg(feature = "zstd")]
+        Compression::Zstd if encoding.eq_ignore_ascii_case("zstd") => {
+            let decoder = compression::ZstdDecoder::new(bytes.as_ref())
+                .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
+            read_bounded(decoder, bytes.len().saturating_mul(2), max_bytes)
+        }
+        _ => {
+            let _ = max_bytes;
+            Err(HttpError::ResponseCompression(
+                "unsupported content-encoding".to_owned(),
+            ))
+        }
     }
-    #[cfg(feature = "zstd")]
-    if allowed == Compression::Zstd && encoding.eq_ignore_ascii_case("zstd") {
-        let decoder = compression::ZstdDecoder::new(bytes.as_ref())
-            .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
-        return read_bounded(decoder, initial_capacity, max_bytes);
-    }
-    let _ = allowed;
-    Err(HttpError::ResponseCompression(
-        "unsupported content-encoding".to_owned(),
-    ))
 }
 
 fn decompress_body(

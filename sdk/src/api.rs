@@ -607,8 +607,9 @@ impl BaseClient {
                 {
                     return Err(E::from(ProtocolError::new_with_context(
                         format!(
-                            "unexpected s2s frame compression {frame_compression:?} for configured compression `{}`",
-                            self.inner.compression
+                            "unexpected s2s frame compression `{}` for configured compression `{}`",
+                            frame_compression.as_str(),
+                            self.inner.compression,
                         ),
                         ctx.clone(),
                     )));
@@ -651,14 +652,7 @@ fn apply_standard_default_headers(
     compression: Compression,
 ) {
     default_headers.insert(http::header::USER_AGENT, user_agent);
-    let accept_encoding = match compression {
-        Compression::None => HeaderValue::from_static("identity"),
-        #[cfg(feature = "gzip")]
-        Compression::Gzip => HeaderValue::from_static("gzip"),
-        #[cfg(feature = "zstd")]
-        Compression::Zstd => HeaderValue::from_static("zstd"),
-    };
-    default_headers.insert(http::header::ACCEPT_ENCODING, accept_encoding);
+    default_headers.insert(http::header::ACCEPT_ENCODING, compression.accept_encoding());
 }
 
 #[derive(Debug, Clone, Copy)]

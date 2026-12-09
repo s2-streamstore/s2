@@ -85,14 +85,9 @@ fn check_decode_payload_len(len: usize) -> std::io::Result<()> {
 
 #[cfg(not(all(feature = "gzip", feature = "zstd")))]
 fn unsupported_compression(algorithm: CompressionAlgorithm) -> std::io::Error {
-    let name = match algorithm {
-        CompressionAlgorithm::Gzip => "gzip",
-        CompressionAlgorithm::Zstd => "zstd",
-        CompressionAlgorithm::None => "none",
-    };
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        format!("{name} compression is not enabled"),
+        format!("{} compression is not enabled", algorithm.as_str()),
     )
 }
 
@@ -212,6 +207,15 @@ pub enum CompressionAlgorithm {
 }
 
 impl CompressionAlgorithm {
+    /// Wire/setting name of this compression algorithm (`"none"`, `"gzip"`, or `"zstd"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+
     fn effective_for(self, raw_len: usize) -> Self {
         if raw_len < compression::THRESHOLD_BYTES {
             Self::None

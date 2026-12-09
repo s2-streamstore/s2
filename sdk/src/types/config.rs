@@ -561,6 +561,14 @@ impl Compression {
         }
     }
 
+    pub(crate) fn accept_encoding(self) -> HeaderValue {
+        HeaderValue::from_static(if self == Self::None {
+            "identity"
+        } else {
+            self.as_str()
+        })
+    }
+
     pub(crate) fn into_api(self) -> CompressionAlgorithm {
         match self {
             Self::None => CompressionAlgorithm::None,

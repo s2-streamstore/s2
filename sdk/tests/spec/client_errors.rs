@@ -225,7 +225,6 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
     // 3. Per-codec strict C6 checks for each enabled codec: matching error bodies, 2xx responses,
     //    and s2s frames decode; the other codec and corrupt error bodies fail or fall back (`E2`,
     //    `T9`).
-    #[allow(dead_code)]
     struct CodecCase {
         compression: Compression,
         encoding: &'static str,
@@ -275,7 +274,6 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
             other_s2s_frame: gzip_s2s_frame.clone(),
         },
     ];
-    let _ = (&gzip_body, &zstd_body, &gzip_ack, &zstd_ack);
 
     for case in &enabled_codecs {
         let err_server = MockH2Server::from_responses([
@@ -480,7 +478,6 @@ async fn spec_c6_e2_compressed_and_corrupt_error_bodies() {
         expected_session_ae.push(Some(case.encoding.to_owned()));
         expected_session_comp.extend([0, case.s2s_bits]);
     }
-    let _ = incompressible_input;
 
     assert_eq!(
         *seen_unary.lock().unwrap(),
