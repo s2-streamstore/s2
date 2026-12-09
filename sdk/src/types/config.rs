@@ -525,15 +525,26 @@ impl S2Endpoints {
     }
 }
 
-/// Compression algorithm for request and response bodies.
+/// Compression algorithm for request and response bodies (`C6`).
+///
+/// Requests advertise only the configured encoding in `Accept-Encoding`
+/// (`identity`, `gzip`, or `zstd`), and responses and session frames accept
+/// only uncompressed (`identity`) payloads plus the configured algorithm.
+///
+/// `Gzip` and `Zstd` are gated behind the `gzip` (optional) and `zstd`
+/// (default) Cargo features on `s2-sdk`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Compression {
-    /// No compression.
+    /// No compression (`Accept-Encoding: identity`; only uncompressed responses
+    /// and session frames are accepted).
     #[default]
     None,
-    /// Gzip compression.
+    /// Gzip compression (requires the optional `gzip` Cargo feature).
+    #[cfg(feature = "gzip")]
     Gzip,
-    /// Zstd compression.
+    /// Zstd compression (requires the default `zstd` Cargo feature).
+    #[cfg(feature = "zstd")]
     Zstd,
 }
 
@@ -543,15 +554,27 @@ impl Compression {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            #[cfg(feature = "gzip")]
             Self::Gzip => "gzip",
+            #[cfg(feature = "zstd")]
             Self::Zstd => "zstd",
         }
+    }
+
+    pub(crate) fn accept_encoding(self) -> HeaderValue {
+        HeaderValue::from_static(if self == Self::None {
+            "identity"
+        } else {
+            self.as_str()
+        })
     }
 
     pub(crate) fn into_api(self) -> CompressionAlgorithm {
         match self {
             Self::None => CompressionAlgorithm::None,
+            #[cfg(feature = "gzip")]
             Self::Gzip => CompressionAlgorithm::Gzip,
+            #[cfg(feature = "zstd")]
             Self::Zstd => CompressionAlgorithm::Zstd,
         }
     }
@@ -569,8 +592,18 @@ impl FromStr for Compression {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "none" => Ok(Self::None),
+            #[cfg(feature = "gzip")]
             "gzip" => Ok(Self::Gzip),
+            #[cfg(not(feature = "gzip"))]
+            "gzip" => Err(ValidationError::new(
+                "gzip compression requires the `gzip` feature on `s2-sdk`",
+            )),
+            #[cfg(feature = "zstd")]
             "zstd" => Ok(Self::Zstd),
+            #[cfg(not(feature = "zstd"))]
+            "zstd" => Err(ValidationError::new(
+                "zstd compression requires the `zstd` feature on `s2-sdk`",
+            )),
             _ => Err(ValidationError::new(format!(
                 "invalid compression `{s}`: expected `none`, `gzip`, or `zstd`"
             ))),
@@ -1406,12 +1439,9 @@ impl S2Config {
     ///
     /// These headers apply to account, basin, and stream operations, including
     /// retries and streaming requests. SDK-generated headers, such as
-    /// authorization and basin routing, take precedence over these defaults.
-    /// Calling this method again replaces the previous set of default headers.
-    ///
-    /// `Accept-Encoding` defaults are used only when [`Compression::None`] is
-    /// configured; otherwise the SDK sets the header to the configured
-    /// compression algorithm.
+    /// authorization, `Accept-Encoding`, and basin routing, take precedence
+    /// over these defaults. Calling this method again replaces the previous
+    /// set of default headers.
     ///
     /// Headers are sent to all configured S2 endpoints. Use
     /// [`HeaderValue::set_sensitive`] for values that should be redacted in debug
@@ -1475,7 +1505,10 @@ impl S2Config {
         Self { retry, ..self }
     }
 
-    /// Set the compression algorithm for requests and responses.
+    /// Set the compression algorithm for requests and responses (`C6`).
+    ///
+    /// `Compression::Gzip` and `Compression::Zstd` are gated behind the `gzip`
+    /// (optional) and `zstd` (default) Cargo features on `s2-sdk`.
     ///
     /// Defaults to [`Compression::None`].
     pub fn with_compression(self, compression: Compression) -> Self {

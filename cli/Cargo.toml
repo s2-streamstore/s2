@@ -38,7 +38,7 @@ rustls = { workspace = true, features = ["aws-lc-rs"] }
 s2-common = { workspace = true }
 s2-lite = { workspace = true }
 s2-resource-spec = { workspace = true }
-s2-sdk = { workspace = true, features = ["_hidden"] }
+s2-sdk = { workspace = true, features = ["_hidden", "gzip"] }
 secrecy = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

@@ -1131,9 +1131,27 @@ async fn spec_vectors_s2s_frames() {
         }
     })
     .await;
-    let stream = server.stream(no_retry_config());
+    let stream_none = server.stream(no_retry_config());
+    #[cfg(feature = "gzip")]
+    let stream_gzip = server.stream_with(|cfg| {
+        cfg.with_compression(Compression::Gzip)
+            .with_retry(no_retry_config())
+    });
+    #[cfg(feature = "zstd")]
+    let stream_zstd = server.stream_with(|cfg| {
+        cfg.with_compression(Compression::Zstd)
+            .with_retry(no_retry_config())
+    });
 
     for case in &file.cases {
+        #[cfg(not(feature = "gzip"))]
+        if case.name.contains("gzip") {
+            continue;
+        }
+        #[cfg(not(feature = "zstd"))]
+        if case.name.contains("zstd") {
+            continue;
+        }
         let label = format!("[{}] {}", case.rule, case.name);
         let mut wire = Vec::new();
         for piece in &case.bytes {
@@ -1205,8 +1223,18 @@ async fn spec_vectors_s2s_frames() {
 
         // 2. Replay the ending bytes through a real ReadSession so terminal/error parsing goes
         //    through the SDK's real ReadError::from_terminal_message & stream decoder!
+        let replay_stream = [
+            #[cfg(feature = "gzip")]
+            ("gzip", &stream_gzip),
+            #[cfg(feature = "zstd")]
+            ("zstd", &stream_zstd),
+        ]
+        .into_iter()
+        .find_map(|(needle, s): (&str, &_)| case.name.contains(needle).then_some(s))
+        .unwrap_or(&stream_none);
+
         *pending_wire.lock().unwrap() = Bytes::copy_from_slice(&wire[end_slice_offset..]);
-        let mut sess = stream
+        let mut sess = replay_stream
             .read_session(ReadInput::new(ReadStart::TAIL).with_count(1))
             .unwrap();
         let outcome = sess.next().await;
@@ -1779,9 +1807,10 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         &ResourceSet::Unknown("tag".to_owned())
     );
 
-    // F3: Client-sent-only enums are closed (no Unknown variant). Compression and ReadStart are
-    // exhaustive; metric-set enums are `#[non_exhaustive]` for semver evolution while remaining
-    // closed (verified exhaustively in `sdk/src/types/tests.rs`).
+    // F3: Client-sent-only enums are closed (no Unknown variant). ReadStart is exhaustive;
+    // Compression (whose codec variants are Cargo-feature-gated) and metric-set enums are
+    // `#[non_exhaustive]` while remaining closed (verified exhaustively in
+    // `sdk/src/types/tests.rs`).
     fn check_closed_request_enums(
         c: Compression,
         f: ReadStart,
@@ -1790,7 +1819,12 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
         sm: StreamMetricSet,
     ) {
         match c {
-            Compression::None | Compression::Gzip | Compression::Zstd => {}
+            Compression::None => {}
+            #[cfg(feature = "gzip")]
+            Compression::Gzip => {}
+            #[cfg(feature = "zstd")]
+            Compression::Zstd => {}
+            _ => {}
         }
         match f {
             ReadStart::SeqNum(_) | ReadStart::Timestamp(_) | ReadStart::TailOffset(_) => {}

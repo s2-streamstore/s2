@@ -6,8 +6,10 @@
 #[cfg(feature = "axum")]
 mod http;
 
-use std::io::{self, Write as _};
+#[cfg(any(feature = "gzip", feature = "zstd"))]
+use std::io;
 
+#[cfg(feature = "gzip")]
 use flate2::{Compression, write::GzEncoder};
 
 #[cfg(feature = "axum")]
@@ -29,6 +31,7 @@ pub const THRESHOLD_BYTES: usize = 1024;
 /// libzstd's 128 MiB (`windowLog=27`) default.
 pub const ZSTD_MAX_WINDOW_LOG: u32 = 23;
 
+#[cfg(feature = "zstd")]
 const ZSTD_LEVEL: i32 = 1;
 
 /// HTTP / S2S compression algorithm supported by `s2-api`.
@@ -136,6 +139,7 @@ pub(crate) fn negotiate_accept_encoding(
 /// Rejects legacy pre-1.0 zstd frame formats before handing bytes to libzstd, since libzstd's
 /// legacy decoders (when compiled in via transitive Cargo features) do not enforce
 /// `ZSTD_d_windowLogMax`.
+#[cfg(feature = "zstd")]
 pub(crate) fn check_zstd_frame_start(first_byte: u8) -> io::Result<()> {
     match first_byte {
         0x28 | 0x50..=0x5F => Ok(()),
@@ -146,6 +150,26 @@ pub(crate) fn check_zstd_frame_start(first_byte: u8) -> io::Result<()> {
     }
 }
 
+/// Multi-member gzip decoder over any [`io::BufRead`] source.
+#[cfg(feature = "gzip")]
+pub struct GzipDecoder<R>(flate2::bufread::MultiGzDecoder<R>);
+
+#[cfg(feature = "gzip")]
+impl<R: io::BufRead> GzipDecoder<R> {
+    /// Creates a new multi-member gzip decoder reading from `reader`.
+    pub fn new(reader: R) -> Self {
+        Self(flate2::bufread::MultiGzDecoder::new(reader))
+    }
+}
+
+#[cfg(feature = "gzip")]
+impl<R: io::BufRead> io::Read for GzipDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(feature = "zstd")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ZstdFrameState {
     Start,
@@ -159,12 +183,14 @@ enum ZstdFrameState {
 /// [`ZSTD_MAX_WINDOW_LOG`] via `WindowLogMax` (libzstd may still decode small single-chunk
 /// known-size frames directly into the caller's output buffer without allocating a window).
 /// Supports non-blocking readers that return [`io::ErrorKind::WouldBlock`] between chunks.
+#[cfg(feature = "zstd")]
 pub struct ZstdDecoder<R> {
     reader: R,
     decoder: zstd::stream::raw::Decoder<'static>,
     state: ZstdFrameState,
 }
 
+#[cfg(feature = "zstd")]
 impl<R> ZstdDecoder<R> {
     /// Creates a new bounded zstd decoder reading from `reader`.
     pub fn new(reader: R) -> io::Result<Self> {
@@ -185,6 +211,7 @@ impl<R> ZstdDecoder<R> {
     }
 }
 
+#[cfg(feature = "zstd")]
 impl<R: io::BufRead> io::Read for ZstdDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
@@ -261,6 +288,7 @@ impl<R: io::BufRead> io::Read for ZstdDecoder<R> {
 
 /// Fallibly allocate a `Vec<u8>` with at least `capacity` bytes, returning
 /// [`io::ErrorKind::OutOfMemory`] instead of aborting on allocation failure.
+#[cfg(any(feature = "gzip", feature = "zstd"))]
 pub(crate) fn try_vec_with_capacity(capacity: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(capacity)
@@ -278,12 +306,14 @@ pub fn trim_excess_capacity(buf: &mut Vec<u8>, min_slack: usize) {
 
 /// `Write` adapter backed by a pre-allocated `Vec<u8>` that aborts writes once total length would
 /// exceed `cap`, preventing growth reallocations on incompressible inputs.
+#[cfg(feature = "gzip")]
 struct CappedWriter {
     buf: Vec<u8>,
     cap: usize,
     exceeded: bool,
 }
 
+#[cfg(feature = "gzip")]
 impl io::Write for CappedWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.exceeded || self.buf.len().saturating_add(data.len()) > self.cap {
@@ -304,7 +334,10 @@ impl io::Write for CappedWriter {
 ///
 /// Aborts writes and returns `Ok(None)` if the compressed payload cannot be strictly smaller than
 /// `raw.len()`.
+#[cfg(feature = "gzip")]
 pub fn gzip_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    use io::Write as _;
+
     let Some(max_payload_len) = raw.len().checked_sub(1) else {
         return Ok(None);
     };
@@ -334,6 +367,7 @@ pub fn gzip_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>>
 /// fallibly-allocated output buffer.
 ///
 /// Returns `Ok(None)` if the compressed payload is not strictly smaller than `raw.len()`.
+#[cfg(feature = "zstd")]
 pub fn zstd_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>> {
     if raw.is_empty() {
         return Ok(None);
@@ -356,9 +390,11 @@ pub fn zstd_if_smaller(raw: &[u8], prefix: &[u8]) -> io::Result<Option<Vec<u8>>>
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::io::Read as _;
+    #[cfg(any(feature = "gzip", feature = "zstd"))]
+    use std::io::{Read as _, Write as _};
 
     use ::http::{HeaderMap, HeaderValue, header};
+    #[cfg(feature = "gzip")]
     use flate2::bufread::MultiGzDecoder;
     use rstest::rstest;
 
@@ -479,6 +515,7 @@ pub(crate) mod tests {
         assert_eq!(negotiate_accept_encoding(&headers), GZIP);
     }
 
+    #[cfg(any(feature = "gzip", feature = "zstd"))]
     pub(crate) fn incompressible_bytes(len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -491,6 +528,7 @@ pub(crate) mod tests {
         out
     }
 
+    #[cfg(any(feature = "gzip", feature = "zstd"))]
     #[test]
     fn try_vec_with_capacity_reports_out_of_memory() {
         let err = try_vec_with_capacity(usize::MAX).expect_err("should fail");
@@ -529,6 +567,7 @@ pub(crate) mod tests {
         assert_eq!(over_boundary.capacity(), 64 * 1024);
     }
 
+    #[cfg(feature = "gzip")]
     #[test]
     fn gzip_if_smaller_aborts_on_incompressible_and_matches_direct_encoder() {
         assert!(gzip_if_smaller(&[], &[1, 2, 3, 4]).unwrap().is_none());
@@ -572,6 +611,7 @@ pub(crate) mod tests {
         assert_eq!(decoded, raw);
     }
 
+    #[cfg(feature = "gzip")]
     #[test]
     fn gzip_if_smaller_respects_exact_cap_boundary() {
         let gzip_len = |raw: &[u8]| -> usize {
@@ -619,6 +659,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "zstd")]
     #[test]
     fn zstd_if_smaller_preserves_prefix_and_falls_back_on_incompressible() {
         assert!(zstd_if_smaller(&[], &[1, 2, 3, 4]).unwrap().is_none());
@@ -647,6 +688,7 @@ pub(crate) mod tests {
         assert_eq!(decoded, raw);
     }
 
+    #[cfg(feature = "zstd")]
     pub(crate) fn legacy_v07_zstd_frame(window_log: u32, payload: &[u8]) -> Vec<u8> {
         assert!((10..=30).contains(&window_log));
         assert!(payload.len() <= u16::MAX as usize);
@@ -661,6 +703,7 @@ pub(crate) mod tests {
         frame
     }
 
+    #[cfg(feature = "zstd")]
     #[test]
     fn zstd_decoder_roundtrips_multiframe_and_rejects_legacy_and_oversized_windows() {
         let mut multi = zstd::bulk::compress(b"hello ", 1).unwrap();

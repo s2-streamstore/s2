@@ -230,14 +230,10 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
     let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
     let base = || S2Config::new("token").with_endpoints(http_endpoints.clone());
 
-    let err = crate::S2::new(
-        base()
-            .with_compression(Compression::Gzip)
-            .with_default_headers(HeaderMap::from_iter([(
-                http::header::CONTENT_ENCODING,
-                HeaderValue::from_static("gzip"),
-            )])),
-    )
+    let err = crate::S2::new(base().with_default_headers(HeaderMap::from_iter([(
+        http::header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip"),
+    )])))
     .unwrap_err();
     assert!(err.message.contains("Content-Encoding") && err.message.contains("with_compression"));
 
@@ -297,6 +293,48 @@ fn default_headers_and_user_agent_validate_at_client_construction() {
     let err = crate::S2::new(base().with_user_agent("bad\r\nagent")).unwrap_err();
     assert!(err.message.contains("invalid user agent"), "{err}");
     assert!(crate::S2::new(base().with_user_agent("custom-agent/1.0")).is_ok());
+}
+
+// spec: r1 C2, C6
+#[test]
+fn compression_feature_gating() {
+    let http_endpoints = S2Endpoints::single("http://localhost:8080").unwrap();
+    let cfg = |compression| {
+        S2Config::new("token")
+            .with_endpoints(http_endpoints.clone())
+            .with_compression(compression)
+    };
+
+    assert_eq!("none".parse::<Compression>().unwrap(), Compression::None);
+    assert!(cfg(Compression::None).validate().is_ok());
+    assert!(crate::S2::new(cfg(Compression::None)).is_ok());
+
+    #[cfg(feature = "gzip")]
+    {
+        assert_eq!("gzip".parse::<Compression>().unwrap(), Compression::Gzip);
+        assert!(cfg(Compression::Gzip).validate().is_ok());
+        assert!(crate::S2::new(cfg(Compression::Gzip)).is_ok());
+    }
+    #[cfg(not(feature = "gzip"))]
+    {
+        let err = "gzip".parse::<Compression>().unwrap_err();
+        assert!(err.message.contains("gzip"), "{err}");
+    }
+
+    #[cfg(feature = "zstd")]
+    {
+        assert_eq!("zstd".parse::<Compression>().unwrap(), Compression::Zstd);
+        assert!(cfg(Compression::Zstd).validate().is_ok());
+        assert!(crate::S2::new(cfg(Compression::Zstd)).is_ok());
+    }
+    #[cfg(not(feature = "zstd"))]
+    {
+        let err = "zstd".parse::<Compression>().unwrap_err();
+        assert!(err.message.contains("zstd"), "{err}");
+    }
+
+    let err = "br".parse::<Compression>().unwrap_err();
+    assert!(err.message.contains("invalid compression"), "{err}");
 }
 
 // spec: r1 R1
@@ -1292,8 +1330,20 @@ fn access_token_scope_ops_are_deduped_sorted_and_hashable() {
 
 // spec: r1 F3
 #[test]
-fn metric_set_enums_are_closed_internally() {
-    fn assert_closed(am: AccountMetricSet, bm: BasinMetricSet, sm: StreamMetricSet) {
+fn non_exhaustive_request_enums_are_closed_internally() {
+    fn assert_closed(
+        c: Compression,
+        am: AccountMetricSet,
+        bm: BasinMetricSet,
+        sm: StreamMetricSet,
+    ) {
+        match c {
+            Compression::None => {}
+            #[cfg(feature = "gzip")]
+            Compression::Gzip => {}
+            #[cfg(feature = "zstd")]
+            Compression::Zstd => {}
+        }
         match am {
             AccountMetricSet::ActiveBasins(_)
             | AccountMetricSet::AccountOps(_, _)
@@ -1314,6 +1364,7 @@ fn metric_set_enums_are_closed_internally() {
     }
     let range = Timestamp::from_second(0).unwrap()..Timestamp::from_second(60).unwrap();
     assert_closed(
+        Compression::None,
         AccountMetricSet::ActiveBasins(range.clone()),
         BasinMetricSet::Storage(range.clone()),
         StreamMetricSet::Storage(range),
