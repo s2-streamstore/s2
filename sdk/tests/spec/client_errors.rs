@@ -4081,17 +4081,28 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
         .with_header("content-type", "s2s/proto"),
     ])
     .await;
+    let rs_panic_op = Arc::new(Mutex::new(None::<String>));
     let mut rs_panic = rs_panic_server
         .stream(
             RetryConfig::new()
                 .with_max_attempts(2)
                 .with_min_base_delay(Duration::ZERO)
                 .with_max_base_delay(Duration::ZERO)
-                .with_on_retry(|_| panic!("read observer panic")),
+                .with_on_retry({
+                    let op = rs_panic_op.clone();
+                    move |e| {
+                        *op.lock().unwrap() = Some(e.operation().to_owned());
+                        panic!("read observer panic");
+                    }
+                }),
         )
         .read_batch_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
     assert_eq!(rs_panic.next().await.unwrap().unwrap().records.len(), 1);
+    assert_eq!(
+        rs_panic_op.lock().unwrap().as_deref(),
+        Some("read_batch_session")
+    );
 
     let rs_close_server = MockH2Server::from_responses([CannedResponse::new(
         503,
@@ -4132,16 +4143,22 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
     //    attempt on ack (T5a), never fires on T6a handover, T6b draining-with-progress, or T9
     //    dropped idle ending.
     let append_req_num = Arc::new(AtomicUsize::new(0));
+    let send_idle_eof = Arc::new(tokio::sync::Notify::new());
+    let idle_attempt_closed = Arc::new(tokio::sync::Notify::new());
     let append_server = MockH2Server::start({
         let n = append_req_num.clone();
+        let send_idle_eof = send_idle_eof.clone();
+        let idle_attempt_closed = idle_attempt_closed.clone();
         move |_conn_id, req, respond| {
             let n = n.clone();
+            let send_idle_eof = send_idle_eof.clone();
+            let idle_attempt_closed = idle_attempt_closed.clone();
             async move {
                 match n.fetch_add(1, Ordering::SeqCst) + 1 {
                     // Req 1: 503 unavailable -> on_retry attempt 1
                     1 => send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#),
                     // Req 2: ack batch 0, then drop idle stream (T9 dropped idle ending -> NO
-                    // event)
+                    // event) once the client has observed the ack.
                     2 => {
                         let Some(mut s2s) = S2sResponder::open(respond) else {
                             return;
@@ -4149,9 +4166,10 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
                         let mut body = req.into_body();
                         let _ = body.data().await;
                         s2s.send_ack(0, 1, false, false);
-                        // Wait briefly so client observes ack with no batch in flight, then EOF.
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        send_idle_eof.notified().await;
                         s2s.send_eof();
+                        while let Some(Ok(_)) = body.data().await {}
+                        idle_attempt_closed.notify_one();
                     }
                     // Req 3: ack batch 1 with reconnect_advised -> T6a handover (NO event)
                     3 => {
@@ -4162,16 +4180,32 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
                         let _ = body.data().await;
                         s2s.send_ack(1, 2, true, true);
                     }
-                    // Req 4: 503 unavailable -> on_retry attempt 1 (budget reset by prior acks)
-                    4 => send_json(respond, 503, r#"{"code":"unavailable","message":"busy-2"}"#),
-                    // Req 5: ack batch 2 and finish
-                    _ => {
+                    // Req 4: ack batch 2, wait for batch 3 on the same attempt, then send
+                    // server_draining while batch 3 is in flight -> T6b draining-with-progress (NO
+                    // event)
+                    4 => {
                         let Some(mut s2s) = S2sResponder::open(respond) else {
                             return;
                         };
                         let mut body = req.into_body();
                         let _ = body.data().await;
                         s2s.send_ack(2, 3, false, false);
+                        let _ = body.data().await;
+                        s2s.send_terminal(
+                            503,
+                            br#"{"code":"server_draining","message":"draining"}"#,
+                        );
+                    }
+                    // Req 5: 503 unavailable -> on_retry attempt 1 (budget reset by prior acks)
+                    5 => send_json(respond, 503, r#"{"code":"unavailable","message":"busy-2"}"#),
+                    // Req 6: ack batch 3 and finish
+                    _ => {
+                        let Some(mut s2s) = S2sResponder::open(respond) else {
+                            return;
+                        };
+                        let mut body = req.into_body();
+                        let _ = body.data().await;
+                        s2s.send_ack(3, 4, false, false);
                         let _ = drain_body(&mut body).await;
                         s2s.send_eof();
                     }
@@ -4198,12 +4232,16 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
 
     let t0 = producer.submit(AppendRecord::new("r0")).await.unwrap();
     assert_eq!(t0.await.unwrap().seq_num, 0);
-    // Let req 2's idle EOF land (T9 dropped idle ending).
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Trigger req 2's idle EOF only after r0 is acknowledged, and wait for the client to drop it
+    // under T9/T10 before submitting r1.
+    send_idle_eof.notify_one();
+    idle_attempt_closed.notified().await;
     let t1 = producer.submit(AppendRecord::new("r1")).await.unwrap();
     assert_eq!(t1.await.unwrap().seq_num, 1);
     let t2 = producer.submit(AppendRecord::new("r2")).await.unwrap();
     assert_eq!(t2.await.unwrap().seq_num, 2);
+    let t3 = producer.submit(AppendRecord::new("r3")).await.unwrap();
+    assert_eq!(t3.await.unwrap().seq_num, 3);
     producer.close().await.unwrap();
 
     let recorded = prod_events.lock().unwrap().clone();
@@ -4234,13 +4272,20 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
         }
     })
     .await;
+    let panic_append_op = Arc::new(Mutex::new(None::<String>));
     let panic_sess = panic_append_server
         .stream(
             RetryConfig::new()
                 .with_max_attempts(2)
                 .with_min_base_delay(Duration::ZERO)
                 .with_max_base_delay(Duration::ZERO)
-                .with_on_retry(|_| panic!("append worker observer panic")),
+                .with_on_retry({
+                    let op = panic_append_op.clone();
+                    move |e| {
+                        *op.lock().unwrap() = Some(e.operation().to_owned());
+                        panic!("append worker observer panic");
+                    }
+                }),
         )
         .append_session(AppendSessionConfig::new())
         .unwrap();
@@ -4251,6 +4296,10 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
         .await
         .unwrap();
     assert_eq!(ack.end.seq_num, 1);
+    assert_eq!(
+        panic_append_op.lock().unwrap().as_deref(),
+        Some("append_session")
+    );
     panic_sess.close().await.unwrap();
 
     let abort_server = MockH2Server::start(|_conn_id, _req, mut respond| async move {

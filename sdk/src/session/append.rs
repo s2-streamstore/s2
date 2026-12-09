@@ -1863,8 +1863,7 @@ impl AppendSessionTask {
 
     async fn run_until_close(&mut self) -> Option<AppendError> {
         let refreshes_tokens = self.client.base().refreshes_tokens();
-        let retry_config = self.client.base().retry_config().clone();
-        let mut retry_backoff = RetryBackoff::from_config(&retry_config);
+        let mut retry_backoff = RetryBackoff::from_config(self.client.base().retry_config());
         let mut advised_reconnects = AdvisedReconnects::default();
 
         loop {
@@ -1927,6 +1926,7 @@ impl AppendSessionTask {
                         self.mark_sent_may_have_been_appended(unacked_sent);
                     }
 
+                    let retry_config = self.client.base().retry_config();
                     if should_retry_append_session(
                         &err,
                         retry_config.append_retry_policy(),
