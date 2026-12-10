@@ -281,6 +281,10 @@ enum DeferredWorker {
 ///
 /// Enforces one uniform lock discipline across the entire session layer: caller wakers,
 /// `tokio::spawn`, and [`PendingWorker`] drops NEVER execute while any SDK mutex is held.
+///
+/// Waker contract: caller wakers are assumed non-panicking and non-blocking (matching Tokio's
+/// `WakeList::wake_all`), so wake loops intentionally do not wrap `Waker::wake()` in
+/// `catch_unwind` to isolate panics per waker.
 #[must_use]
 #[derive(Default)]
 struct PostLock {
@@ -2254,6 +2258,8 @@ impl AppendSessionTask {
             }
         }
 
+        // Same waker contract as `PostLock`: caller wakers are assumed non-panicking and
+        // non-blocking, so wakes run directly without per-waker `catch_unwind`.
         for waker in wakers {
             waker.wake();
         }
