@@ -172,7 +172,7 @@ impl<T> SubmitTicket<T> {
 impl<T> Drop for SubmitTicket<T> {
     fn drop(&mut self) {
         // Unregister any stored waker before `self.slot` drops and flips
-        // `TicketSender::is_abandoned()` to `true`, so the session worker never holds or drops
+        // `TicketSender::is_abandoned()` to `true`, so the session worker does not hold or drop
         // a cancelled ticket's waker across RTT or during early pruning.
         self.clear_waker();
     }
@@ -3259,7 +3259,10 @@ mod tests {
         assert_eq!(batcher.next_senders_cap, 3);
         assert_eq!(batcher.senders.capacity(), 0);
 
-        // Next live push reuses `next_senders_cap == 3` via `reserve_exact` on batch 1.
+        // Next live push reuses `next_senders_cap == 3` via `reserve_exact` on batch 1 without
+        // reallocating across subsequent pushes.
+        let mut b1_reserved_cap = 0;
+        let mut b1_reserved_ptr = std::ptr::null();
         for i in 0..3 {
             let rec = AppendRecord::new(format!("b1-r{i}"));
             let metered = rec.metered_bytes();
@@ -3276,7 +3279,9 @@ mod tests {
                 s2s::CompressionAlgorithm::None,
             );
             if i == 0 {
-                assert_eq!(batcher.senders.capacity(), 3);
+                b1_reserved_cap = batcher.senders.capacity();
+                b1_reserved_ptr = batcher.senders.as_ptr();
+                assert!(b1_reserved_cap >= 3);
             }
         }
         assert_eq!(batcher.next_senders_cap, 3);
@@ -3337,7 +3342,8 @@ mod tests {
         match &inflight[1].settlement {
             BatchSettlement::Producer(senders) => {
                 assert_eq!(senders.len(), 3);
-                assert_eq!(senders.capacity(), 3);
+                assert_eq!(senders.capacity(), b1_reserved_cap);
+                assert_eq!(senders.as_ptr(), b1_reserved_ptr);
             }
             BatchSettlement::Session(_) => panic!("expected producer settlement"),
         }
