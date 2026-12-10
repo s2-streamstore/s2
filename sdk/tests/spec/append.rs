@@ -3012,3 +3012,64 @@ async fn spec_a9_multithreaded_state_snapshot_never_observes_torn_state() {
         }
     }
 }
+
+// spec: r1 A5, A6, A7, A9
+#[tokio::test]
+async fn spec_a5_a7_producer_dropped_tickets_burst_and_sparse_live_tickets() {
+    let srv = auto_ack_s2s_server().await;
+    let stream = srv.stream(no_retry_config());
+    let prod = stream
+        .producer(
+            ProducerConfig::new()
+                .with_linger(Duration::from_secs(60))
+                .with_max_batch_records(1000)
+                .with_max_unacked_bytes(4 * ONE_MIB),
+        )
+        .unwrap();
+
+    // 1. Burst 2,500 records while dropping every ticket immediately, exercising edge-triggered
+    //    worker notifications, >1024 drain buffer clamping, reused batcher sender capacity, and
+    //    abandoned-ticket ack skipping.
+    for i in 0..2500u64 {
+        drop(
+            prod.submit(AppendRecord::new(format!("r{i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    prod.flush().await.unwrap();
+    let st = prod.state();
+    assert!(st.is_open());
+    assert_eq!(st.acked_records, 2500);
+    assert_eq!(st.unacked_records, 0);
+    assert_eq!(st.unacked_bytes, 0);
+    assert_eq!(st.last_ack.unwrap().end.seq_num, 2500);
+
+    // 2. Mixed batch: retain only sparse tickets (0, 500, 999) and drop the rest. Retained tickets
+    //    must still receive their exact sequence numbers while dropped siblings skip settlement
+    //    cleanly.
+    let mut kept = Vec::new();
+    for i in 0..1000u64 {
+        let ticket = prod
+            .submit(AppendRecord::new(format!("m{i}")))
+            .await
+            .unwrap();
+        if matches!(i, 0 | 500 | 999) {
+            kept.push((2500 + i, ticket));
+        }
+    }
+    prod.flush().await.unwrap();
+    for (expected_seq, ticket) in kept {
+        let ack = ticket.await.unwrap();
+        assert_eq!(ack.seq_num, expected_seq);
+        assert_eq!(ack.batch.start.seq_num, 2500);
+        assert_eq!(ack.batch.end.seq_num, 3500);
+    }
+
+    prod.close().await.unwrap();
+    let st = prod.state();
+    assert!(matches!(st.status, AppendSessionStatus::Closed));
+    assert_eq!(st.acked_records, 3500);
+    assert_eq!(st.unacked_records, 0);
+    assert_eq!(st.unacked_bytes, 0);
+}
