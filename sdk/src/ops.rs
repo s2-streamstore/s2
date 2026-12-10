@@ -1000,7 +1000,7 @@ impl S2Stream {
     }
 
     /// Return a clone of this stream handle configured with a create-on-first-use [`StreamConfig`]
-    /// sent on every `append`, `read`, `check_tail`, and session opened from this handle (`C4`).
+    /// sent on every `append`, `read`, `check_tail`, and session opened from this handle.
     ///
     /// Unset fields inherit the basin's default stream configuration. Ignored by the server if the
     /// stream already exists. Sibling handles and already-opened sessions are unaffected.
@@ -1009,7 +1009,7 @@ impl S2Stream {
     /// # Errors
     ///
     /// Returns [`ValidationError`] if `stream_config` contains an unrecognized
-    /// [`RetentionPolicy`](crate::types::RetentionPolicy) variant (`F2`).
+    /// [`RetentionPolicy`](crate::types::RetentionPolicy) variant.
     pub fn with_stream_config(&self, stream_config: StreamConfig) -> Result<Self, ValidationError> {
         let encoded = encode_stream_config(stream_config).map_err(|e| {
             self.client

@@ -27,5 +27,6 @@ A released client must keep parsing responses from a newer service.
 
 - Check the spec before changing `sdk/` APIs, errors, retries, sessions, or validation; do not silently diverge from spec rules.
 - Keep conformance and shared vector tests (`sdk/tests/conformance.rs`, `sdk/tests/spec/`) passing, tagging spec-governed tests with `// spec: r1 <RULE_ID>`.
+- Do not cite internal spec rule IDs (such as `A2`, `C6`, `R6d`, `T11`) in user-facing rustdoc; keep them in internal comments and `// spec: r1 ...` test tags.
 - When a change reveals a spec gap, ambiguity, or cross-SDK improvement, propose an update to `s2-specs` instead of working around it in Rust.
 - Land spec changes in `s2-specs` first, then bump the `api/specs` submodule.

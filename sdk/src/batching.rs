@@ -396,7 +396,7 @@ impl BatchAccumulator {
     /// Return whether no further record can fit in the current batch.
     ///
     /// True once `records().len() == limits().records` or fewer than `8` metered bytes remain
-    /// (since every record is at least `8` metered bytes, `D3`/`A5`).
+    /// (since every record is at least `8` metered bytes).
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.records.len() >= self.limits.records || self.remaining_bytes() < BatchLimits::MIN.bytes
