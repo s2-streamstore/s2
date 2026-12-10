@@ -2443,22 +2443,38 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
     };
 
     // 1. ReadSession::next_event: anchors relative Tail start on initial heartbeat, updates R7
-    //    state atomically before returning, does not consume `count` budget on heartbeats, does not
-    //    synthesize an extra Heartbeat for a non-empty tailing batch, and composes with
+    //    state atomically before returning, does not consume `count` or `bytes` budgets on
+    //    heartbeats (verified via T6a replacement query params and surviving a 1-record batch),
+    //    does not synthesize an extra Heartbeat for a non-empty tailing batch, and composes with
     //    `until_caught_up()` (R8a).
-    let anchor_send_batch = Arc::new(tokio::sync::Notify::new());
+    let anchor_req_num = Arc::new(AtomicUsize::new(0));
+    let anchor_queries = Arc::new(Mutex::new(Vec::<(Option<u64>, Option<u64>)>::new()));
     let anchor_server = MockH2Server::start({
-        let send_batch = anchor_send_batch.clone();
-        move |_conn_id, _req, respond| {
-            let send_batch = send_batch.clone();
+        let req_num = anchor_req_num.clone();
+        let queries = anchor_queries.clone();
+        move |_conn_id, req, respond| {
+            let req_num = req_num.clone();
+            let queries = queries.clone();
             async move {
+                let qp = query_pairs(req.uri());
+                queries.lock().unwrap().push((
+                    qp.get("count").and_then(|v| v.parse::<u64>().ok()),
+                    qp.get("bytes").and_then(|v| v.parse::<u64>().ok()),
+                ));
                 let Some(mut s2s) = S2sResponder::open(respond) else {
                     return;
                 };
-                s2s.send_regular(&proto_heartbeat_at(10, 1000), false, false);
-                send_batch.notified().await;
-                s2s.send_regular(&proto_read_batch_records(&[10, 11], Some(12)), false, false);
-                // Keep open briefly; count=2 exhaustion ends the attempt without waiting for EOF.
+                if req_num.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Heartbeat with reconnect_advised forces a replacement request on the next
+                    // pull so we verify neither `count` nor `bytes` was decremented.
+                    s2s.send_regular(&proto_heartbeat_at(10, 1000), true, false);
+                } else {
+                    // Two separate 1-record batches so record 10 proves `count` did not hit 0
+                    // early, and record 11 exhausts `count=2` on a tailing batch with no extra
+                    // Heartbeat.
+                    s2s.send_regular(&proto_read_batch_records(&[10], None), false, false);
+                    s2s.send_regular(&proto_read_batch_records(&[11], Some(12)), false, false);
+                }
                 std::future::pending::<()>().await;
             }
         }
@@ -2467,7 +2483,11 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
 
     let mut rs = anchor_server
         .stream(no_retry_config())
-        .read_session(ReadInput::new(ReadStart::TAIL).with_count(2))
+        .read_session(
+            ReadInput::new(ReadStart::TAIL)
+                .with_count(2)
+                .with_bytes(1024),
+        )
         .unwrap();
     assert_eq!(rs.next_seq_num(), None);
     assert!(!rs.is_caught_up());
@@ -2490,11 +2510,11 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
     );
     assert!(rs.is_caught_up());
     assert!(rs.is_open());
-    // R8a: already caught up -> ends cleanly immediately with zero network I/O.
+    // R8a: already caught up -> ends cleanly immediately with zero network I/O (does not open the
+    // T6a replacement request yet).
     assert!(rs.until_caught_up().next().await.is_none());
     assert_eq!(anchor_server.request_count(), 1);
 
-    anchor_send_batch.notify_one();
     match rs.next_event().await.unwrap().unwrap() {
         ReadEvent::Record(rec) => assert_eq!(rec.seq_num, 10),
         other => panic!("expected Record(10), got {other:?}"),
@@ -2512,6 +2532,11 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
     assert!(rs.is_caught_up());
     assert_eq!(rs.next_seq_num(), Some(12));
     assert!(rs.next_event().await.is_none());
+    // Replacement request after the heartbeat still carried full count=2 and bytes=1024 (R10c).
+    assert_eq!(
+        *anchor_queries.lock().unwrap(),
+        vec![(Some(2), Some(1024)), (Some(2), Some(1024))]
+    );
 
     // 2. Trimmed-gap visibility + T11 retry recovery on quiet stream + T6a handover on heartbeat +
     //    interleaving next() / next_event() without discarding buffered records + heartbeat and
@@ -2548,7 +2573,7 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
                             false,
                             false,
                         );
-                        // Final heartbeat + clean EOF on the same stream (R9a with `wait`).
+                        // Final heartbeat + clean EOF on the same stream (R9a with `until`).
                         s2s.send_regular(&proto_heartbeat_at(12, 3000), false, true);
                     }
                 }
@@ -2565,7 +2590,7 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
                 hits.fetch_add(1, Ordering::SeqCst);
             }
         }))
-        .read_session(ReadInput::new(ReadStart::SeqNum(5)).with_wait_secs(10))
+        .read_session(ReadInput::new(ReadStart::SeqNum(5)).with_until(9999))
         .unwrap();
 
     // First pull retries 503 (on_retry fires once), then surfaces Heartbeat(10) showing gap 5->10.
@@ -2648,19 +2673,22 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
     assert_eq!(rbs.next_seq_num(), Some(7));
     assert!(rbs.is_caught_up());
 
-    // Interleaved next() skips the (7, 700) heartbeat and yields batch [7].
+    // Interleaved next() skips the (7, 1007) heartbeat and yields batch [7].
     let b7 = rbs.next().await.unwrap().unwrap();
     assert_eq!(b7.records.len(), 1);
     assert_eq!(b7.records[0].seq_num, 7);
     assert_eq!(rbs.next_seq_num(), Some(8));
-    assert_eq!(rbs.last_observed_tail().unwrap().seq_num, 8);
+    let tail_before_err = rbs.last_observed_tail();
+    assert_eq!(tail_before_err, Some(StreamPosition::new(8, 1008)));
+    assert!(rbs.is_caught_up());
 
     // Invalid heartbeat rejected atomically with ProtocolError without mutating R7 state.
     let err = rbs.next_event().await.unwrap().unwrap_err();
     assert!(matches!(err, ReadError::Protocol(_)), "{err:?}");
     assert!(!rbs.is_open());
     assert_eq!(rbs.next_seq_num(), Some(8));
-    assert_eq!(rbs.last_observed_tail().unwrap().seq_num, 8);
+    assert_eq!(rbs.last_observed_tail(), tail_before_err);
+    assert!(rbs.is_caught_up());
     assert!(rbs.next_event().await.is_none());
     assert!(rbs.next().await.is_none());
 
@@ -2707,6 +2735,7 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
             timestamp: 4200,
         })
     );
+    assert_eq!(cancel_server.request_count(), 1);
 
     // S2::close() while parked aborts next_event() with ReadError::Aborted.
     client.close();

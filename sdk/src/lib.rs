@@ -106,10 +106,10 @@ Choose the append surface that matches your workload:
   [`SequencedRecord`](types::SequencedRecord)s via [`ReadSession`](session::ReadSession), and
   [`S2Stream::read_batch_session`] yields server batches via
   [`ReadBatchSession`](session::ReadBatchSession). Both open synchronously, accept the same
-  [`ReadInput`](types::ReadInput) (or [`ReadStart`](types::ReadStart)), expose inherent
-  `.next().await` and `.next_event().await` (opt-in heartbeat events via
-  [`ReadEvent`](session::ReadEvent) / [`ReadBatchEvent`](session::ReadBatchEvent)) methods (as well
-  as [`futures_core::Stream`]), reconnect automatically according to
+  [`ReadInput`](types::ReadInput) (or [`ReadStart`](types::ReadStart)), expose `.next().await`
+  (and [`futures_core::Stream`] for records/batches only) alongside `.next_event().await` for
+  opt-in heartbeat events ([`ReadEvent`](session::ReadEvent) /
+  [`ReadBatchEvent`](session::ReadBatchEvent)), reconnect automatically according to
   [`ReadRetryPolicy`](types::ReadRetryPolicy), expose live state accessors including
   [`is_open`](session::ReadSession::is_open), and provide
   [`until_caught_up`](session::ReadSession::until_caught_up) for pull-driven catch-up before

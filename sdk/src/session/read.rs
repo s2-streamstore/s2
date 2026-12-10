@@ -478,7 +478,7 @@ impl ReadSessionCore {
             // T6a / T10: end the advised attempt immediately (dropping `ActiveAttempt` and its
             // heartbeat timer) and open the replacement request on the next transport pull
             // (immediately for a heartbeat during normal iteration, or lazily on the next pull
-            // when `until_caught_up()` stops).
+            // when `until_caught_up()` stops or after `next_event()` yields the heartbeat).
             self.active_mut().phase = DriverPhase::Idle;
             self.advised_reconnects.record();
             debug!(
@@ -895,10 +895,12 @@ pub enum ReadBatchEvent {
 /// sequence-number order. Dropping the session closes it immediately.
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull records until the session reaches the
-/// stream tail so you can continue live tailing if the session is still open.
+/// stream tail so you can continue live tailing if the session is still open, or
+/// [`next_event`](Self::next_event) to also observe empty heartbeat frames alongside records.
 ///
-/// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
-/// cancel safe and have identical behavior.
+/// [`next`](Self::next), [`next_event`](Self::next_event), and
+/// [`Stream::poll_next`](futures_core::Stream::poll_next) are all cancel safe (`next` and `Stream`
+/// skip heartbeats and have identical behavior).
 #[must_use = "read sessions close immediately when dropped"]
 pub struct ReadSession {
     core: ReadSessionCore,
@@ -948,12 +950,15 @@ impl ReadSession {
     /// Return the next sequenced record or empty heartbeat event from the session, or `None` when
     /// the session ends cleanly (`R6d`).
     ///
-    /// Follows all read-session rules (validation, on-demand reading, `R7` state updates applied
-    /// atomically before yielding, retries, handovers, and stop conditions) and may be interleaved
-    /// freely with [`next`](Self::next) and [`until_caught_up`](Self::until_caught_up) without
-    /// discarding buffered records. Only empty tail-carrying heartbeat messages yield
-    /// [`ReadEvent::Heartbeat`]; non-empty batches that also carry a `tail` yield only their
-    /// records. Heartbeats do not consume `count` or `bytes` stop budgets.
+    /// Follows all read-session rules (validation, on-demand reading, retries, handovers, and stop
+    /// conditions) and may be interleaved with [`next`](Self::next) and
+    /// [`until_caught_up`](Self::until_caught_up) without discarding buffered records. When
+    /// [`ReadEvent::Heartbeat`] is returned, `R7` state (`next_seq_num`, `last_observed_tail`, and
+    /// `is_caught_up`) is already updated. A non-empty batch carrying a `tail` yields only its
+    /// records (never a synthetic extra `Heartbeat`) and can catch the session up without any
+    /// heartbeat event, so check [`is_caught_up`](Self::is_caught_up) (or use
+    /// [`until_caught_up`](Self::until_caught_up)) to detect catch-up. Heartbeats do not consume
+    /// `count` or `bytes` stop budgets.
     ///
     /// # Cancel safety
     ///
@@ -1110,14 +1115,15 @@ impl FusedStream for ReadSession {
 /// Reads on demand with no session-level read-ahead: opening sends no request, and the session
 /// decodes zero batches ahead, relying on transport flow control for byte-level network
 /// read-ahead. Delivers each server batch whole, skips empty heartbeat frames while updating
-/// session state, and follows all read-session rules per batch. Dropping the session closes it
-/// immediately.
+/// session state (use [`next_event`](Self::next_event) to observe heartbeats), and follows all
+/// read-session rules per batch. Dropping the session closes it immediately.
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull batches until the session reaches the
 /// stream tail so you can continue live tailing if the session is still open.
 ///
-/// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
-/// cancel safe and have identical behavior.
+/// [`next`](Self::next), [`next_event`](Self::next_event), and
+/// [`Stream::poll_next`](futures_core::Stream::poll_next) are all cancel safe (`next` and `Stream`
+/// skip heartbeats and have identical behavior).
 #[must_use = "read sessions close immediately when dropped"]
 pub struct ReadBatchSession {
     core: ReadSessionCore,
@@ -1165,12 +1171,14 @@ impl ReadBatchSession {
     /// Return the next non-empty batch or empty heartbeat event from the session, or `None` when
     /// the session ends cleanly (`R6d`).
     ///
-    /// Follows all read-session rules (validation, on-demand reading, `R7` state updates applied
-    /// atomically before yielding, retries, handovers, and stop conditions) and may be interleaved
-    /// freely with [`next`](Self::next) and [`until_caught_up`](Self::until_caught_up). Only empty
-    /// tail-carrying heartbeat messages yield [`ReadBatchEvent::Heartbeat`]; non-empty batches that
-    /// also carry a `tail` yield only [`ReadBatchEvent::Batch`]. Heartbeats do not consume `count`
-    /// or `bytes` stop budgets.
+    /// Follows all read-session rules (validation, on-demand reading, retries, handovers, and stop
+    /// conditions) and may be interleaved with [`next`](Self::next) and
+    /// [`until_caught_up`](Self::until_caught_up). When [`ReadBatchEvent::Heartbeat`] is returned,
+    /// `R7` state (`next_seq_num`, `last_observed_tail`, and `is_caught_up`) is already updated. A
+    /// non-empty batch carrying a `tail` yields only [`ReadBatchEvent::Batch`] (never a synthetic
+    /// extra `Heartbeat`) and can catch the session up without any heartbeat event, so check
+    /// [`is_caught_up`](Self::is_caught_up) (or use [`until_caught_up`](Self::until_caught_up)) to
+    /// detect catch-up. Heartbeats do not consume `count` or `bytes` stop budgets.
     ///
     /// # Cancel safety
     ///
