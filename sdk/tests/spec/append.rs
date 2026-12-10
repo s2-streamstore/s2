@@ -3127,7 +3127,7 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
     drop(p2);
     prod.close().await.unwrap();
 
-    // 2. Panicking waiter waker also cannot drop the worker's edge-triggered wake.
+    // 2. Panicking waiter waker also cannot drop the worker wake.
     let prod = Arc::new(
         stream
             .producer(
@@ -3262,8 +3262,7 @@ async fn spec_a4a_a7_multithreaded_burst_and_dropped_batch_tickets() {
     let srv = auto_ack_s2s_server().await;
     let stream = srv.stream(no_retry_config());
 
-    // 1. Concurrent multi-task producer burst stressing edge-triggered `task_notify` with dropped
-    //    tickets.
+    // 1. Concurrent multi-task producer burst with dropped tickets.
     let prod = Arc::new(
         stream
             .producer(
