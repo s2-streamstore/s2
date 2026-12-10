@@ -795,7 +795,7 @@ impl<'a> UnaryCall<'a> {
                     true
                 } else {
                     self.client.retry_config().notify_retry(|| {
-                        RetryEvent::new(
+                        RetryEvent::from_context(
                             self.scope.context(attempts),
                             attempts,
                             retry_backoff.max_attempts(),
@@ -1945,13 +1945,12 @@ mod tests {
         );
         let sample_event = || {
             crate::types::RetryEvent::new(
-                scope.context(1),
+                "with_retry",
                 1,
-                Some(2),
                 Duration::ZERO,
-                crate::error::ServerError::new(http::StatusCode::SERVICE_UNAVAILABLE, "synthetic")
-                    .into(),
+                crate::error::ServerError::new(http::StatusCode::SERVICE_UNAVAILABLE, "synthetic"),
             )
+            .with_max_attempts(2)
         };
         derived.notify_retry(sample_event);
         assert_eq!(parent_hits.load(Ordering::SeqCst), 1);

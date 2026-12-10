@@ -741,7 +741,31 @@ pub struct RetryEvent {
 }
 
 impl RetryEvent {
-    pub(crate) fn new(
+    /// Construct a [`RetryEvent`] with the given operation, 1-based attempt number, backoff delay,
+    /// and failed attempt error.
+    ///
+    /// Defaults to no basin, no stream, and no maximum attempt cap (`max_attempts() == None`);
+    /// chain [`with_basin`](Self::with_basin), [`with_stream`](Self::with_stream), and
+    /// [`with_max_attempts`](Self::with_max_attempts) as needed.
+    ///
+    /// This is intended for building fixtures in downstream tests.
+    #[must_use]
+    pub fn new(
+        operation: &'static str,
+        attempt: u32,
+        delay: Duration,
+        error: impl Into<S2Error>,
+    ) -> Self {
+        Self {
+            context: ErrorContext::from_parts(operation, None, None, attempt),
+            attempt,
+            max_attempts: None,
+            delay,
+            error: error.into(),
+        }
+    }
+
+    pub(crate) fn from_context(
         context: ErrorContext,
         attempt: u32,
         max_attempts: Option<u32>,
@@ -755,6 +779,27 @@ impl RetryEvent {
             delay,
             error,
         }
+    }
+
+    /// Attach a basin name to this retry event fixture.
+    #[must_use]
+    pub fn with_basin(mut self, basin: BasinName) -> Self {
+        self.context = self.context.with_basin(basin);
+        self
+    }
+
+    /// Attach a stream name to this retry event fixture.
+    #[must_use]
+    pub fn with_stream(mut self, stream: StreamName) -> Self {
+        self.context = self.context.with_stream(stream);
+        self
+    }
+
+    /// Set the configured maximum attempt budget on this retry event fixture.
+    #[must_use]
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = Some(max_attempts);
+        self
     }
 
     /// Operation name that failed and is being retried (for example, `"read_session"`,

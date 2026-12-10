@@ -1569,3 +1569,48 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
         );
     }
 }
+
+#[test]
+fn retry_event_fixture_constructors_populate_fields_and_debug() {
+    use crate::error::{ConnectError, ErrorCode, S2Error, ServerError};
+
+    let base = RetryEvent::new(
+        "read_session",
+        2,
+        Duration::from_millis(250),
+        ConnectError::new("connection refused"),
+    );
+    assert_eq!(base.operation(), "read_session");
+    assert_eq!(base.basin(), None);
+    assert_eq!(base.stream(), None);
+    assert_eq!(base.attempt(), 2);
+    assert_eq!(base.max_attempts(), None);
+    assert_eq!(base.delay(), Duration::from_millis(250));
+    assert!(matches!(base.error(), S2Error::Connect(_)));
+    let base_dbg = format!("{base:?}");
+    assert!(base_dbg.contains("read_session"));
+    assert!(!base_dbg.contains("basin"));
+    assert!(!base_dbg.contains("stream"));
+
+    let basin: BasinName = "my-basin".parse().unwrap();
+    let stream: StreamName = "my-stream".parse().unwrap();
+    let full = RetryEvent::new(
+        "producer",
+        1,
+        Duration::from_millis(100),
+        ServerError::from_error_code(ErrorCode::Unavailable, "try again"),
+    )
+    .with_basin(basin.clone())
+    .with_stream(stream.clone())
+    .with_max_attempts(5);
+    assert_eq!(full.operation(), "producer");
+    assert_eq!(full.basin(), Some(&basin));
+    assert_eq!(full.stream(), Some(&stream));
+    assert_eq!(full.attempt(), 1);
+    assert_eq!(full.max_attempts(), Some(5));
+    assert_eq!(full.delay(), Duration::from_millis(100));
+    assert!(full.error().has_error_code(ErrorCode::Unavailable));
+    let full_dbg = format!("{full:?}");
+    assert!(full_dbg.contains("my-basin"));
+    assert!(full_dbg.contains("my-stream"));
+}

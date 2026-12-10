@@ -2130,7 +2130,7 @@ impl AppendSessionTask {
                             return None;
                         }
                         retry_config.notify_retry(|| {
-                            RetryEvent::new(
+                            RetryEvent::from_context(
                                 self.shared.context.clone(),
                                 attempts,
                                 retry_backoff.max_attempts(),

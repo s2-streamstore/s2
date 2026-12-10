@@ -457,7 +457,7 @@ impl ReadSessionCore {
                 .base()
                 .retry_config()
                 .notify_retry(|| {
-                    RetryEvent::new(
+                    RetryEvent::from_context(
                         self.context.clone(),
                         attempts,
                         max_attempts,

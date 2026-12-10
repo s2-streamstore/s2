@@ -114,6 +114,36 @@ impl ErrorContext {
         OpScope::stream(operation, basin, stream, false).context(1)
     }
 
+    pub(crate) fn from_parts(
+        operation: &'static str,
+        basin: Option<BasinName>,
+        stream: Option<StreamName>,
+        attempts: u32,
+    ) -> Self {
+        Self(Some(Arc::new(ErrorContextInner {
+            operation,
+            basin,
+            stream,
+            attempts,
+        })))
+    }
+
+    pub(crate) fn with_basin(mut self, basin: BasinName) -> Self {
+        match self.0.as_mut() {
+            Some(inner) => Arc::make_mut(inner).basin = Some(basin),
+            None => self = Self::from_parts("", Some(basin), None, 1),
+        }
+        self
+    }
+
+    pub(crate) fn with_stream(mut self, stream: StreamName) -> Self {
+        match self.0.as_mut() {
+            Some(inner) => Arc::make_mut(inner).stream = Some(stream),
+            None => self = Self::from_parts("", None, Some(stream), 1),
+        }
+        self
+    }
+
     pub(crate) fn operation(&self) -> &'static str {
         self.0.as_deref().map_or("", |inner| inner.operation)
     }
