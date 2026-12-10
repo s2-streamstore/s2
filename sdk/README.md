@@ -118,9 +118,10 @@ report a bug or request a feature, feel free to open a GitHub issue.
 
 ## Contributing
 
-Developers are welcome to submit Pull Requests on the repository. If there is
-no tracking issue for the bug or feature request corresponding to the PR, we
-encourage you to open one for discussion before submitting the PR.
+Please read [CONTRIBUTING.md](https://github.com/s2-streamstore/s2/blob/main/CONTRIBUTING.md)
+before opening a pull request. We accept PRs when you want a feature or fix for
+your own use and want to contribute it; otherwise, please open an issue rather
+than grabbing existing issues or submitting unsolicited PRs.
 
 ## Reach out to us
 
