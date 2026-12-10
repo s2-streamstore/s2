@@ -172,8 +172,8 @@ impl<T> SubmitTicket<T> {
 impl<T> Drop for SubmitTicket<T> {
     fn drop(&mut self) {
         // Unregister any stored waker before `self.slot` drops and flips
-        // `TicketSender::is_abandoned()` to `true`, so the session worker does not hold or drop
-        // a cancelled ticket's waker after the ticket is dropped.
+        // `TicketSender::is_abandoned()` to `true`, so early ticket pruning on the session worker
+        // does not retain or drop a cancelled ticket's waker.
         self.clear_waker();
     }
 }
@@ -293,6 +293,13 @@ struct PostLock {
 }
 
 impl PostLock {
+    fn discard_worker(&mut self, worker: Option<Box<PendingWorker>>) {
+        if let Some(worker) = worker {
+            debug_assert!(self.worker.is_none());
+            self.worker = Some(DeferredWorker::Discard(worker));
+        }
+    }
+
     fn finish(self, shared: &SessionShared) {
         let discard_worker = match self.worker {
             Some(DeferredWorker::Spawn(worker)) => {
@@ -664,10 +671,7 @@ impl SessionMutexState {
         self.phase = Phase::Sealed;
         self.terminal_err = failure;
         self.permits.reject_waiters(post);
-        if let Some(worker) = self.pending_worker.take() {
-            debug_assert!(post.worker.is_none());
-            post.worker = Some(DeferredWorker::Discard(worker));
-        }
+        post.discard_worker(self.pending_worker.take());
     }
 
     /// Seal on abort or client close (`A8c`, `C12`). Waiters and the worker task are woken via
@@ -824,10 +828,7 @@ impl SessionShared {
         let mut post = PostLock::default();
         let res = {
             let mut guard = self.lock();
-            if let Some(worker) = guard.drop_worker.take() {
-                debug_assert!(post.worker.is_none());
-                post.worker = Some(DeferredWorker::Discard(worker));
-            }
+            post.discard_worker(guard.drop_worker.take());
             f(&mut guard.state, &mut post)
         };
         post.finish(self);
@@ -1222,10 +1223,7 @@ impl SessionShared {
     pub(crate) fn abort(&self, reason: &'static str) {
         let finish_unused = self.with_state(|state, post| {
             if !state.phase.is_sealed() {
-                if let Some(worker) = state.seal_aborted(|| self.aborted_err(reason)) {
-                    debug_assert!(post.worker.is_none());
-                    post.worker = Some(DeferredWorker::Discard(worker));
-                }
+                post.discard_worker(state.seal_aborted(|| self.aborted_err(reason)));
                 post.cancel_abort = true;
             }
             state.phase.is_sealed() && state.accepted_count == 0
@@ -2243,7 +2241,8 @@ impl AppendSessionTask {
             batcher.publish_err(closed_err.clone(), &mut wakers);
         }
 
-        for cmd in self.unsettled_commands.iter().chain(&queued) {
+        let unsettled = std::mem::take(&mut self.unsettled_commands);
+        for cmd in unsettled.iter().chain(&queued) {
             match cmd {
                 SessionCommand::Batch(sub) => {
                     wakers.extend(sub.ack_tx.publish_with(|| Err(closed_err.clone())));
@@ -2265,7 +2264,7 @@ impl AppendSessionTask {
         if let Some(ref mut batcher) = self.batcher {
             batcher.acc.clear();
         }
-        self.unsettled_commands.clear();
+        drop(unsettled);
         drop(queued);
     }
 
