@@ -171,10 +171,7 @@ struct ErrorExpect {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateExpect {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    is_open: Option<bool>,
+    status: String,
     unacked_bytes: usize,
     #[serde(default)]
     unacked_batches: Option<usize>,
@@ -511,16 +508,11 @@ fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
             (st.status, st.unacked_bytes, st.last_ack)
         }
     };
-    if let Some(expected_status) = exp.status.as_deref() {
-        assert_eq!(
-            status_name(&status),
-            expected_status,
-            "{label}: status ({status:?})"
-        );
-    }
-    if let Some(expected_open) = exp.is_open {
-        assert_eq!(status.is_open(), expected_open, "{label}: is_open");
-    }
+    assert_eq!(
+        status_name(&status),
+        exp.status.as_str(),
+        "{label}: status ({status:?})"
+    );
     assert_eq!(unacked_bytes, exp.unacked_bytes, "{label}: unacked_bytes");
     match &exp.last_ack {
         Nullable::Omitted => {}
