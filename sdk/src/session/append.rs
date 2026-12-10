@@ -768,25 +768,22 @@ impl SessionShared {
 
     pub(crate) fn snapshot(&self) -> SessionStateSnapshot {
         let state = self.lock();
-        let (status, unacked_bytes, unacked_count) = match state.phase {
-            Phase::Open => (
-                AppendSessionStatus::Open,
+        debug_assert!(state.phase.is_sealed() || state.terminal_err.is_none());
+        let status = match state.phase {
+            Phase::Open => AppendSessionStatus::Open,
+            Phase::Closing => AppendSessionStatus::Closing,
+            Phase::Sealed => match &state.terminal_err {
+                Some(err) => AppendSessionStatus::Failed(err.clone()),
+                None => AppendSessionStatus::Closed,
+            },
+        };
+        let (unacked_bytes, unacked_count) = if state.phase.is_sealed() {
+            (0, 0)
+        } else {
+            (
                 state.permits.in_flight_bytes(),
                 (state.accepted_count - state.acked_count) as usize,
-            ),
-            Phase::Closing => (
-                AppendSessionStatus::Closing,
-                state.permits.in_flight_bytes(),
-                (state.accepted_count - state.acked_count) as usize,
-            ),
-            Phase::Sealed => (
-                match &state.terminal_err {
-                    Some(err) => AppendSessionStatus::Failed(err.clone()),
-                    None => AppendSessionStatus::Closed,
-                },
-                0,
-                0,
-            ),
+            )
         };
         SessionStateSnapshot {
             status,

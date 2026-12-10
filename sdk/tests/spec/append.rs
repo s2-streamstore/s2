@@ -3,7 +3,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -1955,12 +1955,11 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
             let handle = handle.clone();
             let observed = observed.clone();
             move || {
-                observed.store(handle.acked_count(), Ordering::SeqCst);
-                let _ = (
-                    handle.unacked_count(),
-                    handle.unacked_bytes(),
-                    handle.last_ack(),
-                );
+                let st = handle.state();
+                observed.store(st.acked_count, Ordering::SeqCst);
+                assert_eq!(st.unacked_count, 0);
+                assert_eq!(st.unacked_bytes, 0);
+                assert!(st.last_ack.is_some());
             }
         });
         let mut cx = Context::from_waker(&waker);
@@ -2007,9 +2006,8 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
                     client.close();
                 }
                 let st = sess.state();
-                assert!(!st.is_open());
+                assert!(matches!(st.status, AppendSessionStatus::Closed));
                 assert_eq!(st.unacked_bytes, 0);
-                let _ = (st.acked_batches, st.unacked_bytes);
             }
         });
         let mut cx = Context::from_waker(&waker);
@@ -2189,11 +2187,11 @@ async fn spec_a7_a9_multithreaded_flush_exposes_ready_ticket_and_last_ack() {
         let handle = Arc::new(AppendHandle::open(mode, &stream));
         for i in 0..30u64 {
             let mut ticket = handle.submit_sample().await.unwrap();
-            let (last, acked) = tokio::spawn({
+            let st = tokio::spawn({
                 let handle = handle.clone();
                 async move {
                     handle.flush().await.unwrap();
-                    (handle.last_ack(), handle.acked_count())
+                    handle.state()
                 }
             })
             .await
@@ -2206,15 +2204,17 @@ async fn spec_a7_a9_multithreaded_flush_exposes_ready_ticket_and_last_ack() {
                 })
                 .unwrap();
             assert_eq!(seq, i);
-            assert_eq!(acked, i + 1);
+            assert!(st.status.is_open());
+            assert_eq!(st.acked_count, i + 1);
             assert_eq!(
-                last.expect("last_ack must be visible after flush()")
+                st.last_ack
+                    .expect("last_ack must be visible after flush()")
                     .end
                     .seq_num,
                 i + 1
             );
-            assert_eq!(handle.unacked_count(), 0);
-            assert_eq!(handle.unacked_bytes(), 0);
+            assert_eq!(st.unacked_count, 0);
+            assert_eq!(st.unacked_bytes, 0);
         }
         handle.close().await.unwrap();
     }
@@ -2241,24 +2241,30 @@ async fn spec_a4c_a9_multithreaded_terminal_rejection_observes_zero_unacked() {
                 let handle = handle.clone();
                 async move {
                     let res = handle.submit_sized(400 * 1024).await;
-                    (
-                        res,
-                        handle.is_open(),
-                        handle.unacked_bytes(),
-                        handle.unacked_count(),
-                    )
+                    (res, handle.state())
                 }
             });
             tokio::time::sleep(Duration::from_millis(5)).await;
             attempt.terminal(412, br#"{"seq_num_mismatch":7}"#);
 
-            let (res, open, bytes, count) = waiter.await.unwrap();
+            let (res, st) = waiter.await.unwrap();
             assert_eq!(
                 err_kind(&res.unwrap_err()),
                 "SessionClosed(SeqNumMismatch)",
                 "iter {iter} {mode:?}"
             );
-            assert!(!open && bytes == 0 && count == 0, "iter {iter} {mode:?}");
+            assert!(
+                matches!(
+                    st.status,
+                    AppendSessionStatus::Failed(AppendError::SeqNumMismatch(ref e))
+                        if e.assignable_seq_num == 7
+                ) && st.unacked_bytes == 0
+                    && st.unacked_count == 0,
+                "iter {iter} {mode:?}: unexpected snapshot status={:?} bytes={} count={}",
+                st.status,
+                st.unacked_bytes,
+                st.unacked_count
+            );
             let _ = handle.close().await;
         }
     }
@@ -2841,21 +2847,21 @@ async fn spec_a9_session_and_producer_state_snapshot_lifecycle() {
         let close_fut = closing_handle.close();
         tokio::pin!(close_fut);
         assert!(futures_util::poll!(&mut close_fut).is_pending());
-        assert!(matches!(
-            closing_handle.status(),
-            AppendSessionStatus::Closing
-        ));
-        assert_eq!(closing_handle.unacked_count(), 1);
-        assert!(closing_handle.failure().is_none());
+        let st = closing_handle.state();
+        assert!(matches!(st.status, AppendSessionStatus::Closing));
+        assert_eq!(st.unacked_count, 1);
+        assert!(st.status.failure().is_none());
 
         let _t_abort = abort_handle.submit_sample().await.unwrap();
         assert!(matches!(abort_handle.status(), AppendSessionStatus::Open));
         abort_handle.abort();
+        let st = abort_handle.state();
         assert!(matches!(
-            abort_handle.status(),
+            st.status,
             AppendSessionStatus::Failed(AppendError::Aborted(_))
         ));
-        assert_eq!(abort_handle.unacked_count(), 0);
+        assert_eq!(st.unacked_count, 0);
+        assert_eq!(st.unacked_bytes, 0);
         assert!(matches!(
             abort_handle.close().await,
             Err(AppendError::Aborted(_))
@@ -2868,18 +2874,23 @@ async fn spec_a9_session_and_producer_state_snapshot_lifecycle() {
         // pending & closing handles become Failed(Aborted) with unacked == 0, while idle becomes
         // Closed with no failure.
         client.close();
+        let st = closing_handle.state();
         assert!(matches!(
-            closing_handle.status(),
+            st.status,
             AppendSessionStatus::Failed(AppendError::Aborted(_))
         ));
-        assert_eq!(closing_handle.unacked_count(), 0);
+        assert_eq!(st.unacked_count, 0);
+        assert_eq!(st.unacked_bytes, 0);
+        let st = pending_handle.state();
         assert!(matches!(
-            pending_handle.status(),
+            st.status,
             AppendSessionStatus::Failed(AppendError::Aborted(_))
         ));
-        assert_eq!(pending_handle.unacked_count(), 0);
-        assert!(matches!(idle_handle.status(), AppendSessionStatus::Closed));
-        assert!(idle_handle.failure().is_none());
+        assert_eq!(st.unacked_count, 0);
+        assert_eq!(st.unacked_bytes, 0);
+        let st = idle_handle.state();
+        assert!(matches!(st.status, AppendSessionStatus::Closed));
+        assert!(st.status.failure().is_none());
 
         assert!(matches!(close_fut.await, Err(AppendError::Aborted(_))));
         assert!(matches!(
@@ -2887,5 +2898,117 @@ async fn spec_a9_session_and_producer_state_snapshot_lifecycle() {
             Err(AppendError::Aborted(_))
         ));
         assert!(idle_handle.close().await.is_ok());
+    }
+}
+
+// spec: r1 A9, C11
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_a9_multithreaded_state_snapshot_never_observes_torn_state() {
+    let mut srv = ScriptedServer::start().await;
+    let stream = srv.stream(no_retry_config());
+
+    for mode in HandleMode::ALL {
+        for fail_on_second in [false, true] {
+            let handle = Arc::new(AppendHandle::open(mode, &stream));
+            let started = Arc::new(AtomicBool::new(false));
+            let t1_accepted = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reader = std::thread::spawn({
+                let handle = handle.clone();
+                let started = started.clone();
+                let t1_accepted = t1_accepted.clone();
+                let stop = stop.clone();
+                move || {
+                    let mut saw_terminal = false;
+                    let mut prev_acked = 0u64;
+                    let mut prev_tail_end = 0u64;
+                    started.store(true, Ordering::Release);
+                    loop {
+                        let stopping = stop.load(Ordering::Acquire);
+                        let accepted_t1 = t1_accepted.load(Ordering::Acquire);
+                        let st = handle.state();
+                        assert!(st.acked_count >= prev_acked);
+                        prev_acked = st.acked_count;
+                        assert_eq!(st.acked_count > 0, st.last_ack.is_some());
+                        if let Some(ref ack) = st.last_ack {
+                            assert!(ack.end.seq_num >= prev_tail_end);
+                            prev_tail_end = ack.end.seq_num;
+                        }
+                        match st.status {
+                            AppendSessionStatus::Open | AppendSessionStatus::Closing => {
+                                assert!(
+                                    !saw_terminal,
+                                    "{mode:?}: status reverted after terminal state"
+                                );
+                                if st.unacked_count > 0 {
+                                    assert!(st.unacked_bytes > 0);
+                                }
+                                // On the failure path `t1` is never acked: once accepted, a
+                                // snapshot can never show `Open`/`Closing` with zero unacked work
+                                // (the classic flat-getter TOCTOU hazard).
+                                if fail_on_second && accepted_t1 {
+                                    assert!(
+                                        st.unacked_count > 0 && st.unacked_bytes > 0,
+                                        "{mode:?}: torn snapshot saw {:?} with zero unacked after t1 accepted",
+                                        st.status
+                                    );
+                                }
+                            }
+                            AppendSessionStatus::Closed | AppendSessionStatus::Failed(_) => {
+                                saw_terminal = true;
+                                assert_eq!(
+                                    st.unacked_bytes, 0,
+                                    "{mode:?}: torn snapshot with terminal status and non-zero unacked_bytes"
+                                );
+                                assert_eq!(
+                                    st.unacked_count, 0,
+                                    "{mode:?}: torn snapshot with terminal status and non-zero unacked_count"
+                                );
+                            }
+                        }
+                        if stopping {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        saw_terminal,
+                        "{mode:?}: reader never observed terminal state"
+                    );
+                }
+            });
+
+            while !started.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+
+            let t0 = handle.submit_sample().await.unwrap();
+            let mut attempt = srv.accept().await;
+            let _ = attempt.recv().await;
+            attempt.ack(0, 1);
+            assert_eq!(t0.await.unwrap(), 0);
+
+            let t1 = handle.submit_sample().await.unwrap();
+            t1_accepted.store(true, Ordering::Release);
+            let _ = attempt.recv().await;
+            if fail_on_second {
+                attempt.terminal(412, br#"{"seq_num_mismatch":99}"#);
+                assert!(t1.await.is_err());
+                assert!(matches!(
+                    handle.close().await,
+                    Err(AppendError::SeqNumMismatch(_))
+                ));
+            } else {
+                let close_fut = handle.close();
+                tokio::pin!(close_fut);
+                assert!(futures_util::poll!(&mut close_fut).is_pending());
+                attempt.ack(1, 2);
+                close_fut.await.unwrap();
+                assert_eq!(t1.await.unwrap(), 1);
+            }
+
+            stop.store(true, Ordering::Release);
+            reader.join().unwrap();
+        }
     }
 }

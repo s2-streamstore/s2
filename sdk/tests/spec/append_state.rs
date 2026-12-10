@@ -481,38 +481,34 @@ fn status_name(status: &AppendSessionStatus) -> &'static str {
 }
 
 fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
-    let (
-        status,
-        unacked_bytes,
-        unacked_batches,
-        acked_batches,
-        unacked_records,
-        acked_records,
-        last_ack,
-    ) = match handle {
+    let (status, unacked_bytes, last_ack) = match handle {
         AppendHandle::Session(s) => {
             let st = s.state();
-            (
-                st.status,
-                st.unacked_bytes,
-                Some(st.unacked_batches),
-                Some(st.acked_batches),
-                None,
-                None,
-                st.last_ack,
-            )
+            if let Some(expected) = exp.unacked_batches {
+                assert_eq!(st.unacked_batches, expected, "{label}: unacked_batches");
+            }
+            if let Some(expected) = exp.acked_batches {
+                assert_eq!(st.acked_batches, expected, "{label}: acked_batches");
+            }
+            assert!(
+                exp.unacked_records.is_none() && exp.acked_records.is_none(),
+                "{label}: producer fields in session mode"
+            );
+            (st.status, st.unacked_bytes, st.last_ack)
         }
         AppendHandle::Producer(p) => {
             let st = p.state();
-            (
-                st.status,
-                st.unacked_bytes,
-                None,
-                None,
-                Some(st.unacked_records),
-                Some(st.acked_records),
-                st.last_ack,
-            )
+            if let Some(expected) = exp.unacked_records {
+                assert_eq!(st.unacked_records, expected, "{label}: unacked_records");
+            }
+            if let Some(expected) = exp.acked_records {
+                assert_eq!(st.acked_records, expected, "{label}: acked_records");
+            }
+            assert!(
+                exp.unacked_batches.is_none() && exp.acked_batches.is_none(),
+                "{label}: session fields in producer mode"
+            );
+            (st.status, st.unacked_bytes, st.last_ack)
         }
     };
     if let Some(expected_status) = exp.status.as_deref() {
@@ -526,34 +522,6 @@ fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
         assert_eq!(status.is_open(), expected_open, "{label}: is_open");
     }
     assert_eq!(unacked_bytes, exp.unacked_bytes, "{label}: unacked_bytes");
-    if let Some(expected) = exp.unacked_batches {
-        assert_eq!(
-            unacked_batches.expect("session mode"),
-            expected,
-            "{label}: unacked_batches"
-        );
-    }
-    if let Some(expected) = exp.acked_batches {
-        assert_eq!(
-            acked_batches.expect("session mode"),
-            expected,
-            "{label}: acked_batches"
-        );
-    }
-    if let Some(expected) = exp.unacked_records {
-        assert_eq!(
-            unacked_records.expect("producer mode"),
-            expected,
-            "{label}: unacked_records"
-        );
-    }
-    if let Some(expected) = exp.acked_records {
-        assert_eq!(
-            acked_records.expect("producer mode"),
-            expected,
-            "{label}: acked_records"
-        );
-    }
     match &exp.last_ack {
         Nullable::Omitted => {}
         Nullable::Null => assert!(
