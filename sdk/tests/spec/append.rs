@@ -3027,9 +3027,8 @@ async fn spec_a5_a7_producer_dropped_tickets_burst_and_sparse_live_tickets() {
         )
         .unwrap();
 
-    // 1. Burst 2,500 records while dropping every ticket immediately, exercising edge-triggered
-    //    worker notifications, >1024 drain buffer clamping, reused batcher sender capacity, and
-    //    abandoned-ticket ack skipping.
+    // 1. Burst 2,500 records while dropping every ticket immediately, exercising full-batch
+    //    packing, reused batcher sender capacity, and abandoned-ticket pruning/ack skipping.
     for i in 0..2500u64 {
         drop(
             prod.submit(AppendRecord::new(format!("r{i}")))
@@ -3072,4 +3071,163 @@ async fn spec_a5_a7_producer_dropped_tickets_burst_and_sparse_live_tickets() {
     assert_eq!(st.acked_records, 3500);
     assert_eq!(st.unacked_records, 0);
     assert_eq!(st.unacked_bytes, 0);
+}
+
+// spec: r1 A4a, A7, C11
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake() {
+    let srv = auto_ack_s2s_server().await;
+    let stream = srv.stream(no_retry_config());
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. Re-entrant waiter waker that synchronously blocks on `Producer::flush()` when a
+    //    `RecordPermit::submit` shrinks capacity and pushes the first command into an empty queue
+    //    while the worker is parked. `PostLock::finish` must notify the worker BEFORE waking
+    //    capacity waiters so `flush()` does not deadlock behind a suppressed `FlushCut` wake.
+    let prod = Arc::new(
+        stream
+            .producer(
+                ProducerConfig::new()
+                    .with_linger(Duration::from_secs(60))
+                    .with_max_unacked_bytes(2 * ONE_MIB),
+            )
+            .unwrap(),
+    );
+    let p1 = prod.reserve(ONE_MIB).await.unwrap();
+    let p2 = prod.reserve(ONE_MIB).await.unwrap();
+    // Give the newly spawned worker a moment to park in `wait_for_work`.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let mut waiter = Box::pin(prod.reserve(64));
+    let flush_ran = Arc::new(AtomicBool::new(false));
+    let (waker, woken, _) = inspect_waker({
+        let prod = prod.clone();
+        let rt = rt.clone();
+        let flush_ran = flush_ran.clone();
+        move || {
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), prod.flush()).await })
+                .expect("re-entrant flush inside waiter waker must not strand worker wake")
+                .unwrap();
+            flush_ran.store(true, Ordering::SeqCst);
+        }
+    });
+    let mut cx = Context::from_waker(&waker);
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+
+    // Run synchronous `p1.submit(...)` on a plain OS thread so `rt.block_on` inside the custom
+    // waker runs cleanly without nesting `block_on` inside a Tokio worker.
+    let ticket = std::thread::spawn(move || p1.submit(AppendRecord::new("small")).unwrap())
+        .join()
+        .unwrap();
+    assert!(woken.load(Ordering::SeqCst));
+    assert!(flush_ran.load(Ordering::SeqCst));
+    assert_eq!(ticket.await.unwrap().seq_num, 0);
+    drop(waiter);
+    drop(p2);
+    prod.close().await.unwrap();
+
+    // 2. Panicking waiter waker also cannot drop the worker's edge-triggered wake.
+    let prod = Arc::new(
+        stream
+            .producer(
+                ProducerConfig::new()
+                    .with_linger(Duration::from_secs(60))
+                    .with_max_unacked_bytes(2 * ONE_MIB),
+            )
+            .unwrap(),
+    );
+    let p1 = prod.reserve(ONE_MIB).await.unwrap();
+    let p2 = prod.reserve(ONE_MIB).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let mut waiter = Box::pin(prod.reserve(64));
+    let (panic_waker, _, _) = inspect_waker(|| {
+        panic!("intentional waiter waker panic");
+    });
+    let mut cx = Context::from_waker(&panic_waker);
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+
+    let submit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        p1.submit(AppendRecord::new("after-panic")).unwrap()
+    }));
+    assert!(submit_res.is_err());
+
+    tokio::time::timeout(Duration::from_secs(2), prod.flush())
+        .await
+        .expect("worker must still drain and flush record even if waiter waker panicked")
+        .unwrap();
+    assert_eq!(prod.state().acked_records, 1);
+    drop(waiter);
+    drop(p2);
+    prod.close().await.unwrap();
+}
+
+// spec: r1 A4a, A5, A7, A9
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_a4a_a7_multithreaded_burst_and_dropped_batch_tickets() {
+    let srv = auto_ack_s2s_server().await;
+    let stream = srv.stream(no_retry_config());
+
+    // 1. Concurrent multi-task producer burst stressing edge-triggered `task_notify` with dropped
+    //    tickets.
+    let prod = Arc::new(
+        stream
+            .producer(
+                ProducerConfig::new()
+                    .with_linger(Duration::from_secs(60))
+                    .with_max_batch_records(128)
+                    .with_max_unacked_bytes(2 * ONE_MIB),
+            )
+            .unwrap(),
+    );
+    let mut tasks = Vec::new();
+    for task_id in 0..8usize {
+        let prod = prod.clone();
+        tasks.push(tokio::spawn(async move {
+            for i in 0..250usize {
+                drop(
+                    prod.submit(AppendRecord::new(format!("t{task_id}-r{i}")))
+                        .await
+                        .unwrap(),
+                );
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), prod.flush())
+        .await
+        .expect("multithreaded producer flush must not miss any wake")
+        .unwrap();
+    let st = prod.state();
+    assert!(st.is_open());
+    assert_eq!(st.acked_records, 2000);
+    assert_eq!(st.unacked_records, 0);
+    assert_eq!(st.unacked_bytes, 0);
+    prod.close().await.unwrap();
+
+    // 2. AppendSession with immediately dropped `BatchTicket`s reaching `on_ack` cleanly (exercises
+    //    `BatchSettlement::Session(None)` success settlement).
+    let sess = stream
+        .append_session(AppendSessionConfig::new().with_max_unacked_bytes(2 * ONE_MIB))
+        .unwrap();
+    for i in 0..64u64 {
+        drop(
+            sess.submit(AppendInput::new([AppendRecord::new(format!("b{i}"))]))
+                .await
+                .unwrap(),
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), sess.flush())
+        .await
+        .expect("append session flush with dropped BatchTickets must settle")
+        .unwrap();
+    let st = sess.state();
+    assert!(st.is_open());
+    assert_eq!(st.acked_batches, 64);
+    assert_eq!(st.unacked_batches, 0);
+    assert_eq!(st.unacked_bytes, 0);
+    assert_eq!(st.last_ack.unwrap().end.seq_num, 64);
+    sess.close().await.unwrap();
 }
