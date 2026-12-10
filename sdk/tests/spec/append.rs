@@ -3093,10 +3093,11 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
             )
             .unwrap(),
     );
+    // Warm up the session worker deterministically so it is already live and parked idle.
+    drop(prod.submit(AppendRecord::new("warmup")).await.unwrap());
+    prod.flush().await.unwrap();
     let p1 = prod.reserve(ONE_MIB).await.unwrap();
     let p2 = prod.reserve(ONE_MIB).await.unwrap();
-    // Give the newly spawned worker a moment to park in `wait_for_work`.
-    tokio::time::sleep(Duration::from_millis(15)).await;
 
     let mut waiter = Box::pin(prod.reserve(64));
     let flush_ran = Arc::new(AtomicBool::new(false));
@@ -3121,7 +3122,7 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
         .unwrap();
     assert!(woken.load(Ordering::SeqCst));
     assert!(flush_ran.load(Ordering::SeqCst));
-    assert_eq!(ticket.await.unwrap().seq_num, 0);
+    assert_eq!(ticket.await.unwrap().seq_num, 1);
     drop(waiter);
     drop(p2);
     prod.close().await.unwrap();
@@ -3136,9 +3137,10 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
             )
             .unwrap(),
     );
+    drop(prod.submit(AppendRecord::new("warmup")).await.unwrap());
+    prod.flush().await.unwrap();
     let p1 = prod.reserve(ONE_MIB).await.unwrap();
     let p2 = prod.reserve(ONE_MIB).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(15)).await;
 
     let mut waiter = Box::pin(prod.reserve(64));
     let (panic_waker, _, _) = inspect_waker(|| {
@@ -3156,10 +3158,102 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
         .await
         .expect("worker must still drain and flush record even if waiter waker panicked")
         .unwrap();
-    assert_eq!(prod.state().acked_records, 1);
+    assert_eq!(prod.state().acked_records, 2);
     drop(waiter);
     drop(p2);
     prod.close().await.unwrap();
+}
+
+// spec: r1 A6, A7, C11
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_a6_a7_polled_then_dropped_ticket_waker_flushing_does_not_deadlock() {
+    let allow_ack = Arc::new(tokio::sync::Notify::new());
+    let srv = MockH2Server::start({
+        let allow_ack = allow_ack.clone();
+        move |_conn_id, req, respond| {
+            let allow_ack = allow_ack.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                let mut seq = 0u64;
+                while let Some(batch) = read_append_input(&mut body, &mut buf).await {
+                    allow_ack.notified().await;
+                    let n = batch.records.len() as u64;
+                    s2s.send_ack(seq, seq + n, false, false);
+                    seq += n;
+                }
+            }
+        }
+    })
+    .await;
+    let stream = srv.stream(no_retry_config());
+    let rt = tokio::runtime::Handle::current();
+
+    for mode in HandleMode::ALL {
+        let handle = Arc::new(AppendHandle::open_with_linger(
+            mode,
+            &stream,
+            Duration::from_secs(60),
+        ));
+        let mut ticket = Box::pin(handle.submit_sample().await.unwrap());
+
+        struct FlushOnDropWake {
+            handle: Arc<AppendHandle>,
+            rt: tokio::runtime::Handle,
+            allow_ack: Arc<tokio::sync::Notify>,
+            drop_tid: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        }
+        impl std::task::Wake for FlushOnDropWake {
+            fn wake(self: Arc<Self>) {
+                panic!("dropped ticket waker must not be woken");
+            }
+        }
+        impl Drop for FlushOnDropWake {
+            fn drop(&mut self) {
+                *self.drop_tid.lock().unwrap() = Some(std::thread::current().id());
+                self.allow_ack.notify_one();
+                self.rt
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(2), self.handle.flush()).await
+                    })
+                    .expect("dropping a polled ticket must unregister its waker on the caller thread, not deadlock the worker")
+                    .unwrap();
+            }
+        }
+
+        let drop_tid = Arc::new(Mutex::new(None));
+        let waker = std::task::Waker::from(Arc::new(FlushOnDropWake {
+            handle: handle.clone(),
+            rt: rt.clone(),
+            allow_ack: allow_ack.clone(),
+            drop_tid: drop_tid.clone(),
+        }));
+        let mut cx = Context::from_waker(&waker);
+        assert!(ticket.as_mut().poll(&mut cx).is_pending(), "{mode:?}");
+        drop(waker);
+
+        // Drop the polled ticket on a plain OS thread: `SubmitTicket::drop` must unregister and
+        // drop the waker immediately on that caller thread so `FlushOnDropWake::drop` runs
+        // off-worker and its synchronous `flush()` succeeds cleanly.
+        let caller_tid = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            drop(ticket);
+            tid
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(
+            *drop_tid.lock().unwrap(),
+            Some(caller_tid),
+            "{mode:?}: registered waker must drop on caller thread during SubmitTicket::drop"
+        );
+        assert_eq!(handle.acked_count(), 1, "{mode:?}");
+        handle.close().await.unwrap();
+    }
 }
 
 // spec: r1 A4a, A5, A7, A9

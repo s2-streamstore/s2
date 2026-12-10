@@ -139,6 +139,7 @@ fn ticket_channel<T>() -> (TicketSender<T>, Arc<TicketSlot<T>>) {
 pub struct SubmitTicket<T> {
     slot: Arc<TicketSlot<T>>,
     done: bool,
+    registered_waker: bool,
 }
 
 impl<T> fmt::Debug for SubmitTicket<T> {
@@ -151,7 +152,22 @@ impl<T> fmt::Debug for SubmitTicket<T> {
 
 impl<T> SubmitTicket<T> {
     pub(crate) fn new(slot: Arc<TicketSlot<T>>) -> Self {
-        Self { slot, done: false }
+        Self {
+            slot,
+            done: false,
+            registered_waker: false,
+        }
+    }
+}
+
+impl<T> Drop for SubmitTicket<T> {
+    fn drop(&mut self) {
+        if self.registered_waker {
+            // Unregister any stored waker on the caller's thread before `self.slot` drops and
+            // flips `TicketSender::is_abandoned()` to `true`, so early ticket pruning on the
+            // session worker never runs a caller waker's `Drop` (which could block on `flush()`).
+            let _ = self.slot.waker.take();
+        }
     }
 }
 
@@ -162,12 +178,19 @@ impl<T: Clone> Future for SubmitTicket<T> {
         let this = self.get_mut();
         if let Some(res) = this.slot.read_outcome() {
             this.done = true;
+            if this.registered_waker {
+                this.registered_waker = false;
+                let _ = this.slot.waker.take();
+            }
             return Poll::Ready(res);
         }
         this.slot.waker.register(cx.waker());
+        this.registered_waker = true;
         match this.slot.read_outcome() {
             Some(res) => {
                 this.done = true;
+                this.registered_waker = false;
+                let _ = this.slot.waker.take();
                 Poll::Ready(res)
             }
             None => Poll::Pending,
@@ -1920,6 +1943,7 @@ impl AppendSessionTask {
     fn drain_commands(&mut self) -> Option<bool> {
         debug_assert!(self.drain_buf.is_empty());
         let was_empty = self.inflight_appends.is_empty();
+        let mut drop_idle_cmds = None;
         let closing = {
             let mut state = self.shared.lock();
             let closing = match state.phase {
@@ -1929,9 +1953,17 @@ impl AppendSessionTask {
             };
             if !state.commands.is_empty() {
                 std::mem::swap(&mut state.commands, &mut self.drain_buf);
+            } else if was_empty
+                && state.commands.capacity() > 0
+                && self.batcher.as_ref().is_none_or(|b| b.is_empty())
+            {
+                // Release retained command-queue capacity once the session is completely idle,
+                // dropping the empty buffer strictly outside the mutex.
+                drop_idle_cmds = Some(std::mem::take(&mut state.commands));
             }
             closing
         };
+        drop(drop_idle_cmds);
 
         let compression = self.shared.compression;
         if let Some(b) = self.batcher.as_mut()
@@ -2949,8 +2981,9 @@ mod tests {
         drop(tx);
 
         // 2. Ticket polled with a re-entrant custom waker and then dropped before settlement:
-        //    `publish_with` under `SessionShared::state` skips publication and keeps the waker
-        //    alive until `TicketSender` drops outside the mutex (no deadlock).
+        //    `SubmitTicket::drop` immediately unregisters and drops the waker on the caller's
+        //    thread before `TicketSender::is_abandoned()` becomes `true`, so early pruning on the
+        //    session worker never runs a caller waker's `Drop`.
         let shared = test_shared(100);
         let waker_dropped = Arc::new(AtomicBool::new(false));
         struct ReentrantDropWake {
@@ -2978,20 +3011,80 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert!(ticket.as_mut().poll(&mut cx).is_pending());
         drop(waker);
-        drop(ticket);
-        assert!(tx.is_abandoned());
         assert!(!waker_dropped.load(Ordering::SeqCst));
+        drop(ticket);
+        assert!(
+            waker_dropped.load(Ordering::SeqCst),
+            "SubmitTicket::drop must unregister and drop its registered waker on the caller thread"
+        );
+        assert!(tx.is_abandoned());
 
         shared.with_state(|_, post| {
             post.wakers
                 .extend(tx.publish_with(|| panic!("abandoned ticket must not construct outcome")));
         });
-        assert!(
-            !waker_dropped.load(Ordering::SeqCst),
-            "registered waker must stay alive until TicketSender drops outside mutex"
-        );
         drop(tx);
-        assert!(waker_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn post_lock_dispatches_worker_notify_before_permit_waiters() {
+        use crate::types::AppendRecord;
+
+        let shared = test_shared(100);
+        let p1 = shared.reserve(60).now_or_never().unwrap().unwrap();
+        let p2 = shared.reserve(40).now_or_never().unwrap().unwrap();
+
+        // Register a parked worker waiting on `shared.task_notify`.
+        let worker_woken = Arc::new(AtomicBool::new(false));
+        struct FlagWake(Arc<AtomicBool>);
+        impl std::task::Wake for FlagWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let mut task_notified = Box::pin(shared.task_notify.notified());
+        let worker_waker = Waker::from(Arc::new(FlagWake(worker_woken.clone())));
+        let mut worker_cx = Context::from_waker(&worker_waker);
+        assert!(task_notified.as_mut().poll(&mut worker_cx).is_pending());
+
+        // Register a capacity waiter whose waker asserts the worker was ALREADY woken first.
+        let waiter_woken = Arc::new(AtomicBool::new(false));
+        struct AssertWorkerWokenFirst {
+            worker_woken: Arc<AtomicBool>,
+            waiter_woken: Arc<AtomicBool>,
+        }
+        impl std::task::Wake for AssertWorkerWokenFirst {
+            fn wake(self: Arc<Self>) {
+                assert!(
+                    self.worker_woken.load(Ordering::SeqCst),
+                    "PostLock::finish must wake task_notify before permit_waiters"
+                );
+                self.waiter_woken.store(true, Ordering::SeqCst);
+            }
+        }
+        let mut waiter = Box::pin(shared.reserve(20));
+        let waiter_waker = Waker::from(Arc::new(AssertWorkerWokenFirst {
+            worker_woken: worker_woken.clone(),
+            waiter_woken: waiter_woken.clone(),
+        }));
+        let mut waiter_cx = Context::from_waker(&waiter_waker);
+        assert!(waiter.as_mut().poll(&mut waiter_cx).is_pending());
+
+        // Submitting a smaller record shrinks `p1` (making `waiter` eligible) AND pushes the
+        // first command into an empty `state.commands` queue.
+        let rec = AppendRecord::new("small");
+        let metered = rec.metered_bytes();
+        let _ticket = p1.accept_record(rec, metered).unwrap();
+        assert!(worker_woken.load(Ordering::SeqCst));
+        assert!(waiter_woken.load(Ordering::SeqCst));
+
+        drop(waiter);
+        drop(p2);
+        let drained = drain_commands_unlocked(&shared);
+        settle_drained(&shared, drained);
     }
 
     #[test]
@@ -3619,19 +3712,6 @@ mod tests {
 
         let shared = test_shared(1024 * 1024);
         let burst = super::AppendSessionTask::MAX_RETAINED_DRAIN_CAP * 4;
-        for i in 0..burst {
-            let rec = AppendRecord::new(format!("r{i}"));
-            let bytes = rec.metered_bytes();
-            drop(
-                shared
-                    .submit_record(rec, bytes)
-                    .now_or_never()
-                    .expect("record resolves")
-                    .expect("record accepted"),
-            );
-        }
-        assert!(shared.lock().commands.capacity() >= burst);
-
         let config = S2Config::new("token").with_endpoints(
             S2Endpoints::new("http://127.0.0.1:80", "http://127.0.0.1:80").unwrap(),
         );
@@ -3661,14 +3741,45 @@ mod tests {
             attempt: None,
         };
 
-        assert!(task.drain_commands().is_some());
-        assert!(task.drain_buf.is_empty());
+        // Two bursts swap the clamped `drain_buf` back into `state.commands`, verifying both
+        // active clamping and full idle reclamation of both buffers once the session is idle.
+        for _ in 0..2 {
+            for i in 0..burst {
+                let rec = AppendRecord::new(format!("r{i}"));
+                let bytes = rec.metered_bytes();
+                drop(
+                    shared
+                        .submit_record(rec, bytes)
+                        .now_or_never()
+                        .expect("record resolves")
+                        .expect("record accepted"),
+                );
+            }
+            assert!(shared.lock().commands.capacity() >= burst);
+            assert!(task.drain_commands().is_some());
+            assert!(task.drain_buf.is_empty());
+            assert!(
+                task.drain_buf.capacity() <= super::AppendSessionTask::MAX_RETAINED_DRAIN_CAP,
+                "drain_buf retained {} > {}",
+                task.drain_buf.capacity(),
+                super::AppendSessionTask::MAX_RETAINED_DRAIN_CAP
+            );
+        }
+        // Second burst swapped the clamped `drain_buf` into `state.commands`.
+        assert!(shared.lock().commands.capacity() > 0);
         assert!(
-            task.drain_buf.capacity() <= super::AppendSessionTask::MAX_RETAINED_DRAIN_CAP,
-            "drain_buf retained {} > {}",
-            task.drain_buf.capacity(),
-            super::AppendSessionTask::MAX_RETAINED_DRAIN_CAP
+            shared.lock().commands.capacity() <= super::AppendSessionTask::MAX_RETAINED_DRAIN_CAP
         );
+
+        // Once all inflight batches and lingering records clear, an idle drain + `shrink_to_fit`
+        // reclaims both `state.commands` and `drain_buf` down to 0 slots.
+        task.inflight_appends.clear();
+        task.batcher.as_mut().unwrap().acc.clear();
+        assert!(task.drain_commands().is_some());
+        task.drain_buf.shrink_to_fit();
+        assert_eq!(shared.lock().commands.capacity(), 0);
+        assert_eq!(task.drain_buf.capacity(), 0);
+
         shared.abort("cleanup");
         task.close_session(None);
     }
