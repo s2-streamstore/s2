@@ -15,7 +15,7 @@ use futures_util::FutureExt as _;
 use s2_sdk::{
     error::AppendError,
     producer::ProducerConfig,
-    session::AppendSessionConfig,
+    session::{AppendSessionConfig, AppendSessionStatus},
     types::{AppendInput, AppendRecord, AppendRetryPolicy, Header, Http2Config, RetryConfig},
 };
 
@@ -62,7 +62,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
                 && msg.contains("test-stream"),
             "E7 context missing: {msg}"
         );
-        assert_eq!(sess.unacked_bytes(), 0);
+        assert_eq!(sess.state().unacked_bytes, 0);
 
         // A2e overflow via BatchPermit::submit() rejects with ValidationError, releases the
         // reservation immediately to wake a blocked FIFO waiter, and leaves the session open.
@@ -79,8 +79,9 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .expect("A2e permit.submit() rejection must release reservation to wake FIFO waiter")
             .unwrap();
         drop(p_after_ovf);
-        assert!(sess.is_open());
-        assert_eq!(sess.unacked_bytes(), 0);
+        let st = sess.state();
+        assert!(st.is_open());
+        assert_eq!(st.unacked_bytes, 0);
 
         // Empty batch, invalid 37-byte fence record (52 metered bytes, fitting within the 128-byte
         // permit to isolate record validation from reservation-size checks), and > 1 MiB record
@@ -114,8 +115,9 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
                     && msg.contains(expected_detail),
                 "unexpected ValidationError: {msg}"
             );
-            assert!(sess.is_open());
-            assert_eq!(sess.unacked_bytes(), 0);
+            let st = sess.state();
+            assert!(st.is_open());
+            assert_eq!(st.unacked_bytes, 0);
         }
 
         // Over-reserved permit (700 KiB) blocks a second 700 KiB waiter on a 1 MiB budget;
@@ -176,7 +178,7 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .submit(AppendRecord::new(vec![b'b'; 20]))
             .unwrap_err();
         assert_eq!(err_kind(&err), "Validation");
-        assert_eq!(prod.unacked_bytes(), 0);
+        assert_eq!(prod.state().unacked_bytes, 0);
 
         // Record validation on RecordPermit::submit():
         // - 37-byte fence record (52 metered bytes <= 64 reserved) isolates A2c record validation
@@ -204,8 +206,9 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
                     && msg.contains(expected_detail),
                 "unexpected ValidationError: {msg}"
             );
-            assert!(prod.is_open());
-            assert_eq!(prod.unacked_bytes(), 0);
+            let st = prod.state();
+            assert!(st.is_open());
+            assert_eq!(st.unacked_bytes, 0);
         }
 
         // Reservation shrink on Producer::permit.submit().
@@ -273,8 +276,9 @@ async fn spec_a2_split_reserve_submit_shrink_and_overflow() {
             .unwrap();
         drop(p_woken);
         drop(hold);
-        assert!(prod_ovf.is_open());
-        assert_eq!(prod_ovf.unacked_bytes(), 0);
+        let st = prod_ovf.state();
+        assert!(st.is_open());
+        assert_eq!(st.unacked_bytes, 0);
         prod_ovf.close().await.unwrap();
         prod.close().await.unwrap();
     }
@@ -783,14 +787,14 @@ async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
         assert!(futures_util::poll!(canceled.as_mut()).is_pending());
         drop(canceled);
     }
-    assert!(sess.is_open());
+    assert!(sess.state().is_open());
 
     let mut second = Box::pin(sess.flush());
     assert!(futures_util::poll!(second.as_mut()).is_pending());
     attempt.ack(0, 1);
     second.await.unwrap();
     assert_eq!(t1.await.unwrap().end.seq_num, 1);
-    assert_eq!(sess.acked_batches(), 1);
+    assert_eq!(sess.state().acked_batches, 1);
 
     drop(held);
     sess.close().await.unwrap();
@@ -977,9 +981,13 @@ async fn spec_a3b_a4c_a8b_producer_rejects_submit_after_failure() {
         ),
         "{permit_err:?}"
     );
-    assert!(!prod.is_open());
-    assert_eq!(prod.unacked_bytes(), 0);
-    assert_eq!(prod.unacked_records(), 0);
+    let st = prod.state();
+    assert!(matches!(
+        st.status,
+        AppendSessionStatus::Failed(AppendError::SeqNumMismatch(ref e)) if e.assignable_seq_num == 42
+    ));
+    assert_eq!(st.unacked_bytes, 0);
+    assert_eq!(st.unacked_records, 0);
 
     let submit_err = prod.submit(AppendRecord::new("r2")).await.unwrap_err();
     assert_eq!(err_kind(&submit_err), "SessionClosed(SeqNumMismatch)");
@@ -1170,7 +1178,13 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
             .expect("AppendSession::close() must not hang after spawning runtime drops")
             .unwrap_err();
         assert_eq!(err_kind(&sess_err), "Aborted");
-        assert!(!sess.is_open() && sess.unacked_bytes() == 0);
+        let st = sess.state();
+        assert!(
+            matches!(
+                st.status,
+                AppendSessionStatus::Failed(AppendError::Aborted(_))
+            ) && st.unacked_bytes == 0
+        );
         // Queued commands were never sent, so FinishOnDrop must settle them with
         // SessionClosed(Aborted) rather than bare Aborted (`A6a`).
         let sess_t_err = sess_ticket.await.unwrap_err();
@@ -1182,7 +1196,13 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
             .expect("Producer::close() must not hang after spawning runtime drops")
             .unwrap_err();
         assert_eq!(err_kind(&prod_err), "Aborted");
-        assert!(!prod.is_open() && prod.unacked_bytes() == 0);
+        let st = prod.state();
+        assert!(
+            matches!(
+                st.status,
+                AppendSessionStatus::Failed(AppendError::Aborted(_))
+            ) && st.unacked_bytes == 0
+        );
         let prod_t_err = prod_ticket.await.unwrap_err();
         assert_eq!(err_kind(&prod_t_err), "SessionClosed(Aborted)");
         assert!(prod_t_err.has_no_side_effects());
@@ -1253,7 +1273,8 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
 
         // Idle polled session closes cleanly (`Ok(())`), never `Aborted`.
         idle_sess.close().await.unwrap();
-        assert!(!idle_sess.is_open() && idle_sess.unacked_bytes() == 0);
+        let st = idle_sess.state();
+        assert!(matches!(st.status, AppendSessionStatus::Closed) && st.unacked_bytes == 0);
 
         // Lingering Producer settles with Aborted on close() and definite SessionClosed(Aborted)
         // on the record ticket BEFORE close() wakes.
@@ -1268,7 +1289,13 @@ fn spec_a8_dropped_unpolled_runtime_still_settles_close_and_queued_tickets() {
         // Active Attempt settles sent batch as indefinite Aborted and unsent batch as definite
         // SessionClosed(Aborted), both BEFORE close() wakes.
         assert_eq!(err_kind(&active_sess.close().await.unwrap_err()), "Aborted");
-        assert!(!active_sess.is_open() && active_sess.unacked_bytes() == 0);
+        let st = active_sess.state();
+        assert!(
+            matches!(
+                st.status,
+                AppendSessionStatus::Failed(AppendError::Aborted(_))
+            ) && st.unacked_bytes == 0
+        );
         let sent_err = (&mut t_sent)
             .now_or_never()
             .expect("sent batch must be settled before close() wakes")
@@ -1338,14 +1365,15 @@ async fn spec_a3_c13c_idle_append_request_closes_after_90s_and_reopens_lazily() 
     a1.ack(0, 1);
     let ack1 = t1.await.unwrap();
     assert_eq!(ack1.start.seq_num, 0);
-    assert!(sess.is_open());
+    assert!(sess.state().is_open());
 
     // Advance virtual time to the 90 s idle append request timeout (`A3`, `C13c`).
     advance_virtual_time(Duration::from_secs(90)).await;
     let _ = a1.wait_reset().await;
-    assert!(sess.is_open());
-    assert_eq!(sess.acked_batches(), 1);
-    assert_eq!(sess.last_ack(), Some(ack1));
+    let st = sess.state();
+    assert!(st.is_open());
+    assert_eq!(st.acked_batches, 1);
+    assert_eq!(st.last_ack, Some(ack1));
 
     // Next batch lazily reopens a new request with `s2-attempt: 1`.
     let t2 = sess.submit(sample_append_input()).await.unwrap();
@@ -1354,7 +1382,7 @@ async fn spec_a3_c13c_idle_append_request_closes_after_90s_and_reopens_lazily() 
     let _ = a2.recv().await;
     a2.ack(1, 2);
     assert_eq!(t2.await.unwrap().start.seq_num, 1);
-    assert_eq!(sess.acked_batches(), 2);
+    assert_eq!(sess.state().acked_batches, 2);
     sess.close().await.unwrap();
 }
 
@@ -1562,7 +1590,14 @@ async fn spec_a1_t2c_zero_initial_window_rejects_premature_ack_and_retries_no_si
             .expect("premature ack must fail promptly")
             .unwrap_err();
         assert_eq!(err_kind(&err), "SessionClosed(Protocol)");
-        assert!(!sess.is_open() && sess.acked_batches() == 0 && sess.last_ack().is_none());
+        let st = sess.state();
+        assert!(
+            matches!(
+                st.status,
+                AppendSessionStatus::Failed(AppendError::Protocol(_))
+            ) && st.acked_batches == 0
+                && st.last_ack.is_none()
+        );
         assert_eq!(err_kind(&sess.close().await.unwrap_err()), "Protocol");
     }
 
@@ -1870,7 +1905,7 @@ async fn spec_a8a_close_with_trailing_unsolicited_ack_succeeds() {
             .expect("producer close must settle")
             .expect("A8a: close() started before final ack must ignore trailing unsolicited ack");
         assert_eq!(ticket.await.unwrap().seq_num, 0);
-        assert_eq!(prod.acked_records(), 1);
+        assert_eq!(prod.state().acked_records, 1);
     }
 
     // 2. Idle close() vs trailing unsolicited ack on both AppendSession and Producer (`A8a`).
@@ -1969,9 +2004,10 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
                 if matches!(trigger, WakeTrigger::ClientClose) {
                     client.close();
                 }
-                assert!(!sess.is_open());
-                assert_eq!(sess.unacked_bytes(), 0);
-                let _ = (sess.acked_batches(), sess.unacked_bytes());
+                let st = sess.state();
+                assert!(!st.is_open());
+                assert_eq!(st.unacked_bytes, 0);
+                let _ = (st.acked_batches, st.unacked_bytes);
             }
         });
         let mut cx = Context::from_waker(&waker);
@@ -2014,16 +2050,17 @@ async fn spec_a7_a9_custom_waker_reading_session_state_does_not_deadlock() {
         }
         impl std::task::Wake for DropCheckWake {
             fn wake(self: Arc<Self>) {
-                let _ = self.sess.is_open();
+                let _ = self.sess.state();
             }
             fn wake_by_ref(self: &Arc<Self>) {
-                let _ = self.sess.is_open();
+                let _ = self.sess.state();
             }
         }
         impl Drop for DropCheckWake {
             fn drop(&mut self) {
-                assert!(self.sess.is_open());
-                assert_eq!(self.sess.unacked_bytes(), ONE_MIB);
+                let st = self.sess.state();
+                assert!(st.is_open());
+                assert_eq!(st.unacked_bytes, ONE_MIB);
                 self.dropped.store(true, Ordering::SeqCst);
             }
         }
@@ -2296,7 +2333,7 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
         attempt.ack(0, 1);
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while prod.acked_records() == 0 {
+            while prod.state().acked_records == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -2308,10 +2345,12 @@ async fn spec_a8c_c12_t10_abort_and_client_close_race_matrix() {
             err_kind(&held.submit(AppendRecord::new("after")).unwrap_err()),
             "SessionClosed(None)"
         );
-        assert_eq!(prod.acked_records(), 1);
-        assert!(prod.last_ack().is_some());
-        assert_eq!(prod.unacked_records(), 0);
-        assert_eq!(prod.unacked_bytes(), 0);
+        let st = prod.state();
+        assert!(matches!(st.status, AppendSessionStatus::Closed));
+        assert_eq!(st.acked_records, 1);
+        assert!(st.last_ack.is_some());
+        assert_eq!(st.unacked_records, 0);
+        assert_eq!(st.unacked_bytes, 0);
         assert_eq!(
             (&mut ticket)
                 .now_or_never()
@@ -2516,7 +2555,7 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
             on_drop: {
                 let sess = sess.clone();
                 move || {
-                    let _ = (sess.is_open(), sess.unacked_bytes());
+                    let _ = sess.state();
                 }
             },
         });
@@ -2534,8 +2573,9 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
             on_drop: {
                 let sess = sess.clone();
                 move || {
-                    assert!(!sess.is_open());
-                    assert_eq!(sess.unacked_bytes(), 0);
+                    let st = sess.state();
+                    assert!(!st.is_open());
+                    assert_eq!(st.unacked_bytes, 0);
                 }
             },
         });
@@ -2564,8 +2604,9 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
             on_drop: {
                 let prod = prod.clone();
                 move || {
-                    assert!(prod.is_open());
-                    assert_eq!(prod.unacked_bytes(), 0);
+                    let st = prod.state();
+                    assert!(st.is_open());
+                    assert_eq!(st.unacked_bytes, 0);
                 }
             },
         });
@@ -2582,8 +2623,9 @@ async fn spec_c11_a9_bytes_from_owner_drop_reentrancy_does_not_deadlock() {
             on_drop: {
                 let prod = prod.clone();
                 move || {
-                    assert!(!prod.is_open());
-                    assert_eq!(prod.unacked_bytes(), 0);
+                    let st = prod.state();
+                    assert!(!st.is_open());
+                    assert_eq!(st.unacked_bytes, 0);
                 }
             },
         });
@@ -2644,39 +2686,65 @@ async fn regression_premature_ack_for_partially_uploaded_frame_fails_with_protoc
     );
     let close_err = session.close().await.unwrap_err();
     assert!(matches!(close_err, AppendError::Protocol(_)));
-    assert!(matches!(session.failure(), Some(AppendError::Protocol(_))));
+    assert!(matches!(
+        session.state().status,
+        AppendSessionStatus::Failed(AppendError::Protocol(_))
+    ));
 }
 
-// spec: r1 A8a, A8b, A8c, A9, A9f, C12, E6
+// spec: r1 A8a, A8b, A8c, A9, A9a, A9b, A9c, A9d, A9e, C12, E6
 #[tokio::test]
-async fn spec_a9f_session_and_producer_failure_accessor_lifecycle() {
-    // 1. Open -> clean close -> failure() stays None; idle abort -> failure() stays None.
+async fn spec_a9_session_and_producer_state_snapshot_lifecycle() {
+    // 1. Open -> Closed lifecycle, convenience helpers, Debug single snapshot, and idle abort ->
+    //    Closed (no failure).
     let srv_ok = auto_ack_s2s_server().await;
     let stream_ok = srv_ok.stream(no_retry_config());
     {
         let sess = stream_ok
             .append_session(AppendSessionConfig::new())
             .unwrap();
-        assert!(sess.failure().is_none());
-        assert!(format!("{sess:?}").contains("failure: None"));
+        let st = sess.state();
+        assert!(matches!(st.status, AppendSessionStatus::Open));
+        assert!(st.is_open());
+        assert!(st.failure().is_none());
+        assert!(st.clone().into_failure().is_none());
+        assert_eq!(st.unacked_bytes, 0);
+        assert_eq!(st.unacked_batches, 0);
+        assert_eq!(st.acked_batches, 0);
+        assert!(st.last_ack.is_none());
+        assert!(format!("{sess:?}").contains("status: Open"));
+
         let t = sess.submit(AppendRecord::new("ok")).await.unwrap();
         t.await.unwrap();
-        assert!(sess.failure().is_none());
+        let st = sess.state();
+        assert!(matches!(st.status, AppendSessionStatus::Open));
+        assert_eq!(st.acked_batches, 1);
+        assert!(st.last_ack.is_some());
+
         sess.close().await.unwrap();
-        assert!(!sess.is_open());
-        assert!(sess.failure().is_none());
+        let st = sess.state();
+        assert!(matches!(st.status, AppendSessionStatus::Closed));
+        assert!(!st.is_open());
+        assert!(st.failure().is_none());
+        assert!(st.into_failure().is_none());
+        assert!(format!("{sess:?}").contains("status: Closed"));
 
         let prod_idle = stream_ok.producer(ProducerConfig::new()).unwrap();
         prod_idle.abort();
-        assert!(!prod_idle.is_open());
-        assert!(prod_idle.failure().is_none());
+        let st = prod_idle.state();
+        assert!(matches!(st.status, AppendSessionStatus::Closed));
+        assert!(!st.is_open());
+        assert!(st.failure().is_none());
         prod_idle.close().await.unwrap();
-        assert!(prod_idle.failure().is_none());
+        assert!(matches!(
+            prod_idle.state().status,
+            AppendSessionStatus::Closed
+        ));
     }
 
     // 2. Idle background ProtocolError after ack: flush() succeeds (covered records were acked)
-    //    while is_open() is false, unacked_* == 0, and failure() exposes ProtocolError without
-    //    needing async close().
+    //    while state() atomically reports Failed(ProtocolError), unacked_* == 0, acked_* == 1, and
+    //    retained last_ack without needing async close().
     let idle_fail_srv = MockH2Server::start(|_conn_id, req, respond| async move {
         let Some(mut s2s) = S2sResponder::open(respond) else {
             return;
@@ -2706,28 +2774,49 @@ async fn spec_a9f_session_and_producer_failure_accessor_lifecycle() {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(handle.unacked_count(), 0);
-        // failure() exposes the background failure synchronously without calling flush() or
-        // close().
-        assert!(matches!(handle.failure(), Some(AppendError::Protocol(_))));
+        // Atomic snapshot exposes Failed(ProtocolError), zero unacked, and retained last_ack
+        // synchronously without calling flush() or close().
+        match &handle {
+            AppendHandle::Session(s) => {
+                let st = s.state();
+                assert!(matches!(
+                    st.status,
+                    AppendSessionStatus::Failed(AppendError::Protocol(_))
+                ));
+                assert!(matches!(st.failure(), Some(AppendError::Protocol(_))));
+                assert_eq!(st.unacked_bytes, 0);
+                assert_eq!(st.unacked_batches, 0);
+                assert_eq!(st.acked_batches, 1);
+                assert!(st.last_ack.is_some());
+                assert!(matches!(st.into_failure(), Some(AppendError::Protocol(_))));
+                assert!(format!("{s:?}").contains("status: Failed(Protocol"));
+            }
+            AppendHandle::Producer(p) => {
+                let st = p.state();
+                assert!(matches!(
+                    st.status,
+                    AppendSessionStatus::Failed(AppendError::Protocol(_))
+                ));
+                assert!(matches!(st.failure(), Some(AppendError::Protocol(_))));
+                assert_eq!(st.unacked_bytes, 0);
+                assert_eq!(st.unacked_records, 0);
+                assert_eq!(st.acked_records, 1);
+                assert!(st.last_ack.is_some());
+                assert!(matches!(st.into_failure(), Some(AppendError::Protocol(_))));
+                assert!(format!("{p:?}").contains("status: Failed(Protocol"));
+            }
+        }
         // flush() still returns Ok(()) because all accepted work was already acked.
         handle.flush().await.unwrap();
         let close_err = handle.close().await.unwrap_err();
         assert!(matches!(close_err, AppendError::Protocol(_)));
-        // failure() is retained after close() and matches Debug output.
-        assert!(matches!(handle.failure(), Some(AppendError::Protocol(_))));
-        match &handle {
-            AppendHandle::Session(s) => {
-                assert!(format!("{s:?}").contains("failure: Some(Protocol"))
-            }
-            AppendHandle::Producer(p) => {
-                assert!(format!("{p:?}").contains("failure: Some(Protocol"))
-            }
-        }
+        assert!(matches!(
+            handle.status(),
+            AppendSessionStatus::Failed(AppendError::Protocol(_))
+        ));
     }
 
-    // 3. Abort and S2::close() with pending work surface AbortedError synchronously via failure(),
-    //    while S2::close() on an idle session leaves failure() as None.
+    // 3. Closing (while draining), abort(), and synchronous S2::close() folding.
     let stall_srv = MockH2Server::start(|_conn_id, _req, respond| async move {
         let Some(_s2s) = S2sResponder::open(respond) else {
             return;
@@ -2739,37 +2828,58 @@ async fn spec_a9f_session_and_producer_failure_accessor_lifecycle() {
         let (basin_name, stream_name) = test_basin_and_stream();
         let client = stall_srv.client(no_retry_config());
         let stream = client.basin(basin_name).stream(stream_name);
+        let closing_handle = AppendHandle::open(mode, &stream);
         let abort_handle = AppendHandle::open(mode, &stream);
         let pending_handle = AppendHandle::open(mode, &stream);
         let idle_handle = AppendHandle::open(mode, &stream);
-        let _t_abort = abort_handle.submit_sample().await.unwrap();
-        assert!(abort_handle.failure().is_none());
-        abort_handle.abort();
-        assert!(!abort_handle.is_open());
-        assert_eq!(abort_handle.unacked_count(), 0);
+
+        // Entering close() with pending work exposes Closing with non-zero unacked count & no
+        // failure.
+        let _t_closing = closing_handle.submit_sample().await.unwrap();
+        let close_fut = closing_handle.close();
+        tokio::pin!(close_fut);
+        assert!(futures_util::poll!(&mut close_fut).is_pending());
         assert!(matches!(
-            abort_handle.failure(),
-            Some(AppendError::Aborted(_))
+            closing_handle.status(),
+            AppendSessionStatus::Closing
         ));
+        assert_eq!(closing_handle.unacked_count(), 1);
+        assert!(closing_handle.failure().is_none());
+
+        let _t_abort = abort_handle.submit_sample().await.unwrap();
+        assert!(matches!(abort_handle.status(), AppendSessionStatus::Open));
+        abort_handle.abort();
+        assert!(matches!(
+            abort_handle.status(),
+            AppendSessionStatus::Failed(AppendError::Aborted(_))
+        ));
+        assert_eq!(abort_handle.unacked_count(), 0);
         assert!(matches!(
             abort_handle.close().await,
             Err(AppendError::Aborted(_))
         ));
 
         let _t = pending_handle.submit_sample().await.unwrap();
-        assert!(pending_handle.failure().is_none());
+        assert!(matches!(pending_handle.status(), AppendSessionStatus::Open));
 
-        // Synchronous S2::close() immediately folds into failure() on the next call.
+        // Synchronous S2::close() immediately folds into state() atomically on the next call:
+        // pending & closing handles become Failed(Aborted) with unacked == 0, while idle becomes
+        // Closed with no failure.
         client.close();
-        assert!(!pending_handle.is_open());
-        assert_eq!(pending_handle.unacked_count(), 0);
         assert!(matches!(
-            pending_handle.failure(),
-            Some(AppendError::Aborted(_))
+            closing_handle.status(),
+            AppendSessionStatus::Failed(AppendError::Aborted(_))
         ));
-        assert!(!idle_handle.is_open());
+        assert_eq!(closing_handle.unacked_count(), 0);
+        assert!(matches!(
+            pending_handle.status(),
+            AppendSessionStatus::Failed(AppendError::Aborted(_))
+        ));
+        assert_eq!(pending_handle.unacked_count(), 0);
+        assert!(matches!(idle_handle.status(), AppendSessionStatus::Closed));
         assert!(idle_handle.failure().is_none());
 
+        assert!(matches!(close_fut.await, Err(AppendError::Aborted(_))));
         assert!(matches!(
             pending_handle.close().await,
             Err(AppendError::Aborted(_))

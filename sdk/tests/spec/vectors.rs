@@ -30,7 +30,7 @@ use s2_sdk::{
     },
     error::{AppendError, ReadError, RequestError, S2Error, ValidationError},
     producer::ProducerConfig,
-    session::{AppendSessionConfig, ReadBatchSession, ReadSession},
+    session::{AppendSessionConfig, AppendSessionStatus, ReadBatchSession, ReadSession},
     types::{
         AccessTokenId, AccessTokenScope, AccountMetricSet, AppendInput, AppendRecord, BasinConfig,
         BasinMetricSet, BasinName, BasinReconfiguration, CommandRecord, Compression,
@@ -3220,9 +3220,10 @@ async fn spec_vectors_acks() {
                 .unwrap();
             let ack0 = t0.await.unwrap();
             assert_eq!(ack0, prev_sdk, "{label}: setup prev_ack");
-            assert_eq!(session.acked_batches(), 1, "{label}: setup acked_batches");
+            let st0 = session.state();
+            assert_eq!(st0.acked_batches, 1, "{label}: setup acked_batches");
             assert_eq!(
-                session.last_ack(),
+                st0.last_ack,
                 Some(prev_sdk.clone()),
                 "{label}: setup last_ack"
             );
@@ -3244,8 +3245,9 @@ async fn spec_vectors_acks() {
                     let ack = res
                         .unwrap_or_else(|e| panic!("{label}: session expected valid, got {e:?}"));
                     assert_eq!(ack, case.ack.to_sdk_ack(), "{label}: session ack");
-                    assert_eq!(session.acked_batches(), base_acked + 1, "{label}");
-                    assert_eq!(session.last_ack(), Some(ack), "{label}");
+                    let st = session.state();
+                    assert_eq!(st.acked_batches, base_acked + 1, "{label}");
+                    assert_eq!(st.last_ack, Some(ack), "{label}");
                     session.close().await.unwrap();
                 }
                 "ProtocolError" => {
@@ -3257,23 +3259,22 @@ async fn spec_vectors_acks() {
                     assert!(!err.has_no_side_effects(), "{label}: session indefinite");
                     assert!(!err.is_retryable(), "{label}: session non-retryable");
                     // A1 / A9: atomic rejection preserves prior acked_batches and last_ack.
-                    assert!(!session.is_open(), "{label}: session closed");
-                    assert_eq!(session.unacked_bytes(), 0, "{label}: unacked_bytes zero");
-                    assert_eq!(
-                        session.unacked_batches(),
-                        0,
-                        "{label}: unacked_batches zero"
+                    let st = session.state();
+                    assert!(
+                        matches!(
+                            st.status,
+                            AppendSessionStatus::Failed(AppendError::Protocol(_))
+                        ),
+                        "{label}: session failed with ProtocolError, got {:?}",
+                        st.status
                     );
+                    assert_eq!(st.unacked_bytes, 0, "{label}: unacked_bytes zero");
+                    assert_eq!(st.unacked_batches, 0, "{label}: unacked_batches zero");
                     assert_eq!(
-                        session.acked_batches(),
-                        base_acked,
+                        st.acked_batches, base_acked,
                         "{label}: acked_batches preserved"
                     );
-                    assert_eq!(
-                        session.last_ack(),
-                        prev_expected,
-                        "{label}: last_ack preserved"
-                    );
+                    assert_eq!(st.last_ack, prev_expected, "{label}: last_ack preserved");
                     let close_err = session.close().await.unwrap_err();
                     assert!(
                         matches!(close_err, AppendError::Protocol(_)),
@@ -3287,7 +3288,7 @@ async fn spec_vectors_acks() {
             // Unsolicited ack while idle: close() fails with ProtocolError without mutating state.
             let close_err = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    if !session.is_open() {
+                    if !session.state().is_open() {
                         break session.close().await.unwrap_err();
                     }
                     tokio::task::yield_now().await;
@@ -3299,16 +3300,16 @@ async fn spec_vectors_acks() {
                 matches!(close_err, AppendError::Protocol(_)),
                 "{label}: expected ProtocolError, got {close_err:?}"
             );
+            let st = session.state();
+            assert!(matches!(
+                st.status,
+                AppendSessionStatus::Failed(AppendError::Protocol(_))
+            ));
             assert_eq!(
-                session.acked_batches(),
-                base_acked,
+                st.acked_batches, base_acked,
                 "{label}: acked_batches preserved"
             );
-            assert_eq!(
-                session.last_ack(),
-                prev_expected,
-                "{label}: last_ack preserved"
-            );
+            assert_eq!(st.last_ack, prev_expected, "{label}: last_ack preserved");
         }
     }
 }

@@ -30,7 +30,7 @@ use s2_sdk::{
     S2, S2Stream,
     error::AppendError,
     producer::{Producer, ProducerConfig, RecordPermit, RecordTicket},
-    session::{AppendSession, AppendSessionConfig, BatchPermit, BatchTicket},
+    session::{AppendSession, AppendSessionConfig, AppendSessionStatus, BatchPermit, BatchTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, BasinName, RetryConfig, S2Config, S2Endpoints,
         StreamName,
@@ -1099,46 +1099,47 @@ impl AppendHandle {
         }
     }
 
-    pub fn is_open(&self) -> bool {
+    pub fn status(&self) -> AppendSessionStatus {
         match self {
-            Self::Session(s) => s.is_open(),
-            Self::Producer(p) => p.is_open(),
+            Self::Session(s) => s.state().status,
+            Self::Producer(p) => p.state().status,
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.status().is_open()
     }
 
     pub fn unacked_bytes(&self) -> usize {
         match self {
-            Self::Session(s) => s.unacked_bytes(),
-            Self::Producer(p) => p.unacked_bytes(),
+            Self::Session(s) => s.state().unacked_bytes,
+            Self::Producer(p) => p.state().unacked_bytes,
         }
     }
 
     pub fn unacked_count(&self) -> usize {
         match self {
-            Self::Session(s) => s.unacked_batches(),
-            Self::Producer(p) => p.unacked_records(),
+            Self::Session(s) => s.state().unacked_batches,
+            Self::Producer(p) => p.state().unacked_records,
         }
     }
 
     pub fn acked_count(&self) -> u64 {
         match self {
-            Self::Session(s) => s.acked_batches(),
-            Self::Producer(p) => p.acked_records(),
+            Self::Session(s) => s.state().acked_batches,
+            Self::Producer(p) => p.state().acked_records,
         }
     }
 
     pub fn last_ack(&self) -> Option<AppendAck> {
         match self {
-            Self::Session(s) => s.last_ack(),
-            Self::Producer(p) => p.last_ack(),
+            Self::Session(s) => s.state().last_ack,
+            Self::Producer(p) => p.state().last_ack,
         }
     }
 
     pub fn failure(&self) -> Option<AppendError> {
-        match self {
-            Self::Session(s) => s.failure(),
-            Self::Producer(p) => p.failure(),
-        }
+        self.status().into_failure()
     }
 
     pub async fn flush(&self) -> Result<(), AppendError> {

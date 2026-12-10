@@ -24,7 +24,10 @@ use s2_sdk::{
     S2, S2Basin, S2Stream,
     error::{AppendError, ReadError, RequestError, S2Error},
     producer::{Producer, ProducerConfig},
-    session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, UntilCaughtUp},
+    session::{
+        AppendSession, AppendSessionConfig, AppendSessionStatus, ReadBatchSession, ReadSession,
+        UntilCaughtUp,
+    },
     types::{
         AccessTokenScope, AppendRecord, AppendRetryPolicy, Compression, CreateBasinInput,
         CreateStreamInput, EncryptionKey, Header, Http2Config, IssueAccessTokenInput,
@@ -4346,7 +4349,8 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
                                 .as_ref()
                                 .and_then(std::sync::Weak::upgrade)
                             {
-                                *obs.lock().unwrap() = Some((p.is_open(), p.unacked_records()));
+                                let st = p.state();
+                                *obs.lock().unwrap() = Some((st.is_open(), st.unacked_records));
                                 p.abort();
                             }
                         }
@@ -4420,10 +4424,12 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
     first_req_arrived.notified().await;
     let close_fut = closing_prod.close();
     tokio::pin!(close_fut);
-    // Poll once so the producer enters the `closing` phase (`is_open() == false`) before the 503
-    // arrives.
+    // Poll once so the producer enters the `closing` phase before the 503 arrives.
     assert!(futures_util::poll!(&mut close_fut).is_pending());
-    assert!(!closing_prod.is_open());
+    assert!(matches!(
+        closing_prod.state().status,
+        AppendSessionStatus::Closing
+    ));
     release_first_503.notify_one();
     close_fut.await.unwrap();
     assert_eq!(closing_ticket.await.unwrap().seq_num, 0);

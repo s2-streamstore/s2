@@ -34,7 +34,7 @@ Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specif
 - **`Producer` lifecycle and durability barriers**:
   - `S2Stream::producer(ProducerConfig::new()...)` returns `Result<Producer, AppendError>`.
   - `Producer::flush(&self)` immediately flushes any lingering partial batch (bypassing `linger`) and waits until all previously accepted records are durable, replacing manual `RecordTicket` queues for checkpoint-style sinks.
-  - `Producer::close(&self)` drains accepted records cleanly; `is_open()`, `unacked_bytes()`, `unacked_records()`, `acked_records()`, and `last_ack()` expose live state without tracking tickets manually.
+  - `Producer::close(&self)` drains accepted records cleanly; `Producer::state(&self)` (and `AppendSession::state(&self)`) return an atomic state snapshot (`status`, `unacked_bytes`, `unacked_records` / `unacked_batches`, `acked_records` / `acked_batches`, and `last_ack`) without tracking tickets manually.
 
 ## Listing & Resource Types
 

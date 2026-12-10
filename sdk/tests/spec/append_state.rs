@@ -9,7 +9,7 @@ use s2_sdk::{
     S2,
     error::{AppendError, S2Error},
     producer::{ProducerConfig, RecordAck, RecordTicket},
-    session::{AppendSessionConfig, BatchTicket},
+    session::{AppendSessionConfig, AppendSessionStatus, BatchTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, FencingToken, S2Config,
         S2Endpoints, StreamPosition,
@@ -171,7 +171,10 @@ struct ErrorExpect {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateExpect {
-    is_open: bool,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    is_open: Option<bool>,
     unacked_bytes: usize,
     #[serde(default)]
     unacked_batches: Option<usize>,
@@ -468,56 +471,112 @@ fn assert_error(label: &str, err: &AppendError, exp: &ErrorExpect) {
     );
 }
 
+fn status_name(status: &AppendSessionStatus) -> &'static str {
+    match status {
+        AppendSessionStatus::Open => "open",
+        AppendSessionStatus::Closing => "closing",
+        AppendSessionStatus::Closed => "closed",
+        AppendSessionStatus::Failed(_) => "failed",
+    }
+}
+
 fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
-    assert_eq!(handle.is_open(), exp.is_open, "{label}: is_open");
-    assert_eq!(
-        handle.unacked_bytes(),
-        exp.unacked_bytes,
-        "{label}: unacked_bytes"
-    );
-    match handle {
+    let (
+        status,
+        unacked_bytes,
+        unacked_batches,
+        acked_batches,
+        unacked_records,
+        acked_records,
+        last_ack,
+    ) = match handle {
         AppendHandle::Session(s) => {
-            if let Some(expected) = exp.unacked_batches {
-                assert_eq!(s.unacked_batches(), expected, "{label}: unacked_batches");
-            }
-            if let Some(expected) = exp.acked_batches {
-                assert_eq!(s.acked_batches(), expected, "{label}: acked_batches");
-            }
+            let st = s.state();
+            (
+                st.status,
+                st.unacked_bytes,
+                Some(st.unacked_batches),
+                Some(st.acked_batches),
+                None,
+                None,
+                st.last_ack,
+            )
         }
         AppendHandle::Producer(p) => {
-            if let Some(expected) = exp.unacked_records {
-                assert_eq!(p.unacked_records(), expected, "{label}: unacked_records");
-            }
-            if let Some(expected) = exp.acked_records {
-                assert_eq!(p.acked_records(), expected, "{label}: acked_records");
-            }
+            let st = p.state();
+            (
+                st.status,
+                st.unacked_bytes,
+                None,
+                None,
+                Some(st.unacked_records),
+                Some(st.acked_records),
+                st.last_ack,
+            )
         }
+    };
+    if let Some(expected_status) = exp.status.as_deref() {
+        assert_eq!(
+            status_name(&status),
+            expected_status,
+            "{label}: status ({status:?})"
+        );
+    }
+    if let Some(expected_open) = exp.is_open {
+        assert_eq!(status.is_open(), expected_open, "{label}: is_open");
+    }
+    assert_eq!(unacked_bytes, exp.unacked_bytes, "{label}: unacked_bytes");
+    if let Some(expected) = exp.unacked_batches {
+        assert_eq!(
+            unacked_batches.expect("session mode"),
+            expected,
+            "{label}: unacked_batches"
+        );
+    }
+    if let Some(expected) = exp.acked_batches {
+        assert_eq!(
+            acked_batches.expect("session mode"),
+            expected,
+            "{label}: acked_batches"
+        );
+    }
+    if let Some(expected) = exp.unacked_records {
+        assert_eq!(
+            unacked_records.expect("producer mode"),
+            expected,
+            "{label}: unacked_records"
+        );
+    }
+    if let Some(expected) = exp.acked_records {
+        assert_eq!(
+            acked_records.expect("producer mode"),
+            expected,
+            "{label}: acked_records"
+        );
     }
     match &exp.last_ack {
         Nullable::Omitted => {}
         Nullable::Null => assert!(
-            handle.last_ack().is_none(),
+            last_ack.is_none(),
             "{label}: expected last_ack == None, got {:?}",
-            handle.last_ack()
+            last_ack
         ),
-        Nullable::Some(expected) => assert_eq!(
-            handle.last_ack(),
-            Some(expected.to_ack()),
-            "{label}: last_ack"
-        ),
+        Nullable::Some(expected) => {
+            assert_eq!(last_ack, Some(expected.to_ack()), "{label}: last_ack")
+        }
     }
     match &exp.failure {
         Nullable::Omitted => {}
         Nullable::Null => assert!(
-            handle.failure().is_none(),
+            status.failure().is_none(),
             "{label}: expected failure == None, got {:?}",
-            handle.failure()
+            status.failure()
         ),
         Nullable::Some(inner_exp) => {
-            let failure = handle
+            let failure = status
                 .failure()
-                .unwrap_or_else(|| panic!("{label}: expected failure == Some, got None"));
-            assert_error(&format!("{label}.state.failure"), &failure, inner_exp);
+                .unwrap_or_else(|| panic!("{label}: expected failure == Some, got {status:?}"));
+            assert_error(&format!("{label}.state.failure"), failure, inner_exp);
         }
     }
 }
@@ -1158,11 +1217,10 @@ impl AppendStateRunner {
     }
 
     async fn finish(mut self) {
-        let is_closed = !self.handle.is_open()
-            && match &*self.handle {
-                AppendHandle::Session(s) => s.unacked_batches() == 0,
-                AppendHandle::Producer(p) => p.unacked_records() == 0,
-            };
+        let is_closed = matches!(
+            self.handle.status(),
+            AppendSessionStatus::Closed | AppendSessionStatus::Failed(_)
+        );
         if is_closed {
             // Idempotent wait ensures the session background task has exited before verifying
             // no unexpected extra requests were opened.
@@ -1216,7 +1274,7 @@ async fn run_append_state_case(case: &AppendStateCase) {
 }
 
 // spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A5a, A6a, A7, A8a, A8b, A8c, A9
-// spec: r1 A9a, A9b, A9c, A9d, A9e, A9f, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A9a, A9b, A9c, A9d, A9e, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {
     let file: AppendStateFile = read_json("sdk/vectors/append_state.json");

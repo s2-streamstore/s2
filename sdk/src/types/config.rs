@@ -974,9 +974,9 @@ impl RetryConfig {
     /// calls or sessions sharing the same configuration:
     /// - From any callback, [`S2::close`](crate::S2::close) may be called without deadlocking.
     /// - On [`AppendSession`](crate::session::AppendSession) and
-    ///   [`Producer`](crate::producer::Producer), synchronous inspection (`is_open`,
-    ///   `unacked_records`, etc.) and `abort()` are safe, whereas blocking on `close()`, `flush()`,
-    ///   or a ticket would deadlock the session worker.
+    ///   [`Producer`](crate::producer::Producer), synchronous inspection (`state()`) and `abort()`
+    ///   are safe, whereas blocking on `close()`, `flush()`, or a ticket would deadlock the session
+    ///   worker.
     /// - Prefer capturing a [`std::sync::Weak`] handle or signaling via a channel /
     ///   `CancellationToken` rather than a strong `Arc<Producer>` / `Arc<AppendSession>` to avoid
     ///   reference cycles that prevent dropping the handle from aborting the session.

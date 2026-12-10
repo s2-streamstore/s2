@@ -766,38 +766,45 @@ impl SessionShared {
         self.session_closed_err(state.terminal_err.clone())
     }
 
-    pub(crate) fn is_open(&self) -> bool {
-        self.lock().phase.is_open()
-    }
-
-    pub(crate) fn unacked_bytes(&self) -> usize {
+    pub(crate) fn snapshot(&self) -> SessionStateSnapshot {
         let state = self.lock();
-        if state.phase.is_sealed() {
-            0
-        } else {
-            state.permits.in_flight_bytes()
+        let (status, unacked_bytes, unacked_count) = match state.phase {
+            Phase::Open => (
+                AppendSessionStatus::Open,
+                state.permits.in_flight_bytes(),
+                (state.accepted_count - state.acked_count) as usize,
+            ),
+            Phase::Closing => (
+                AppendSessionStatus::Closing,
+                state.permits.in_flight_bytes(),
+                (state.accepted_count - state.acked_count) as usize,
+            ),
+            Phase::Sealed => (
+                match &state.terminal_err {
+                    Some(err) => AppendSessionStatus::Failed(err.clone()),
+                    None => AppendSessionStatus::Closed,
+                },
+                0,
+                0,
+            ),
+        };
+        SessionStateSnapshot {
+            status,
+            unacked_bytes,
+            unacked_count,
+            acked_count: state.acked_count,
+            last_ack: state.last_ack.clone(),
         }
     }
 
-    pub(crate) fn unacked_count(&self) -> usize {
-        let state = self.lock();
-        if state.phase.is_sealed() {
-            0
-        } else {
-            (state.accepted_count - state.acked_count) as usize
-        }
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.snapshot().status.is_open()
     }
 
-    pub(crate) fn acked_count(&self) -> u64 {
-        self.lock().acked_count
-    }
-
-    pub(crate) fn last_ack(&self) -> Option<AppendAck> {
-        self.lock().last_ack.clone()
-    }
-
-    pub(crate) fn failure(&self) -> Option<AppendError> {
-        self.lock().terminal_err.clone()
+    #[cfg(test)]
+    fn unacked_bytes(&self) -> usize {
+        self.snapshot().unacked_bytes
     }
 
     fn phase(&self) -> Phase {
@@ -1201,8 +1208,97 @@ impl SessionShared {
 }
 
 // ---------------------------------------------------------------------------
-// Public `AppendSession` & `BatchPermit`
+// Public `AppendSession`, state snapshot types, & `BatchPermit`
 // ---------------------------------------------------------------------------
+
+pub(crate) struct SessionStateSnapshot {
+    pub(crate) status: AppendSessionStatus,
+    pub(crate) unacked_bytes: usize,
+    pub(crate) unacked_count: usize,
+    pub(crate) acked_count: u64,
+    pub(crate) last_ack: Option<AppendAck>,
+}
+
+/// Lifecycle status of an [`AppendSession`] or [`Producer`](crate::producer::Producer).
+#[derive(Debug, Clone)]
+pub enum AppendSessionStatus {
+    /// Accepting new submissions.
+    Open,
+    /// [`close`](AppendSession::close) was called and previously accepted work is draining.
+    Closing,
+    /// Closed cleanly (or aborted with no pending work).
+    Closed,
+    /// Closed due to a terminal failure or an abort with pending work.
+    Failed(AppendError),
+}
+
+impl AppendSessionStatus {
+    /// Return whether the session is [`Open`](Self::Open) and accepting new submissions.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    /// Return the terminal failure if this status is [`Failed`](Self::Failed).
+    #[must_use]
+    pub fn failure(&self) -> Option<&AppendError> {
+        match self {
+            Self::Failed(err) => Some(err),
+            Self::Open | Self::Closing | Self::Closed => None,
+        }
+    }
+
+    /// Consume this status and return the terminal failure if it is [`Failed`](Self::Failed).
+    #[must_use]
+    pub fn into_failure(self) -> Option<AppendError> {
+        match self {
+            Self::Failed(err) => Some(err),
+            Self::Open | Self::Closing | Self::Closed => None,
+        }
+    }
+}
+
+/// Atomic state snapshot of an [`AppendSession`], returned by [`AppendSession::state`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AppendSessionState {
+    /// Lifecycle status of the session (carrying the terminal failure when
+    /// [`AppendSessionStatus::Failed`]).
+    pub status: AppendSessionStatus,
+    /// Metered bytes currently reserved by outstanding [`BatchPermit`]s or awaiting
+    /// acknowledgement (`0` once [`Closed`](AppendSessionStatus::Closed) or
+    /// [`Failed`](AppendSessionStatus::Failed)).
+    pub unacked_bytes: usize,
+    /// Accepted batches currently awaiting an outcome (`0` once
+    /// [`Closed`](AppendSessionStatus::Closed) or [`Failed`](AppendSessionStatus::Failed)).
+    pub unacked_batches: usize,
+    /// Cumulative number of batches durably acknowledged by this session (retained after close).
+    pub acked_batches: u64,
+    /// Most recent durably acknowledged [`AppendAck`], if any (retained after close).
+    pub last_ack: Option<AppendAck>,
+}
+
+impl AppendSessionState {
+    /// Return whether the session was [`AppendSessionStatus::Open`] when snapshotted.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.status.is_open()
+    }
+
+    /// Return the session's terminal failure if [`status`](Self::status) is
+    /// [`AppendSessionStatus::Failed`].
+    #[must_use]
+    pub fn failure(&self) -> Option<&AppendError> {
+        self.status.failure()
+    }
+
+    /// Consume this snapshot and return the session's terminal failure if
+    /// [`status`](Self::status) is [`AppendSessionStatus::Failed`].
+    #[must_use]
+    pub fn into_failure(self) -> Option<AppendError> {
+        self.status.into_failure()
+    }
+}
 
 /// A session for high-throughput appending with backpressure control. It can be created from
 /// [`append_session`](crate::S2Stream::append_session).
@@ -1221,15 +1317,15 @@ pub struct AppendSession {
 
 impl fmt::Debug for AppendSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.state();
         f.debug_struct("AppendSession")
             .field("basin", &self.shared.basin)
             .field("stream", &self.shared.stream)
-            .field("is_open", &self.is_open())
-            .field("unacked_bytes", &self.unacked_bytes())
-            .field("unacked_batches", &self.unacked_batches())
-            .field("acked_batches", &self.acked_batches())
-            .field("last_ack", &self.last_ack())
-            .field("failure", &self.failure())
+            .field("status", &state.status)
+            .field("unacked_bytes", &state.unacked_bytes)
+            .field("unacked_batches", &state.unacked_batches)
+            .field("acked_batches", &state.acked_batches)
+            .field("last_ack", &state.last_ack)
             .finish_non_exhaustive()
     }
 }
@@ -1299,66 +1395,25 @@ impl AppendSession {
         Ok(BatchPermit { append_permit })
     }
 
-    /// Return whether the session is open and accepting new batches.
+    /// Return an atomic snapshot of this session's lifecycle status, queue depth, cumulative acks,
+    /// and most recent acknowledgement.
     ///
-    /// Returns `false` once [`close`](Self::close) has been called or the session has closed,
-    /// failed, or been aborted.
+    /// Every field in the returned [`AppendSessionState`] reflects the same consistent point in
+    /// the session's lifecycle (including any parent [`S2::close`](crate::S2::close)), avoiding
+    /// torn reads between lifecycle status, failure, and `unacked_*` counters. When
+    /// [`status`](AppendSessionState::status) is [`AppendSessionStatus::Failed`], the carried
+    /// error matches what [`close`](Self::close) returns and what [`SessionClosedError::failure`]
+    /// exposes; `acked_batches`, `last_ack`, and terminal `status` are retained after close.
     #[must_use]
-    pub fn is_open(&self) -> bool {
-        self.shared.is_open()
-    }
-
-    /// Return the number of metered bytes currently reserved or awaiting acknowledgement.
-    ///
-    /// Includes bytes held by outstanding [`BatchPermit`]s while the session is unclosed as
-    /// well as submitted batches that have not yet settled. Immediately drops to `0` when the
-    /// session closes.
-    #[must_use]
-    pub fn unacked_bytes(&self) -> usize {
-        self.shared.unacked_bytes()
-    }
-
-    /// Return the number of submitted batches currently awaiting an outcome.
-    ///
-    /// Incremented when a batch is accepted and decremented whenever it settles (acknowledged,
-    /// failed, or aborted), immediately dropping to `0` when the session closes or fails.
-    ///
-    /// **Note**: Because each state accessor reads independently and `unacked_batches()` drops to
-    /// `0` on failure, avoid skipping [`flush`](Self::flush) based on
-    /// `is_open() && unacked_batches() == 0`—a background failure between the two calls can make a
-    /// failed session look idle. Call [`flush`](Self::flush) directly (it short-circuits in O(1)
-    /// when no accepted batches are pending) and inspect [`failure`](Self::failure) to detect
-    /// background failures.
-    #[must_use]
-    pub fn unacked_batches(&self) -> usize {
-        self.shared.unacked_count()
-    }
-
-    /// Return the cumulative number of batches durably acknowledged by this session.
-    ///
-    /// Retained after the session closes.
-    #[must_use]
-    pub fn acked_batches(&self) -> u64 {
-        self.shared.acked_count()
-    }
-
-    /// Return the most recent durably acknowledged [`AppendAck`], if any.
-    ///
-    /// Retained after the session closes.
-    #[must_use]
-    pub fn last_ack(&self) -> Option<AppendAck> {
-        self.shared.last_ack()
-    }
-
-    /// Return the session's terminal failure, if it failed or was aborted with pending batches.
-    ///
-    /// Matches the error returned by [`close`](Self::close) and exposed via
-    /// [`SessionClosedError::failure`]. Returns `None` while the session is open, while closing
-    /// cleanly, or after a clean close or idle abort; check [`is_open`](Self::is_open) to test
-    /// whether the session can still accept new batches. Retained after the session closes.
-    #[must_use]
-    pub fn failure(&self) -> Option<AppendError> {
-        self.shared.failure()
+    pub fn state(&self) -> AppendSessionState {
+        let snap = self.shared.snapshot();
+        AppendSessionState {
+            status: snap.status,
+            unacked_bytes: snap.unacked_bytes,
+            unacked_batches: snap.unacked_count,
+            acked_batches: snap.acked_count,
+            last_ack: snap.last_ack,
+        }
     }
 
     /// Wait for all batches accepted before this call to become durable.
@@ -1368,12 +1423,11 @@ impl AppendSession {
     /// batches, or closing the session, does not fail `flush()` once covered batches succeed.
     ///
     /// When no accepted batches are pending, `flush()` short-circuits in O(1) under a single lock
-    /// check without allocating or subscribing to a channel, so callers do not need to guard
-    /// `flush()` behind `unacked_batches() == 0` checks.
+    /// check without allocating or subscribing to a channel.
     ///
     /// Calling `flush()` after the session has closed succeeds if all accepted batches were
     /// acknowledged, and otherwise fails with the session's failure (never [`SessionClosedError`]).
-    /// Check [`failure`](Self::failure) or call [`close`](Self::close) to observe a failure that
+    /// Inspect [`state`](Self::state) or call [`close`](Self::close) to observe a failure that
     /// occurred after all accepted batches were already acknowledged.
     ///
     /// # Cancel safety
@@ -2956,7 +3010,7 @@ mod tests {
             .expect("uncontested submit_record resolves synchronously")
             .expect("first record at u64::MAX - 1 succeeds");
         assert_eq!(shared.unacked_bytes(), bytes0);
-        assert_eq!(shared.unacked_count(), 1);
+        assert_eq!(shared.snapshot().unacked_count, 1);
         assert_eq!(shared.lock().commands.len(), 1);
 
         // Fast-path `match_seq` overflow fails with Validation before debiting permits and drops
@@ -2977,7 +3031,7 @@ mod tests {
             bytes0,
             "failed fast-path submit must not debit permits"
         );
-        assert_eq!(shared.unacked_count(), 1);
+        assert_eq!(shared.snapshot().unacked_count, 1);
 
         // Draining and settling outside the lock drops the accepted caller-owned buffer unlocked
         // and refunds capacity cleanly (with no Arc<SessionShared> cycle left behind).
@@ -3408,7 +3462,7 @@ mod tests {
         use crate::{
             S2,
             producer::ProducerConfig,
-            session::AppendSessionConfig,
+            session::{AppendSessionConfig, AppendSessionStatus},
             types::{AppendRecord, S2Config, S2Endpoints},
         };
 
@@ -3419,33 +3473,48 @@ mod tests {
             .basin("test-basin".parse().unwrap())
             .stream("test-stream".parse().unwrap());
 
-        // Construct, inspect A9 counters, flush, and close unused sessions without a Tokio runtime.
+        // Construct, inspect A9 state, flush, and close unused sessions without a Tokio runtime.
         let session = stream.append_session(AppendSessionConfig::new()).unwrap();
-        assert!(session.is_open());
-        assert_eq!(session.unacked_bytes(), 0);
-        assert_eq!(session.unacked_batches(), 0);
-        assert_eq!(session.acked_batches(), 0);
-        assert!(session.last_ack().is_none());
+        let st = session.state();
+        assert!(matches!(st.status, AppendSessionStatus::Open));
+        assert!(st.is_open());
+        assert!(st.failure().is_none());
+        assert_eq!(st.unacked_bytes, 0);
+        assert_eq!(st.unacked_batches, 0);
+        assert_eq!(st.acked_batches, 0);
+        assert!(st.last_ack.is_none());
         assert!(session.flush().now_or_never().unwrap().is_ok());
         assert!(session.close().now_or_never().unwrap().is_ok());
-        assert!(!session.is_open());
+        assert!(matches!(
+            session.state().status,
+            AppendSessionStatus::Closed
+        ));
 
         let producer = stream.producer(ProducerConfig::new()).unwrap();
-        assert!(producer.is_open());
-        assert_eq!(producer.unacked_bytes(), 0);
-        assert_eq!(producer.unacked_records(), 0);
-        assert_eq!(producer.acked_records(), 0);
-        assert!(producer.last_ack().is_none());
+        let st = producer.state();
+        assert!(matches!(st.status, AppendSessionStatus::Open));
+        assert!(st.is_open());
+        assert!(st.failure().is_none());
+        assert_eq!(st.unacked_bytes, 0);
+        assert_eq!(st.unacked_records, 0);
+        assert_eq!(st.acked_records, 0);
+        assert!(st.last_ack.is_none());
         assert!(producer.flush().now_or_never().unwrap().is_ok());
         assert!(producer.close().now_or_never().unwrap().is_ok());
-        assert!(!producer.is_open());
+        assert!(matches!(
+            producer.state().status,
+            AppendSessionStatus::Closed
+        ));
 
         // Dropping or aborting unused sessions outside a Tokio runtime does not panic.
         let dropped = stream.append_session(AppendSessionConfig::new()).unwrap();
         drop(dropped);
         let aborted = stream.producer(ProducerConfig::new()).unwrap();
         aborted.abort();
-        assert!(!aborted.is_open());
+        assert!(matches!(
+            aborted.state().status,
+            AppendSessionStatus::Closed
+        ));
         assert!(aborted.close().now_or_never().unwrap().is_ok());
 
         // First submit/reserve outside Tokio on a session constructed outside Tokio panics cleanly
@@ -3457,9 +3526,10 @@ mod tests {
                 .now_or_never();
         }));
         assert!(panic_res.is_err());
-        assert!(no_rt_session.is_open());
-        assert_eq!(no_rt_session.unacked_bytes(), 0);
-        assert_eq!(no_rt_session.unacked_batches(), 0);
+        let st = no_rt_session.state();
+        assert!(st.is_open());
+        assert_eq!(st.unacked_bytes, 0);
+        assert_eq!(st.unacked_batches, 0);
         assert!(no_rt_session.close().now_or_never().unwrap().is_ok());
 
         // A session constructed INSIDE a Tokio runtime captures its Handle so the first
@@ -3480,10 +3550,13 @@ mod tests {
         drop(rt);
 
         // Parent `S2::close()` seals an unused session cleanly and releases `pending_worker` as
-        // soon as `is_open()` observes cancellation.
+        // soon as `state()` observes cancellation.
         let unused_after_client_close = stream.append_session(AppendSessionConfig::new()).unwrap();
         s2.close();
-        assert!(!unused_after_client_close.is_open());
+        assert!(matches!(
+            unused_after_client_close.state().status,
+            AppendSessionStatus::Closed
+        ));
         assert!(
             unused_after_client_close
                 .shared
@@ -3492,7 +3565,7 @@ mod tests {
                 .unwrap()
                 .pending_worker
                 .is_none(),
-            "C12: observing parent S2::close() via is_open() must detach pending_worker"
+            "C12: observing parent S2::close() via state() must detach pending_worker"
         );
         let err = unused_after_client_close
             .submit(AppendRecord::new("hello"))
