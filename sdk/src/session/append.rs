@@ -110,14 +110,14 @@ impl<T> Drop for TicketSender<T> {
             "TicketSender dropped without publishing outcome"
         );
         // Only reachable during a panic unwind; publish a fallback error so awaiting tickets
-        // never hang indefinitely without double-panicking if a caller waker panics.
+        // never hang indefinitely.
         let _ = self
             .slot
             .outcome
             .set(Err(Arc::new(AppendError::Aborted(AbortedError::new(
                 "session task terminated",
             )))));
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.slot.waker.wake()));
+        self.slot.waker.wake();
     }
 }
 
@@ -173,7 +173,7 @@ impl<T> Drop for SubmitTicket<T> {
     fn drop(&mut self) {
         // Unregister any stored waker before `self.slot` drops and flips
         // `TicketSender::is_abandoned()` to `true`, so the session worker does not hold or drop
-        // a cancelled ticket's waker across RTT or during early pruning.
+        // a cancelled ticket's waker after the ticket is dropped.
         self.clear_waker();
     }
 }
@@ -271,22 +271,6 @@ impl AppendSessionConfig {
 // Single-mutex session state, RAII permits, and PostLock wake discipline
 // ---------------------------------------------------------------------------
 
-fn catch_first_panic(first_panic: &mut Option<Box<dyn std::any::Any + Send>>, f: impl FnOnce()) {
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        && first_panic.is_none()
-    {
-        *first_panic = Some(payload);
-    }
-}
-
-fn resume_if_not_panicking(first_panic: Option<Box<dyn std::any::Any + Send>>) {
-    if let Some(payload) = first_panic
-        && !std::thread::panicking()
-    {
-        std::panic::resume_unwind(payload);
-    }
-}
-
 enum DeferredWorker {
     Spawn(Box<PendingWorker>),
     Discard(Box<PendingWorker>),
@@ -309,48 +293,33 @@ struct PostLock {
 }
 
 impl PostLock {
-    fn finish_catching(
-        self,
-        shared: &SessionShared,
-        first_panic: &mut Option<Box<dyn std::any::Any + Send>>,
-    ) {
+    fn finish(self, shared: &SessionShared) {
         let discard_worker = match self.worker {
             Some(DeferredWorker::Spawn(worker)) => {
-                catch_first_panic(first_panic, || worker.spawn());
+                worker.spawn();
                 None
             }
             Some(DeferredWorker::Discard(worker)) => Some(worker),
             None => None,
         };
         if self.cancel_abort {
-            catch_first_panic(first_panic, || shared.abort_token.cancel());
+            shared.abort_token.cancel();
         }
         // Dispatch `notify_task` BEFORE waking `permit_waiters`, `progress`, or ticket `wakers`,
-        // so a re-entrant or panicking caller waker cannot strand a queued-work wakeup (`A7`,
-        // `C11`).
+        // so a re-entrant caller waker cannot strand a queued-work wakeup (`A7`, `C11`).
         if self.notify_task {
-            catch_first_panic(first_panic, || shared.task_notify.notify_one());
+            shared.task_notify.notify_one();
         }
         for notify in self.permit_waiters {
-            catch_first_panic(first_panic, || notify.notify_one());
+            notify.notify_one();
         }
         if let Some(acked) = self.publish_acked {
-            catch_first_panic(first_panic, || {
-                shared.progress.send_modify(|p| p.acked_count = acked);
-            });
+            shared.progress.send_modify(|p| p.acked_count = acked);
         }
         for waker in self.wakers {
-            catch_first_panic(first_panic, || waker.wake());
+            waker.wake();
         }
-        if let Some(worker) = discard_worker {
-            catch_first_panic(first_panic, || drop(worker));
-        }
-    }
-
-    fn finish(self, shared: &SessionShared) {
-        let mut first_panic = None;
-        self.finish_catching(shared, &mut first_panic);
-        resume_if_not_panicking(first_panic);
+        drop(discard_worker);
     }
 }
 
@@ -850,25 +819,17 @@ impl SessionShared {
         StateGuard { state, drop_worker }
     }
 
-    /// Execute `f` under the state mutex, collecting deferred notifications and worker lifecycle
-    /// transitions into `post` for the caller to dispatch strictly outside the lock.
-    fn lock_with_post<R>(
-        &self,
-        post: &mut PostLock,
-        f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R,
-    ) -> R {
-        let mut guard = self.lock();
-        if let Some(worker) = guard.drop_worker.take() {
-            debug_assert!(post.worker.is_none());
-            post.worker = Some(DeferredWorker::Discard(worker));
-        }
-        f(&mut guard.state, post)
-    }
-
     /// Execute `f` under the state mutex and dispatch all deferred notifications strictly outside.
     fn with_state<R>(&self, f: impl FnOnce(&mut SessionMutexState, &mut PostLock) -> R) -> R {
         let mut post = PostLock::default();
-        let res = self.lock_with_post(&mut post, f);
+        let res = {
+            let mut guard = self.lock();
+            if let Some(worker) = guard.drop_worker.take() {
+                debug_assert!(post.worker.is_none());
+                post.worker = Some(DeferredWorker::Discard(worker));
+            }
+            f(&mut guard.state, &mut post)
+        };
         post.finish(self);
         res
     }
@@ -1701,11 +1662,9 @@ impl BatchSettlement {
     fn settle_err(self, err: Arc<AppendError>) {
         let mut wakers = Vec::new();
         self.publish_err(err, &mut wakers);
-        let mut first_panic = None;
         for waker in wakers {
-            catch_first_panic(&mut first_panic, || waker.wake());
+            waker.wake();
         }
-        resume_if_not_panicking(first_panic);
     }
 }
 
@@ -2232,30 +2191,22 @@ impl AppendSessionTask {
             .inflight_appends
             .iter()
             .any(|a| a.may_have_been_appended);
-        let mut first_panic = None;
-        let mut post = PostLock::default();
-        let (queued, acked, session_failure, final_err) =
-            self.shared.lock_with_post(&mut post, |state, post| {
-                let queued = std::mem::take(&mut state.commands);
-                let acked = state.acked_count;
-                let (session_failure, final_err) = if state.phase.is_sealed() {
-                    (state.terminal_err.clone(), state.terminal_err.clone())
-                } else if let Some(err) = failure {
-                    let wrapped = err.clone().wrap_if_may_have_been_appended(any_mhba);
-                    state.seal(Some(wrapped.clone()), post);
-                    (Some(wrapped), Some(err))
-                } else {
-                    state.seal(None, post);
-                    (None, None)
-                };
-                debug_assert!(state.phase.is_sealed());
-                (queued, acked, session_failure, final_err)
-            });
-
-        // Wake rejected capacity waiters immediately upon sealing (before tracing or dropping
-        // queued caller-owned buffers) so a buffer destructor waiting on a blocked `reserve()` /
-        // `submit()` cannot deadlock (`A4c`, `C11`).
-        post.finish_catching(&self.shared, &mut first_panic);
+        let (queued, acked, session_failure, final_err) = self.shared.with_state(|state, post| {
+            let queued = std::mem::take(&mut state.commands);
+            let acked = state.acked_count;
+            let (session_failure, final_err) = if state.phase.is_sealed() {
+                (state.terminal_err.clone(), state.terminal_err.clone())
+            } else if let Some(err) = failure {
+                let wrapped = err.clone().wrap_if_may_have_been_appended(any_mhba);
+                state.seal(Some(wrapped.clone()), post);
+                (Some(wrapped), Some(err))
+            } else {
+                state.seal(None, post);
+                (None, None)
+            };
+            debug_assert!(state.phase.is_sealed());
+            (queued, acked, session_failure, final_err)
+        });
 
         debug!(
             failed = session_failure.is_some(),
@@ -2305,11 +2256,9 @@ impl AppendSessionTask {
         }
 
         for waker in wakers {
-            catch_first_panic(&mut first_panic, || waker.wake());
+            waker.wake();
         }
-        catch_first_panic(&mut first_panic, || {
-            self.shared.finish(acked, session_failure);
-        });
+        self.shared.finish(acked, session_failure);
 
         // Drop queued caller-owned buffers only after capacity waiters, tickets, and `finish`
         // have all been notified so buffer destructors cannot deadlock or discard wakeups.
@@ -2318,8 +2267,6 @@ impl AppendSessionTask {
         }
         self.unsettled_commands.clear();
         drop(queued);
-
-        resume_if_not_panicking(first_panic);
     }
 
     async fn run_attempt(
@@ -3854,130 +3801,6 @@ mod tests {
             Some(Err(AppendError::SessionClosed(_)))
         ));
         assert_eq!(shared.unacked_bytes(), 0);
-    }
-
-    // spec: r1 A6, A7, C11
-    #[test]
-    fn post_lock_and_close_session_complete_remaining_wakes_if_a_waiter_panics() {
-        use crate::types::{AppendInput, AppendRecord};
-
-        struct PanicWake;
-        impl Wake for PanicWake {
-            fn wake(self: Arc<Self>) {
-                panic!("simulated panicking caller waker");
-            }
-        }
-
-        struct CountWake(AtomicUsize);
-        impl Wake for CountWake {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        // 1. `PostLock::finish` still dispatches every remaining permit waiter, progress update,
-        //    and ticket waker even when an earlier permit waiter and ticket waker panic.
-        let shared = test_shared(1024);
-        let worker_wait = shared.task_notify.notified();
-        tokio::pin!(worker_wait);
-        worker_wait.as_mut().enable();
-
-        let n_panic = Arc::new(Notify::new());
-        let w_panic_fut = n_panic.notified();
-        tokio::pin!(w_panic_fut);
-        assert!(
-            w_panic_fut
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(Arc::new(PanicWake))))
-                .is_pending()
-        );
-
-        let n_ok = Arc::new(Notify::new());
-        let ok_permit_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        let w_ok_fut = n_ok.notified();
-        tokio::pin!(w_ok_fut);
-        assert!(
-            w_ok_fut
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(
-                    ok_permit_wakes.clone()
-                )))
-                .is_pending()
-        );
-
-        let ok_ticket_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        let mut post = PostLock {
-            notify_task: true,
-            publish_acked: Some(7),
-            ..PostLock::default()
-        };
-        post.permit_waiters.push(n_panic.clone());
-        post.permit_waiters.push(n_ok.clone());
-        post.wakers.push(Waker::from(Arc::new(PanicWake)));
-        post.wakers.push(Waker::from(ok_ticket_wakes.clone()));
-
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            post.finish(&shared);
-        }));
-        assert!(res.is_err(), "first panic must still propagate");
-        assert!(
-            worker_wait.now_or_never().is_some(),
-            "worker notification must run before panicking waiters"
-        );
-        assert_eq!(ok_permit_wakes.0.load(Ordering::SeqCst), 1);
-        assert_eq!(shared.progress.borrow().acked_count, 7);
-        assert_eq!(ok_ticket_wakes.0.load(Ordering::SeqCst), 1);
-
-        // 2. `close_session` still settles every queued ticket, wakes healthy wakers, and publishes
-        //    final `closed` progress even if a permit waiter and earlier ticket panic.
-        let shared = test_shared(128);
-        let mut task = test_task(shared.clone(), None);
-        let b1 = AppendInput::new([AppendRecord::new("a")]);
-        let b2 = AppendInput::new([AppendRecord::new("b")]);
-        let mut t1 = shared
-            .submit_batch(b1)
-            .now_or_never()
-            .expect("b1 resolves")
-            .expect("b1 accepted");
-        let mut t2 = shared
-            .submit_batch(b2)
-            .now_or_never()
-            .expect("b2 resolves")
-            .expect("b2 accepted");
-
-        assert!(
-            std::pin::Pin::new(&mut t1)
-                .poll(&mut Context::from_waker(&Waker::from(Arc::new(PanicWake))))
-                .is_pending()
-        );
-        let t2_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
-        assert!(
-            std::pin::Pin::new(&mut t2)
-                .poll(&mut Context::from_waker(&Waker::from(t2_wakes.clone())))
-                .is_pending()
-        );
-
-        let close_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            task.close_session(Some(server_error(StatusCode::BAD_REQUEST, "bad_request")));
-        }));
-        assert!(close_res.is_err(), "ticket waker panic must propagate");
-        assert_eq!(
-            t2_wakes.0.load(Ordering::SeqCst),
-            1,
-            "sibling/queued ticket waker must still fire after earlier waker panicked"
-        );
-        assert!(matches!(
-            t1.now_or_never(),
-            Some(Err(AppendError::SessionClosed(_)))
-        ));
-        assert!(matches!(
-            t2.now_or_never(),
-            Some(Err(AppendError::SessionClosed(_)))
-        ));
-        assert!(
-            shared.is_finished(),
-            "session progress must still publish closed so close()/flush() never hang"
-        );
     }
 
     // spec: r1 A4c, A6, A7, C11
