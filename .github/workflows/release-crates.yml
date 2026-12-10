@@ -9,6 +9,7 @@ on:
 permissions:
   contents: write
   id-token: write
+  packages: read
 
 jobs:
   release_plz:
@@ -34,11 +35,169 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
 
+      # Defer s2-testcontainers to `release_testcontainers` so it publishes only after
+      # `release-cli.yml` has pushed `ghcr.io/s2-streamstore/s2:<version>`.
+      - name: Prepare release-plz config without s2-testcontainers
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+
+          src = pathlib.Path("release-plz.toml").read_text()
+          pattern = re.compile(r'(\[\[package\]\]\s*\nname\s*=\s*"s2-testcontainers"\s*\n)')
+          dst, count = pattern.subn(r'\1release = false\n', src)
+          if count != 1:
+              raise SystemExit(
+                  f"expected 1 s2-testcontainers [[package]] block in release-plz.toml, found {count}"
+              )
+          parsed = tomllib.loads(dst)
+          pkg = next(p for p in parsed["package"] if p["name"] == "s2-testcontainers")
+          assert pkg["release"] is False
+
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-plz-without-testcontainers.toml"
+          out.write_text(dst)
+          PY
+
       - name: Run release-plz release
         uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
         with:
           command: release
+          config: ${{ runner.temp }}/release-plz-without-testcontainers.toml
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
           # Crates in this workspace depend on versions published moments earlier in the same run.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
+
+  release_testcontainers:
+    needs: release_plz
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Get s2-testcontainers version
+        id: version
+        uses: SebRollen/toml-action@b1b3628f55fc3a28208d4203ada8b737e9687876 # v1.2.0
+        with:
+          file: testcontainers/Cargo.toml
+          field: package.version
+
+      - name: Check if s2-testcontainers is already released
+        id: released
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
+            -H "User-Agent: s2-release-crates (https://github.com/s2-streamstore/s2)" \
+            "https://crates.io/api/v1/crates/s2-testcontainers/${VERSION}")
+          if [ "$code" = "200" ] && git rev-parse -q --verify "refs/tags/s2-testcontainers-v${VERSION}" >/dev/null; then
+            echo "s2-testcontainers ${VERSION} is already published and tagged"
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" = "200" ] || [ "$code" = "404" ]; then
+            echo "s2-testcontainers ${VERSION} needs release (crates.io HTTP $code)"
+            echo "done=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: unexpected HTTP $code querying crates.io for s2-testcontainers ${VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Wait for GHCR Docker image
+        if: steps.released.outputs.done != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="s2-streamstore/s2"
+          accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+          deadline=$((SECONDS + 35 * 60))
+          attempt=0
+          last_status="unknown"
+          while :; do
+            attempt=$((attempt + 1))
+            if token=$(curl -fsS --max-time 15 -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+              "https://ghcr.io/token?scope=repository:${image}:pull" | jq -r '.token // empty') \
+              && [ -n "$token" ]; then
+              code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' \
+                -H "Authorization: Bearer ${token}" \
+                -H "Accept: ${accept}" \
+                "https://ghcr.io/v2/${image}/manifests/${VERSION}" || true)
+              code="${code:-000}"
+              last_status="HTTP ${code}"
+              if [ "$code" = "200" ]; then
+                echo "ghcr.io/${image}:${VERSION} manifest is live"
+                break
+              fi
+            else
+              last_status="token request failed"
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "ERROR: timed out waiting for ghcr.io/${image}:${VERSION} (last status: ${last_status})" >&2
+              exit 1
+            fi
+            if [ $((attempt % 4)) -eq 1 ]; then
+              echo "Waiting for ghcr.io/${image}:${VERSION} (${last_status}, elapsed ${SECONDS}s)..."
+            fi
+            sleep 15
+          done
+
+      - name: Generate GitHub token
+        if: steps.released.outputs.done != 'true'
+        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
+        id: generate-token
+        with:
+          app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+
+      - name: Install Rust
+        if: steps.released.outputs.done != 'true'
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Prepare release-plz config for s2-testcontainers only
+        if: steps.released.outputs.done != 'true'
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+
+          src = pathlib.Path("release-plz.toml").read_text()
+          dst, ws_count = re.subn(
+              r'(\[workspace\]\s*\n)',
+              r'\1release = false\n',
+              src,
+              count=1,
+          )
+          dst, pkg_count = re.subn(
+              r'(\[\[package\]\]\s*\nname\s*=\s*"s2-testcontainers"\s*\n)',
+              r'\1release = true\n',
+              dst,
+          )
+          if ws_count != 1 or pkg_count != 1:
+              raise SystemExit(
+                  f"expected 1 [workspace] and 1 s2-testcontainers block, got ({ws_count}, {pkg_count})"
+              )
+          parsed = tomllib.loads(dst)
+          assert parsed["workspace"]["release"] is False
+          pkg = next(p for p in parsed["package"] if p["name"] == "s2-testcontainers")
+          assert pkg["release"] is True
+
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-plz-testcontainers-only.toml"
+          out.write_text(dst)
+          PY
+
+      - name: Run release-plz release for s2-testcontainers
+        if: steps.released.outputs.done != 'true'
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release
+          config: ${{ runner.temp }}/release-plz-testcontainers-only.toml
+        env:
+          GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          # s2-testcontainers depends on s2-sdk published earlier in the same workflow run.
           CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow

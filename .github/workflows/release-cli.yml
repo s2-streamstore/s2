@@ -259,7 +259,7 @@ jobs:
           if-no-files-found: error
 
   build_images:
-    needs: build_binaries
+    needs: preflight
     name: Build ${{ matrix.arch }} Docker image
     runs-on: ${{ matrix.runner }}
     strategy:
