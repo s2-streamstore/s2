@@ -3076,7 +3076,33 @@ async fn spec_a5_a7_producer_dropped_tickets_burst_and_sparse_live_tickets() {
 // spec: r1 A4a, A7, C11
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake() {
-    let srv = auto_ack_s2s_server().await;
+    // Gate the post-warmup ack (`seq > 0`) so `on_ack` on the session worker cannot race ahead
+    // of `p1.submit(...)`'s `PostLock::finish` and invoke the waiter's waker on a Tokio worker
+    // thread.
+    let allow_ack = Arc::new(tokio::sync::Notify::new());
+    let srv = MockH2Server::start({
+        let allow_ack = allow_ack.clone();
+        move |_conn_id, req, respond| {
+            let allow_ack = allow_ack.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                let mut seq = 0u64;
+                while let Some(batch) = read_append_input(&mut body, &mut buf).await {
+                    if seq > 0 {
+                        allow_ack.notified().await;
+                    }
+                    let n = batch.records.len() as u64;
+                    s2s.send_ack(seq, seq + n, false, false);
+                    seq += n;
+                }
+            }
+        }
+    })
+    .await;
     let stream = srv.stream(no_retry_config());
     let rt = tokio::runtime::Handle::current();
 
@@ -3100,8 +3126,10 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
     let (waker, woken, _) = inspect_waker({
         let session = session.clone();
         let rt = rt.clone();
+        let allow_ack = allow_ack.clone();
         let flush_ran = flush_ran.clone();
         move || {
+            allow_ack.notify_one();
             rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(2), session.flush()).await
             })
@@ -3147,13 +3175,14 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
         p1.submit(AppendRecord::new("after-panic")).unwrap()
     }));
     assert!(submit_res.is_err());
+    drop(waiter);
+    allow_ack.notify_one();
 
     tokio::time::timeout(Duration::from_secs(2), session.flush())
         .await
         .expect("worker must still drain and flush batch even if waiter waker panicked")
         .unwrap();
     assert_eq!(session.state().acked_batches, 2);
-    drop(waiter);
     drop(p2);
     session.close().await.unwrap();
 }
