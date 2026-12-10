@@ -94,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           code=$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' \
-            -H "User-Agent: s2-release-crates" \
+            -H "User-Agent: s2-release-crates (https://github.com/s2-streamstore/s2)" \
             "https://crates.io/api/v1/crates/s2-testcontainers/${VERSION}")
           if [ "$code" = "200" ] && git rev-parse -q --verify "refs/tags/s2-testcontainers-v${VERSION}" >/dev/null; then
             echo "s2-testcontainers ${VERSION} is already published and tagged"
@@ -128,7 +128,8 @@ jobs:
               code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' \
                 -H "Authorization: Bearer ${token}" \
                 -H "Accept: ${accept}" \
-                "https://ghcr.io/v2/${image}/manifests/${VERSION}" || echo "000")
+                "https://ghcr.io/v2/${image}/manifests/${VERSION}" || true)
+              code="${code:-000}"
               last_status="HTTP ${code}"
               if [ "$code" = "200" ]; then
                 echo "ghcr.io/${image}:${VERSION} manifest is live"
