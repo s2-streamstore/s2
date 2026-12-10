@@ -525,7 +525,7 @@ impl S2Endpoints {
     }
 }
 
-/// Compression algorithm for request and response bodies (`C6`).
+/// Compression algorithm for request and response bodies.
 ///
 /// Requests advertise only the configured encoding in `Accept-Encoding`
 /// (`identity`, `gzip`, or `zstd`), and responses and session frames accept
@@ -670,7 +670,7 @@ impl fmt::Display for AppendRetryPolicy {
     }
 }
 
-/// Retry policy for unary reads and continuous read sessions (`T5b`).
+/// Retry policy for unary reads and continuous read sessions.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash)]
 pub enum ReadRetryPolicy {
     /// Stop after the retry budget configured by [`RetryConfig`] is exhausted.
@@ -684,7 +684,7 @@ pub enum ReadRetryPolicy {
     /// continuous sessions, dropping a pending `next()` future cancels only that wait (resuming on
     /// the next pull), while closing or dropping the session stops it.
     ///
-    /// Retries are logged only at `debug` level (`L2`). To observe transient failures, report
+    /// Retries are logged only at `debug` level. To observe transient failures, report
     /// degraded health, or emit retry metrics while keeping `Unbounded` active, register a
     /// callback via [`RetryConfig::with_on_retry`] (on the client or a derived handle via
     /// [`S2Stream::with_retry`](crate::S2Stream::with_retry)).
@@ -728,7 +728,7 @@ impl fmt::Display for ReadRetryPolicy {
     }
 }
 
-/// Details about a failed attempt that is about to back off and retry (`T11`).
+/// Details about a failed attempt that is about to back off and retry.
 ///
 /// Passed to callbacks registered via [`RetryConfig::with_on_retry`].
 #[derive(Clone)]
@@ -776,7 +776,7 @@ impl RetryEvent {
         self.context.stream()
     }
 
-    /// 1-based attempt number that failed in the current retry budget (`T4`, `T5a`).
+    /// 1-based attempt number that failed in the current retry budget.
     #[must_use]
     pub fn attempt(&self) -> u32 {
         self.attempt
@@ -789,13 +789,13 @@ impl RetryEvent {
         self.max_attempts
     }
 
-    /// Backoff delay about to be waited before the next attempt (`T3`).
+    /// Backoff delay about to be waited before the next attempt.
     #[must_use]
     pub fn delay(&self) -> Duration {
         self.delay
     }
 
-    /// Failed attempt error that triggered this retry (`E1`, `E4`).
+    /// Failed attempt error that triggered this retry.
     #[must_use]
     pub fn error(&self) -> &S2Error {
         &self.error
@@ -959,14 +959,14 @@ impl RetryConfig {
     }
 
     /// Register a synchronous callback invoked whenever a failed attempt is about to back off and
-    /// retry (`T11`).
+    /// retry.
     ///
     /// Applies to unary calls, [`ReadSession`](crate::session::ReadSession),
     /// [`ReadBatchSession`](crate::session::ReadBatchSession),
     /// [`AppendSession`](crate::session::AppendSession), and
-    /// [`Producer`](crate::producer::Producer). Inherited by derived handles when left unset
-    /// (`C13`), and replaces (rather than chains) any parent callback when set on a derived
-    /// handle; pass a no-op closure (`|_| {}`) to silence an inherited callback.
+    /// [`Producer`](crate::producer::Producer). Inherited by derived handles when left unset, and
+    /// replaces (rather than chains) any parent callback when set on a derived handle; pass a
+    /// no-op closure (`|_| {}`) to silence an inherited callback.
     ///
     /// Invoked inline on the polling or session worker task (including inside
     /// `ReadSession::poll_next`) before sleeping for the backoff delay, with no internal SDK locks
@@ -979,17 +979,18 @@ impl RetryConfig {
     ///   or a ticket would deadlock the session worker.
     /// - Prefer capturing a [`std::sync::Weak`] handle or signaling via a channel /
     ///   `CancellationToken` rather than a strong `Arc<Producer>` / `Arc<AppendSession>` to avoid
-    ///   reference cycles that defeat drop-to-abort (`A8c`).
+    ///   reference cycles that prevent dropping the handle from aborting the session.
     /// - [`ReadSession`](crate::session::ReadSession) and
     ///   [`ReadBatchSession`](crate::session::ReadBatchSession) are borrowed `&mut` while polling
     ///   and closed on drop, so use [`S2::close`](crate::S2::close) or a signal to stop them.
     ///
-    /// Never called for final errors, budget-free planned handovers (`T6`, `T6a`, `T6b` after
-    /// progress), dropped idle append endings (`T9`), transparent pooled-connection replacement
-    /// (`C13`), or `wait` continuations (`R10d`); `T6c` errors and handovers without prior
-    /// progress count as retries and do invoke `on_retry`. Unwinding panics inside the callback
-    /// are caught and ignored (logged at `debug` level; the process panic hook still runs before
-    /// unwinding is caught, and panics cannot be caught under `panic = "abort"`).
+    /// Never called for final errors, budget-free planned handovers (server-advised reconnects or
+    /// `server_draining` on a session after progress), dropped idle append endings, transparent
+    /// pooled-connection replacement, or `wait` continuations; `hot_server` errors, unary
+    /// `server_draining` errors, and session handovers without prior progress count as retries and
+    /// do invoke `on_retry`. Unwinding panics inside the callback are caught and ignored (logged
+    /// at `debug` level; the process panic hook still runs before unwinding is caught, and panics
+    /// cannot be caught under `panic = "abort"`).
     pub fn with_on_retry(self, callback: impl Fn(&RetryEvent) + Send + Sync + 'static) -> Self {
         Self {
             on_retry: Some(Arc::new(callback)),
@@ -1666,7 +1667,7 @@ impl S2Config {
         Self { retry, ..self }
     }
 
-    /// Set the compression algorithm for requests and responses (`C6`).
+    /// Set the compression algorithm for requests and responses.
     ///
     /// `Compression::Gzip` and `Compression::Zstd` are gated behind the `gzip`
     /// (optional) and `zstd` (default) Cargo features on `s2-sdk`.

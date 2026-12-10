@@ -202,7 +202,7 @@ impl AppendRecord {
     /// Create a new [`AppendRecord`] with the given record body.
     ///
     /// Size and command constraints (`1 MiB` metered limit, `36`-byte fencing token limit) are
-    /// validated when the record is appended or submitted (`A2`).
+    /// validated when the record is appended or submitted.
     pub fn new(body: impl Into<Bytes>) -> Self {
         Self {
             body: body.into(),
@@ -258,7 +258,7 @@ impl AppendRecord {
         }
     }
 
-    /// Validate this record against the protocol record limits (`A2`).
+    /// Validate this record against the protocol record limits.
     ///
     /// [`S2Stream::append`](crate::S2Stream::append),
     /// [`AppendSession::submit`](crate::session::AppendSession::submit),
@@ -434,7 +434,7 @@ impl From<CommandRecord> for AppendRecord {
 /// [`AppendSession::submit`](crate::session::AppendSession::submit).
 ///
 /// A valid batch contains between `1` and `1000` records with a total metered size not exceeding
-/// `1 MiB` (`A2`). Validation is performed when the input is passed to an append operation (or
+/// `1 MiB`. Validation is performed when the input is passed to an append operation (or
 /// eagerly via [`AppendInput::validate`]).
 ///
 /// See [`BatchAccumulator`](crate::batching::BatchAccumulator) for building suitably-sized
@@ -523,7 +523,7 @@ impl AppendInput {
         self.metered_bytes
     }
 
-    /// Validate this append input against protocol batch and record limits (`A2`).
+    /// Validate this append input against protocol batch and record limits.
     ///
     /// [`S2Stream::append`](crate::S2Stream::append) and
     /// [`AppendSession::submit`](crate::session::AppendSession::submit) call this
@@ -882,7 +882,7 @@ impl ReadInput {
         self.wait_secs
     }
 
-    /// Return the configured retry policy (`T5b`).
+    /// Return the configured retry policy.
     #[must_use]
     pub fn retry_policy(&self) -> ReadRetryPolicy {
         self.retry_policy
@@ -953,7 +953,7 @@ impl ReadInput {
         }
     }
 
-    /// Set the retry policy for retryable failures (`T5b`).
+    /// Set the retry policy for retryable failures.
     ///
     /// Applies to single-batch [`S2Stream::read`](crate::S2Stream::read),
     /// [`S2Stream::read_session`](crate::S2Stream::read_session), and

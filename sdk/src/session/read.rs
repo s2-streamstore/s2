@@ -951,7 +951,7 @@ impl ReadSession {
         self.core.state.is_caught_up()
     }
 
-    /// Return whether this read session is still open (`R7d`).
+    /// Return whether this read session is still open.
     ///
     /// Returns `false` once the session closes for any reason—a stop condition (including on
     /// delivery of the final record of a `count`- or `bytes`-exhausting batch), a terminal error,
@@ -1125,7 +1125,7 @@ impl ReadBatchSession {
         self.core.state.is_caught_up()
     }
 
-    /// Return whether this read session is still open (`R7d`).
+    /// Return whether this read session is still open.
     ///
     /// Returns `false` once the session closes for any reason—a stop condition (including on
     /// delivery of the final record of a `count`- or `bytes`-exhausting batch), a terminal error,

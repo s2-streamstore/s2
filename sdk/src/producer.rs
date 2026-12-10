@@ -414,7 +414,7 @@ impl RecordPermit {
     /// waiting callers can proceed.
     ///
     /// Fails with [`ValidationError`] (releasing the reservation and leaving the producer open) if
-    /// the record violates `A2` limits (such as exceeding `1 MiB` metered bytes or a `36`-byte
+    /// the record violates protocol limits (such as exceeding `1 MiB` metered bytes or a `36`-byte
     /// fence command body), if its metered size exceeds the reserved bytes, or if advancing
     /// `match_seq_num` would overflow `u64`. Fails with
     /// [`SessionClosedError`](crate::error::SessionClosedError) if the producer closed or began
