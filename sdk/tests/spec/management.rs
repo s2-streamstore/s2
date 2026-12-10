@@ -241,7 +241,7 @@ async fn spec_t2d_definite_only_retries_for_token_and_network_policy() {
     )])
     .await;
     let err = server
-        .client(fast_retry_3)
+        .client(fast_retry_3.clone())
         .issue_access_token(token_input())
         .await
         .expect_err("must not retry indefinite error");
@@ -255,7 +255,7 @@ async fn spec_t2d_definite_only_retries_for_token_and_network_policy() {
     ])
     .await;
     let tok = server
-        .client(fast_retry_3)
+        .client(fast_retry_3.clone())
         .issue_access_token(token_input())
         .await
         .expect("must retry definite server_draining");
@@ -269,7 +269,7 @@ async fn spec_t2d_definite_only_retries_for_token_and_network_policy() {
     )])
     .await;
     let err = server
-        .client(fast_retry_3)
+        .client(fast_retry_3.clone())
         .create_network_policy(policy_input())
         .await
         .expect_err("must not retry indefinite error");
@@ -286,7 +286,7 @@ async fn spec_t2d_definite_only_retries_for_token_and_network_policy() {
     ])
     .await;
     let info = server
-        .client(fast_retry_3)
+        .client(fast_retry_3.clone())
         .create_network_policy(policy_input())
         .await
         .expect("must retry definite rate_limited");
@@ -980,7 +980,7 @@ async fn spec_m6_m7_empty_page_with_has_more_fails_with_protocol_error() {
         CannedResponse::new(200, r#"{"basins":[],"has_more":false}"#),
     ])
     .await;
-    let s2 = m6_server.client(retry_cfg);
+    let s2 = m6_server.client(retry_cfg.clone());
 
     assert_protocol_err(
         &s2.list_basins(ListBasinsInput::new()).await.unwrap_err(),

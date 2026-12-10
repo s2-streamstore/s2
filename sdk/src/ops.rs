@@ -329,7 +329,7 @@ impl S2 {
     ) -> Result<BasinInfo, RequestError> {
         let input = input.into();
         let basin_name = input.name().clone();
-        let scope = OpScope::basin("create_basin", basin_name.as_ref(), false);
+        let scope = OpScope::basin("create_basin", &basin_name, false);
         let req = input.try_into_api().map_err(|e| scope.validation(e))?;
         let info: api::basin::BasinInfo = self
             .base
@@ -364,7 +364,7 @@ impl S2 {
     ) -> Result<EnsureOutput<BasinInfo>, RequestError> {
         let input = input.into();
         let name = input.name().clone();
-        let scope = OpScope::basin("ensure_basin", name.as_ref(), false);
+        let scope = OpScope::basin("ensure_basin", &name, false);
         let (name, body) = input.try_into_parts().map_err(|e| scope.validation(e))?;
         let path = basin_path(&name);
         let req = match body {
@@ -385,7 +385,7 @@ impl S2 {
             .base
             .unary(
                 self.get(basin_path(&name)).build(),
-                OpScope::basin("get_basin_config", name.as_ref(), true),
+                OpScope::basin("get_basin_config", &name, true),
             )
             .send_json()
             .await?;
@@ -399,7 +399,7 @@ impl S2 {
         self.base
             .unary(
                 self.delete(basin_path(&name)).build(),
-                OpScope::basin("delete_basin", name.as_ref(), false),
+                OpScope::basin("delete_basin", &name, false),
             )
             .send_delete(ErrorCode::BasinNotFound)
             .await
@@ -411,7 +411,7 @@ impl S2 {
         name: BasinName,
         config: BasinReconfiguration,
     ) -> Result<BasinConfig, RequestError> {
-        let scope = OpScope::basin("reconfigure_basin", name.as_ref(), false);
+        let scope = OpScope::basin("reconfigure_basin", &name, false);
         let req = config.try_into_api().map_err(|e| scope.validation(e))?;
         let config: api::config::BasinConfig = self
             .base
@@ -690,7 +690,7 @@ impl S2 {
         basin: BasinName,
         set: BasinMetricSet,
     ) -> Result<Vec<Metric>, RequestError> {
-        let scope = OpScope::basin("get_basin_metrics", basin.as_ref(), true);
+        let scope = OpScope::basin("get_basin_metrics", &basin, true);
         let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         fetch_metrics(
             &self.base,
@@ -709,7 +709,7 @@ impl S2 {
         stream: StreamName,
         set: StreamMetricSet,
     ) -> Result<Vec<Metric>, RequestError> {
-        let scope = OpScope::stream("get_stream_metrics", basin.as_ref(), stream.as_ref(), true);
+        let scope = OpScope::stream("get_stream_metrics", &basin, &stream, true);
         let req = set.try_into_api().map_err(|e| scope.validation(e))?;
         fetch_metrics(
             &self.base,
@@ -1044,11 +1044,9 @@ impl S2Stream {
 
     fn ensure_open(&self, op: &'static str) -> Result<(), ClientClosedError> {
         if self.client.is_closed() {
-            return Err(ClientClosedError::new_with_context(ErrorContext::stream(
-                op,
-                self.client.name.as_ref(),
-                self.name.as_ref(),
-            )));
+            return Err(ClientClosedError::new_with_context(
+                ErrorContext::for_stream(op, &self.client.name, &self.name),
+            ));
         }
         Ok(())
     }

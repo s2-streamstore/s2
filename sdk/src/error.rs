@@ -26,7 +26,7 @@ use serde::de::{Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessD
 
 use crate::{
     client,
-    types::{FencingToken, StreamPosition},
+    types::{BasinName, FencingToken, StreamName, StreamPosition},
 };
 
 /// Borrowed operation metadata kept on the stack during calls so the success path allocates
@@ -34,8 +34,8 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OpScope<'a> {
     pub operation: &'static str,
-    pub basin: Option<&'a str>,
-    pub stream: Option<&'a str>,
+    pub basin: Option<&'a BasinName>,
+    pub stream: Option<&'a StreamName>,
     pub read_only: bool,
 }
 
@@ -49,7 +49,11 @@ impl<'a> OpScope<'a> {
         }
     }
 
-    pub(crate) const fn basin(operation: &'static str, basin: &'a str, read_only: bool) -> Self {
+    pub(crate) const fn basin(
+        operation: &'static str,
+        basin: &'a BasinName,
+        read_only: bool,
+    ) -> Self {
         Self {
             operation,
             basin: Some(basin),
@@ -60,8 +64,8 @@ impl<'a> OpScope<'a> {
 
     pub(crate) const fn stream(
         operation: &'static str,
-        basin: &'a str,
-        stream: &'a str,
+        basin: &'a BasinName,
+        stream: &'a StreamName,
         read_only: bool,
     ) -> Self {
         Self {
@@ -75,8 +79,8 @@ impl<'a> OpScope<'a> {
     pub(crate) fn context(self, attempts: u32) -> ErrorContext {
         ErrorContext(Some(Arc::new(ErrorContextInner {
             operation: self.operation,
-            basin: self.basin.map(str::to_owned),
-            stream: self.stream.map(str::to_owned),
+            basin: self.basin.cloned(),
+            stream: self.stream.cloned(),
             attempts,
         })))
     }
@@ -96,14 +100,30 @@ pub(crate) struct ErrorContext(Option<Arc<ErrorContextInner>>);
 #[derive(Debug, Clone)]
 struct ErrorContextInner {
     operation: &'static str,
-    basin: Option<String>,
-    stream: Option<String>,
+    basin: Option<BasinName>,
+    stream: Option<StreamName>,
     attempts: u32,
 }
 
 impl ErrorContext {
-    pub(crate) fn stream(operation: &'static str, basin: &str, stream: &str) -> Self {
+    pub(crate) fn for_stream(
+        operation: &'static str,
+        basin: &BasinName,
+        stream: &StreamName,
+    ) -> Self {
         OpScope::stream(operation, basin, stream, false).context(1)
+    }
+
+    pub(crate) fn operation(&self) -> &'static str {
+        self.0.as_deref().map_or("", |inner| inner.operation)
+    }
+
+    pub(crate) fn basin(&self) -> Option<&BasinName> {
+        self.0.as_deref().and_then(|inner| inner.basin.as_ref())
+    }
+
+    pub(crate) fn stream(&self) -> Option<&StreamName> {
+        self.0.as_deref().and_then(|inner| inner.stream.as_ref())
     }
 
     pub(crate) fn with_attempts(mut self, attempts: u32) -> Self {
@@ -1648,6 +1668,8 @@ pub(crate) trait TransportError:
         classify_http_error(err, context)
     }
 
+    fn into_s2_error(self) -> S2Error;
+
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self;
 
     fn from_terminal_message(msg: TerminalMessage, context: ErrorContext) -> Self {
@@ -1782,6 +1804,9 @@ where
 }
 
 impl TransportError for RequestError {
+    fn into_s2_error(self) -> S2Error {
+        self.into()
+    }
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         Self::Server(ServerError::from_response(status, body, context))
     }
@@ -1809,6 +1834,9 @@ impl TransportError for RequestError {
 }
 
 impl TransportError for ReadError {
+    fn into_s2_error(self) -> S2Error {
+        self.into()
+    }
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         parse_read_response(status, body, context)
     }
@@ -1832,6 +1860,9 @@ impl TransportError for ReadError {
 }
 
 impl TransportError for AppendError {
+    fn into_s2_error(self) -> S2Error {
+        self.into()
+    }
     fn from_http_response(status: StatusCode, body: &[u8], context: ErrorContext) -> Self {
         parse_append_response(status, body, context)
     }
@@ -1955,10 +1986,18 @@ mod tests {
         }
     }
 
+    fn test_stream_ctx(operation: &'static str) -> ErrorContext {
+        ErrorContext::for_stream(
+            operation,
+            &"my-basin".parse().unwrap(),
+            &"my-stream".parse().unwrap(),
+        )
+    }
+
     // spec: r1 E1, E5, E5a, E5b, E6
     #[test]
     fn wrapper_upcast_clean_close_and_retryable_indefinite_append() {
-        let ctx = ErrorContext::stream("append", "my-basin", "my-stream");
+        let ctx = test_stream_ctx("append");
 
         // Retryable definite error (`429 rate_limited`) wrapped in IndefiniteAppend preserves
         // `is_retryable() == true` while turning `has_no_side_effects()` to `false`, and preserves
@@ -2137,8 +2176,8 @@ mod tests {
 
     #[test]
     fn request_build_and_compression_errors_map_to_protocol_error() {
-        let write_ctx = ErrorContext::stream("append", "b", "s");
-        let read_ctx = ErrorContext::stream("read", "b", "s");
+        let write_ctx = test_stream_ctx("append");
+        let read_ctx = test_stream_ctx("read");
         for err in [
             client::HttpError::RequestBuild("bad header".into()),
             client::HttpError::RequestCompression("zstd failed".into()),
@@ -2161,7 +2200,7 @@ mod tests {
     // spec: r1 E3, T2c
     #[test]
     fn h2_unsent_maps_to_definite_connection_lost_even_for_writes() {
-        let write_ctx = ErrorContext::stream("append", "b", "s");
+        let write_ctx = test_stream_ctx("append");
         let unsent = classify_http_error::<AppendError>(
             client::HttpError::Unsent(h2::Error::from(h2::Reason::INTERNAL_ERROR)),
             write_ctx.clone(),
@@ -2182,8 +2221,8 @@ mod tests {
     // spec: r1 E2, E4, E4a, T2c
     #[test]
     fn json_array_error_bodies_fall_back_to_plain_server_errors() {
-        let append_ctx = ErrorContext::stream("append", "b", "s");
-        let read_ctx = ErrorContext::stream("read", "b", "s");
+        let append_ctx = test_stream_ctx("append");
+        let read_ctx = test_stream_ctx("read");
 
         // 503 with positional JSON array must NOT be parsed as definite `server_draining` (would
         // cause unsafe replay under `AppendRetryPolicy::NoSideEffects`).
@@ -2311,8 +2350,8 @@ mod tests {
     // spec: r1 E2, E4, T2c
     #[test]
     fn invalid_utf8_in_ignored_fields_falls_back_to_plain_server_error() {
-        let append_ctx = ErrorContext::stream("append", "b", "s");
-        let read_ctx = ErrorContext::stream("read", "b", "s");
+        let append_ctx = test_stream_ctx("append");
+        let read_ctx = test_stream_ctx("read");
 
         // 503 with valid `server_draining` code plus invalid UTF-8 inside an unknown field must
         // fall back to a plain, indefinite 503 so `NoSideEffects` does not replay it.
@@ -2438,7 +2477,7 @@ mod tests {
     // spec: r1 E4
     #[test]
     fn no_side_effects_is_stored_on_leaf_errors_independently_of_context() {
-        let ctx = ErrorContext::stream("get_stream_config", "b", "s");
+        let ctx = test_stream_ctx("get_stream_config");
 
         // Attaching diagnostic `ErrorContext` never flips `has_no_side_effects()`.
         let server = ServerError::new(StatusCode::INTERNAL_SERVER_ERROR, "boom").with_context(&ctx);

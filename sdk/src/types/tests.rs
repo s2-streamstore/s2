@@ -690,7 +690,11 @@ fn error_helpers_debug_and_conversions() {
     // Clean Debug does not dump internal ErrorContext internals.
     let proto = ProtocolError::new_with_context(
         "bad frame",
-        ErrorContext::stream("append_session", "b", "s"),
+        ErrorContext::for_stream(
+            "append_session",
+            &"my-basin".parse().unwrap(),
+            &"my-stream".parse().unwrap(),
+        ),
     );
     assert!(!proto.has_no_side_effects());
     let proto_dbg = format!("{proto:?}");
@@ -1415,6 +1419,8 @@ fn listing_and_tickets_are_send_sync_unpin_and_read_input_is_copy() {
     assert_send_sync_unpin::<Listing<StreamInfo>>();
     assert_send_sync_unpin::<crate::session::BatchTicket>();
     assert_send_sync_unpin::<crate::producer::RecordTicket>();
+    assert_send_sync_unpin::<RetryConfig>();
+    assert_send_sync_unpin::<RetryEvent>();
     assert_copy::<ReadInput>();
 }
 

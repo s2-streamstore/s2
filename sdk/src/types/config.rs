@@ -14,10 +14,10 @@ use base64ct::{Base64, Encoding};
 use http::{HeaderMap, header::HeaderValue, uri::Scheme};
 use rustls::{RootCertStore, crypto::CryptoProvider};
 use s2_api::v1::stream::s2s::CompressionAlgorithm;
-use s2_common::basin::BasinName;
+use s2_common::{basin::BasinName, stream::StreamName};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 
-use crate::error::ValidationError;
+use crate::error::{ErrorContext, S2Error, ValidationError};
 
 #[cfg(feature = "_hidden")]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -684,11 +684,10 @@ pub enum ReadRetryPolicy {
     /// continuous sessions, dropping a pending `next()` future cancels only that wait (resuming on
     /// the next pull), while closing or dropping the session stops it.
     ///
-    /// Retries are silent to the caller and logged only at `debug` level. If your application
-    /// needs per-outage error callbacks or disconnected/unhealthy status reporting on a continuous
-    /// session, prefer [`Budgeted`](Self::Budgeted) inside an outer reconnect loop that resumes
-    /// from [`ReadSession::next_seq_num`](crate::session::ReadSession::next_seq_num) (or
-    /// [`ReadBatchSession::next_seq_num`](crate::session::ReadBatchSession::next_seq_num)).
+    /// Retries are logged only at `debug` level (`L2`). To observe transient failures, report
+    /// degraded health, or emit retry metrics while keeping `Unbounded` active, register a
+    /// callback via [`RetryConfig::with_on_retry`] (on the client or a derived handle via
+    /// [`S2Stream::with_retry`](crate::S2Stream::with_retry)).
     Unbounded,
 }
 
@@ -729,6 +728,100 @@ impl fmt::Display for ReadRetryPolicy {
     }
 }
 
+/// Details about a failed attempt that is about to back off and retry (`T11`).
+///
+/// Passed to callbacks registered via [`RetryConfig::with_on_retry`].
+#[derive(Clone)]
+pub struct RetryEvent {
+    context: ErrorContext,
+    attempt: u32,
+    max_attempts: Option<u32>,
+    delay: Duration,
+    error: S2Error,
+}
+
+impl RetryEvent {
+    pub(crate) fn new(
+        context: ErrorContext,
+        attempt: u32,
+        max_attempts: Option<u32>,
+        delay: Duration,
+        error: S2Error,
+    ) -> Self {
+        Self {
+            context,
+            attempt,
+            max_attempts,
+            delay,
+            error,
+        }
+    }
+
+    /// Operation name that failed and is being retried (for example, `"read_session"`,
+    /// `"read_batch_session"`, `"append_session"`, `"producer"`, `"append"`, or `"read"`).
+    #[must_use]
+    pub fn operation(&self) -> &'static str {
+        self.context.operation()
+    }
+
+    /// Basin name for basin- and stream-scoped operations, if applicable.
+    #[must_use]
+    pub fn basin(&self) -> Option<&BasinName> {
+        self.context.basin()
+    }
+
+    /// Stream name for stream-scoped operations, if applicable.
+    #[must_use]
+    pub fn stream(&self) -> Option<&StreamName> {
+        self.context.stream()
+    }
+
+    /// 1-based attempt number that failed in the current retry budget (`T4`, `T5a`).
+    #[must_use]
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// Maximum attempts configured in the current retry budget, or `None` under
+    /// [`ReadRetryPolicy::Unbounded`].
+    #[must_use]
+    pub fn max_attempts(&self) -> Option<u32> {
+        self.max_attempts
+    }
+
+    /// Backoff delay about to be waited before the next attempt (`T3`).
+    #[must_use]
+    pub fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// Failed attempt error that triggered this retry (`E1`, `E4`).
+    #[must_use]
+    pub fn error(&self) -> &S2Error {
+        &self.error
+    }
+}
+
+impl fmt::Debug for RetryEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("RetryEvent");
+        ds.field("operation", &self.operation());
+        if let Some(basin) = self.basin() {
+            ds.field("basin", &basin.as_ref());
+        }
+        if let Some(stream) = self.stream() {
+            ds.field("stream", &stream.as_ref());
+        }
+        ds.field("attempt", &self.attempt)
+            .field("max_attempts", &self.max_attempts)
+            .field("delay", &self.delay)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+type OnRetryCallback = Arc<dyn Fn(&RetryEvent) + Send + Sync>;
+
 /// Configuration for retrying requests in case of transient failures.
 ///
 /// Exponential backoff with jitter is the retry strategy. Below is the pseudocode for the strategy:
@@ -737,13 +830,26 @@ impl fmt::Display for ReadRetryPolicy {
 ///     jitter = rand[0, base_delay]
 ///     delay  = base_delay + jitter
 /// ```
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Default, Clone)]
 #[must_use]
 pub struct RetryConfig {
     max_attempts: Option<u32>,
     min_base_delay: Option<Duration>,
     max_base_delay: Option<Duration>,
     append_retry_policy: Option<AppendRetryPolicy>,
+    on_retry: Option<OnRetryCallback>,
+}
+
+impl fmt::Debug for RetryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetryConfig")
+            .field("max_attempts", &self.max_attempts)
+            .field("min_base_delay", &self.min_base_delay)
+            .field("max_base_delay", &self.max_base_delay)
+            .field("append_retry_policy", &self.append_retry_policy)
+            .field("on_retry", &self.on_retry.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl RetryConfig {
@@ -753,12 +859,27 @@ impl RetryConfig {
     }
 
     /// Fill settings left unset here from `parent` (`C13`).
-    pub(crate) fn inherit(self, parent: Self) -> Self {
+    pub(crate) fn inherit(self, parent: &Self) -> Self {
         Self {
             max_attempts: self.max_attempts.or(parent.max_attempts),
             min_base_delay: self.min_base_delay.or(parent.min_base_delay),
             max_base_delay: self.max_base_delay.or(parent.max_base_delay),
             append_retry_policy: self.append_retry_policy.or(parent.append_retry_policy),
+            on_retry: self.on_retry.or_else(|| parent.on_retry.clone()),
+        }
+    }
+
+    pub(crate) fn notify_retry(&self, make_event: impl FnOnce() -> RetryEvent) {
+        let Some(callback) = self.on_retry.as_ref() else {
+            return;
+        };
+        let event = make_event();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&event))).is_err() {
+            tracing::debug!(
+                op = event.operation(),
+                attempt = event.attempt(),
+                "on_retry callback panicked; ignoring"
+            );
         }
     }
 
@@ -833,6 +954,45 @@ impl RetryConfig {
     pub fn with_append_retry_policy(self, append_retry_policy: AppendRetryPolicy) -> Self {
         Self {
             append_retry_policy: Some(append_retry_policy),
+            ..self
+        }
+    }
+
+    /// Register a synchronous callback invoked whenever a failed attempt is about to back off and
+    /// retry (`T11`).
+    ///
+    /// Applies to unary calls, [`ReadSession`](crate::session::ReadSession),
+    /// [`ReadBatchSession`](crate::session::ReadBatchSession),
+    /// [`AppendSession`](crate::session::AppendSession), and
+    /// [`Producer`](crate::producer::Producer). Inherited by derived handles when left unset
+    /// (`C13`), and replaces (rather than chains) any parent callback when set on a derived
+    /// handle; pass a no-op closure (`|_| {}`) to silence an inherited callback.
+    ///
+    /// Invoked inline on the polling or session worker task (including inside
+    /// `ReadSession::poll_next`) before sleeping for the backoff delay, with no internal SDK locks
+    /// held. Callbacks should remain fast and non-blocking, and may be invoked concurrently across
+    /// calls or sessions sharing the same configuration:
+    /// - From any callback, [`S2::close`](crate::S2::close) may be called without deadlocking.
+    /// - On [`AppendSession`](crate::session::AppendSession) and
+    ///   [`Producer`](crate::producer::Producer), synchronous inspection (`is_open`,
+    ///   `unacked_records`, etc.) and `abort()` are safe, whereas blocking on `close()`, `flush()`,
+    ///   or a ticket would deadlock the session worker.
+    /// - Prefer capturing a [`std::sync::Weak`] handle or signaling via a channel /
+    ///   `CancellationToken` rather than a strong `Arc<Producer>` / `Arc<AppendSession>` to avoid
+    ///   reference cycles that defeat drop-to-abort (`A8c`).
+    /// - [`ReadSession`](crate::session::ReadSession) and
+    ///   [`ReadBatchSession`](crate::session::ReadBatchSession) are borrowed `&mut` while polling
+    ///   and closed on drop, so use [`S2::close`](crate::S2::close) or a signal to stop them.
+    ///
+    /// Never called for final errors, budget-free planned handovers (`T6`, `T6a`, `T6b` after
+    /// progress), dropped idle append endings (`T9`), transparent pooled-connection replacement
+    /// (`C13`), or `wait` continuations (`R10d`); `T6c` errors and handovers without prior
+    /// progress count as retries and do invoke `on_retry`. Unwinding panics inside the callback
+    /// are caught and ignored (logged at `debug` level; the process panic hook still runs before
+    /// unwinding is caught, and panics cannot be caught under `panic = "abort"`).
+    pub fn with_on_retry(self, callback: impl Fn(&RetryEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            on_retry: Some(Arc::new(callback)),
             ..self
         }
     }
@@ -1330,8 +1490,9 @@ impl S2Config {
     }
 
     /// Return the retry configuration.
-    pub fn retry(&self) -> RetryConfig {
-        self.retry
+    #[must_use]
+    pub fn retry(&self) -> &RetryConfig {
+        &self.retry
     }
 
     /// Return the compression algorithm for requests and responses.

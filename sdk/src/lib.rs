@@ -49,8 +49,10 @@ HTTP/2 connection pool:
 * Use [`S2::from_env`] (reads `S2_ACCESS_TOKEN` and optional `S2_ACCOUNT_ENDPOINT` /
   `S2_BASIN_ENDPOINT`) or [`S2::new`] with [`S2Config`] to create a client.
 * Use `with_retry` on [`S2::with_retry`], [`S2Basin::with_retry`], or [`S2Stream::with_retry`] to
-  derive a handle with an overridden [`RetryConfig`](types::RetryConfig) while sharing the parent
-  client's HTTP/2 connection pool and [`S2::close`] lifecycle.
+  derive a handle with an overridden [`RetryConfig`](types::RetryConfig) (including
+  [`RetryConfig::with_on_retry`](types::RetryConfig::with_on_retry) for structured retry
+  notifications) while sharing the parent client's HTTP/2 connection pool and [`S2::close`]
+  lifecycle.
 * Call [`S2::close`] to abort active sessions and in-flight requests and close pooled connections
   immediately. Dropping [`S2`] without calling `close()` keeps the underlying pool alive until all
   derived handles and sessions are dropped.

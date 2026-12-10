@@ -38,7 +38,7 @@ use crate::{
     session::StreamHeaders,
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
-        NetworkPolicySelector, RetryConfig, S2Config, S2Endpoints, StreamName,
+        NetworkPolicySelector, RetryConfig, RetryEvent, S2Config, S2Endpoints, StreamName,
     },
 };
 
@@ -327,7 +327,7 @@ impl BaseClient {
                 request_timeout: config.request_timeout,
                 compression: config.compression,
             }),
-            retry: config.retry,
+            retry: config.retry.clone(),
         }
     }
 
@@ -336,7 +336,7 @@ impl BaseClient {
         retry: RetryConfig,
         scope: OpScope<'_>,
     ) -> Result<Self, ValidationError> {
-        let retry = retry.inherit(self.retry);
+        let retry = retry.inherit(&self.retry);
         retry.validate().map_err(|err| scope.validation(err))?;
         Ok(Self {
             retry,
@@ -379,8 +379,8 @@ impl BaseClient {
         self.inner.compression
     }
 
-    pub(crate) fn retry_config(&self) -> RetryConfig {
-        self.retry
+    pub(crate) fn retry_config(&self) -> &RetryConfig {
+        &self.retry
     }
 
     pub(crate) fn get(&self, uri: Uri) -> client::RequestBuilder {
@@ -694,8 +694,8 @@ impl<'a> UnaryCall<'a> {
         let span = debug_span!(
             "unary",
             op = self.scope.operation,
-            basin = self.scope.basin,
-            stream = self.scope.stream,
+            basin = self.scope.basin.map(AsRef::<str>::as_ref),
+            stream = self.scope.stream.map(AsRef::<str>::as_ref),
         );
         self.send_raw_inner::<E>().instrument(span).await
     }
@@ -716,9 +716,9 @@ impl<'a> UnaryCall<'a> {
         })?;
 
         let mut retry_backoff = if self.unbounded_retries {
-            RetryBackoff::unbounded(&self.client.retry_config())
+            RetryBackoff::unbounded(self.client.retry_config())
         } else {
-            RetryBackoff::from_config(&self.client.retry_config())
+            RetryBackoff::from_config(self.client.retry_config())
         };
         let mut prior_uncertainty = false;
         let mut request = Some(request);
@@ -791,10 +791,23 @@ impl<'a> UnaryCall<'a> {
                     prior_uncertainty = true;
                 }
                 let shutdown = self.client.shutdown_token();
-                let aborted = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => true,
-                    _ = RetrySleep::new(delay) => false,
+                let aborted = if shutdown.is_cancelled() {
+                    true
+                } else {
+                    self.client.retry_config().notify_retry(|| {
+                        RetryEvent::new(
+                            self.scope.context(attempts),
+                            attempts,
+                            retry_backoff.max_attempts(),
+                            delay,
+                            err.into_s2_error(),
+                        )
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => true,
+                        _ = RetrySleep::new(delay) => false,
+                    }
                 };
                 if aborted {
                     return Err(AbortedError::new_with_context(
@@ -966,8 +979,8 @@ impl BasinClient {
         stream: Option<&StreamName>,
     ) -> Result<Self, ValidationError> {
         let scope = match stream {
-            Some(stream) => OpScope::stream(op, self.name.as_ref(), stream.as_ref(), true),
-            None => OpScope::basin(op, self.name.as_ref(), true),
+            Some(stream) => OpScope::stream(op, &self.name, stream, true),
+            None => OpScope::basin(op, &self.name, true),
         };
         let base = self.base.with_retry(retry, scope)?;
         Ok(Self {
@@ -1009,7 +1022,7 @@ impl BasinClient {
     }
 
     pub(crate) fn basin_scope(&self, op: &'static str, read_only: bool) -> OpScope<'_> {
-        OpScope::basin(op, self.name.as_ref(), read_only)
+        OpScope::basin(op, &self.name, read_only)
     }
 
     pub(crate) fn stream_scope<'a>(
@@ -1018,7 +1031,7 @@ impl BasinClient {
         stream: &'a StreamName,
         read_only: bool,
     ) -> OpScope<'a> {
-        OpScope::stream(op, self.name.as_ref(), stream.as_ref(), read_only)
+        OpScope::stream(op, &self.name, stream, read_only)
     }
 
     fn apply_basin_header(&self, request: &mut client::Request) {
@@ -1202,11 +1215,9 @@ fn ensure_output_from_parts<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "_hidden")]
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::sync::{Mutex, atomic::AtomicBool};
 
     #[cfg(feature = "_hidden")]
     use async_trait::async_trait;
@@ -1359,7 +1370,7 @@ mod tests {
         let _: s2_api::v1::stream::ListStreamsResponse = basin
             .unary(
                 basin.get("v1/streams").build(),
-                OpScope::basin("list_streams", basin.name.as_ref(), true),
+                OpScope::basin("list_streams", &basin.name, true),
             )
             .send_json()
             .await
@@ -1900,14 +1911,20 @@ mod tests {
             .encode()
     }
 
-    // spec: r1 C13
+    // spec: r1 C13, T11
     #[test]
     fn with_retry_keeps_unset_settings_from_the_parent() {
+        let parent_hits = Arc::new(AtomicUsize::new(0));
+        let parent_hits_cb = Arc::clone(&parent_hits);
         let parent = RetryConfig::new()
             .with_max_attempts(10)
             .with_min_base_delay(Duration::ZERO)
             .with_max_base_delay(Duration::ZERO)
-            .with_append_retry_policy(AppendRetryPolicy::NoSideEffects);
+            .with_append_retry_policy(AppendRetryPolicy::NoSideEffects)
+            .with_on_retry(move |_| {
+                parent_hits_cb.fetch_add(1, Ordering::SeqCst);
+            });
+        assert!(format!("{parent:?}").contains("on_retry: Some(\"..\")"));
         let config = S2Config::new("test-token")
             .with_endpoints(crate::types::S2Endpoints::single("http://localhost:8080").unwrap())
             .with_retry(parent);
@@ -1917,7 +1934,8 @@ mod tests {
         let derived = client
             .with_retry(RetryConfig::new().with_max_attempts(2), scope)
             .unwrap()
-            .retry_config();
+            .retry_config()
+            .clone();
         assert_eq!(derived.max_attempts(), 2);
         assert_eq!(derived.min_base_delay(), Duration::ZERO);
         assert_eq!(derived.max_base_delay(), Duration::ZERO);
@@ -1925,6 +1943,34 @@ mod tests {
             derived.append_retry_policy(),
             AppendRetryPolicy::NoSideEffects
         );
+        let sample_event = || {
+            crate::types::RetryEvent::new(
+                scope.context(1),
+                1,
+                Some(2),
+                Duration::ZERO,
+                crate::error::ServerError::new(http::StatusCode::SERVICE_UNAVAILABLE, "synthetic")
+                    .into(),
+            )
+        };
+        derived.notify_retry(sample_event);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 1);
+
+        let override_hits = Arc::new(AtomicUsize::new(0));
+        let override_hits_cb = Arc::clone(&override_hits);
+        let overridden = client
+            .with_retry(
+                RetryConfig::new().with_on_retry(move |_| {
+                    override_hits_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+                scope,
+            )
+            .unwrap()
+            .retry_config()
+            .clone();
+        overridden.notify_retry(sample_event);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(override_hits.load(Ordering::SeqCst), 1);
 
         assert!(
             client
@@ -1954,7 +2000,9 @@ mod tests {
         );
 
         let client = test_base_client();
-        let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream_name: StreamName = "test-stream".parse().unwrap();
+        let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
         let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>| {
             client.decode_s2s_stream::<ReadBatch, ReadError, _>(
                 futures_util::stream::iter(chunks),
@@ -2027,7 +2075,9 @@ mod tests {
         wire.extend_from_slice(&f2);
 
         let client = test_base_client();
-        let ctx = OpScope::stream("read_session", "b", "s", true).context(1);
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream_name: StreamName = "test-stream".parse().unwrap();
+        let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
         let truncated = vec![Ok(Bytes::copy_from_slice(&wire[..wire.len() - 3]))];
         let mut stream = client.decode_s2s_stream::<ReadBatch, ReadError, _>(
             futures_util::stream::iter(truncated),
