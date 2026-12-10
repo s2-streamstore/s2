@@ -1,5 +1,8 @@
 //! The Cloud bucket export format, version 1: basin config snapshots and the `catalog/`,
 //! `checkpoints/` and `data/` Parquet files of one generation.
+//!
+//! A basin's objects are under `…/basin=<basin>/<kind>/gen=<generation>/`, with `<kind>` one
+//! of `config`, `catalog`, `checkpoints` and `data`.
 
 use std::{
     ops::{Range, RangeTo},
@@ -7,8 +10,8 @@ use std::{
 };
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, ListArray, RecordBatch, StringArray, StructArray,
-    UInt32Array, UInt64Array,
+    Array, BinaryArray, BooleanArray, Decimal128Array, Int32Array, Int64Array, ListArray,
+    RecordBatch, StringArray, StructArray,
 };
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -188,8 +191,8 @@ pub struct CatalogRow {
     pub name_incarnation: u64,
     pub event: CatalogEvent,
     pub cipher: Option<String>,
-    /// Seconds since the Unix epoch.
-    pub created_at: u32,
+    /// Milliseconds since the Unix epoch.
+    pub created_at: i64,
     pub config_version: u64,
     pub config_json: String,
     /// Whether the stream had any exportable record when observed.
@@ -221,6 +224,26 @@ fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &'static str) -> Result<
         .column_by_name(name)
         .and_then(|column| column.as_any().downcast_ref::<T>())
         .ok_or(FormatError::Column(name))
+}
+
+/// Integer columns are signed, though nothing they hold is negative.
+fn unsigned(value: i64, column: &'static str) -> Result<u64> {
+    u64::try_from(value).map_err(|_| FormatError::Row(format!("negative {column} {value}")))
+}
+
+/// A timestamp is any `u64`. Its column holds it saturated at `i64::MAX`, and its overflow
+/// column holds it exactly when it saturated.
+fn timestamp_of(timestamp: i64, overflow: Option<i128>) -> Result<Timestamp> {
+    match overflow {
+        None => unsigned(timestamp, "timestamp"),
+        Some(exact) if timestamp == i64::MAX && exact > i128::from(i64::MAX) => {
+            match Timestamp::try_from(exact) {
+                Ok(exact) => Ok(exact),
+                Err(_) => bail!("timestamp overflow {exact} exceeds u64"),
+            }
+        }
+        Some(exact) => bail!("timestamp {timestamp} contradicts its overflow {exact}"),
+    }
 }
 
 fn optional<T>(array: &impl Array, i: usize, value: impl FnOnce() -> T) -> Option<T> {
@@ -268,18 +291,19 @@ fn record_rows(batch: RecordBatch) -> Result<Vec<RecordRow>> {
     {
         let stream_names = column::<StringArray>(&batch, "stream_name")?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
-        let seq_nums = column::<UInt64Array>(&batch, "seq_num")?;
-        let timestamps = column::<UInt64Array>(&batch, "timestamp")?;
+        let seq_nums = column::<Int64Array>(&batch, "seq_num")?;
+        let timestamps = column::<Int64Array>(&batch, "timestamp")?;
+        let timestamp_overflows = column::<Decimal128Array>(&batch, "timestamp_overflow")?;
         let kinds = column::<StringArray>(&batch, "kind")?;
         let headers = column::<ListArray>(&batch, "headers")?;
         let bodies = column::<BinaryArray>(&batch, "body")?;
         let ciphertexts = column::<BinaryArray>(&batch, "ciphertext")?;
-        let metered_sizes = column::<UInt32Array>(&batch, "metered_size")?;
+        let metered_sizes = column::<Int32Array>(&batch, "metered_size")?;
 
         // Rows are sorted by stream, so consecutive rows mostly share these.
         let mut stream: Option<(Arc<str>, SourceStreamId)> = None;
         for i in 0..batch.num_rows() {
-            let seq_num = seq_nums.value(i);
+            let seq_num = unsigned(seq_nums.value(i), "seq_num")?;
             let body = optional(bodies, i, || Bytes::copy_from_slice(bodies.value(i)));
             let ciphertext = optional(ciphertexts, i, || {
                 Bytes::copy_from_slice(ciphertexts.value(i))
@@ -314,8 +338,14 @@ fn record_rows(batch: RecordBatch) -> Result<Vec<RecordRow>> {
                 stream_name,
                 stream_id,
                 seq_num,
-                timestamp: timestamps.value(i),
-                metered_size: metered_sizes.value(i),
+                timestamp: timestamp_of(
+                    timestamps.value(i),
+                    optional(timestamp_overflows, i, || timestamp_overflows.value(i)),
+                )?,
+                metered_size: match u32::try_from(metered_sizes.value(i)) {
+                    Ok(metered_size) => metered_size,
+                    Err(_) => bail!("record {seq_num}: negative metered_size"),
+                },
                 body,
             });
         }
@@ -329,14 +359,16 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
         let batch = batch?;
         let stream_names = column::<StringArray>(&batch, "stream_name")?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
-        let bases = column::<UInt64Array>(&batch, "base")?;
-        let first_seqs = column::<UInt64Array>(&batch, "first_seq")?;
-        let end_seqs = column::<UInt64Array>(&batch, "end_seq")?;
+        let bases = column::<Int64Array>(&batch, "base")?;
+        let first_seqs = column::<Int64Array>(&batch, "first_seq")?;
+        let end_seqs = column::<Int64Array>(&batch, "end_seq")?;
         let data_files = column::<StringArray>(&batch, "data_file")?;
-        let tail_timestamps = column::<UInt64Array>(&batch, "tail_timestamp")?;
-        let applied_points = column::<UInt64Array>(&batch, "applied_point")?;
+        let tail_timestamps = column::<Int64Array>(&batch, "tail_timestamp")?;
+        let tail_timestamp_overflows =
+            column::<Decimal128Array>(&batch, "tail_timestamp_overflow")?;
+        let applied_points = column::<Int64Array>(&batch, "applied_point")?;
         let fencing_tokens = column::<BinaryArray>(&batch, "fencing_token")?;
-        let explicit_trim_points = column::<UInt64Array>(&batch, "explicit_trim_point")?;
+        let explicit_trim_points = column::<Int64Array>(&batch, "explicit_trim_point")?;
 
         for i in 0..batch.num_rows() {
             let stream_id = stream_ids.value(i);
@@ -356,23 +388,32 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
                     Some(fencing_token),
                     Some(explicit_trim_point),
                 ) => CheckpointEvidence::Certified {
-                    tail_timestamp,
+                    tail_timestamp: timestamp_of(
+                        tail_timestamp,
+                        optional(tail_timestamp_overflows, i, || {
+                            tail_timestamp_overflows.value(i)
+                        }),
+                    )?,
                     command_state: CommandState {
-                        applied_point: ..applied_point,
+                        applied_point: ..unsigned(applied_point, "applied_point")?,
                         fencing_token,
-                        explicit_trim_point: ..explicit_trim_point,
+                        explicit_trim_point: ..unsigned(
+                            explicit_trim_point,
+                            "explicit_trim_point",
+                        )?,
                     },
                 },
                 _ => bail!("checkpoint row of {stream_id} is partly certified"),
             };
-            let seqs = first_seqs.value(i)..end_seqs.value(i);
+            let seqs = unsigned(first_seqs.value(i), "first_seq")?
+                ..unsigned(end_seqs.value(i), "end_seq")?;
             if seqs.start > seqs.end {
                 bail!("checkpoint row of {stream_id} has inverted range {seqs:?}");
             }
             out.push(CheckpointRow {
                 stream_name: stream_names.value(i).into(),
                 stream_id: stream_id.into(),
-                base: bases.value(i),
+                base: unsigned(bases.value(i), "base")?,
                 seqs,
                 data_file: optional(data_files, i, || data_files.value(i).to_owned()),
                 evidence,
@@ -388,13 +429,13 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
         let batch = batch?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
         let stream_names = column::<StringArray>(&batch, "stream_name")?;
-        let name_incarnations = column::<UInt64Array>(&batch, "name_incarnation")?;
+        let name_incarnations = column::<Int64Array>(&batch, "name_incarnation")?;
         let event_kinds = column::<StringArray>(&batch, "event_kind")?;
-        let seal_points = column::<UInt64Array>(&batch, "seal_point")?;
-        let stop_targets = column::<UInt64Array>(&batch, "stop_target")?;
+        let seal_points = column::<Int64Array>(&batch, "seal_point")?;
+        let stop_targets = column::<Int64Array>(&batch, "stop_target")?;
         let ciphers = column::<StringArray>(&batch, "cipher")?;
-        let created_ats = column::<UInt32Array>(&batch, "created_at")?;
-        let config_versions = column::<UInt64Array>(&batch, "config_version")?;
+        let created_ats = column::<Int64Array>(&batch, "created_at")?;
+        let config_versions = column::<Int64Array>(&batch, "config_version")?;
         let config_jsons = column::<StringArray>(&batch, "config_json")?;
         let has_datas = column::<BooleanArray>(&batch, "has_data")?;
 
@@ -408,7 +449,7 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
                 ("snapshot", true, None) => CatalogEvent::Snapshot,
                 ("deleted", false, None) => CatalogEvent::Deleted,
                 ("stop", true, Some(stop_target)) => CatalogEvent::Stop {
-                    stop_target: ..stop_target,
+                    stop_target: ..unsigned(stop_target, "stop_target")?,
                 },
                 (kind, ..) => bail!(
                     "catalog row of {stream_id}: kind {kind:?} does not match its seal_point \
@@ -418,11 +459,11 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
             out.push(CatalogRow {
                 stream_id: stream_id.into(),
                 stream_name: stream_names.value(i).to_owned(),
-                name_incarnation: name_incarnations.value(i),
+                name_incarnation: unsigned(name_incarnations.value(i), "name_incarnation")?,
                 event,
                 cipher: optional(ciphers, i, || ciphers.value(i).to_owned()),
                 created_at: created_ats.value(i),
-                config_version: config_versions.value(i),
+                config_version: unsigned(config_versions.value(i), "config_version")?,
                 config_json: config_jsons.value(i).to_owned(),
                 has_data: has_datas.value(i),
             });

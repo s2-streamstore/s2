@@ -327,9 +327,13 @@ pub struct ImportArgs {
     #[arg(long, value_name = "DIR", group = "import_source")]
     pub from_local_root: Option<PathBuf>,
 
-    /// Prefix of the export generation to import, ending in `basin=<basin>/gen=<generation>`.
+    /// Prefix of the exported basin, ending in `basin=<basin>`.
     #[arg(long)]
     pub prefix: String,
+
+    /// The export generation to import, as in the `gen=<generation>` part of its object keys.
+    #[arg(long)]
+    pub generation: u64,
 
     /// The export was reported as delivered before it was copied or read.
     ///
@@ -416,8 +420,14 @@ pub async fn import(
         retention: import.retention,
         progress,
     };
-    let result =
-        crate::backend::import::import(&db, source.as_ref(), &import.prefix, options).await;
+    let result = crate::backend::import::import(
+        &db,
+        source.as_ref(),
+        &import.prefix,
+        import.generation,
+        options,
+    )
+    .await;
     db.close().await?;
     let report = result?;
     println!("{}", serde_json::to_string_pretty(&report)?);

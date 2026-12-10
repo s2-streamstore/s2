@@ -30,7 +30,7 @@ pub enum CatalogMode {
 /// The rows of one generation, by the object that holds them.
 #[derive(Debug, Default, Clone)]
 pub struct ArchiveIndex {
-    /// `basin/config/` objects seen in the listing.
+    /// `config/` objects seen in the listing.
     pub config_keys: BTreeSet<String>,
     pub catalog: BTreeMap<String, Vec<CatalogRow>>,
     pub checkpoints: BTreeMap<String, Vec<CheckpointRow>>,
@@ -72,7 +72,7 @@ pub struct StreamPlan {
     pub name_incarnation: u64,
     pub stream_id: SourceStreamId,
     pub cipher: Option<String>,
-    pub created_at: u32,
+    pub created_at: i64,
     pub config_json: String,
     pub stop_target: Option<RangeTo<SeqNum>>,
     pub state: StreamState,
