@@ -869,7 +869,7 @@ impl Stream for UntilCaughtUp<'_, ReadBatchSession> {
     }
 }
 
-/// An event yielded by [`ReadSession::next_event`] (`R6d`).
+/// An event yielded by [`ReadSession::next_event`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ReadEvent {
     /// A sequenced record delivered in sequence-number order.
@@ -878,7 +878,7 @@ pub enum ReadEvent {
     Heartbeat(StreamPosition),
 }
 
-/// An event yielded by [`ReadBatchSession::next_event`] (`R6d`).
+/// An event yielded by [`ReadBatchSession::next_event`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ReadBatchEvent {
     /// A non-empty batch of sequenced records delivered whole.
@@ -948,13 +948,13 @@ impl ReadSession {
     }
 
     /// Return the next sequenced record or empty heartbeat event from the session, or `None` when
-    /// the session ends cleanly (`R6d`).
+    /// the session ends cleanly.
     ///
     /// Follows all read-session rules (validation, on-demand reading, retries, handovers, and stop
     /// conditions) and may be interleaved with [`next`](Self::next) and
     /// [`until_caught_up`](Self::until_caught_up) without discarding buffered records. When
-    /// [`ReadEvent::Heartbeat`] is returned, `R7` state (`next_seq_num`, `last_observed_tail`, and
-    /// `is_caught_up`) is already updated. A non-empty batch carrying a `tail` yields only its
+    /// [`ReadEvent::Heartbeat`] is returned, session state (`next_seq_num`, `last_observed_tail`,
+    /// and `is_caught_up`) is already updated. A non-empty batch carrying a `tail` yields only its
     /// records (never a synthetic extra `Heartbeat`) and can catch the session up without any
     /// heartbeat event, so check [`is_caught_up`](Self::is_caught_up) (or use
     /// [`until_caught_up`](Self::until_caught_up)) to detect catch-up. Heartbeats do not consume
@@ -1169,13 +1169,13 @@ impl ReadBatchSession {
     }
 
     /// Return the next non-empty batch or empty heartbeat event from the session, or `None` when
-    /// the session ends cleanly (`R6d`).
+    /// the session ends cleanly.
     ///
     /// Follows all read-session rules (validation, on-demand reading, retries, handovers, and stop
     /// conditions) and may be interleaved with [`next`](Self::next) and
     /// [`until_caught_up`](Self::until_caught_up). When [`ReadBatchEvent::Heartbeat`] is returned,
-    /// `R7` state (`next_seq_num`, `last_observed_tail`, and `is_caught_up`) is already updated. A
-    /// non-empty batch carrying a `tail` yields only [`ReadBatchEvent::Batch`] (never a synthetic
+    /// session state (`next_seq_num`, `last_observed_tail`, and `is_caught_up`) is already updated.
+    /// A non-empty batch carrying a `tail` yields only [`ReadBatchEvent::Batch`] (never a synthetic
     /// extra `Heartbeat`) and can catch the session up without any heartbeat event, so check
     /// [`is_caught_up`](Self::is_caught_up) (or use [`until_caught_up`](Self::until_caught_up)) to
     /// detect catch-up. Heartbeats do not consume `count` or `bytes` stop budgets.
