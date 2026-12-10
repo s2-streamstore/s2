@@ -51,6 +51,51 @@ use tokio_util::codec::Decoder;
 use crate::support::*;
 
 // ---------------------------------------------------------------------------
+// Conformance inventory: every sdk/vectors/*.json file must have a runner
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spec_vectors_all_files_registered() {
+    let dir = specs_path("sdk/vectors");
+    let actual: BTreeSet<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .into_string()
+                .expect("utf8 filename")
+        })
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+
+    let registered: BTreeSet<String> = [
+        "acks.json",
+        "append_state.json",
+        "batcher.json",
+        "batcher_state.json",
+        "dates.json",
+        "endpoints.json",
+        "errors.json",
+        "keys.json",
+        "names.json",
+        "numbers.json",
+        "read_state.json",
+        "records.json",
+        "retry_after.json",
+        "s2s-frames.json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    assert_eq!(
+        actual, registered,
+        "every JSON file in api/specs/sdk/vectors/ must have a registered conformance runner"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // E4a: error-codes.json parity
 // ---------------------------------------------------------------------------
 
@@ -3679,6 +3724,313 @@ async fn spec_vectors_batcher() {
         skipped_rust_type_enforced, 1,
         "expected exactly 1 unrepresentable u64 timestamp skip in batcher.json"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A5b: batcher_state.json
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatcherStateFile {
+    cases: Vec<BatcherStateCase>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatcherStateCase {
+    rule: String,
+    name: String,
+    #[serde(default)]
+    input: Option<String>,
+    options: BatcherStateOptions,
+    steps: Vec<BatcherStateStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatcherStateOptions {
+    linger_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum BatcherStateStep {
+    Offer {
+        body_hex: String,
+        #[serde(default)]
+        expect: Option<String>,
+    },
+    ExpectBatch {
+        bodies_hex: Vec<String>,
+    },
+    Stop,
+    ExpectSource {
+        if_cancel_safe: Vec<String>,
+        otherwise_one_of: Vec<Vec<String>>,
+    },
+}
+
+struct BatcherFifoState {
+    queue: std::collections::VecDeque<AppendRecord>,
+    waker: Option<std::task::Waker>,
+    polls: usize,
+}
+
+/// Caller-retained, cancel-safe FIFO source borrowed by `Batcher` / `TryBatcher` (`A5b`).
+struct BatcherFifoSource {
+    state: Mutex<BatcherFifoState>,
+}
+
+impl BatcherFifoSource {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BatcherFifoState {
+                queue: std::collections::VecDeque::new(),
+                waker: None,
+                polls: 0,
+            }),
+        }
+    }
+
+    fn offer(&self, record: AppendRecord) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            state.queue.push_back(record);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll_count(&self) -> usize {
+        self.state.lock().unwrap().polls
+    }
+
+    fn remaining_bodies(&self) -> Vec<Vec<u8>> {
+        self.state
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .map(|r| r.body().to_vec())
+            .collect()
+    }
+
+    fn poll_next_record(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<AppendRecord>> {
+        let mut state = self.state.lock().unwrap();
+        state.polls += 1;
+        if let Some(record) = state.queue.pop_front() {
+            std::task::Poll::Ready(Some(record))
+        } else {
+            state.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+
+    fn stream(&self) -> BatcherFifoStream<'_> {
+        BatcherFifoStream { source: self }
+    }
+
+    fn try_stream(&self) -> TryBatcherFifoStream<'_> {
+        TryBatcherFifoStream { source: self }
+    }
+}
+
+struct BatcherFifoStream<'a> {
+    source: &'a BatcherFifoSource,
+}
+
+impl futures_core::Stream for BatcherFifoStream<'_> {
+    type Item = AppendRecord;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.source.poll_next_record(cx)
+    }
+}
+
+struct TryBatcherFifoStream<'a> {
+    source: &'a BatcherFifoSource,
+}
+
+impl futures_core::Stream for TryBatcherFifoStream<'_> {
+    type Item = Result<AppendRecord, String>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.source.poll_next_record(cx).map(|opt| opt.map(Ok))
+    }
+}
+
+enum DynBatcher<'a> {
+    Batcher(Batcher<BatcherFifoStream<'a>>),
+    TryBatcher(TryBatcher<TryBatcherFifoStream<'a>>),
+}
+
+impl DynBatcher<'_> {
+    async fn next_batch(&mut self) -> Option<AppendInput> {
+        match self {
+            Self::Batcher(b) => b.next().await.map(|res| res.expect("valid batch")),
+            Self::TryBatcher(b) => b.next().await.map(|res| res.expect("valid try batch")),
+        }
+    }
+}
+
+async fn run_batcher_state_case(case: &BatcherStateCase, try_mode: bool) {
+    let surface = if try_mode { "TryBatcher" } else { "Batcher" };
+    let label = format!("[{}] {} ({surface})", case.rule, case.name);
+    if let Some(input) = &case.input {
+        assert_eq!(input, "pull", "{label}: unexpected input mode");
+    }
+
+    let linger = Duration::from_millis(case.options.linger_ms);
+    let cfg = BatchingConfig::new().with_linger(linger);
+    let source = BatcherFifoSource::new();
+    let mut batcher = Some(if try_mode {
+        DynBatcher::TryBatcher(TryBatcher::new(source.try_stream(), cfg).unwrap())
+    } else {
+        DynBatcher::Batcher(Batcher::new(source.stream(), cfg).unwrap())
+    });
+
+    let mut paused_polls: Option<usize> = None;
+    let mut stopped_polls: Option<usize> = None;
+
+    for (step_idx, step) in case.steps.iter().enumerate() {
+        match step {
+            BatcherStateStep::Offer { body_hex, expect } => {
+                let body = decode_hex(body_hex);
+                let before_remaining = source.remaining_bodies();
+                source.offer(AppendRecord::new(body.clone()));
+                // Give any hypothetical background receiver a chance to run.
+                tokio::task::yield_now().await;
+
+                if let Some(polls_at_pause) = paused_polls {
+                    assert_eq!(
+                        source.poll_count(),
+                        polls_at_pause,
+                        "{label} step {step_idx}: batcher must not poll source while paused"
+                    );
+                }
+                if let Some(polls_at_stop) = stopped_polls {
+                    assert_eq!(
+                        source.poll_count(),
+                        polls_at_stop,
+                        "{label} step {step_idx}: stopped batcher must not poll source"
+                    );
+                }
+                if let Some(expect) = expect {
+                    assert_eq!(
+                        expect, "unconsumed",
+                        "{label} step {step_idx}: unexpected offer expectation"
+                    );
+                    let mut expected_remaining = before_remaining;
+                    expected_remaining.push(body);
+                    assert_eq!(
+                        source.remaining_bodies(),
+                        expected_remaining,
+                        "{label} step {step_idx}: offered record must remain unconsumed in source"
+                    );
+                }
+            }
+            BatcherStateStep::ExpectBatch { bodies_hex } => {
+                if let Some(polls_at_pause) = paused_polls {
+                    assert_eq!(
+                        source.poll_count(),
+                        polls_at_pause,
+                        "{label} step {step_idx}: batcher must not poll source before next pull"
+                    );
+                }
+                let active = batcher
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("{label} step {step_idx}: batcher already stopped"));
+                let batch = {
+                    let next_fut = active.next_batch();
+                    tokio::pin!(next_fut);
+                    match futures_util::poll!(next_fut.as_mut()) {
+                        std::task::Poll::Ready(batch) => batch,
+                        std::task::Poll::Pending => {
+                            // First poll received available records and armed the linger timer.
+                            tokio::time::advance(linger).await;
+                            match futures_util::poll!(next_fut.as_mut()) {
+                                std::task::Poll::Ready(batch) => batch,
+                                std::task::Poll::Pending => panic!(
+                                    "{label} step {step_idx}: batch did not flush after {linger:?} linger"
+                                ),
+                            }
+                        }
+                    }
+                }
+                .unwrap_or_else(|| panic!("{label} step {step_idx}: batcher ended unexpectedly"));
+
+                let got_bodies: Vec<Vec<u8>> =
+                    batch.records().iter().map(|r| r.body().to_vec()).collect();
+                let expected_bodies: Vec<Vec<u8>> =
+                    bodies_hex.iter().map(|h| decode_hex(h)).collect();
+                assert_eq!(
+                    got_bodies, expected_bodies,
+                    "{label} step {step_idx}: batch bodies mismatch"
+                );
+                paused_polls = Some(source.poll_count());
+            }
+            BatcherStateStep::Stop => {
+                tokio::task::yield_now().await;
+                if let Some(polls_at_pause) = paused_polls.take() {
+                    assert_eq!(
+                        source.poll_count(),
+                        polls_at_pause,
+                        "{label} step {step_idx}: batcher must not poll source before stop"
+                    );
+                }
+                // Rust consumer stop: drop the batcher borrowing the source.
+                batcher = None;
+                tokio::task::yield_now().await;
+                stopped_polls = Some(source.poll_count());
+            }
+            BatcherStateStep::ExpectSource {
+                if_cancel_safe,
+                otherwise_one_of,
+            } => {
+                let _ = otherwise_one_of;
+                tokio::task::yield_now().await;
+                if let Some(polls_at_stop) = stopped_polls {
+                    assert_eq!(
+                        source.poll_count(),
+                        polls_at_stop,
+                        "{label} step {step_idx}: stopped batcher must not poll source"
+                    );
+                }
+                let expected_bodies: Vec<Vec<u8>> =
+                    if_cancel_safe.iter().map(|h| decode_hex(h)).collect();
+                assert_eq!(
+                    source.remaining_bodies(),
+                    expected_bodies,
+                    "{label} step {step_idx}: remaining FIFO records mismatch"
+                );
+            }
+        }
+    }
+}
+
+// spec: r1 A5b
+#[tokio::test(start_paused = true)]
+async fn spec_vectors_batcher_state() {
+    let file: BatcherStateFile = read_json("sdk/vectors/batcher_state.json");
+    assert!(!file.cases.is_empty());
+
+    for case in &file.cases {
+        assert_eq!(case.rule, "A5b", "unexpected rule in batcher_state.json");
+        run_batcher_state_case(case, false).await;
+        run_batcher_state_case(case, true).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
