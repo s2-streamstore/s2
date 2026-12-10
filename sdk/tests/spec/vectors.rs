@@ -3767,7 +3767,6 @@ enum BatcherStateStep {
     Stop,
     ExpectSource {
         if_cancel_safe: Vec<String>,
-        #[allow(dead_code)]
         otherwise_one_of: Vec<Vec<String>>,
     },
 }
@@ -3961,11 +3960,12 @@ async fn run_batcher_state_case(case: &BatcherStateCase, try_mode: bool) {
                         std::task::Poll::Pending => {
                             // First poll received available records and armed the linger timer.
                             tokio::time::advance(linger).await;
-                            tokio::time::timeout(Duration::from_secs(1), next_fut)
-                                .await
-                                .unwrap_or_else(|_| {
-                                    panic!("{label} step {step_idx}: timed out waiting for batch")
-                                })
+                            match futures_util::poll!(next_fut.as_mut()) {
+                                std::task::Poll::Ready(batch) => batch,
+                                std::task::Poll::Pending => panic!(
+                                    "{label} step {step_idx}: batch did not flush after {linger:?} linger"
+                                ),
+                            }
                         }
                     }
                 }
@@ -3995,7 +3995,11 @@ async fn run_batcher_state_case(case: &BatcherStateCase, try_mode: bool) {
                 tokio::task::yield_now().await;
                 stopped_polls = Some(source.poll_count());
             }
-            BatcherStateStep::ExpectSource { if_cancel_safe, .. } => {
+            BatcherStateStep::ExpectSource {
+                if_cancel_safe,
+                otherwise_one_of,
+            } => {
+                let _ = otherwise_one_of;
                 tokio::task::yield_now().await;
                 if let Some(polls_at_stop) = stopped_polls {
                     assert_eq!(
