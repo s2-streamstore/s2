@@ -209,6 +209,12 @@ pub async fn read(
         request,
     }: ReadArgs,
 ) -> Result<Response, ServiceError> {
+    let request_mode = match &request {
+        v1t::stream::ReadRequest::Unary { .. } => "unary",
+        v1t::stream::ReadRequest::EventStream { .. } => "sse",
+        v1t::stream::ReadRequest::S2s { .. } => "s2s",
+    };
+    tracing::Span::current().record("request_mode", request_mode);
     let start: ReadStart = start.try_into()?;
     end.validate()?;
     match request {
@@ -431,6 +437,7 @@ pub async fn append(
             input,
             response_mime,
         } => {
+            tracing::Span::current().record("request_mode", "unary");
             let handle = backend
                 .open_for_append(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?;
@@ -452,6 +459,7 @@ pub async fn append(
             inputs,
             response_compression,
         } => {
+            tracing::Span::current().record("request_mode", "s2s");
             let handle = backend
                 .open_for_append(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?;
@@ -503,7 +511,11 @@ pub async fn append(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use axum::{
         body::{self, Body},
@@ -514,6 +526,7 @@ mod tests {
     use bytesize::ByteSize;
     use futures::TryStreamExt as _;
     use prost::Message as _;
+    use rstest::rstest;
     use s2_api::v1::{
         config::STREAM_CONFIG_HEADER,
         stream::{
@@ -541,11 +554,13 @@ mod tests {
     use slatedb::{Db, config::Settings, object_store::memory::InMemory};
     use tokio_util::codec::Decoder as _;
     use tower::ServiceExt as _;
+    use tracing::instrument::WithSubscriber as _;
     use uuid::Uuid;
 
     use crate::{
         backend::{Backend, FOLLOWER_MAX_LAG},
         handlers,
+        server::trace_requests,
     };
 
     fn basin_config_with_stream_cipher(stream_cipher: EncryptionAlgorithm) -> BasinConfig {
@@ -872,6 +887,76 @@ mod tests {
             .oneshot(request)
             .await
             .expect("request should complete")
+    }
+
+    #[derive(Default)]
+    struct RequestLogs(Mutex<Vec<u8>>);
+
+    impl Write for &RequestLogs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[rstest]
+    #[case::unary_read("GET", "application/json", "application/json", "unary")]
+    #[case::sse_read("GET", "application/json", "text/event-stream", "sse")]
+    #[case::s2s_read("GET", "s2s/proto", "text/event-stream", "s2s")]
+    #[case::unary_append("POST", "application/json", "application/json", "unary")]
+    #[case::s2s_append("POST", "s2s/proto", "application/json", "s2s")]
+    #[tokio::test]
+    async fn response_log_includes_request_mode(
+        #[case] method: &str,
+        #[case] content_type: &str,
+        #[case] accept: &str,
+        #[case] mode: &str,
+    ) {
+        let (app, _, basin, stream) = setup_app_with_config(
+            "request-log",
+            BasinConfig::default(),
+            OptionalStreamConfig::default(),
+        )
+        .await;
+        let app = trace_requests(app);
+        let logs = Arc::new(RequestLogs::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter("tower_http::trace=info")
+            .with_writer(logs.clone())
+            .finish();
+        let body = match (method, content_type) {
+            ("POST", "s2s/proto") => {
+                Body::from_stream(futures::stream::pending::<io::Result<Bytes>>())
+            }
+            ("POST", _) => Body::from(r#"{"records":[{"body":"record"}]}"#),
+            _ => Body::empty(),
+        };
+        let request = request_builder(method, read_uri(&stream), &basin)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT, accept)
+            .body(body)
+            .unwrap();
+
+        // A session must be logged by the time its headers are ready, before polling its body.
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            send(&app, request).with_subscriber(subscriber),
+        )
+        .await
+        .expect("response headers should be ready");
+        assert_eq!(response.status(), StatusCode::OK);
+        let logs = logs.0.lock().unwrap();
+        let logs = std::str::from_utf8(&logs).unwrap();
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("finished processing request")
+                    && line.contains(&format!("request_mode=\"{mode}\""))),
+            "missing {mode} in response log: {logs}"
+        );
     }
 
     async fn response_bytes(response: Response, context: &str) -> Bytes {

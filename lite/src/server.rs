@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use tower_http::{
     cors::CorsLayer,
     sensitive_headers::SetSensitiveRequestHeadersLayer,
-    trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer},
+    trace::{DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
 use tracing::{debug, info, warn};
 
@@ -248,6 +248,28 @@ fn cli_env_hint(protocol: ServerProtocol, ip: IpAddr, port: u16, dashboard: bool
     lines.join("\n")
 }
 
+pub(crate) fn trace_requests(app: axum::Router) -> axum::Router {
+    app.layer(
+        TraceLayer::new_for_http()
+            .make_span_with(|request: &axum::extract::Request| {
+                tracing::info_span!(
+                    target: "tower_http::trace::make_span",
+                    "request",
+                    method = %request.method(),
+                    uri = %request.uri(),
+                    version = ?request.version(),
+                    request_mode = tracing::field::Empty,
+                )
+            })
+            .on_request(DefaultOnRequest::new().level(tracing::Level::DEBUG))
+            .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+    )
+    .layer(SetSensitiveRequestHeadersLayer::new([
+        AUTHORIZATION,
+        S2_ENCRYPTION_KEY_HEADER.clone(),
+    ]))
+}
+
 pub async fn run(args: LiteArgs) -> eyre::Result<()> {
     info!(?args);
 
@@ -346,18 +368,7 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
     if !args.no_dashboard {
         app = app.merge(dashboard::router(&server_info));
     }
-    let mut app = app
-        .with_state(backend)
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
-                .on_request(DefaultOnRequest::new().level(tracing::Level::DEBUG))
-                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
-        )
-        .layer(SetSensitiveRequestHeadersLayer::new([
-            AUTHORIZATION,
-            S2_ENCRYPTION_KEY_HEADER.clone(),
-        ]));
+    let mut app = trace_requests(app.with_state(backend));
 
     if !args.no_cors {
         app = app.layer(CorsLayer::very_permissive());
