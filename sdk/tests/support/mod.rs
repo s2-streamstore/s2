@@ -30,7 +30,7 @@ use s2_sdk::{
     S2, S2Stream,
     error::AppendError,
     producer::{Producer, ProducerConfig, RecordPermit, RecordTicket},
-    session::{AppendSession, AppendSessionConfig, BatchPermit, BatchTicket},
+    session::{AppendSession, AppendSessionConfig, AppendSessionStatus, BatchPermit, BatchTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, BasinName, RetryConfig, S2Config, S2Endpoints,
         StreamName,
@@ -1002,6 +1002,14 @@ impl HandleMode {
     pub const ALL: [Self; 2] = [Self::Session, Self::Producer];
 }
 
+pub struct AppendHandleState {
+    pub status: AppendSessionStatus,
+    pub unacked_bytes: usize,
+    pub unacked_count: usize,
+    pub acked_count: u64,
+    pub last_ack: Option<AppendAck>,
+}
+
 pub enum AppendHandle {
     Session(AppendSession),
     Producer(Producer),
@@ -1099,39 +1107,53 @@ impl AppendHandle {
         }
     }
 
-    pub fn is_open(&self) -> bool {
+    pub fn state(&self) -> AppendHandleState {
         match self {
-            Self::Session(s) => s.is_open(),
-            Self::Producer(p) => p.is_open(),
+            Self::Session(s) => {
+                let st = s.state();
+                AppendHandleState {
+                    status: st.status,
+                    unacked_bytes: st.unacked_bytes,
+                    unacked_count: st.unacked_batches,
+                    acked_count: st.acked_batches,
+                    last_ack: st.last_ack,
+                }
+            }
+            Self::Producer(p) => {
+                let st = p.state();
+                AppendHandleState {
+                    status: st.status,
+                    unacked_bytes: st.unacked_bytes,
+                    unacked_count: st.unacked_records,
+                    acked_count: st.acked_records,
+                    last_ack: st.last_ack,
+                }
+            }
         }
+    }
+
+    pub fn status(&self) -> AppendSessionStatus {
+        self.state().status
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state().status.is_open()
     }
 
     pub fn unacked_bytes(&self) -> usize {
-        match self {
-            Self::Session(s) => s.unacked_bytes(),
-            Self::Producer(p) => p.unacked_bytes(),
-        }
+        self.state().unacked_bytes
     }
 
     pub fn unacked_count(&self) -> usize {
-        match self {
-            Self::Session(s) => s.unacked_batches(),
-            Self::Producer(p) => p.unacked_records(),
-        }
+        self.state().unacked_count
     }
 
     pub fn acked_count(&self) -> u64 {
-        match self {
-            Self::Session(s) => s.acked_batches(),
-            Self::Producer(p) => p.acked_records(),
-        }
+        self.state().acked_count
     }
 
     pub fn last_ack(&self) -> Option<AppendAck> {
-        match self {
-            Self::Session(s) => s.last_ack(),
-            Self::Producer(p) => p.last_ack(),
-        }
+        self.state().last_ack
     }
 
     pub async fn flush(&self) -> Result<(), AppendError> {

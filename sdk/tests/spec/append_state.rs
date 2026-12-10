@@ -9,7 +9,7 @@ use s2_sdk::{
     S2,
     error::{AppendError, S2Error},
     producer::{ProducerConfig, RecordAck, RecordTicket},
-    session::{AppendSessionConfig, BatchTicket},
+    session::{AppendSessionConfig, AppendSessionStatus, BatchTicket},
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, FencingToken, S2Config,
         S2Endpoints, StreamPosition,
@@ -171,7 +171,7 @@ struct ErrorExpect {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateExpect {
-    is_open: bool,
+    status: String,
     unacked_bytes: usize,
     #[serde(default)]
     unacked_batches: Option<usize>,
@@ -183,6 +183,8 @@ struct StateExpect {
     acked_records: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     last_ack: Nullable<AckSpec>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    failure: Nullable<Box<ErrorExpect>>,
 }
 
 #[derive(Deserialize)]
@@ -466,43 +468,76 @@ fn assert_error(label: &str, err: &AppendError, exp: &ErrorExpect) {
     );
 }
 
+fn status_name(status: &AppendSessionStatus) -> &'static str {
+    match status {
+        AppendSessionStatus::Open => "open",
+        AppendSessionStatus::Closing => "closing",
+        AppendSessionStatus::Closed => "closed",
+        AppendSessionStatus::Failed(_) => "failed",
+    }
+}
+
 fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
-    assert_eq!(handle.is_open(), exp.is_open, "{label}: is_open");
-    assert_eq!(
-        handle.unacked_bytes(),
-        exp.unacked_bytes,
-        "{label}: unacked_bytes"
-    );
-    match handle {
+    let (status, unacked_bytes, last_ack) = match handle {
         AppendHandle::Session(s) => {
+            let st = s.state();
             if let Some(expected) = exp.unacked_batches {
-                assert_eq!(s.unacked_batches(), expected, "{label}: unacked_batches");
+                assert_eq!(st.unacked_batches, expected, "{label}: unacked_batches");
             }
             if let Some(expected) = exp.acked_batches {
-                assert_eq!(s.acked_batches(), expected, "{label}: acked_batches");
+                assert_eq!(st.acked_batches, expected, "{label}: acked_batches");
             }
+            assert!(
+                exp.unacked_records.is_none() && exp.acked_records.is_none(),
+                "{label}: producer fields in session mode"
+            );
+            (st.status, st.unacked_bytes, st.last_ack)
         }
         AppendHandle::Producer(p) => {
+            let st = p.state();
             if let Some(expected) = exp.unacked_records {
-                assert_eq!(p.unacked_records(), expected, "{label}: unacked_records");
+                assert_eq!(st.unacked_records, expected, "{label}: unacked_records");
             }
             if let Some(expected) = exp.acked_records {
-                assert_eq!(p.acked_records(), expected, "{label}: acked_records");
+                assert_eq!(st.acked_records, expected, "{label}: acked_records");
             }
+            assert!(
+                exp.unacked_batches.is_none() && exp.acked_batches.is_none(),
+                "{label}: session fields in producer mode"
+            );
+            (st.status, st.unacked_bytes, st.last_ack)
         }
-    }
+    };
+    assert_eq!(
+        status_name(&status),
+        exp.status.as_str(),
+        "{label}: status ({status:?})"
+    );
+    assert_eq!(unacked_bytes, exp.unacked_bytes, "{label}: unacked_bytes");
     match &exp.last_ack {
         Nullable::Omitted => {}
         Nullable::Null => assert!(
-            handle.last_ack().is_none(),
+            last_ack.is_none(),
             "{label}: expected last_ack == None, got {:?}",
-            handle.last_ack()
+            last_ack
         ),
-        Nullable::Some(expected) => assert_eq!(
-            handle.last_ack(),
-            Some(expected.to_ack()),
-            "{label}: last_ack"
+        Nullable::Some(expected) => {
+            assert_eq!(last_ack, Some(expected.to_ack()), "{label}: last_ack")
+        }
+    }
+    match &exp.failure {
+        Nullable::Omitted => {}
+        Nullable::Null => assert!(
+            status.failure().is_none(),
+            "{label}: expected failure == None, got {:?}",
+            status.failure()
         ),
+        Nullable::Some(inner_exp) => {
+            let failure = status
+                .failure()
+                .unwrap_or_else(|| panic!("{label}: expected failure == Some, got {status:?}"));
+            assert_error(&format!("{label}.state.failure"), failure, inner_exp);
+        }
     }
 }
 
@@ -1142,11 +1177,10 @@ impl AppendStateRunner {
     }
 
     async fn finish(mut self) {
-        let is_closed = !self.handle.is_open()
-            && match &*self.handle {
-                AppendHandle::Session(s) => s.unacked_batches() == 0,
-                AppendHandle::Producer(p) => p.unacked_records() == 0,
-            };
+        let is_closed = matches!(
+            self.handle.status(),
+            AppendSessionStatus::Closed | AppendSessionStatus::Failed(_)
+        );
         if is_closed {
             // Idempotent wait ensures the session background task has exited before verifying
             // no unexpected extra requests were opened.

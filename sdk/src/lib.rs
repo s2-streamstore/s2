@@ -75,25 +75,18 @@ Choose the append surface that matches your workload:
 * **High-throughput producer**: [`S2Stream::producer`] returns a [`Producer`](producer::Producer)
   that batches individual [`AppendRecord`](types::AppendRecord)s according to
   [`ProducerConfig`](producer::ProducerConfig) (linger, batch size/count limits, backpressure,
-  fencing token, and auto-incrementing `match_seq_num`). Call [`Producer::flush`](producer::Producer::flush)
-  to wait for previously accepted records, observe live state and progress via
-  [`is_open`](producer::Producer::is_open),
-  [`unacked_bytes`](producer::Producer::unacked_bytes),
-  [`unacked_records`](producer::Producer::unacked_records),
-  [`acked_records`](producer::Producer::acked_records), and
-  [`last_ack`](producer::Producer::last_ack), and call
-  [`Producer::close`](producer::Producer::close) before dropping so buffered batches are flushed
-  cleanly.
+  fencing token, and auto-incrementing `match_seq_num`). Call
+  [`Producer::flush`](producer::Producer::flush) to wait for previously accepted records, observe
+  an atomic snapshot of lifecycle status, queue depth, acks, and any terminal failure via
+  [`Producer::state`](producer::Producer::state) ([`ProducerState`](producer::ProducerState)), and
+  call [`Producer::close`](producer::Producer::close) before dropping so buffered batches are
+  flushed cleanly.
 * **Pre-batched pipelining**: [`S2Stream::append_session`] returns an
   [`AppendSession`](session::AppendSession) for submitting pre-formed
   [`AppendInput`](types::AppendInput)s with backpressure ([`reserve`](session::AppendSession::reserve)
-  / [`submit`](session::AppendSession::submit)), [`flush`](session::AppendSession::flush),
-  and live state accessors
-  ([`is_open`](session::AppendSession::is_open),
-  [`unacked_bytes`](session::AppendSession::unacked_bytes),
-  [`unacked_batches`](session::AppendSession::unacked_batches),
-  [`acked_batches`](session::AppendSession::acked_batches),
-  [`last_ack`](session::AppendSession::last_ack)). Standalone batching helpers
+  / [`submit`](session::AppendSession::submit)), [`flush`](session::AppendSession::flush), and
+  atomic state snapshots via [`AppendSession::state`](session::AppendSession::state)
+  ([`AppendSessionState`](session::AppendSessionState)). Standalone batching helpers
   live in [`batching`] ([`BatchAccumulator`](batching::BatchAccumulator),
   [`BatchIter`](batching::BatchIter), [`TryBatchIter`](batching::TryBatchIter),
   [`Batcher`](batching::Batcher), and [`TryBatcher`](batching::TryBatcher)).

@@ -4,6 +4,7 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
+pub use crate::session::AppendSessionStatus;
 use crate::{
     api::BasinClient,
     batching::BatchingConfig,
@@ -193,11 +194,58 @@ impl ProducerConfig {
     }
 }
 
+/// Atomic state snapshot of a [`Producer`], returned by [`Producer::state`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ProducerState {
+    /// Lifecycle status of the producer (carrying the terminal failure when
+    /// [`AppendSessionStatus::Failed`]).
+    pub status: AppendSessionStatus,
+    /// Metered bytes currently reserved by outstanding [`RecordPermit`]s, buffered in a partial
+    /// batch, or awaiting acknowledgement (`0` once [`Closed`](AppendSessionStatus::Closed) or
+    /// [`Failed`](AppendSessionStatus::Failed)).
+    pub unacked_bytes: usize,
+    /// Accepted records currently awaiting an outcome (`0` once
+    /// [`Closed`](AppendSessionStatus::Closed) or [`Failed`](AppendSessionStatus::Failed)).
+    pub unacked_records: usize,
+    /// Cumulative number of records durably acknowledged by this producer (retained after close).
+    pub acked_records: u64,
+    /// Most recent durably acknowledged [`AppendAck`], if any (retained after close).
+    pub last_ack: Option<AppendAck>,
+}
+
+impl ProducerState {
+    /// Return whether the producer was [`AppendSessionStatus::Open`] when snapshotted.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.status.is_open()
+    }
+
+    /// Return the producer's terminal failure if [`status`](Self::status) is
+    /// [`AppendSessionStatus::Failed`].
+    #[must_use]
+    pub fn failure(&self) -> Option<&AppendError> {
+        self.status.failure()
+    }
+
+    /// Consume this snapshot and return the producer's terminal failure if
+    /// [`status`](Self::status) is [`AppendSessionStatus::Failed`].
+    #[must_use]
+    pub fn into_failure(self) -> Option<AppendError> {
+        self.status.into_failure()
+    }
+}
+
 /// High-level interface for submitting individual [`AppendRecord`]s.
 ///
 /// Handles batching of records into [`AppendInput`](crate::types::AppendInput)s automatically
 /// based on [`ProducerConfig`], and owns an internal append session. Opening a producer sends no
 /// request until the first batch is ready.
+///
+/// `Producer` is `Send + Sync` and every method takes `&self`. It is intentionally `!Clone` so
+/// dropping the owning handle aborts the producer; wrap it in [`std::sync::Arc`] when sharing
+/// across tasks or storing producers in a multi-stream map (taking care not to hold an external
+/// lock across `.await`, and calling [`close`](Self::close) before dropping the last `Arc`).
 #[must_use = "producers do nothing unless records are submitted"]
 pub struct Producer {
     shared: Arc<SessionShared>,
@@ -206,15 +254,16 @@ pub struct Producer {
 
 impl fmt::Debug for Producer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.state();
         f.debug_struct("Producer")
             .field("basin", self.shared.basin())
             .field("stream", self.shared.stream())
             .field("max_batch_bytes", &self.max_batch_bytes)
-            .field("is_open", &self.is_open())
-            .field("unacked_bytes", &self.unacked_bytes())
-            .field("unacked_records", &self.unacked_records())
-            .field("acked_records", &self.acked_records())
-            .field("last_ack", &self.last_ack())
+            .field("status", &state.status)
+            .field("unacked_bytes", &state.unacked_bytes)
+            .field("unacked_records", &state.unacked_records)
+            .field("acked_records", &state.acked_records)
+            .field("last_ack", &state.last_ack)
             .finish_non_exhaustive()
     }
 }
@@ -293,48 +342,26 @@ impl Producer {
         Ok(RecordPermit { append_permit })
     }
 
-    /// Return whether the producer is open and accepting new records.
+    /// Return an atomic snapshot of this producer's lifecycle status, queue depth, cumulative
+    /// acks, and most recent acknowledgement.
     ///
-    /// Returns `false` once [`close`](Self::close) has been called or the producer has closed,
-    /// failed, or been aborted.
+    /// Every field in the returned [`ProducerState`] reflects the same consistent point in the
+    /// producer's lifecycle (including any parent [`S2::close`](crate::S2::close)), avoiding torn
+    /// reads between lifecycle status, failure, and `unacked_*` counters. When
+    /// [`status`](ProducerState::status) is [`AppendSessionStatus::Failed`], the carried error
+    /// matches what [`close`](Self::close) returns and what
+    /// [`SessionClosedError::failure`](crate::error::SessionClosedError::failure) exposes;
+    /// `acked_records`, `last_ack`, and terminal `status` are retained after close.
     #[must_use]
-    pub fn is_open(&self) -> bool {
-        self.shared.is_open()
-    }
-
-    /// Return the number of metered bytes currently reserved or awaiting acknowledgement.
-    ///
-    /// Includes bytes held by outstanding [`RecordPermit`]s while the producer is unclosed
-    /// as well as accepted records buffered in the current partial batch or in flight on the
-    /// underlying session. Immediately drops to `0` when the producer closes.
-    #[must_use]
-    pub fn unacked_bytes(&self) -> usize {
-        self.shared.unacked_bytes()
-    }
-
-    /// Return the number of accepted records currently awaiting an outcome.
-    ///
-    /// Incremented when a record is accepted and decremented whenever its batch settles
-    /// (acknowledged, failed, or aborted), returning to `0` once all accepted records have settled.
-    #[must_use]
-    pub fn unacked_records(&self) -> usize {
-        self.shared.unacked_count()
-    }
-
-    /// Return the cumulative number of records durably acknowledged by this producer.
-    ///
-    /// Retained after the producer closes.
-    #[must_use]
-    pub fn acked_records(&self) -> u64 {
-        self.shared.acked_count()
-    }
-
-    /// Return the most recent durably acknowledged [`AppendAck`], if any.
-    ///
-    /// Retained after the producer closes.
-    #[must_use]
-    pub fn last_ack(&self) -> Option<AppendAck> {
-        self.shared.last_ack()
+    pub fn state(&self) -> ProducerState {
+        let snap = self.shared.snapshot();
+        ProducerState {
+            status: snap.status,
+            unacked_bytes: snap.unacked_bytes,
+            unacked_records: snap.unacked_count,
+            acked_records: snap.acked_count,
+            last_ack: snap.last_ack,
+        }
     }
 
     /// Flush all records accepted before this call and wait for them to become durable.
@@ -344,9 +371,14 @@ impl Producer {
     /// session's failure if any covered record fails. A failure affecting only later records, or
     /// closing the producer, does not fail `flush()` once covered records succeed.
     ///
+    /// When no accepted records are pending, `flush()` short-circuits in O(1) under a single lock
+    /// check without allocating or subscribing to a channel.
+    ///
     /// Calling `flush()` after the producer has closed succeeds if all accepted records were
     /// acknowledged, and otherwise fails with the session's failure (never
-    /// [`SessionClosedError`](crate::error::SessionClosedError)).
+    /// [`SessionClosedError`](crate::error::SessionClosedError)). Inspect
+    /// [`state`](Self::state) or call [`close`](Self::close) to observe a failure that occurred
+    /// after all accepted records were already acknowledged.
     ///
     /// # Cancel safety
     ///
