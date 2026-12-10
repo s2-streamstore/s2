@@ -259,15 +259,17 @@ impl Target<'_> {
     }
 }
 
-/// Imports the generation under `generation_prefix` of `source` into `db` as one basin.
+/// Imports generation `generation` of the basin under `basin_prefix` of `source` into `db` as
+/// one basin.
 ///
-/// `generation_prefix` is the generation's `…/basin=<basin>/gen=<generation>` prefix. `db` must
-/// have no other writer and must not already hold the basin. The basin becomes visible only
-/// once every stream has been loaded and verified.
+/// `basin_prefix` is the basin's `…/basin=<basin>` prefix. `db` must have no other writer and must
+/// not already hold the basin. The basin becomes visible only once every stream has been loaded and
+/// verified.
 pub async fn import(
     db: &slatedb::Db,
     source: &dyn ObjectStore,
-    generation_prefix: &str,
+    basin_prefix: &str,
+    generation: u64,
     options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let started = Instant::now();
@@ -283,8 +285,7 @@ pub async fn import(
         None => RetentionPolicy::Infinite(),
     };
     let progress = options.progress.clone();
-    let generation_prefix = Path::from(generation_prefix);
-    let (index, data_sizes) = read_index(source, &generation_prefix).await?;
+    let (index, data_sizes) = read_index(source, &Path::from(basin_prefix), generation).await?;
     let plan = plan::plan(options.mode, &index);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
@@ -461,22 +462,25 @@ fn stream_subject(stream_id: &SourceStreamId) -> String {
 /// each data object.
 async fn read_index(
     source: &dyn ObjectStore,
-    generation_prefix: &Path,
+    basin_prefix: &Path,
+    generation: u64,
 ) -> Result<(ArchiveIndex, HashMap<String, u64>), ImportError> {
     let mut index = ArchiveIndex::default();
     let mut data_sizes = HashMap::new();
-    let objects: Vec<_> = source.list(Some(generation_prefix)).try_collect().await?;
-    for object in objects {
+    // Each kind of object has the generations of the basin under its own prefix.
+    let mut objects = Vec::new();
+    for kind in ["config", "catalog", "checkpoints", "data"] {
+        let prefix = basin_prefix
+            .clone()
+            .join(kind)
+            .join(format!("gen={generation}"));
+        let listed: Vec<_> = source.list(Some(&prefix)).try_collect().await?;
+        objects.extend(listed.into_iter().map(|object| (kind, object)));
+    }
+    for (kind, object) in objects {
         let key = object.location.to_string();
-        let Some(kind) = object
-            .location
-            .prefix_match(generation_prefix)
-            .and_then(|mut parts| parts.next())
-        else {
-            continue;
-        };
-        match kind.as_ref() {
-            "basin" => {
+        match kind {
+            "config" => {
                 index.config_keys.insert(key);
             }
             "data" => {
@@ -757,6 +761,8 @@ async fn write_stream_meta(
             FencingToken::from_str(token)
                 .map_err(|e| ImportError::invalid(&subject, "fencing token", e))
         })?;
+    let created_at = jiff::Timestamp::from_millisecond(stream.created_at)
+        .map_err(|e| ImportError::invalid(&subject, "created_at", e))?;
     let tail = StreamPosition {
         seq_num: target.point.end,
         timestamp: target.point.tail_timestamp.unwrap_or_default(),
@@ -769,8 +775,7 @@ async fn write_stream_meta(
         kv::stream_meta::ser_value(&kv::stream_meta::StreamMeta {
             config: config.clone(),
             cipher,
-            created_at: jiff::Timestamp::from_second(stream.created_at.into())
-                .expect("u32 seconds are in range"),
+            created_at,
             deleted_at: None,
             creation_idempotency_key: None,
             encryption_aad,
