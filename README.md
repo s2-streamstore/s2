@@ -29,26 +29,6 @@ This repository contains:
 - **[s2-lite](lite/)** - Open source, self-hostable server implementation of the [S2 API](https://s2.dev/docs/api)
 - **[s2-sdk](sdk/)** - Rust SDK for S2
 
-## Development
-
-Use Cargo dependency commands so that the repository publication cooldown applies:
-
-```bash
-cargo add <crate>
-cargo update
-cargo update -p <crate>
-cargo remove <crate>
-cargo generate-lockfile
-```
-
-Use `--locked` with normal build, check, test, run, document, fetch, and metadata commands. The simulator is temporarily exempt until its separate lockfile is regenerated. The pull request dependency check verifies every proposed lock-file change before Rust build jobs start.
-
-Install the repository Cargo tools from Homebrew bottles:
-
-```bash
-brew install cargo-deny cargo-nextest
-```
-
 ## Installation
 
 ### Homebrew (macOS/Linux)
@@ -275,3 +255,9 @@ Complete [specs](https://github.com/s2-streamstore/s2-specs/tree/main/s2/v1) are
 | `/streams/{stream}/records` | Supported |
 | `/access-tokens` | Not supported https://github.com/s2-streamstore/s2/issues/28 |
 | `/metrics` | Not supported |
+
+## Contributing
+
+Bug reports, feature requests, and feedback are welcome via [GitHub Issues](https://github.com/s2-streamstore/s2/issues) or [Discord](https://discord.gg/vTCs7kMkAf).
+
+For pull requests, please read [CONTRIBUTING.md](CONTRIBUTING.md) first. We accept PRs when you want a feature or fix for your own use and want to contribute it; otherwise, please open an issue rather than grabbing existing issues or submitting unsolicited PRs.
