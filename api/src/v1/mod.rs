@@ -60,7 +60,7 @@ pub struct BasinNamePathSegment {
 #[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "utoipa", into_params(parameter_in = Path))]
 pub struct StreamNamePathSegment {
-    /// Stream name.
+    /// Percent-encoded stream name. Encode `/` as `%2F` so the name occupies one URL path segment.
     pub stream: StreamName,
 }
 

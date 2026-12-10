@@ -1,3 +1,8 @@
+use axum::{
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+
 use crate::backend::Backend;
 
 pub mod access_tokens;
@@ -25,6 +30,23 @@ pub fn router() -> axum::Router<Backend> {
             s2_api::compression::response_compression_layer(),
             s2_api::compression::request_decompression_layer(),
         ))
+        .fallback(unmatched_route)
+}
+
+async fn unmatched_route(uri: Uri) -> Response {
+    if uri
+        .path()
+        .strip_prefix("/streams/")
+        .is_some_and(|path| path.contains('/'))
+    {
+        (
+            StatusCode::NOT_FOUND,
+            "No matching stream route. If the stream name contains '/', percent-encode it as '%2F'.",
+        )
+            .into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +291,86 @@ mod tests {
         axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap()
+    }
+
+    #[rstest]
+    #[case::config("GET", "/v1/streams/cdc/products")]
+    #[case::read("GET", "/v1/streams/cdc/products/records?seq_num=0&wait=0")]
+    #[case::append("POST", "/v1/streams/cdc/products/records")]
+    #[case::tail("GET", "/v1/streams/cdc/products/records/tail")]
+    #[tokio::test]
+    async fn unmatched_stream_path_hints_at_encoding(#[case] method: &str, #[case] uri: &str) {
+        let app = setup_app().await;
+        let response = send(
+            &app,
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_bytes(response).await;
+        let message = std::str::from_utf8(&body).unwrap();
+        assert!(
+            message.contains("%2F"),
+            "response missing encoding hint: {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn encoded_stream_paths_keep_normal_routing() {
+        let app = setup_app().await;
+        let basin = "test-basin";
+        create_basin_and_stream_with_record(
+            &app,
+            basin,
+            "cdc%2Fproducts",
+            bytes::Bytes::from_static(b"record"),
+        )
+        .await;
+
+        for (method, path, status, code) in [
+            (
+                "GET",
+                "/v1/streams/cdc%2Fproducts/records?seq_num=0&wait=0",
+                StatusCode::OK,
+                None,
+            ),
+            (
+                "GET",
+                "/v1/streams/cdc%2Fmissing/records?seq_num=0&wait=0",
+                StatusCode::NOT_FOUND,
+                Some("stream_not_found"),
+            ),
+            (
+                "DELETE",
+                "/v1/streams/cdc%2Fproducts/records",
+                StatusCode::METHOD_NOT_ALLOWED,
+                None,
+            ),
+            ("GET", "/v1/unknown/path", StatusCode::NOT_FOUND, None),
+        ] {
+            let response = send(
+                &app,
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("s2-basin", basin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), status, "{method} {path}");
+            let body = body_bytes(response).await;
+            if let Some(code) = code {
+                let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(error["code"], code);
+            } else if !status.is_success() {
+                assert!(body.is_empty(), "{method} {path}: {body:?}");
+            }
+        }
     }
 
     async fn decode_http_response_body(encoding: &str, compressed: bytes::Bytes) -> bytes::Bytes {
