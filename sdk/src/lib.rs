@@ -80,8 +80,9 @@ Choose the append surface that matches your workload:
   [`is_open`](producer::Producer::is_open),
   [`unacked_bytes`](producer::Producer::unacked_bytes),
   [`unacked_records`](producer::Producer::unacked_records),
-  [`acked_records`](producer::Producer::acked_records), and
-  [`last_ack`](producer::Producer::last_ack), and call
+  [`acked_records`](producer::Producer::acked_records),
+  [`last_ack`](producer::Producer::last_ack), and
+  [`failure`](producer::Producer::failure), and call
   [`Producer::close`](producer::Producer::close) before dropping so buffered batches are flushed
   cleanly.
 * **Pre-batched pipelining**: [`S2Stream::append_session`] returns an
@@ -93,7 +94,8 @@ Choose the append surface that matches your workload:
   [`unacked_bytes`](session::AppendSession::unacked_bytes),
   [`unacked_batches`](session::AppendSession::unacked_batches),
   [`acked_batches`](session::AppendSession::acked_batches),
-  [`last_ack`](session::AppendSession::last_ack)). Standalone batching helpers
+  [`last_ack`](session::AppendSession::last_ack),
+  [`failure`](session::AppendSession::failure)). Standalone batching helpers
   live in [`batching`] ([`BatchAccumulator`](batching::BatchAccumulator),
   [`BatchIter`](batching::BatchIter), [`TryBatchIter`](batching::TryBatchIter),
   [`Batcher`](batching::Batcher), and [`TryBatcher`](batching::TryBatcher)).

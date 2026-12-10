@@ -198,6 +198,11 @@ impl ProducerConfig {
 /// Handles batching of records into [`AppendInput`](crate::types::AppendInput)s automatically
 /// based on [`ProducerConfig`], and owns an internal append session. Opening a producer sends no
 /// request until the first batch is ready.
+///
+/// `Producer` is `Send + Sync` and every method takes `&self`. It is intentionally `!Clone` so
+/// dropping the owning handle aborts the producer; wrap it in [`std::sync::Arc`] when sharing
+/// across tasks or storing producers in a multi-stream map (taking care not to hold an external
+/// lock across `.await`, and calling [`close`](Self::close) before dropping the last `Arc`).
 #[must_use = "producers do nothing unless records are submitted"]
 pub struct Producer {
     shared: Arc<SessionShared>,
@@ -215,6 +220,7 @@ impl fmt::Debug for Producer {
             .field("unacked_records", &self.unacked_records())
             .field("acked_records", &self.acked_records())
             .field("last_ack", &self.last_ack())
+            .field("failure", &self.failure())
             .finish_non_exhaustive()
     }
 }
@@ -315,7 +321,15 @@ impl Producer {
     /// Return the number of accepted records currently awaiting an outcome.
     ///
     /// Incremented when a record is accepted and decremented whenever its batch settles
-    /// (acknowledged, failed, or aborted), returning to `0` once all accepted records have settled.
+    /// (acknowledged, failed, or aborted), immediately dropping to `0` when the producer closes
+    /// or fails.
+    ///
+    /// **Note**: Because each state accessor reads independently and `unacked_records()` drops to
+    /// `0` on failure, avoid skipping [`flush`](Self::flush) based on
+    /// `is_open() && unacked_records() == 0`—a background failure between the two calls can make a
+    /// failed producer look idle. Call [`flush`](Self::flush) directly (it short-circuits in O(1)
+    /// when no accepted records are pending) and inspect [`failure`](Self::failure) to detect
+    /// background failures.
     #[must_use]
     pub fn unacked_records(&self) -> usize {
         self.shared.unacked_count()
@@ -337,6 +351,17 @@ impl Producer {
         self.shared.last_ack()
     }
 
+    /// Return the producer's terminal failure, if it failed or was aborted with pending records.
+    ///
+    /// Matches the error returned by [`close`](Self::close) and exposed via
+    /// [`SessionClosedError::failure`](crate::error::SessionClosedError::failure). Returns `None`
+    /// while the producer is open, while closing cleanly, or after a clean close or idle abort.
+    /// Retained after the producer closes.
+    #[must_use]
+    pub fn failure(&self) -> Option<AppendError> {
+        self.shared.failure()
+    }
+
     /// Flush all records accepted before this call and wait for them to become durable.
     ///
     /// Immediately submits any partial batch without waiting for `linger`. Returns `Ok(())` once
@@ -344,9 +369,15 @@ impl Producer {
     /// session's failure if any covered record fails. A failure affecting only later records, or
     /// closing the producer, does not fail `flush()` once covered records succeed.
     ///
+    /// When no accepted records are pending, `flush()` short-circuits in O(1) under a single lock
+    /// check without allocating or subscribing to a channel, so callers do not need to guard
+    /// `flush()` behind `unacked_records() == 0` checks.
+    ///
     /// Calling `flush()` after the producer has closed succeeds if all accepted records were
     /// acknowledged, and otherwise fails with the session's failure (never
-    /// [`SessionClosedError`](crate::error::SessionClosedError)).
+    /// [`SessionClosedError`](crate::error::SessionClosedError)). Check
+    /// [`failure`](Self::failure) or call [`close`](Self::close) to observe a failure that
+    /// occurred after all accepted records were already acknowledged.
     ///
     /// # Cancel safety
     ///

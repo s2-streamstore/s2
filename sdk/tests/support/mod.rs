@@ -1134,6 +1134,13 @@ impl AppendHandle {
         }
     }
 
+    pub fn failure(&self) -> Option<AppendError> {
+        match self {
+            Self::Session(s) => s.failure(),
+            Self::Producer(p) => p.failure(),
+        }
+    }
+
     pub async fn flush(&self) -> Result<(), AppendError> {
         match self {
             Self::Session(s) => s.flush().await,

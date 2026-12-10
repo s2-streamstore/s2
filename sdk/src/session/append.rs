@@ -796,6 +796,10 @@ impl SessionShared {
         self.lock().last_ack.clone()
     }
 
+    pub(crate) fn failure(&self) -> Option<AppendError> {
+        self.lock().terminal_err.clone()
+    }
+
     fn phase(&self) -> Phase {
         self.lock().phase
     }
@@ -1205,6 +1209,11 @@ impl SessionShared {
 ///
 /// Supports pipelining multiple [`AppendInput`]s while preserving submission order. Opening a
 /// session sends no request until the first batch is submitted.
+///
+/// `AppendSession` is `Send + Sync` and every method takes `&self`. It is intentionally `!Clone`
+/// so dropping the owning handle aborts the session; wrap it in [`std::sync::Arc`] when sharing
+/// across tasks or storing sessions in a multi-stream map (taking care not to hold an external
+/// lock across `.await`, and calling [`close`](Self::close) before dropping the last `Arc`).
 #[must_use = "append sessions do nothing unless batches are submitted"]
 pub struct AppendSession {
     shared: Arc<SessionShared>,
@@ -1220,6 +1229,7 @@ impl fmt::Debug for AppendSession {
             .field("unacked_batches", &self.unacked_batches())
             .field("acked_batches", &self.acked_batches())
             .field("last_ack", &self.last_ack())
+            .field("failure", &self.failure())
             .finish_non_exhaustive()
     }
 }
@@ -1311,7 +1321,14 @@ impl AppendSession {
     /// Return the number of submitted batches currently awaiting an outcome.
     ///
     /// Incremented when a batch is accepted and decremented whenever it settles (acknowledged,
-    /// failed, or aborted), returning to `0` once all submitted batches have settled.
+    /// failed, or aborted), immediately dropping to `0` when the session closes or fails.
+    ///
+    /// **Note**: Because each state accessor reads independently and `unacked_batches()` drops to
+    /// `0` on failure, avoid skipping [`flush`](Self::flush) based on
+    /// `is_open() && unacked_batches() == 0`—a background failure between the two calls can make a
+    /// failed session look idle. Call [`flush`](Self::flush) directly (it short-circuits in O(1)
+    /// when no accepted batches are pending) and inspect [`failure`](Self::failure) to detect
+    /// background failures.
     #[must_use]
     pub fn unacked_batches(&self) -> usize {
         self.shared.unacked_count()
@@ -1333,14 +1350,30 @@ impl AppendSession {
         self.shared.last_ack()
     }
 
+    /// Return the session's terminal failure, if it failed or was aborted with pending batches.
+    ///
+    /// Matches the error returned by [`close`](Self::close) and exposed via
+    /// [`SessionClosedError::failure`]. Returns `None` while the session is open, while closing
+    /// cleanly, or after a clean close or idle abort. Retained after the session closes.
+    #[must_use]
+    pub fn failure(&self) -> Option<AppendError> {
+        self.shared.failure()
+    }
+
     /// Wait for all batches accepted before this call to become durable.
     ///
     /// Returns `Ok(())` once every batch accepted before `flush()` began has been acknowledged, or
     /// fails with the session's failure if any covered batch fails. A failure affecting only later
     /// batches, or closing the session, does not fail `flush()` once covered batches succeed.
     ///
+    /// When no accepted batches are pending, `flush()` short-circuits in O(1) under a single lock
+    /// check without allocating or subscribing to a channel, so callers do not need to guard
+    /// `flush()` behind `unacked_batches() == 0` checks.
+    ///
     /// Calling `flush()` after the session has closed succeeds if all accepted batches were
     /// acknowledged, and otherwise fails with the session's failure (never [`SessionClosedError`]).
+    /// Check [`failure`](Self::failure) or call [`close`](Self::close) to observe a failure that
+    /// occurred after all accepted batches were already acknowledged.
     ///
     /// # Cancel safety
     ///

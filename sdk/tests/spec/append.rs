@@ -2644,4 +2644,136 @@ async fn regression_premature_ack_for_partially_uploaded_frame_fails_with_protoc
     );
     let close_err = session.close().await.unwrap_err();
     assert!(matches!(close_err, AppendError::Protocol(_)));
+    assert!(matches!(session.failure(), Some(AppendError::Protocol(_))));
+}
+
+// spec: r1 A8a, A8b, A8c, A9, A9f, C12, E6
+#[tokio::test]
+async fn spec_a9f_session_and_producer_failure_accessor_lifecycle() {
+    // 1. Open -> clean close -> failure() stays None; idle abort -> failure() stays None.
+    let srv_ok = auto_ack_s2s_server().await;
+    let stream_ok = srv_ok.stream(no_retry_config());
+    {
+        let sess = stream_ok
+            .append_session(AppendSessionConfig::new())
+            .unwrap();
+        assert!(sess.failure().is_none());
+        assert!(format!("{sess:?}").contains("failure: None"));
+        let t = sess.submit(AppendRecord::new("ok")).await.unwrap();
+        t.await.unwrap();
+        assert!(sess.failure().is_none());
+        sess.close().await.unwrap();
+        assert!(!sess.is_open());
+        assert!(sess.failure().is_none());
+
+        let prod_idle = stream_ok.producer(ProducerConfig::new()).unwrap();
+        prod_idle.abort();
+        assert!(!prod_idle.is_open());
+        assert!(prod_idle.failure().is_none());
+        prod_idle.close().await.unwrap();
+        assert!(prod_idle.failure().is_none());
+    }
+
+    // 2. Idle background ProtocolError after ack: flush() succeeds (covered records were acked)
+    //    while is_open() is false, unacked_* == 0, and failure() exposes ProtocolError without
+    //    needing async close().
+    let idle_fail_srv = MockH2Server::start(|_conn_id, req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        let mut body = req.into_body();
+        let mut buf = bytes::BytesMut::new();
+        let Some(_batch) = read_append_input(&mut body, &mut buf).await else {
+            return;
+        };
+        s2s.send_ack(0, 1, false, false);
+        // Unsolicited second ack while idle fails the session with ProtocolError.
+        s2s.send_ack(1, 2, false, false);
+        std::future::pending::<()>().await;
+    })
+    .await;
+    for mode in HandleMode::ALL {
+        let stream = idle_fail_srv.stream(no_retry_config());
+        let handle = AppendHandle::open(mode, &stream);
+        let t = handle.submit_sample().await.unwrap();
+        t.await.unwrap();
+        // Wait for the background unsolicited ack to seal the session.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while handle.is_open() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session stayed open"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(handle.unacked_count(), 0);
+        // failure() exposes the background failure synchronously without calling flush() or
+        // close().
+        assert!(matches!(handle.failure(), Some(AppendError::Protocol(_))));
+        // flush() still returns Ok(()) because all accepted work was already acked.
+        handle.flush().await.unwrap();
+        let close_err = handle.close().await.unwrap_err();
+        assert!(matches!(close_err, AppendError::Protocol(_)));
+        // failure() is retained after close() and matches Debug output.
+        assert!(matches!(handle.failure(), Some(AppendError::Protocol(_))));
+        match &handle {
+            AppendHandle::Session(s) => {
+                assert!(format!("{s:?}").contains("failure: Some(Protocol"))
+            }
+            AppendHandle::Producer(p) => {
+                assert!(format!("{p:?}").contains("failure: Some(Protocol"))
+            }
+        }
+    }
+
+    // 3. Abort and S2::close() with pending work surface AbortedError synchronously via failure(),
+    //    while S2::close() on an idle session leaves failure() as None.
+    let stall_srv = MockH2Server::start(|_conn_id, _req, respond| async move {
+        let Some(_s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        std::future::pending::<()>().await;
+    })
+    .await;
+    for mode in HandleMode::ALL {
+        let (basin_name, stream_name) = test_basin_and_stream();
+        let client = stall_srv.client(no_retry_config());
+        let stream = client.basin(basin_name).stream(stream_name);
+        let abort_handle = AppendHandle::open(mode, &stream);
+        let pending_handle = AppendHandle::open(mode, &stream);
+        let idle_handle = AppendHandle::open(mode, &stream);
+        let _t_abort = abort_handle.submit_sample().await.unwrap();
+        assert!(abort_handle.failure().is_none());
+        abort_handle.abort();
+        assert!(!abort_handle.is_open());
+        assert_eq!(abort_handle.unacked_count(), 0);
+        assert!(matches!(
+            abort_handle.failure(),
+            Some(AppendError::Aborted(_))
+        ));
+        assert!(matches!(
+            abort_handle.close().await,
+            Err(AppendError::Aborted(_))
+        ));
+
+        let _t = pending_handle.submit_sample().await.unwrap();
+        assert!(pending_handle.failure().is_none());
+
+        // Synchronous S2::close() immediately folds into failure() on the next call.
+        client.close();
+        assert!(!pending_handle.is_open());
+        assert_eq!(pending_handle.unacked_count(), 0);
+        assert!(matches!(
+            pending_handle.failure(),
+            Some(AppendError::Aborted(_))
+        ));
+        assert!(!idle_handle.is_open());
+        assert!(idle_handle.failure().is_none());
+
+        assert!(matches!(
+            pending_handle.close().await,
+            Err(AppendError::Aborted(_))
+        ));
+        assert!(idle_handle.close().await.is_ok());
+    }
 }

@@ -183,6 +183,8 @@ struct StateExpect {
     acked_records: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     last_ack: Nullable<AckSpec>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    failure: Nullable<Box<ErrorExpect>>,
 }
 
 #[derive(Deserialize)]
@@ -503,6 +505,20 @@ fn assert_state(label: &str, handle: &AppendHandle, exp: &StateExpect) {
             Some(expected.to_ack()),
             "{label}: last_ack"
         ),
+    }
+    match &exp.failure {
+        Nullable::Omitted => {}
+        Nullable::Null => assert!(
+            handle.failure().is_none(),
+            "{label}: expected failure == None, got {:?}",
+            handle.failure()
+        ),
+        Nullable::Some(inner_exp) => {
+            let failure = handle
+                .failure()
+                .unwrap_or_else(|| panic!("{label}: expected failure == Some, got None"));
+            assert_error(&format!("{label}.state.failure"), &failure, inner_exp);
+        }
     }
 }
 
@@ -1200,7 +1216,7 @@ async fn run_append_state_case(case: &AppendStateCase) {
 }
 
 // spec: r1 A1, A2, A3, A3a, A4a, A4b, A4c, A5, A5a, A6a, A7, A8a, A8b, A8c, A9
-// spec: r1 A9a, A9b, A9c, A9d, A9e, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
+// spec: r1 A9a, A9b, A9c, A9d, A9e, A9f, C12, E5, E5c, E6, T2c, T4, T5a, T6a, T6b, T9
 #[tokio::test]
 async fn spec_vectors_append_state() {
     let file: AppendStateFile = read_json("sdk/vectors/append_state.json");
