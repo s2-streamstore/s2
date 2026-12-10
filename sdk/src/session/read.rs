@@ -132,6 +132,16 @@ enum DriverPhase {
     Backoff(RetrySleep),
 }
 
+#[derive(Clone, Copy)]
+enum HeartbeatMode {
+    /// Normal iteration (`next` / `Stream`): skip heartbeats and keep pulling (`R6a`).
+    Skip,
+    /// Catch-up view (`until_caught_up`): end cleanly when a heartbeat catches up (`R8`).
+    StopOnCaughtUp,
+    /// Event iteration (`next_event`): yield each valid heartbeat (`R6d`).
+    Yield,
+}
+
 struct DecodedBatch {
     batch: ReadBatch,
     last_seq_num: u64,
@@ -140,8 +150,14 @@ struct DecodedBatch {
     close_clean: bool,
 }
 
+enum DecodedMessage {
+    Batch(DecodedBatch),
+    Heartbeat(StreamPosition),
+}
+
 enum BatchPoll {
     Batch(DecodedBatch),
+    Heartbeat(StreamPosition),
     CaughtUp,
     Closed(TerminalClose),
 }
@@ -462,7 +478,7 @@ impl ReadSessionCore {
             // T6a / T10: end the advised attempt immediately (dropping `ActiveAttempt` and its
             // heartbeat timer) and open the replacement request on the next transport pull
             // (immediately for a heartbeat during normal iteration, or lazily on the next pull
-            // when `until_caught_up()` stops).
+            // when `until_caught_up()` stops or after `next_event()` yields the heartbeat).
             self.active_mut().phase = DriverPhase::Idle;
             self.advised_reconnects.record();
             debug!(
@@ -477,7 +493,7 @@ impl ReadSessionCore {
         &mut self,
         batch: ReadBatch,
         reconnect_advised: bool,
-    ) -> Result<Option<DecodedBatch>, TerminalClose> {
+    ) -> Result<DecodedMessage, TerminalClose> {
         self.abort_if_shutdown()?;
 
         // R6 / R7a / R7b / E7: reject invalid batches atomically without delivering records or
@@ -515,7 +531,7 @@ impl ReadSessionCore {
                 set_resume_seq_num(&mut self.start, tail.seq_num);
                 self.maybe_handover(reconnect_advised);
                 self.state.on_message(Some(tail), tail.seq_num);
-                Ok(None)
+                Ok(DecodedMessage::Heartbeat(tail))
             }
             ValidatedMessage::Records {
                 batch,
@@ -542,7 +558,7 @@ impl ReadSessionCore {
                 } else {
                     self.maybe_handover(reconnect_advised);
                 }
-                Ok(Some(DecodedBatch {
+                Ok(DecodedMessage::Batch(DecodedBatch {
                     batch,
                     last_seq_num,
                     close_clean,
@@ -600,11 +616,11 @@ impl ReadSessionCore {
     fn poll_next_batch(
         &mut self,
         cx: &mut Context<'_>,
-        stop_on_caught_up: bool,
+        heartbeats: HeartbeatMode,
     ) -> Poll<BatchPoll> {
         let _entered = self.span.clone().entered();
         loop {
-            match self.step_next_batch(cx, stop_on_caught_up) {
+            match self.step_next_batch(cx, heartbeats) {
                 Ok(Some(poll)) => return poll,
                 Ok(None) => {}
                 Err(closed) => return Poll::Ready(BatchPoll::Closed(closed)),
@@ -615,7 +631,7 @@ impl ReadSessionCore {
     fn step_next_batch(
         &mut self,
         cx: &mut Context<'_>,
-        stop_on_caught_up: bool,
+        heartbeats: HeartbeatMode,
     ) -> Result<Option<Poll<BatchPoll>>, TerminalClose> {
         self.abort_if_shutdown()?;
 
@@ -663,13 +679,20 @@ impl ReadSessionCore {
                         attempt.record_chunk_progress();
                         let batch = ReadBatch::from_proto(frame.msg);
                         let reconnect_advised = frame.reconnect_advised;
-                        if let Some(decoded) =
-                            self.handle_decoded_batch(batch, reconnect_advised)?
-                        {
-                            return Ok(Some(Poll::Ready(BatchPoll::Batch(decoded))));
-                        }
-                        if stop_on_caught_up && self.state.is_caught_up() {
-                            return Ok(Some(Poll::Ready(BatchPoll::CaughtUp)));
+                        match self.handle_decoded_batch(batch, reconnect_advised)? {
+                            DecodedMessage::Batch(decoded) => {
+                                return Ok(Some(Poll::Ready(BatchPoll::Batch(decoded))));
+                            }
+                            DecodedMessage::Heartbeat(tail) => match heartbeats {
+                                HeartbeatMode::Skip => {}
+                                HeartbeatMode::StopOnCaughtUp => {
+                                    debug_assert!(self.state.is_caught_up());
+                                    return Ok(Some(Poll::Ready(BatchPoll::CaughtUp)));
+                                }
+                                HeartbeatMode::Yield => {
+                                    return Ok(Some(Poll::Ready(BatchPoll::Heartbeat(tail))));
+                                }
+                            },
                         }
                     }
                     Poll::Ready(Some(Err(err))) => {
@@ -811,7 +834,7 @@ impl Stream for UntilCaughtUp<'_, ReadSession> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.get_mut()
             .poll_catch_up(cx, ReadSession::is_caught_up, |s, cx| {
-                s.poll_next_inner(cx, true)
+                s.poll_next_inner(cx, HeartbeatMode::StopOnCaughtUp)
             })
     }
 }
@@ -841,9 +864,27 @@ impl Stream for UntilCaughtUp<'_, ReadBatchSession> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.get_mut()
             .poll_catch_up(cx, ReadBatchSession::is_caught_up, |s, cx| {
-                s.poll_next_inner(cx, true)
+                s.poll_next_inner(cx, HeartbeatMode::StopOnCaughtUp)
             })
     }
+}
+
+/// An event yielded by [`ReadSession::next_event`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReadEvent {
+    /// A sequenced record delivered in sequence-number order.
+    Record(SequencedRecord),
+    /// An empty heartbeat frame reporting the stream's current tail position.
+    Heartbeat(StreamPosition),
+}
+
+/// An event yielded by [`ReadBatchSession::next_event`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReadBatchEvent {
+    /// A non-empty batch of sequenced records delivered whole.
+    Batch(ReadBatch),
+    /// An empty heartbeat frame reporting the stream's current tail position.
+    Heartbeat(StreamPosition),
 }
 
 /// A continuous stream of sequenced records.
@@ -854,10 +895,12 @@ impl Stream for UntilCaughtUp<'_, ReadBatchSession> {
 /// sequence-number order. Dropping the session closes it immediately.
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull records until the session reaches the
-/// stream tail so you can continue live tailing if the session is still open.
+/// stream tail so you can continue live tailing if the session is still open, or
+/// [`next_event`](Self::next_event) to also observe empty heartbeat frames alongside records.
 ///
-/// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
-/// cancel safe and have identical behavior.
+/// [`next`](Self::next), [`next_event`](Self::next_event), and
+/// [`Stream::poll_next`](futures_core::Stream::poll_next) are all cancel safe (`next` and `Stream`
+/// skip heartbeats and have identical behavior).
 #[must_use = "read sessions close immediately when dropped"]
 pub struct ReadSession {
     core: ReadSessionCore,
@@ -902,6 +945,31 @@ impl ReadSession {
     /// Panics if polled outside the context of a Tokio runtime.
     pub async fn next(&mut self) -> Option<Result<SequencedRecord, ReadError>> {
         std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+
+    /// Return the next sequenced record or empty heartbeat event from the session, or `None` when
+    /// the session ends cleanly.
+    ///
+    /// Follows all read-session rules (validation, on-demand reading, retries, handovers, and stop
+    /// conditions) and may be interleaved with [`next`](Self::next) and
+    /// [`until_caught_up`](Self::until_caught_up) without discarding buffered records. When
+    /// [`ReadEvent::Heartbeat`] is returned, session state (`next_seq_num`, `last_observed_tail`,
+    /// and `is_caught_up`) is already updated. A non-empty batch carrying a `tail` yields only its
+    /// records (never a synthetic extra `Heartbeat`) and can catch the session up without any
+    /// heartbeat event, so check [`is_caught_up`](Self::is_caught_up) (or use
+    /// [`until_caught_up`](Self::until_caught_up)) to detect catch-up. Heartbeats do not consume
+    /// `count` or `bytes` stop budgets.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe and can be used inside [`tokio::select!`]. Dropping the
+    /// returned future does not lose buffered records, heartbeats, or close the session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside the context of a Tokio runtime.
+    pub async fn next_event(&mut self) -> Option<Result<ReadEvent, ReadError>> {
+        std::future::poll_fn(|cx| self.poll_next_with(cx, HeartbeatMode::Yield)).await
     }
 
     /// Return a pull-driven stream view that yields records until [`is_caught_up`](Self::is_caught_up)
@@ -964,17 +1032,38 @@ impl ReadSession {
     fn poll_next_inner(
         &mut self,
         cx: &mut Context<'_>,
-        stop_on_caught_up: bool,
+        heartbeats: HeartbeatMode,
     ) -> Poll<Option<Result<SequencedRecord, ReadError>>> {
+        debug_assert!(!matches!(heartbeats, HeartbeatMode::Yield));
+        self.poll_next_with(cx, heartbeats).map(|opt| {
+            opt.map(|res| {
+                res.map(|event| match event {
+                    ReadEvent::Record(record) => record,
+                    ReadEvent::Heartbeat(_) => {
+                        unreachable!("heartbeats are only yielded in HeartbeatMode::Yield")
+                    }
+                })
+            })
+        })
+    }
+
+    fn poll_next_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        heartbeats: HeartbeatMode,
+    ) -> Poll<Option<Result<ReadEvent, ReadError>>> {
         if self.core.poll_if_ended() {
             return Poll::Ready(None);
         }
 
         let (mut buffered, fresh_tail) = match self.buffered.take() {
             Some(buffered) => (buffered, None),
-            None => match self.core.poll_next_batch(cx, stop_on_caught_up) {
+            None => match self.core.poll_next_batch(cx, heartbeats) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(BatchPoll::CaughtUp) => return Poll::Ready(None),
+                Poll::Ready(BatchPoll::Heartbeat(tail)) => {
+                    return Poll::Ready(Some(Ok(ReadEvent::Heartbeat(tail))));
+                }
                 Poll::Ready(BatchPoll::Closed(closed)) => {
                     return Poll::Ready(closed.into_stream_item());
                 }
@@ -1001,7 +1090,7 @@ impl ReadSession {
         if !buffered.is_empty() {
             self.buffered = Some(buffered);
         }
-        Poll::Ready(Some(Ok(record)))
+        Poll::Ready(Some(Ok(ReadEvent::Record(record))))
     }
 }
 
@@ -1011,7 +1100,7 @@ impl Stream for ReadSession {
     type Item = Result<SequencedRecord, ReadError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().poll_next_inner(cx, false)
+        self.get_mut().poll_next_inner(cx, HeartbeatMode::Skip)
     }
 }
 
@@ -1026,14 +1115,15 @@ impl FusedStream for ReadSession {
 /// Reads on demand with no session-level read-ahead: opening sends no request, and the session
 /// decodes zero batches ahead, relying on transport flow control for byte-level network
 /// read-ahead. Delivers each server batch whole, skips empty heartbeat frames while updating
-/// session state, and follows all read-session rules per batch. Dropping the session closes it
-/// immediately.
+/// session state (use [`next_event`](Self::next_event) to observe heartbeats), and follows all
+/// read-session rules per batch. Dropping the session closes it immediately.
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull batches until the session reaches the
 /// stream tail so you can continue live tailing if the session is still open.
 ///
-/// Both [`next`](Self::next) and [`Stream::poll_next`](futures_core::Stream::poll_next) are
-/// cancel safe and have identical behavior.
+/// [`next`](Self::next), [`next_event`](Self::next_event), and
+/// [`Stream::poll_next`](futures_core::Stream::poll_next) are all cancel safe (`next` and `Stream`
+/// skip heartbeats and have identical behavior).
 #[must_use = "read sessions close immediately when dropped"]
 pub struct ReadBatchSession {
     core: ReadSessionCore,
@@ -1076,6 +1166,30 @@ impl ReadBatchSession {
     /// Panics if polled outside the context of a Tokio runtime.
     pub async fn next(&mut self) -> Option<Result<ReadBatch, ReadError>> {
         std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+
+    /// Return the next non-empty batch or empty heartbeat event from the session, or `None` when
+    /// the session ends cleanly.
+    ///
+    /// Follows all read-session rules (validation, on-demand reading, retries, handovers, and stop
+    /// conditions) and may be interleaved with [`next`](Self::next) and
+    /// [`until_caught_up`](Self::until_caught_up). When [`ReadBatchEvent::Heartbeat`] is returned,
+    /// session state (`next_seq_num`, `last_observed_tail`, and `is_caught_up`) is already updated.
+    /// A non-empty batch carrying a `tail` yields only [`ReadBatchEvent::Batch`] (never a synthetic
+    /// extra `Heartbeat`) and can catch the session up without any heartbeat event, so check
+    /// [`is_caught_up`](Self::is_caught_up) (or use [`until_caught_up`](Self::until_caught_up)) to
+    /// detect catch-up. Heartbeats do not consume `count` or `bytes` stop budgets.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe and can be used inside [`tokio::select!`]. Dropping the
+    /// returned future does not lose buffered records, heartbeats, or close the session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled outside the context of a Tokio runtime.
+    pub async fn next_event(&mut self) -> Option<Result<ReadBatchEvent, ReadError>> {
+        std::future::poll_fn(|cx| self.poll_next_with(cx, HeartbeatMode::Yield)).await
     }
 
     /// Return a pull-driven stream view that yields batches until [`is_caught_up`](Self::is_caught_up)
@@ -1138,14 +1252,35 @@ impl ReadBatchSession {
     fn poll_next_inner(
         &mut self,
         cx: &mut Context<'_>,
-        stop_on_caught_up: bool,
+        heartbeats: HeartbeatMode,
     ) -> Poll<Option<Result<ReadBatch, ReadError>>> {
+        debug_assert!(!matches!(heartbeats, HeartbeatMode::Yield));
+        self.poll_next_with(cx, heartbeats).map(|opt| {
+            opt.map(|res| {
+                res.map(|event| match event {
+                    ReadBatchEvent::Batch(batch) => batch,
+                    ReadBatchEvent::Heartbeat(_) => {
+                        unreachable!("heartbeats are only yielded in HeartbeatMode::Yield")
+                    }
+                })
+            })
+        })
+    }
+
+    fn poll_next_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        heartbeats: HeartbeatMode,
+    ) -> Poll<Option<Result<ReadBatchEvent, ReadError>>> {
         if self.core.poll_if_ended() {
             return Poll::Ready(None);
         }
-        match self.core.poll_next_batch(cx, stop_on_caught_up) {
+        match self.core.poll_next_batch(cx, heartbeats) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(BatchPoll::CaughtUp) => Poll::Ready(None),
+            Poll::Ready(BatchPoll::Heartbeat(tail)) => {
+                Poll::Ready(Some(Ok(ReadBatchEvent::Heartbeat(tail))))
+            }
             Poll::Ready(BatchPoll::Closed(closed)) => Poll::Ready(closed.into_stream_item()),
             Poll::Ready(BatchPoll::Batch(decoded)) => {
                 if let Err(closed) = self.core.commit_delivered(decoded.close_clean, |state| {
@@ -1153,7 +1288,7 @@ impl ReadBatchSession {
                 }) {
                     return Poll::Ready(closed.into_stream_item());
                 }
-                Poll::Ready(Some(Ok(decoded.batch)))
+                Poll::Ready(Some(Ok(ReadBatchEvent::Batch(decoded.batch))))
             }
         }
     }
@@ -1165,7 +1300,7 @@ impl Stream for ReadBatchSession {
     type Item = Result<ReadBatch, ReadError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().poll_next_inner(cx, false)
+        self.get_mut().poll_next_inner(cx, HeartbeatMode::Skip)
     }
 }
 

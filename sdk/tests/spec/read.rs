@@ -2433,3 +2433,314 @@ async fn spec_r7d_read_session_is_open_multi_record_batch_and_debug() {
     assert!(format!("{rbs:?}").contains("is_open: false"));
     assert!(rbs.next().await.is_none());
 }
+
+// spec: r1 R6, R6a, R6d, R7, R8, R9, R10, T6a, T8, T11
+#[tokio::test]
+async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_errors() {
+    use s2_sdk::{
+        session::{ReadBatchEvent, ReadEvent},
+        types::StreamPosition,
+    };
+
+    // 1. ReadSession::next_event: anchors relative Tail start on initial heartbeat, updates R7
+    //    state atomically before returning, does not consume `count` or `bytes` budgets on
+    //    heartbeats (verified via T6a replacement query params and surviving a 1-record batch),
+    //    does not synthesize an extra Heartbeat for a non-empty tailing batch, and composes with
+    //    `until_caught_up()` (R8a).
+    let anchor_req_num = Arc::new(AtomicUsize::new(0));
+    let anchor_queries = Arc::new(Mutex::new(Vec::<(Option<u64>, Option<u64>)>::new()));
+    let anchor_server = MockH2Server::start({
+        let req_num = anchor_req_num.clone();
+        let queries = anchor_queries.clone();
+        move |_conn_id, req, respond| {
+            let req_num = req_num.clone();
+            let queries = queries.clone();
+            async move {
+                let qp = query_pairs(req.uri());
+                queries.lock().unwrap().push((
+                    qp.get("count").and_then(|v| v.parse::<u64>().ok()),
+                    qp.get("bytes").and_then(|v| v.parse::<u64>().ok()),
+                ));
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                if req_num.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Heartbeat with reconnect_advised forces a replacement request on the next
+                    // pull so we verify neither `count` nor `bytes` was decremented.
+                    s2s.send_regular(&proto_heartbeat_at(10, 1000), true, false);
+                } else {
+                    // Two separate 1-record batches so record 10 proves `count` did not hit 0
+                    // early, and record 11 exhausts `count=2` on a tailing batch with no extra
+                    // Heartbeat.
+                    s2s.send_regular(&proto_read_batch_records(&[10], None), false, false);
+                    s2s.send_regular(&proto_read_batch_records(&[11], Some(12)), false, false);
+                }
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+    .await;
+
+    let mut rs = anchor_server
+        .stream(no_retry_config())
+        .read_session(
+            ReadInput::new(ReadStart::TAIL)
+                .with_count(2)
+                .with_bytes(1024),
+        )
+        .unwrap();
+    assert_eq!(rs.next_seq_num(), None);
+    assert!(!rs.is_caught_up());
+
+    let ev = rs.next_event().await.unwrap().unwrap();
+    assert_eq!(
+        ev,
+        ReadEvent::Heartbeat(StreamPosition {
+            seq_num: 10,
+            timestamp: 1000,
+        })
+    );
+    assert_eq!(rs.next_seq_num(), Some(10));
+    assert_eq!(
+        rs.last_observed_tail(),
+        Some(StreamPosition {
+            seq_num: 10,
+            timestamp: 1000,
+        })
+    );
+    assert!(rs.is_caught_up());
+    assert!(rs.is_open());
+    // R8a: already caught up -> ends cleanly immediately with zero network I/O (does not open the
+    // T6a replacement request yet).
+    assert!(rs.until_caught_up().next().await.is_none());
+    assert_eq!(anchor_server.request_count(), 1);
+
+    match rs.next_event().await.unwrap().unwrap() {
+        ReadEvent::Record(rec) => assert_eq!(rec.seq_num, 10),
+        other => panic!("expected Record(10), got {other:?}"),
+    }
+    assert!(rs.is_open());
+    assert!(!rs.is_caught_up());
+    assert_eq!(rs.next_seq_num(), Some(11));
+
+    match rs.next_event().await.unwrap().unwrap() {
+        ReadEvent::Record(rec) => assert_eq!(rec.seq_num, 11),
+        other => panic!("expected Record(11), got {other:?}"),
+    }
+    // Count=2 exhausted on the final record of a tailing batch: no synthetic Heartbeat emitted.
+    assert!(!rs.is_open());
+    assert!(rs.is_caught_up());
+    assert_eq!(rs.next_seq_num(), Some(12));
+    assert!(rs.next_event().await.is_none());
+    // Replacement request after the heartbeat still carried full count=2 and bytes=1024 (R10c).
+    assert_eq!(
+        *anchor_queries.lock().unwrap(),
+        vec![(Some(2), Some(1024)), (Some(2), Some(1024))]
+    );
+
+    // 2. Trimmed-gap visibility + T11 retry recovery on quiet stream + T6a handover on heartbeat +
+    //    interleaving next() / next_event() without discarding buffered records + heartbeat and
+    //    clean EOF in the same final frame.
+    let retry_req_num = Arc::new(AtomicUsize::new(0));
+    let resumed_seq_nums = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+    let gap_server = MockH2Server::start({
+        let n = retry_req_num.clone();
+        let seqs = resumed_seq_nums.clone();
+        move |_conn_id, req, respond| {
+            let n = n.clone();
+            let seqs = seqs.clone();
+            async move {
+                let q_seq = query_pairs(req.uri())
+                    .get("seq_num")
+                    .and_then(|v| v.parse::<u64>().ok());
+                seqs.lock().unwrap().push(q_seq);
+                match n.fetch_add(1, Ordering::SeqCst) {
+                    0 => send_json(respond, 503, r#"{"code":"unavailable","message":"blip"}"#),
+                    1 => {
+                        let Some(mut s2s) = S2sResponder::open(respond) else {
+                            return;
+                        };
+                        // Trimmed gap [5..10) + quiet-stream recovery + T6a reconnect advice.
+                        s2s.send_regular(&proto_heartbeat_at(10, 1000), true, false);
+                        std::future::pending::<()>().await;
+                    }
+                    _ => {
+                        let Some(mut s2s) = S2sResponder::open(respond) else {
+                            return;
+                        };
+                        s2s.send_regular(
+                            &proto_read_batch_records(&[10, 11], Some(12)),
+                            false,
+                            false,
+                        );
+                        // Final heartbeat + clean EOF on the same stream (R9a with `until`).
+                        s2s.send_regular(&proto_heartbeat_at(12, 3000), false, true);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let mut rs_gap = gap_server
+        .stream(fast_retry_config(3).with_on_retry({
+            let hits = retry_hits.clone();
+            move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }))
+        .read_session(ReadInput::new(ReadStart::SeqNum(5)).with_until(9999))
+        .unwrap();
+
+    // First pull retries 503 (on_retry fires once), then surfaces Heartbeat(10) showing gap 5->10.
+    assert_eq!(
+        rs_gap.next_event().await.unwrap().unwrap(),
+        ReadEvent::Heartbeat(StreamPosition {
+            seq_num: 10,
+            timestamp: 1000,
+        })
+    );
+    assert_eq!(retry_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(rs_gap.next_seq_num(), Some(10));
+
+    // Next pull opens req 3 at seq_num=10 (T6a handover without another on_retry) via next().
+    let r10 = rs_gap.next().await.unwrap().unwrap();
+    assert_eq!(r10.seq_num, 10);
+    assert_eq!(retry_hits.load(Ordering::SeqCst), 1);
+
+    // Interleave next_event(): must deliver buffered record 11 first without discarding it.
+    match rs_gap.next_event().await.unwrap().unwrap() {
+        ReadEvent::Record(r11) => assert_eq!(r11.seq_num, 11),
+        other => panic!("expected buffered Record(11), got {other:?}"),
+    }
+    // Next event is the final heartbeat before clean EOF.
+    assert_eq!(
+        rs_gap.next_event().await.unwrap().unwrap(),
+        ReadEvent::Heartbeat(StreamPosition {
+            seq_num: 12,
+            timestamp: 3000,
+        })
+    );
+    assert!(rs_gap.is_open());
+    // Clean EOF closes the session cleanly.
+    assert!(rs_gap.next_event().await.is_none());
+    assert!(!rs_gap.is_open());
+    assert_eq!(
+        *resumed_seq_nums.lock().unwrap(),
+        vec![Some(5), Some(5), Some(10)]
+    );
+
+    // 3. ReadBatchSession::next_event: heartbeats, non-empty tailing batches without synthetic
+    //    heartbeats, interleaving with next() (which skips heartbeats per R6a), atomic
+    //    ProtocolError on invalid heartbeat, and post-error None on both next_event() and next().
+    let batch_server = MockH2Server::start(|_conn_id, _req, respond| async move {
+        let Some(mut s2s) = S2sResponder::open(respond) else {
+            return;
+        };
+        s2s.send_regular(&proto_heartbeat_at(5, 500), false, false);
+        s2s.send_regular(&proto_read_batch_records(&[5, 6], Some(7)), false, false);
+        s2s.send_regular(&proto_heartbeat_at(7, 1007), false, false);
+        s2s.send_regular(&proto_read_batch_records(&[7], Some(8)), false, false);
+        // Invalid regressing heartbeat (seq_num 6 < next_seq_num 8).
+        s2s.send_regular(&proto_heartbeat_at(6, 1008), false, true);
+    })
+    .await;
+
+    let mut rbs = batch_server
+        .stream(no_retry_config())
+        .read_batch_session(ReadInput::new(ReadStart::TAIL))
+        .unwrap();
+    assert_eq!(
+        rbs.next_event().await.unwrap().unwrap(),
+        ReadBatchEvent::Heartbeat(StreamPosition {
+            seq_num: 5,
+            timestamp: 500,
+        })
+    );
+    assert_eq!(rbs.next_seq_num(), Some(5));
+    assert!(rbs.is_caught_up());
+
+    match rbs.next_event().await.unwrap().unwrap() {
+        ReadBatchEvent::Batch(b) => {
+            assert_eq!(b.records.len(), 2);
+            assert_eq!(b.records[0].seq_num, 5);
+            assert_eq!(b.records[1].seq_num, 6);
+            assert_eq!(b.tail.unwrap().seq_num, 7);
+        }
+        other => panic!("expected Batch([5, 6]), got {other:?}"),
+    }
+    assert_eq!(rbs.next_seq_num(), Some(7));
+    assert!(rbs.is_caught_up());
+
+    // Interleaved next() skips the (7, 1007) heartbeat and yields batch [7].
+    let b7 = rbs.next().await.unwrap().unwrap();
+    assert_eq!(b7.records.len(), 1);
+    assert_eq!(b7.records[0].seq_num, 7);
+    assert_eq!(rbs.next_seq_num(), Some(8));
+    let tail_before_err = rbs.last_observed_tail();
+    assert_eq!(tail_before_err, Some(StreamPosition::new(8, 1008)));
+    assert!(rbs.is_caught_up());
+
+    // Invalid heartbeat rejected atomically with ProtocolError without mutating R7 state.
+    let err = rbs.next_event().await.unwrap().unwrap_err();
+    assert!(matches!(err, ReadError::Protocol(_)), "{err:?}");
+    assert!(!rbs.is_open());
+    assert_eq!(rbs.next_seq_num(), Some(8));
+    assert_eq!(rbs.last_observed_tail(), tail_before_err);
+    assert!(rbs.is_caught_up());
+    assert!(rbs.next_event().await.is_none());
+    assert!(rbs.next().await.is_none());
+
+    // 4. Cancel safety (T8) and S2::close() abort (R9d) on next_event().
+    let cancel_gate = Arc::new(tokio::sync::Notify::new());
+    let cancel_opened = Arc::new(tokio::sync::Notify::new());
+    let cancel_server = MockH2Server::start({
+        let gate = cancel_gate.clone();
+        let opened = cancel_opened.clone();
+        move |_conn_id, _req, respond| {
+            let gate = gate.clone();
+            let opened = opened.clone();
+            async move {
+                let Some(mut s2s) = S2sResponder::open(respond) else {
+                    return;
+                };
+                opened.notify_one();
+                gate.notified().await;
+                s2s.send_regular(&proto_heartbeat_at(42, 4200), false, false);
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+    .await;
+
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let client = cancel_server.client(no_retry_config());
+    let mut rs_cancel = client
+        .basin(basin_name)
+        .stream(stream_name)
+        .read_session(ReadInput::new(ReadStart::TAIL))
+        .unwrap();
+
+    // Cancel a pending next_event() future once the attempt is open, then release the heartbeat.
+    tokio::select! {
+        _ = rs_cancel.next_event() => panic!("heartbeat should not arrive before gate"),
+        _ = cancel_opened.notified() => {}
+    }
+    cancel_gate.notify_one();
+    assert_eq!(
+        rs_cancel.next_event().await.unwrap().unwrap(),
+        ReadEvent::Heartbeat(StreamPosition {
+            seq_num: 42,
+            timestamp: 4200,
+        })
+    );
+    assert_eq!(cancel_server.request_count(), 1);
+
+    // S2::close() while parked aborts next_event() with ReadError::Aborted.
+    client.close();
+    assert!(!rs_cancel.is_open());
+    let abort_err = rs_cancel.next_event().await.unwrap().unwrap_err();
+    assert!(matches!(abort_err, ReadError::Aborted(_)), "{abort_err:?}");
+    assert!(rs_cancel.next_event().await.is_none());
+}

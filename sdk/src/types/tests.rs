@@ -1419,6 +1419,8 @@ fn listing_and_tickets_are_send_sync_unpin_and_read_input_is_copy() {
     assert_send_sync_unpin::<Listing<StreamInfo>>();
     assert_send_sync_unpin::<crate::session::BatchTicket>();
     assert_send_sync_unpin::<crate::producer::RecordTicket>();
+    assert_send_sync_unpin::<crate::session::ReadEvent>();
+    assert_send_sync_unpin::<crate::session::ReadBatchEvent>();
     assert_send_sync_unpin::<RetryConfig>();
     assert_send_sync_unpin::<RetryEvent>();
     assert_copy::<ReadInput>();
