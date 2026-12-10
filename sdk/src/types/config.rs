@@ -758,9 +758,9 @@ impl RetryEvent {
     }
 
     /// Operation name that failed and is being retried (for example, `"read_session"`,
-    /// `"append_session"`, `"producer"`, `"append"`, or `"read"`).
+    /// `"read_batch_session"`, `"append_session"`, `"producer"`, `"append"`, or `"read"`).
     #[must_use]
-    pub fn operation(&self) -> &str {
+    pub fn operation(&self) -> &'static str {
         self.context.operation()
     }
 
@@ -970,11 +970,26 @@ impl RetryConfig {
     ///
     /// Invoked inline on the polling or session worker task (including inside
     /// `ReadSession::poll_next`) before sleeping for the backoff delay, with no internal SDK locks
-    /// held so the callback may inspect session state or close/abort the session or client.
-    /// Callbacks should remain fast and non-blocking. Never called for final errors, planned
-    /// handovers (`T6`), dropped idle append endings (`T9`), transparent pooled-connection
-    /// replacement (`C13`), or `wait` continuations (`R10d`). Panics inside the callback are caught
-    /// and ignored so a failing observer never aborts retries or crashes a session.
+    /// held. Callbacks should remain fast and non-blocking, and may be invoked concurrently across
+    /// calls or sessions sharing the same configuration:
+    /// - From any callback, [`S2::close`](crate::S2::close) may be called without deadlocking.
+    /// - On [`AppendSession`](crate::session::AppendSession) and
+    ///   [`Producer`](crate::producer::Producer), synchronous inspection (`is_open`,
+    ///   `unacked_records`, etc.) and `abort()` are safe, whereas blocking on `close()`, `flush()`,
+    ///   or a ticket would deadlock the session worker.
+    /// - Prefer capturing a [`std::sync::Weak`] handle or signaling via a channel /
+    ///   `CancellationToken` rather than a strong `Arc<Producer>` / `Arc<AppendSession>` to avoid
+    ///   reference cycles that defeat drop-to-abort (`A8c`).
+    /// - [`ReadSession`](crate::session::ReadSession) and
+    ///   [`ReadBatchSession`](crate::session::ReadBatchSession) are borrowed `&mut` while polling
+    ///   and closed on drop, so use [`S2::close`](crate::S2::close) or a signal to stop them.
+    ///
+    /// Never called for final errors, budget-free planned handovers (`T6`, `T6a`, `T6b` after
+    /// progress), dropped idle append endings (`T9`), transparent pooled-connection replacement
+    /// (`C13`), or `wait` continuations (`R10d`); `T6c` errors and handovers without prior
+    /// progress count as retries and do invoke `on_retry`. Unwinding panics inside the callback
+    /// are caught and ignored (logged at `debug` level; the process panic hook still runs before
+    /// unwinding is caught, and panics cannot be caught under `panic = "abort"`).
     pub fn with_on_retry(self, callback: impl Fn(&RetryEvent) + Send + Sync + 'static) -> Self {
         Self {
             on_retry: Some(Arc::new(callback)),
@@ -1475,8 +1490,9 @@ impl S2Config {
     }
 
     /// Return the retry configuration.
-    pub fn retry(&self) -> RetryConfig {
-        self.retry.clone()
+    #[must_use]
+    pub fn retry(&self) -> &RetryConfig {
+        &self.retry
     }
 
     /// Return the compression algorithm for requests and responses.

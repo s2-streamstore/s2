@@ -3921,14 +3921,22 @@ async fn spec_t11_on_retry_callback_unary_inheritance_and_panics() {
         CannedResponse::new(200, r#"{"tail":{"seq_num":42,"timestamp":100}}"#),
     ])
     .await;
+    let panic_hits = Arc::new(AtomicUsize::new(0));
     let panic_stream = panic_server.stream(
         RetryConfig::new()
             .with_max_attempts(2)
             .with_min_base_delay(Duration::ZERO)
             .with_max_base_delay(Duration::ZERO)
-            .with_on_retry(|_| panic!("observer bug")),
+            .with_on_retry({
+                let hits = panic_hits.clone();
+                move |_| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    panic!("observer bug");
+                }
+            }),
     );
     assert_eq!(panic_stream.check_tail().await.unwrap().seq_num, 42);
+    assert_eq!(panic_hits.load(Ordering::SeqCst), 1);
 
     // 4. Closing the client inside on_retry aborts immediately without sleeping or retrying.
     let close_server = MockH2Server::from_responses([CannedResponse::new(
@@ -4171,14 +4179,16 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
                         while let Some(Ok(_)) = body.data().await {}
                         idle_attempt_closed.notify_one();
                     }
-                    // Req 3: ack batch 1 with reconnect_advised -> T6a handover (NO event)
+                    // Req 3: ack batch 1 with reconnect_advised (keeping response open so only
+                    // T6a—not T9 EOF—drives handover) -> NO event
                     3 => {
                         let Some(mut s2s) = S2sResponder::open(respond) else {
                             return;
                         };
                         let mut body = req.into_body();
                         let _ = body.data().await;
-                        s2s.send_ack(1, 2, true, true);
+                        s2s.send_ack(1, 2, true, false);
+                        while let Some(Ok(_)) = body.data().await {}
                     }
                     // Req 4: ack batch 2, wait for batch 3 on the same attempt, then send
                     // server_draining while batch 3 is in flight -> T6b draining-with-progress (NO
@@ -4317,7 +4327,7 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
         }
     })
     .await;
-    let prod_slot: Arc<Mutex<Option<Arc<Producer>>>> = Arc::new(Mutex::new(None));
+    let prod_slot: Arc<Mutex<Option<std::sync::Weak<Producer>>>> = Arc::new(Mutex::new(None));
     let observed_in_cb = Arc::new(Mutex::new(None::<(bool, usize)>));
     let abort_prod = Arc::new(
         abort_server
@@ -4330,7 +4340,12 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
                         let slot = prod_slot.clone();
                         let obs = observed_in_cb.clone();
                         move |_| {
-                            if let Some(p) = slot.lock().unwrap().as_ref() {
+                            if let Some(p) = slot
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
+                            {
                                 *obs.lock().unwrap() = Some((p.is_open(), p.unacked_records()));
                                 p.abort();
                             }
@@ -4340,7 +4355,7 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
             .producer(ProducerConfig::new().with_linger(Duration::ZERO))
             .unwrap(),
     );
-    *prod_slot.lock().unwrap() = Some(Arc::clone(&abort_prod));
+    *prod_slot.lock().unwrap() = Some(Arc::downgrade(&abort_prod));
 
     let ticket = abort_prod.submit(AppendRecord::new("x")).await.unwrap();
     let err = tokio::time::timeout(Duration::from_secs(2), abort_prod.flush())
@@ -4351,4 +4366,70 @@ async fn spec_t11_on_retry_callback_sessions_handovers_and_lock_freedom() {
     assert!(ticket.await.is_err());
     assert_eq!(*observed_in_cb.lock().unwrap(), Some((true, 1)));
     assert_eq!(abort_server.request_count(), 1);
+
+    // 5. Draining Producer::close() (A8a) keeps retrying accepted batches and firing on_retry.
+    let closing_req_num = Arc::new(AtomicUsize::new(0));
+    let release_first_503 = Arc::new(tokio::sync::Notify::new());
+    let first_req_arrived = Arc::new(tokio::sync::Notify::new());
+    let closing_server = MockH2Server::start({
+        let n = closing_req_num.clone();
+        let arrived = first_req_arrived.clone();
+        let release = release_first_503.clone();
+        move |_conn_id, req, respond| {
+            let n = n.clone();
+            let arrived = arrived.clone();
+            let release = release.clone();
+            async move {
+                if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                    arrived.notify_one();
+                    release.notified().await;
+                    send_json(
+                        respond,
+                        503,
+                        r#"{"code":"unavailable","message":"draining"}"#,
+                    );
+                } else if let Some(mut s2s) = S2sResponder::open(respond) {
+                    let mut body = req.into_body();
+                    let _ = body.data().await;
+                    s2s.send_ack(0, 1, false, false);
+                    let _ = drain_body(&mut body).await;
+                    s2s.send_eof();
+                }
+            }
+        }
+    })
+    .await;
+    let closing_events = Arc::new(Mutex::new(Vec::<RetryEvent>::new()));
+    let closing_prod = closing_server
+        .stream(
+            RetryConfig::new()
+                .with_max_attempts(2)
+                .with_min_base_delay(Duration::ZERO)
+                .with_max_base_delay(Duration::ZERO)
+                .with_on_retry({
+                    let events = closing_events.clone();
+                    move |e| events.lock().unwrap().push(e.clone())
+                }),
+        )
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+    let closing_ticket = closing_prod
+        .submit(AppendRecord::new("drain"))
+        .await
+        .unwrap();
+    first_req_arrived.notified().await;
+    let close_fut = closing_prod.close();
+    tokio::pin!(close_fut);
+    // Poll once so the producer enters the `closing` phase (`is_open() == false`) before the 503
+    // arrives.
+    assert!(futures_util::poll!(&mut close_fut).is_pending());
+    assert!(!closing_prod.is_open());
+    release_first_503.notify_one();
+    close_fut.await.unwrap();
+    assert_eq!(closing_ticket.await.unwrap().seq_num, 0);
+    let recorded = closing_events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "closing events: {recorded:?}");
+    assert_eq!(recorded[0].operation(), "producer");
+    assert_eq!(recorded[0].attempt(), 1);
+    assert_eq!(recorded[0].max_attempts(), Some(2));
 }

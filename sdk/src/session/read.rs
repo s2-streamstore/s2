@@ -420,7 +420,6 @@ impl ReadSessionCore {
         err: ReadError,
         retry_after: Option<Duration>,
     ) -> Result<(), TerminalClose> {
-        self.abort_if_shutdown()?;
         let attempts = self.retry_backoff.attempt_number();
         let err = err.with_context(&self.attempt_context());
         if let Some(delay) = retry_delay(
@@ -430,6 +429,7 @@ impl ReadSessionCore {
             self.refreshes_tokens,
             retry_after,
         ) {
+            self.abort_if_shutdown()?;
             let max_attempts = self.retry_backoff.max_attempts();
             let StreamLifecycle::Active(active) = &mut self.lifecycle else {
                 unreachable!("active read session transport accessed after end");

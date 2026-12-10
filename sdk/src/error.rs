@@ -114,7 +114,7 @@ impl ErrorContext {
         OpScope::stream(operation, basin, stream, false).context(1)
     }
 
-    pub(crate) fn operation(&self) -> &str {
+    pub(crate) fn operation(&self) -> &'static str {
         self.0.as_deref().map_or("", |inner| inner.operation)
     }
 
