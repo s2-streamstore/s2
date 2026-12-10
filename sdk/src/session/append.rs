@@ -137,6 +137,7 @@ fn ticket_channel<T>() -> (TicketSender<T>, Arc<TicketSlot<T>>) {
 /// See [`BatchTicket`] (returned by [`AppendSession::submit`]) and
 /// [`RecordTicket`](crate::producer::RecordTicket) (returned by
 /// [`Producer::submit`](crate::producer::Producer::submit)).
+// Intentionally `!Clone`: `TicketSender::is_abandoned()` relies on `strong_count == 1`.
 pub struct SubmitTicket<T> {
     slot: Arc<TicketSlot<T>>,
     done: bool,
@@ -674,7 +675,8 @@ impl SessionMutexState {
     ///
     /// Only the empty -> non-empty transition sets `post.notify_task`; while `commands` is
     /// already non-empty, a wakeup is either already pending or the worker is actively draining
-    /// before parking on `task_notify`.
+    /// before parking on `task_notify`. Callers must not panic between enqueuing and dispatching
+    /// `PostLock::finish`.
     fn enqueue_command(&mut self, cmd: SessionCommand, post: &mut PostLock) {
         let was_empty = self.commands.is_empty();
         self.commands.push_back(cmd);
@@ -2103,7 +2105,9 @@ impl AppendSessionTask {
                 }
             }
         }
-        if self.drain_buf.capacity() > Self::MAX_RETAINED_DRAIN_CAP {
+        if self.inflight_appends.is_empty() && self.batcher.as_ref().is_none_or(|b| b.is_empty()) {
+            self.drain_buf.shrink_to_fit();
+        } else if self.drain_buf.capacity() > Self::MAX_RETAINED_DRAIN_CAP {
             self.drain_buf.shrink_to(Self::MAX_RETAINED_DRAIN_CAP);
         }
 
@@ -2254,9 +2258,6 @@ impl AppendSessionTask {
             }
 
             let linger_active = self.batcher.as_ref().is_some_and(|b| b.linger.is_armed());
-            if !linger_active {
-                self.drain_buf.shrink_to_fit();
-            }
             let wait_linger = async {
                 if let Some(ref mut batcher) = self.batcher {
                     batcher.linger.wait().await;
@@ -2277,6 +2278,7 @@ impl AppendSessionTask {
             .inflight_appends
             .iter()
             .any(|a| a.may_have_been_appended);
+        let mut first_panic = None;
         let mut post = PostLock::default();
         let (queued, acked, session_failure, final_err) =
             self.shared.lock_with_post(&mut post, |state, post| {
@@ -2296,13 +2298,21 @@ impl AppendSessionTask {
                 (queued, acked, session_failure, final_err)
             });
 
-        debug!(
-            failed = session_failure.is_some(),
-            inflight = self.inflight_appends.len(),
-            "closing append session"
-        );
+        // Wake rejected capacity waiters immediately upon sealing (before tracing or dropping
+        // queued caller-owned buffers) so a buffer destructor waiting on a blocked `reserve()` /
+        // `submit()` cannot deadlock (`A4c`, `C11`).
+        post.finish_catching(&self.shared, &mut first_panic);
+
+        catch_first_panic(&mut first_panic, || {
+            debug!(
+                failed = session_failure.is_some(),
+                inflight = self.inflight_appends.len(),
+                "closing append session"
+            );
+        });
 
         let closed_err = Arc::new(self.shared.session_closed_err(session_failure.clone()));
+        let mut wakers = Vec::new();
 
         if let Some(final_err) = final_err {
             let is_definite = final_err.has_no_side_effects();
@@ -2320,35 +2330,33 @@ impl AppendSessionTask {
                 } else {
                     closed_err.clone()
                 };
-                append.settlement.publish_err(outcome, &mut post.wakers);
+                append.settlement.publish_err(outcome, &mut wakers);
             }
         } else {
             debug_assert!(self.inflight_appends.is_empty());
         }
 
-        let mut first_panic = None;
-
         if let Some(ref mut batcher) = self.batcher {
-            batcher.publish_err(closed_err.clone(), &mut post.wakers, &mut first_panic);
+            batcher.publish_err(closed_err.clone(), &mut wakers, &mut first_panic);
         }
 
         for cmd in self.drain_buf.drain(..).chain(queued) {
             match cmd {
                 SessionCommand::Batch(BatchSubmit { input, ack_tx }) => {
-                    post.wakers
-                        .extend(ack_tx.publish_with(|| Err(closed_err.clone())));
+                    wakers.extend(ack_tx.publish_with(|| Err(closed_err.clone())));
                     catch_first_panic(&mut first_panic, || drop(input));
                 }
                 SessionCommand::Record(ProducerSubmit { record, ack_tx, .. }) => {
-                    post.wakers
-                        .extend(ack_tx.publish_with(|| Err(closed_err.clone())));
+                    wakers.extend(ack_tx.publish_with(|| Err(closed_err.clone())));
                     catch_first_panic(&mut first_panic, || drop(record));
                 }
                 SessionCommand::FlushCut => {}
             }
         }
 
-        post.finish_catching(&self.shared, &mut first_panic);
+        for waker in wakers {
+            catch_first_panic(&mut first_panic, || waker.wake());
+        }
         catch_first_panic(&mut first_panic, || {
             self.shared.finish(acked, session_failure);
         });
@@ -3170,6 +3178,33 @@ mod tests {
             post.wakers
                 .extend(tx.publish_with(|| panic!("abandoned ticket must not construct outcome")));
         });
+        drop(tx);
+
+        // 3. Polling a ticket to `Ready` after an earlier `Pending` poll clears its stored waker.
+        let ready_waker_dropped = Arc::new(AtomicBool::new(false));
+        let (tx, slot) = ticket_channel::<RecordAck>();
+        let mut ticket = Box::pin(SubmitTicket::new(slot.clone()));
+        let waker = Waker::from(Arc::new(ReentrantDropWake {
+            shared: shared.clone(),
+            dropped: ready_waker_dropped.clone(),
+        }));
+        assert!(
+            ticket
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        assert!(!ready_waker_dropped.load(Ordering::SeqCst));
+        // Publish outcome directly without taking the waker, then poll to `Ready`.
+        let _ = slot
+            .outcome
+            .set(Err(Arc::new(server_error(StatusCode::BAD_REQUEST, "err"))));
+        assert!(ticket.as_mut().now_or_never().is_some());
+        assert!(
+            ready_waker_dropped.load(Ordering::SeqCst),
+            "SubmitTicket::poll must clear any stored waker when resolving to Ready"
+        );
         drop(tx);
     }
 
@@ -4044,6 +4079,82 @@ mod tests {
             shared.is_finished(),
             "session progress must still publish closed so close()/flush() never hang"
         );
+    }
+
+    // spec: r1 A4c, C11
+    #[test]
+    fn close_session_wakes_capacity_waiters_before_dropping_queued_buffers() {
+        use crate::types::{AppendInput, AppendRecord};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct AssertWaiterWokenOnDrop {
+            data: Vec<u8>,
+            waiter_wakes: Arc<CountWake>,
+            saw_woken: Arc<AtomicBool>,
+        }
+        impl AsRef<[u8]> for AssertWaiterWokenOnDrop {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        impl Drop for AssertWaiterWokenOnDrop {
+            fn drop(&mut self) {
+                assert_eq!(
+                    self.waiter_wakes.0.load(Ordering::SeqCst),
+                    1,
+                    "A4c: parked capacity waiter must be woken before queued buffer destructors run"
+                );
+                self.saw_woken.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let waiter_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let saw_woken = Arc::new(AtomicBool::new(false));
+        let rec = AppendRecord::new(bytes::Bytes::from_owner(AssertWaiterWokenOnDrop {
+            data: vec![b'x'; 32],
+            waiter_wakes: waiter_wakes.clone(),
+            saw_woken: saw_woken.clone(),
+        }));
+        let batch = AppendInput::new([rec]);
+        let batch_bytes = batch.metered_bytes();
+
+        let shared = test_shared(batch_bytes);
+        let mut task = test_task(shared.clone(), None);
+        let ticket = shared
+            .submit_batch(batch)
+            .now_or_never()
+            .expect("queued batch resolves")
+            .expect("queued batch accepted");
+
+        // Park a capacity waiter behind the full budget.
+        let mut waiter = Box::pin(shared.reserve(1));
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(waiter_wakes.clone())))
+                .is_pending()
+        );
+
+        task.close_session(Some(server_error(StatusCode::BAD_REQUEST, "bad_request")));
+
+        assert!(
+            saw_woken.load(Ordering::SeqCst),
+            "queued buffer destructor must run after waking parked capacity waiter"
+        );
+        assert!(matches!(
+            waiter.as_mut().now_or_never(),
+            Some(Err(AppendError::SessionClosed(_)))
+        ));
+        assert!(matches!(
+            ticket.now_or_never(),
+            Some(Err(AppendError::SessionClosed(_)))
+        ));
     }
 
     // spec: r1 C11, C12
