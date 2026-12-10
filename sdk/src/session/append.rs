@@ -1224,7 +1224,8 @@ pub(crate) struct SessionStateSnapshot {
 pub enum AppendSessionStatus {
     /// Accepting new submissions.
     Open,
-    /// [`close`](AppendSession::close) was called and previously accepted work is draining.
+    /// [`AppendSession::close`] or [`Producer::close`](crate::producer::Producer::close) was
+    /// called and previously accepted work is draining.
     Closing,
     /// Closed cleanly (or aborted with no pending work).
     Closed,

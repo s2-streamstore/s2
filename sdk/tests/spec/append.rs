@@ -692,7 +692,7 @@ async fn spec_a8_a9_held_permits_zero_unacked_bytes_on_close_and_do_not_keep_ses
         // First poll starts clean close synchronously on an empty session and immediately zeroes
         // held-permit bytes before yielding (`A8a`, `A9`).
         let first_poll = futures_util::poll!(close_fut.as_mut());
-        assert!(!handle.is_open());
+        assert!(matches!(handle.status(), AppendSessionStatus::Closed));
         assert_eq!(handle.unacked_bytes(), 0);
         assert_eq!(handle.unacked_count(), 0);
         match first_poll {
@@ -718,12 +718,14 @@ async fn spec_a8_a9_held_permits_zero_unacked_bytes_on_close_and_do_not_keep_ses
         let _ = attempt.recv().await;
         let mut close_fut = Box::pin(handle.close());
         assert!(futures_util::poll!(close_fut.as_mut()).is_pending());
+        assert!(matches!(handle.status(), AppendSessionStatus::Closing));
         assert!(handle.unacked_bytes() > 1024);
         attempt.ack(0, 1);
         tokio::time::timeout(Duration::from_secs(1), close_fut)
             .await
             .expect("close must finish once final ack commits")
             .unwrap();
+        assert!(matches!(handle.status(), AppendSessionStatus::Closed));
         assert_eq!(handle.unacked_bytes(), 0);
         assert_eq!(ticket.await.unwrap(), 0);
         assert_eq!(
