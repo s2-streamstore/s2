@@ -898,6 +898,14 @@ pub enum ReadBatchEvent {
 /// stream tail so you can continue live tailing if the session is still open, or
 /// [`next_event`](Self::next_event) to also observe empty heartbeat frames alongside records.
 ///
+/// While a pull is actively waiting on the transport for the next server message, the session
+/// enforces a 20 s heartbeat timeout (retrying according to
+/// [`ReadRetryPolicy`](crate::types::ReadRetryPolicy)). The timer stays unarmed while delivering
+/// buffered records or parked between completed pulls; once armed during a transport wait,
+/// canceling that wait leaves the timer armed, and the next pull drains already-buffered bytes
+/// and messages (resetting the timer on any forward progress) before checking whether the
+/// deadline elapsed.
+///
 /// [`next`](Self::next), [`next_event`](Self::next_event), and
 /// [`Stream::poll_next`](futures_core::Stream::poll_next) are all cancel safe (`next` and `Stream`
 /// skip heartbeats and have identical behavior).
@@ -1120,6 +1128,13 @@ impl FusedStream for ReadSession {
 ///
 /// Use [`until_caught_up`](Self::until_caught_up) to pull batches until the session reaches the
 /// stream tail so you can continue live tailing if the session is still open.
+///
+/// While a pull is actively waiting on the transport for the next server message, the session
+/// enforces a 20 s heartbeat timeout (retrying according to
+/// [`ReadRetryPolicy`](crate::types::ReadRetryPolicy)). The timer stays unarmed while parked
+/// between completed pulls; once armed during a transport wait, canceling that wait leaves the
+/// timer armed, and the next pull drains already-buffered bytes and messages (resetting the timer
+/// on any forward progress) before checking whether the deadline elapsed.
 ///
 /// [`next`](Self::next), [`next_event`](Self::next_event), and
 /// [`Stream::poll_next`](futures_core::Stream::poll_next) are all cancel safe (`next` and `Stream`

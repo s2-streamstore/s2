@@ -266,7 +266,21 @@ impl ServerError {
         }
     }
 
+    /// Construct a [`ServerError`] for a recognized [`ErrorCode`] using its defined HTTP status.
+    ///
+    /// This is intended for building fixtures in downstream tests without having to pair the
+    /// matching HTTP status manually.
+    #[must_use]
+    pub fn from_error_code(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(code.status(), message).with_code(code)
+    }
+
     /// Attach a structured server error code to this error.
+    ///
+    /// [`error_code`](Self::error_code) only recognizes a known [`ErrorCode`] when paired with its
+    /// defined HTTP status; prefer [`from_error_code`](Self::from_error_code) for known codes, and
+    /// use `new(...).with_code(...)` when testing unrecognized codes or mismatched status/code
+    /// pairs.
     #[must_use]
     pub fn with_code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());
@@ -2562,5 +2576,40 @@ mod tests {
             panic!("expected RequestError::Server");
         };
         assert!(inner_server.has_no_side_effects());
+    }
+
+    #[test]
+    fn server_error_from_error_code_pairs_defined_status_and_classification() {
+        for &code in ErrorCode::ALL {
+            let err = ServerError::from_error_code(code, "synthetic");
+            assert_eq!(err.status, code.status(), "{code:?}");
+            assert_eq!(err.code.as_deref(), Some(code.as_str()), "{code:?}");
+            assert_eq!(err.message, "synthetic", "{code:?}");
+            assert_eq!(err.error_code(), Some(code), "{code:?}");
+            assert!(err.has_error_code(code), "{code:?}");
+            assert_eq!(err.is_retryable(), code.is_retryable(), "{code:?}");
+            assert_eq!(
+                err.has_no_side_effects(),
+                code.has_no_side_effects(),
+                "{code:?}"
+            );
+        }
+
+        // Composes with `with_no_side_effects(true)` for read-only fixtures on indefinite codes.
+        let ro_unavailable =
+            ServerError::from_error_code(ErrorCode::Unavailable, "busy").with_no_side_effects(true);
+        assert_eq!(ro_unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(ro_unavailable.has_error_code(ErrorCode::Unavailable));
+        assert!(ro_unavailable.is_retryable());
+        assert!(ro_unavailable.has_no_side_effects());
+
+        // Guard against the manual status/code mismatch footgun (`ErrorCode::Invalid` is HTTP 422).
+        let invalid = ServerError::from_error_code(ErrorCode::Invalid, "bad input");
+        assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(invalid.error_code(), Some(ErrorCode::Invalid));
+        assert!(invalid.has_no_side_effects());
+        let mismatched =
+            ServerError::new(StatusCode::BAD_REQUEST, "bad input").with_code(ErrorCode::Invalid);
+        assert_eq!(mismatched.error_code(), None);
     }
 }

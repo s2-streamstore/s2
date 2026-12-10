@@ -9,7 +9,8 @@ Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specif
   - `connection_timeout` and `request_timeout` must be strictly greater than `Duration::ZERO`.
   - `RetryConfig::with_max_attempts` must be at least `1`, and `min_base_delay <= max_base_delay`.
   - Call `.validate()` on config and input types (`S2Config`, `RetryConfig`, `Http2Config`, `TlsConfig`, `ProducerConfig`, `AppendSessionConfig`, `BatchingConfig`, `AppendRecord`, `AppendInput`, `List*Input`, `ListAll*Input`) if you want to fail fast on parsed configuration before opening a handle or making a request.
-- **Shared connection pools & per-handle retries**: `S2::with_retry`, `S2Basin::with_retry`, and `S2Stream::with_retry` borrow `&self` and derive a handle sharing the parent client's HTTP/2 pool and lifecycle. You no longer need separate `S2` clients for different retry profiles.
+- **Shared connection pools & per-handle retries**: `S2::with_retry`, `S2Basin::with_retry`, and `S2Stream::with_retry` borrow `&self` and derive a handle sharing the parent client's HTTP/2 pool and lifecycle (including optional `RetryConfig::with_on_retry(...)` callbacks for retry observability). You no longer need separate `S2` clients for different retry profiles.
+- **Compression**: `Compression::Zstd` (`zstd`, default-on) and `Compression::Gzip` (`gzip`, optional) are feature-gated Cargo features. `Compression::None` (the default) advertises `Accept-Encoding: identity` and accepts only uncompressed responses and session frames, so builds that do not need compression can disable default codec features.
 - **Explicit teardown**: Call `client.close()` on shutdown to abort active sessions and in-flight requests and close pooled connections immediately.
 - **TLS**: TLS settings moved into `TlsConfig` (`S2Config::with_tls(...)`). For HTTPS endpoints, `s2-sdk` now resolves a rustls `CryptoProvider` automatically (explicit `TlsConfig` provider -> process-global `CryptoProvider::install_default()` -> compile-time feature fallback), so callers no longer need a manual `install_default()` workaround when both `aws-lc-rs` and `ring` are present in a workspace.
 
@@ -19,7 +20,7 @@ Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specif
   - `S2Stream::read_session` now yields individual `SequencedRecord`s; use `S2Stream::read_batch_session` if you want whole non-empty `ReadBatch`es.
   - Both methods are synchronous, return `Result<_, ReadError>` (validating options and client state without sending a request until the first pull), and expose an inherent `.next().await` method so you do not need `StreamExt`.
   - Both accept `impl Into<ReadInput>` (so a `ReadStart` can be passed directly) and share `ReadInput::with_retry_policy(ReadRetryPolicy::Budgeted | ReadRetryPolicy::Unbounded)`.
-  - `ReadSession::next_seq_num()` / `ReadBatchSession::next_seq_num()` track delivered progress cleanly across reconnects and reopens; `.until_caught_up()` replaces out-of-band catch-up futures.
+  - `ReadSession::next_seq_num()` / `ReadBatchSession::next_seq_num()` track delivered progress cleanly across reconnects and reopens; `.until_caught_up()` replaces out-of-band catch-up futures, and `.next_event()` exposes opt-in heartbeat frames alongside records/batches.
 - **Removal of `ReadInput::with_ignore_command_records`**:
   - Server reads always return command records (`fence`, `trim`, and any future commands). Filter them client-side with `!record.is_command()` **after** advancing your resume cursor (`seq_num + 1` or `session.next_seq_num()`). Filtering before advancing your cursor can stall on command-only batches, and skipping the filter can pass command payloads to application decoders.
 - **Non-zero read limits (`0.54.0+`)**:
@@ -46,7 +47,7 @@ Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specif
 ## Error Types
 
 - `ClientError`, `ProducerError`, and `AppendConditionFailed` (as well as `0.50`–`0.52`'s `AppendSessionError` and `ReadSessionError`) were replaced by four flat error types: `RequestError`, `ReadError`, `AppendError`, and `ValidationError` (all convertible into a unified `S2Error`).
-- Use `.is_retryable()`, `.has_no_side_effects()`, `.server_error()`, `.error_code()`, `.has_error_code(...)`, and `.root_cause()` on errors instead of matching transport internals.
+- Use `.is_retryable()`, `.has_no_side_effects()`, `.server_error()`, `.error_code()`, `.has_error_code(...)`, and `.root_cause()` on errors instead of matching transport internals. For downstream test fixtures, use `ServerError::from_error_code(code, message)` to pair recognized `ErrorCode`s with their defined HTTP status automatically.
 
 ## `s2-testcontainers`
 
