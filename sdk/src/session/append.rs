@@ -1354,7 +1354,8 @@ impl AppendSession {
     ///
     /// Matches the error returned by [`close`](Self::close) and exposed via
     /// [`SessionClosedError::failure`]. Returns `None` while the session is open, while closing
-    /// cleanly, or after a clean close or idle abort. Retained after the session closes.
+    /// cleanly, or after a clean close or idle abort; check [`is_open`](Self::is_open) to test
+    /// whether the session can still accept new batches. Retained after the session closes.
     #[must_use]
     pub fn failure(&self) -> Option<AppendError> {
         self.shared.failure()

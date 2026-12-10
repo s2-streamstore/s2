@@ -355,7 +355,8 @@ impl Producer {
     ///
     /// Matches the error returned by [`close`](Self::close) and exposed via
     /// [`SessionClosedError::failure`](crate::error::SessionClosedError::failure). Returns `None`
-    /// while the producer is open, while closing cleanly, or after a clean close or idle abort.
+    /// while the producer is open, while closing cleanly, or after a clean close or idle abort;
+    /// check [`is_open`](Self::is_open) to test whether the producer can still accept new records.
     /// Retained after the producer closes.
     #[must_use]
     pub fn failure(&self) -> Option<AppendError> {
