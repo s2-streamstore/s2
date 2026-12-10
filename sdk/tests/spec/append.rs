@@ -3080,35 +3080,33 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
     let stream = srv.stream(no_retry_config());
     let rt = tokio::runtime::Handle::current();
 
-    // 1. Re-entrant waiter waker that synchronously blocks on `Producer::flush()` when a
-    //    `RecordPermit::submit` shrinks capacity and pushes the first command into an empty queue
-    //    while the worker is parked. `PostLock::finish` must notify the worker BEFORE waking
-    //    capacity waiters so `flush()` does not deadlock behind a suppressed `FlushCut` wake.
-    let prod = Arc::new(
+    // 1. Re-entrant waiter waker that synchronously blocks on `AppendSession::flush()` when a
+    //    `BatchPermit::submit` shrinks capacity and queues a batch while the worker is parked.
+    //    Because `AppendSession::flush()` enqueues nothing, `PostLock::finish` must dispatch
+    //    `task_notify` BEFORE waking capacity waiters or `flush()` will deadlock.
+    let session = Arc::new(
         stream
-            .producer(
-                ProducerConfig::new()
-                    .with_linger(Duration::from_secs(60))
-                    .with_max_unacked_bytes(2 * ONE_MIB),
-            )
+            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(2 * ONE_MIB))
             .unwrap(),
     );
     // Warm up the session worker deterministically so it is already live and parked idle.
-    drop(prod.submit(AppendRecord::new("warmup")).await.unwrap());
-    prod.flush().await.unwrap();
-    let p1 = prod.reserve(ONE_MIB).await.unwrap();
-    let p2 = prod.reserve(ONE_MIB).await.unwrap();
+    drop(session.submit(AppendRecord::new("warmup")).await.unwrap());
+    session.flush().await.unwrap();
+    let p1 = session.reserve(ONE_MIB).await.unwrap();
+    let p2 = session.reserve(ONE_MIB).await.unwrap();
 
-    let mut waiter = Box::pin(prod.reserve(64));
+    let mut waiter = Box::pin(session.reserve(64));
     let flush_ran = Arc::new(AtomicBool::new(false));
     let (waker, woken, _) = inspect_waker({
-        let prod = prod.clone();
+        let session = session.clone();
         let rt = rt.clone();
         let flush_ran = flush_ran.clone();
         move || {
-            rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), prod.flush()).await })
-                .expect("re-entrant flush inside waiter waker must not strand worker wake")
-                .unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), session.flush()).await
+            })
+            .expect("re-entrant flush inside waiter waker must not strand worker wake")
+            .unwrap();
             flush_ran.store(true, Ordering::SeqCst);
         }
     });
@@ -3122,27 +3120,23 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
         .unwrap();
     assert!(woken.load(Ordering::SeqCst));
     assert!(flush_ran.load(Ordering::SeqCst));
-    assert_eq!(ticket.await.unwrap().seq_num, 1);
+    assert_eq!(ticket.await.unwrap().start.seq_num, 1);
     drop(waiter);
     drop(p2);
-    prod.close().await.unwrap();
+    session.close().await.unwrap();
 
     // 2. Panicking waiter waker also cannot drop the worker wake.
-    let prod = Arc::new(
+    let session = Arc::new(
         stream
-            .producer(
-                ProducerConfig::new()
-                    .with_linger(Duration::from_secs(60))
-                    .with_max_unacked_bytes(2 * ONE_MIB),
-            )
+            .append_session(AppendSessionConfig::new().with_max_unacked_bytes(2 * ONE_MIB))
             .unwrap(),
     );
-    drop(prod.submit(AppendRecord::new("warmup")).await.unwrap());
-    prod.flush().await.unwrap();
-    let p1 = prod.reserve(ONE_MIB).await.unwrap();
-    let p2 = prod.reserve(ONE_MIB).await.unwrap();
+    drop(session.submit(AppendRecord::new("warmup")).await.unwrap());
+    session.flush().await.unwrap();
+    let p1 = session.reserve(ONE_MIB).await.unwrap();
+    let p2 = session.reserve(ONE_MIB).await.unwrap();
 
-    let mut waiter = Box::pin(prod.reserve(64));
+    let mut waiter = Box::pin(session.reserve(64));
     let (panic_waker, _, _) = inspect_waker(|| {
         panic!("intentional waiter waker panic");
     });
@@ -3154,14 +3148,14 @@ async fn spec_a4a_a7_reentrant_permit_waiter_waker_does_not_strand_worker_wake()
     }));
     assert!(submit_res.is_err());
 
-    tokio::time::timeout(Duration::from_secs(2), prod.flush())
+    tokio::time::timeout(Duration::from_secs(2), session.flush())
         .await
-        .expect("worker must still drain and flush record even if waiter waker panicked")
+        .expect("worker must still drain and flush batch even if waiter waker panicked")
         .unwrap();
-    assert_eq!(prod.state().acked_records, 2);
+    assert_eq!(session.state().acked_batches, 2);
     drop(waiter);
     drop(p2);
-    prod.close().await.unwrap();
+    session.close().await.unwrap();
 }
 
 // spec: r1 A6, A7, C11

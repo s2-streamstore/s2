@@ -160,16 +160,21 @@ impl<T> SubmitTicket<T> {
             registered_waker: false,
         }
     }
+
+    fn clear_waker(&mut self) {
+        if self.registered_waker {
+            self.registered_waker = false;
+            let _ = self.slot.waker.take();
+        }
+    }
 }
 
 impl<T> Drop for SubmitTicket<T> {
     fn drop(&mut self) {
-        if self.registered_waker {
-            // Unregister any stored waker before `self.slot` drops and flips
-            // `TicketSender::is_abandoned()` to `true`, so the session worker never holds or drops
-            // a cancelled ticket's waker across RTT or during early pruning.
-            let _ = self.slot.waker.take();
-        }
+        // Unregister any stored waker before `self.slot` drops and flips
+        // `TicketSender::is_abandoned()` to `true`, so the session worker never holds or drops
+        // a cancelled ticket's waker across RTT or during early pruning.
+        self.clear_waker();
     }
 }
 
@@ -180,10 +185,7 @@ impl<T: Clone> Future for SubmitTicket<T> {
         let this = self.get_mut();
         if let Some(res) = this.slot.read_outcome() {
             this.done = true;
-            if this.registered_waker {
-                this.registered_waker = false;
-                let _ = this.slot.waker.take();
-            }
+            this.clear_waker();
             return Poll::Ready(res);
         }
         this.slot.waker.register(cx.waker());
@@ -191,8 +193,7 @@ impl<T: Clone> Future for SubmitTicket<T> {
         match this.slot.read_outcome() {
             Some(res) => {
                 this.done = true;
-                this.registered_waker = false;
-                let _ = this.slot.waker.take();
+                this.clear_waker();
                 Poll::Ready(res)
             }
             None => Poll::Pending,
@@ -270,7 +271,6 @@ impl AppendSessionConfig {
 // Single-mutex session state, RAII permits, and PostLock wake discipline
 // ---------------------------------------------------------------------------
 
-#[inline]
 fn catch_first_panic(first_panic: &mut Option<Box<dyn std::any::Any + Send>>, f: impl FnOnce()) {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         && first_panic.is_none()
@@ -279,7 +279,6 @@ fn catch_first_panic(first_panic: &mut Option<Box<dyn std::any::Any + Send>>, f:
     }
 }
 
-#[inline]
 fn resume_if_not_panicking(first_panic: Option<Box<dyn std::any::Any + Send>>) {
     if let Some(payload) = first_panic
         && !std::thread::panicking()
@@ -290,7 +289,7 @@ fn resume_if_not_panicking(first_panic: Option<Box<dyn std::any::Any + Send>>) {
 
 enum DeferredWorker {
     Spawn(Box<PendingWorker>),
-    Drop(Box<PendingWorker>),
+    Discard(Box<PendingWorker>),
 }
 
 /// Deferred notifications and worker lifecycle transitions collected while mutating
@@ -315,20 +314,20 @@ impl PostLock {
         shared: &SessionShared,
         first_panic: &mut Option<Box<dyn std::any::Any + Send>>,
     ) {
-        let drop_worker = match self.worker {
+        let discard_worker = match self.worker {
             Some(DeferredWorker::Spawn(worker)) => {
                 catch_first_panic(first_panic, || worker.spawn());
                 None
             }
-            Some(DeferredWorker::Drop(worker)) => Some(worker),
+            Some(DeferredWorker::Discard(worker)) => Some(worker),
             None => None,
         };
         if self.cancel_abort {
             catch_first_panic(first_panic, || shared.abort_token.cancel());
         }
-        // Always wake the session worker BEFORE invoking caller-supplied wakers
-        // (`permit_waiters`, `progress`, or ticket `wakers`), so a re-entrant or panicking
-        // waiter waker cannot strand a worker notification (`A7`, `C11`).
+        // Dispatch `notify_task` BEFORE waking `permit_waiters`, `progress`, or ticket `wakers`,
+        // so a re-entrant or panicking caller waker cannot strand a queued-work wakeup (`A7`,
+        // `C11`).
         if self.notify_task {
             catch_first_panic(first_panic, || shared.task_notify.notify_one());
         }
@@ -343,7 +342,7 @@ impl PostLock {
         for waker in self.wakers {
             catch_first_panic(first_panic, || waker.wake());
         }
-        if let Some(worker) = drop_worker {
+        if let Some(worker) = discard_worker {
             catch_first_panic(first_panic, || drop(worker));
         }
     }
@@ -698,7 +697,7 @@ impl SessionMutexState {
         self.permits.reject_waiters(post);
         if let Some(worker) = self.pending_worker.take() {
             debug_assert!(post.worker.is_none());
-            post.worker = Some(DeferredWorker::Drop(worker));
+            post.worker = Some(DeferredWorker::Discard(worker));
         }
     }
 
@@ -861,7 +860,7 @@ impl SessionShared {
         let mut guard = self.lock();
         if let Some(worker) = guard.drop_worker.take() {
             debug_assert!(post.worker.is_none());
-            post.worker = Some(DeferredWorker::Drop(worker));
+            post.worker = Some(DeferredWorker::Discard(worker));
         }
         f(&mut guard.state, post)
     }
@@ -1264,7 +1263,7 @@ impl SessionShared {
             if !state.phase.is_sealed() {
                 if let Some(worker) = state.seal_aborted(|| self.aborted_err(reason)) {
                     debug_assert!(post.worker.is_none());
-                    post.worker = Some(DeferredWorker::Drop(worker));
+                    post.worker = Some(DeferredWorker::Discard(worker));
                 }
                 post.cancel_abort = true;
             }
@@ -1660,9 +1659,10 @@ fn encode_append_batch(
 
 enum BatchSettlement {
     Session(Option<TicketSender<AppendAck>>),
-    /// Sparse live `(record_index_in_batch, sender)` entries; records whose ticket was already
-    /// dropped before batching are pruned immediately outside locks so ticketless `flush()`
-    /// workloads retain zero ticket memory across RTT and settle in O(1) under the mutex.
+    /// Sparse live `(record_index_in_batch, sender)` entries; records whose ticket was dropped
+    /// before batching are pruned immediately outside locks, so batches whose tickets were all
+    /// dropped before batching retain zero ticket memory across RTT and settle in O(1) under
+    /// `SessionShared::state`.
     Producer(Vec<(u16, TicketSender<RecordAck>)>),
 }
 
@@ -1827,7 +1827,6 @@ impl ProducerBatcher {
     }
 
     fn publish_err(&mut self, err: Arc<AppendError>, wakers: &mut Vec<Waker>) {
-        self.acc.clear();
         let senders = std::mem::take(&mut self.senders);
         if !senders.is_empty() {
             BatchSettlement::Producer(senders).publish_err(err, wakers);
@@ -2293,7 +2292,7 @@ impl AppendSessionTask {
             batcher.publish_err(closed_err.clone(), &mut wakers);
         }
 
-        for cmd in self.unsettled_commands.drain(..).chain(queued) {
+        for cmd in self.unsettled_commands.iter().chain(&queued) {
             match cmd {
                 SessionCommand::Batch(sub) => {
                     wakers.extend(sub.ack_tx.publish_with(|| Err(closed_err.clone())));
@@ -2311,6 +2310,15 @@ impl AppendSessionTask {
         catch_first_panic(&mut first_panic, || {
             self.shared.finish(acked, session_failure);
         });
+
+        // Drop queued caller-owned buffers only after capacity waiters, tickets, and `finish`
+        // have all been notified so buffer destructors cannot deadlock or discard wakeups.
+        if let Some(ref mut batcher) = self.batcher {
+            batcher.acc.clear();
+        }
+        self.unsettled_commands.clear();
+        drop(queued);
+
         resume_if_not_panicking(first_panic);
     }
 
@@ -3072,6 +3080,7 @@ mod tests {
         assert!((&mut t0).now_or_never().is_some());
     }
 
+    // spec: r1 A6, C11
     #[test]
     fn abandoned_ticket_skips_publication_and_drops_registered_waker_unlocked() {
         use super::{SubmitTicket, ticket_channel};
@@ -3159,6 +3168,7 @@ mod tests {
         drop(tx);
     }
 
+    // spec: r1 A4a, A7, C11
     #[test]
     fn post_lock_dispatches_worker_notify_before_permit_waiters() {
         use crate::types::AppendRecord;
@@ -3206,8 +3216,8 @@ mod tests {
         let mut waiter_cx = Context::from_waker(&waiter_waker);
         assert!(waiter.as_mut().poll(&mut waiter_cx).is_pending());
 
-        // Submitting a smaller record shrinks `p1` (making `waiter` eligible) AND pushes the
-        // first command into an empty `state.commands` queue.
+        // Submitting a smaller record shrinks `p1` (making `waiter` eligible) AND queues a
+        // command for the session worker.
         let rec = AppendRecord::new("small");
         let metered = rec.metered_bytes();
         let _ticket = p1.accept_record(rec, metered).unwrap();
@@ -3249,10 +3259,32 @@ mod tests {
         assert_eq!(batcher.next_senders_cap, 3);
         assert_eq!(batcher.senders.capacity(), 0);
 
-        // Batch 1: all 3 tickets dropped before push -> zero `senders` allocated and zero live
-        // ticket entries retained while preserving `ack_count() == 3`.
+        // Next live push reuses `next_senders_cap == 3` via `reserve_exact` on batch 1.
         for i in 0..3 {
             let rec = AppendRecord::new(format!("b1-r{i}"));
+            let metered = rec.metered_bytes();
+            let (ack_tx, slot) = ticket_channel();
+            kept_slots.push(slot);
+            batcher.push(
+                ProducerSubmit {
+                    record: rec,
+                    metered_bytes: metered,
+                    match_seq_num: None,
+                    ack_tx,
+                },
+                &mut inflight,
+                s2s::CompressionAlgorithm::None,
+            );
+            if i == 0 {
+                assert_eq!(batcher.senders.capacity(), 3);
+            }
+        }
+        assert_eq!(batcher.next_senders_cap, 3);
+
+        // Batch 2: all 3 tickets dropped before push -> zero `senders` allocated and zero live
+        // ticket entries retained while preserving `ack_count() == 3`.
+        for i in 0..3 {
+            let rec = AppendRecord::new(format!("b2-r{i}"));
             let metered = rec.metered_bytes();
             let (ack_tx, slot) = ticket_channel();
             drop(slot);
@@ -3269,9 +3301,9 @@ mod tests {
         }
         assert_eq!(batcher.next_senders_cap, 0);
 
-        // Batch 2: only middle ticket (index 1) stays live -> sparse entry `(1, tx)`.
+        // Batch 3: only middle ticket (index 1) stays live -> sparse entry `(1, tx)`.
         for i in 0..3 {
-            let rec = AppendRecord::new(format!("b2-r{i}"));
+            let rec = AppendRecord::new(format!("b3-r{i}"));
             let metered = rec.metered_bytes();
             let (ack_tx, slot) = ticket_channel();
             if i == 1 {
@@ -3291,7 +3323,7 @@ mod tests {
             );
         }
 
-        assert_eq!(inflight.len(), 3);
+        assert_eq!(inflight.len(), 4);
         for batch in &inflight {
             // 3 records * (8 overhead + 5 byte body "bX-rY") = 39 metered bytes.
             assert_eq!(batch.metered_bytes, 39);
@@ -3304,12 +3336,19 @@ mod tests {
         }
         match &inflight[1].settlement {
             BatchSettlement::Producer(senders) => {
+                assert_eq!(senders.len(), 3);
+                assert_eq!(senders.capacity(), 3);
+            }
+            BatchSettlement::Session(_) => panic!("expected producer settlement"),
+        }
+        match &inflight[2].settlement {
+            BatchSettlement::Producer(senders) => {
                 assert!(senders.is_empty());
                 assert_eq!(senders.capacity(), 0);
             }
             BatchSettlement::Session(_) => panic!("expected producer settlement"),
         }
-        match &inflight[2].settlement {
+        match &inflight[3].settlement {
             BatchSettlement::Producer(senders) => {
                 assert_eq!(senders.len(), 1);
                 assert_eq!(senders[0].0, 1);
@@ -3811,6 +3850,7 @@ mod tests {
         assert_eq!(shared.unacked_bytes(), 0);
     }
 
+    // spec: r1 A6, A7, C11
     #[test]
     fn post_lock_and_close_session_complete_remaining_wakes_if_a_waiter_panics() {
         use crate::types::{AppendInput, AppendRecord};
@@ -3934,9 +3974,9 @@ mod tests {
         );
     }
 
-    // spec: r1 A4c, C11
+    // spec: r1 A4c, A6, A7, C11
     #[test]
-    fn close_session_wakes_capacity_waiters_before_dropping_queued_buffers() {
+    fn close_session_wakes_waiters_and_tickets_before_dropping_queued_buffers() {
         use crate::types::{AppendInput, AppendRecord};
 
         struct CountWake(AtomicUsize);
@@ -3946,44 +3986,63 @@ mod tests {
             }
         }
 
-        struct AssertWaiterWokenOnDrop {
+        struct AssertWokenOnDrop {
             data: Vec<u8>,
             waiter_wakes: Arc<CountWake>,
+            ticket_wakes: Arc<CountWake>,
+            shared: Arc<SessionShared>,
             saw_woken: Arc<AtomicBool>,
         }
-        impl AsRef<[u8]> for AssertWaiterWokenOnDrop {
+        impl AsRef<[u8]> for AssertWokenOnDrop {
             fn as_ref(&self) -> &[u8] {
                 &self.data
             }
         }
-        impl Drop for AssertWaiterWokenOnDrop {
+        impl Drop for AssertWokenOnDrop {
             fn drop(&mut self) {
                 assert_eq!(
                     self.waiter_wakes.0.load(Ordering::SeqCst),
                     1,
                     "A4c: parked capacity waiter must be woken before queued buffer destructors run"
                 );
+                assert_eq!(
+                    self.ticket_wakes.0.load(Ordering::SeqCst),
+                    1,
+                    "A6: parked ticket must be woken before queued buffer destructors run"
+                );
+                assert!(
+                    self.shared.is_finished(),
+                    "A7: session finish must be published before queued buffer destructors run"
+                );
                 self.saw_woken.store(true, Ordering::SeqCst);
             }
         }
 
         let waiter_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let ticket_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
         let saw_woken = Arc::new(AtomicBool::new(false));
-        let rec = AppendRecord::new(bytes::Bytes::from_owner(AssertWaiterWokenOnDrop {
+        let probe_len = AppendInput::new([AppendRecord::new(vec![b'x'; 32])]).metered_bytes();
+        let shared = test_shared(probe_len);
+        let rec = AppendRecord::new(bytes::Bytes::from_owner(AssertWokenOnDrop {
             data: vec![b'x'; 32],
             waiter_wakes: waiter_wakes.clone(),
+            ticket_wakes: ticket_wakes.clone(),
+            shared: shared.clone(),
             saw_woken: saw_woken.clone(),
         }));
         let batch = AppendInput::new([rec]);
-        let batch_bytes = batch.metered_bytes();
 
-        let shared = test_shared(batch_bytes);
         let mut task = test_task(shared.clone(), None);
-        let ticket = shared
+        let mut ticket = shared
             .submit_batch(batch)
             .now_or_never()
             .expect("queued batch resolves")
             .expect("queued batch accepted");
+        assert!(
+            std::pin::Pin::new(&mut ticket)
+                .poll(&mut Context::from_waker(&Waker::from(ticket_wakes.clone())))
+                .is_pending()
+        );
 
         // Park a capacity waiter behind the full budget.
         let mut waiter = Box::pin(shared.reserve(1));
@@ -3998,7 +4057,7 @@ mod tests {
 
         assert!(
             saw_woken.load(Ordering::SeqCst),
-            "queued buffer destructor must run after waking parked capacity waiter"
+            "queued buffer destructor must run after waking capacity waiters, tickets, and finish"
         );
         assert!(matches!(
             waiter.as_mut().now_or_never(),
