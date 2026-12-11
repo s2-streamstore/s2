@@ -83,7 +83,7 @@ tabled = "0.22"
 tempfile = "3.27"
 testcontainers = { version = "0.28", default-features = false, features = ["aws-lc-rs"] }
 thiserror = "2.0"
-tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 tokio = "1.53"
 tokio-stream = "0.1"
 tokio-util = "0.7.20"
