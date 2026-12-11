@@ -44,8 +44,6 @@ pub struct AwsS3ExportSetup {
     /// The role's trust policy must require it in an `sts:ExternalId` condition.
     /// It is the same for every basin of the account, and is not a secret.
     pub external_id: String,
-    /// Suggested key prefix.
-    pub recommended_prefix: String,
 }
 
 /// What is needed to set up an export of the basin, per kind of destination.
