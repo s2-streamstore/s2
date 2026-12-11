@@ -242,6 +242,32 @@ impl S2 {
         })
     }
 
+    /// Return a clone of this client authenticating with a different access token while sharing
+    /// the same underlying connection pool and [`close`](Self::close) lifecycle.
+    ///
+    /// All other settings (such as endpoints, timeouts, compression, and retry settings) keep
+    /// this client's values. Handles and sessions subsequently opened from the returned client
+    /// inherit the new access token; sibling handles and already-opened sessions keep their own
+    /// access tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `access_token` is empty or contains characters invalid in
+    /// an HTTP header value.
+    pub fn with_access_token(
+        &self,
+        access_token: impl AsRef<str>,
+    ) -> Result<Self, ValidationError> {
+        let base = self.base.with_access_token(
+            access_token.as_ref(),
+            OpScope::account("S2::with_access_token", true),
+        )?;
+        Ok(Self {
+            base,
+            ..self.clone()
+        })
+    }
+
     /// Close the client, aborting all active sessions and in-flight requests and terminating all
     /// connections without waiting for the server.
     ///

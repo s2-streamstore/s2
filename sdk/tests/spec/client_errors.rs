@@ -2952,6 +2952,84 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     hold_read_gate.notify_waiters();
 }
 
+// spec: r1 C12, C13
+#[tokio::test]
+async fn spec_c13_with_access_token_shares_pool_lifecycle_and_isolates_tokens() {
+    let (basin_name, stream_name) = test_basin_and_stream();
+    let seen_auth: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_auth_srv = seen_auth.clone();
+
+    let server = MockH2Server::start(move |_conn_id, req, respond| {
+        let seen_auth = seen_auth_srv.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            seen_auth.lock().unwrap().push((path.clone(), auth));
+
+            if path == "/v1/basins" {
+                send_json(respond, 200, r#"{"basins":[],"has_more":false}"#);
+            } else if path.ends_with("/records/tail") {
+                send_json(respond, 200, r#"{"tail":{"seq_num":42,"timestamp":1000}}"#);
+            } else if path.ends_with("/records") {
+                if let Some(mut s2s) = S2sResponder::open(respond) {
+                    s2s.send_regular(&proto_read_batch(0, 1), false, true);
+                }
+            } else {
+                send_json(respond, 404, r#"{"code":"not_found","message":"nope"}"#);
+            }
+        }
+    })
+    .await;
+
+    let base_s2 = server.client(RetryConfig::new().with_max_attempts(1));
+    let sibling_stream = base_s2
+        .basin(basin_name.clone())
+        .stream(stream_name.clone());
+    let derived_s2 = base_s2.with_access_token("derived-token").unwrap();
+
+    base_s2.list_basins(ListBasinsInput::new()).await.unwrap();
+    derived_s2
+        .list_basins(ListBasinsInput::new())
+        .await
+        .unwrap();
+    let mut rs = derived_s2
+        .basin(basin_name)
+        .stream(stream_name.clone())
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
+        .unwrap();
+    assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
+    assert!(rs.next().await.is_none());
+    assert_eq!(sibling_stream.check_tail().await.unwrap().seq_num, 42);
+
+    assert_eq!(
+        *seen_auth.lock().unwrap(),
+        vec![
+            ("/v1/basins".to_string(), "Bearer test-token".to_string()),
+            ("/v1/basins".to_string(), "Bearer derived-token".to_string()),
+            (
+                format!("/v1/streams/{stream_name}/records"),
+                "Bearer derived-token".to_string(),
+            ),
+            (
+                format!("/v1/streams/{stream_name}/records/tail"),
+                "Bearer test-token".to_string(),
+            ),
+        ]
+    );
+    assert_eq!(server.connection_count(), 1);
+
+    derived_s2.close();
+    assert!(matches!(
+        base_s2.list_basins(ListBasinsInput::new()).await,
+        Err(RequestError::ClientClosed(_))
+    ));
+}
+
 // spec: r1 C13b
 #[tokio::test]
 async fn spec_c13b_draining_buffered_data_does_not_postpone_keepalive_ping() {
