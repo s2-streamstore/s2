@@ -1222,33 +1222,66 @@ fn read_bounded(
     Ok(Bytes::from(decompressed))
 }
 
-fn decompress_single(
+fn parse_content_encoding_token(
     encoding: &str,
-    bytes: Bytes,
-    max_bytes: usize,
     allowed: Compression,
-) -> Result<Bytes, HttpError> {
+) -> Result<Compression, HttpError> {
     if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
-        return Ok(bytes);
+        return Ok(Compression::None);
     }
     match allowed {
         #[cfg(feature = "gzip")]
-        Compression::Gzip if encoding.eq_ignore_ascii_case("gzip") => read_bounded(
+        Compression::Gzip if encoding.eq_ignore_ascii_case("gzip") => Ok(Compression::Gzip),
+        #[cfg(feature = "zstd")]
+        Compression::Zstd if encoding.eq_ignore_ascii_case("zstd") => Ok(Compression::Zstd),
+        _ => Err(HttpError::ResponseCompression(
+            "unsupported content-encoding".to_owned(),
+        )),
+    }
+}
+
+fn for_each_content_encoding(
+    headers: &HeaderMap,
+    allowed: Compression,
+    mut f: impl FnMut(Compression) -> Result<(), HttpError>,
+) -> Result<(), HttpError> {
+    for raw in headers.get_all(CONTENT_ENCODING).iter().rev() {
+        let s = raw.to_str().map_err(|e| {
+            HttpError::ResponseCompression(format!("invalid content-encoding: {e}"))
+        })?;
+        for part in s.rsplit(',') {
+            let encoding = parse_content_encoding_token(part.trim(), allowed)?;
+            f(encoding)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_content_encoding(headers: &HeaderMap, allowed: Compression) -> Result<(), HttpError> {
+    for_each_content_encoding(headers, allowed, |_| Ok(()))
+}
+
+fn decompress_single(
+    encoding: Compression,
+    bytes: Bytes,
+    max_bytes: usize,
+) -> Result<Bytes, HttpError> {
+    match encoding {
+        Compression::None => {
+            let _ = max_bytes;
+            Ok(bytes)
+        }
+        #[cfg(feature = "gzip")]
+        Compression::Gzip => read_bounded(
             compression::GzipDecoder::new(bytes.as_ref()),
             bytes.len().saturating_mul(2),
             max_bytes,
         ),
         #[cfg(feature = "zstd")]
-        Compression::Zstd if encoding.eq_ignore_ascii_case("zstd") => {
+        Compression::Zstd => {
             let decoder = compression::ZstdDecoder::new(bytes.as_ref())
                 .map_err(|e| HttpError::ResponseCompression(e.to_string()))?;
             read_bounded(decoder, bytes.len().saturating_mul(2), max_bytes)
-        }
-        _ => {
-            let _ = max_bytes;
-            Err(HttpError::ResponseCompression(
-                "unsupported content-encoding".to_owned(),
-            ))
         }
     }
 }
@@ -1259,14 +1292,10 @@ fn decompress_body(
     max_bytes: usize,
     allowed: Compression,
 ) -> Result<Bytes, HttpError> {
-    for raw in headers.get_all(CONTENT_ENCODING).iter().rev() {
-        let s = raw.to_str().map_err(|e| {
-            HttpError::ResponseCompression(format!("invalid content-encoding: {e}"))
-        })?;
-        for part in s.rsplit(',') {
-            bytes = decompress_single(part.trim(), bytes, max_bytes, allowed)?;
-        }
-    }
+    for_each_content_encoding(headers, allowed, |encoding| {
+        bytes = decompress_single(encoding, std::mem::take(&mut bytes), max_bytes)?;
+        Ok(())
+    })?;
     Ok(bytes)
 }
 
@@ -2215,6 +2244,7 @@ async fn execute_unary_on_stream(
 
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
+        validate_content_encoding(&parts.headers, compression)?;
         let collect_res = with_deadline(
             deadline,
             drive_with_upload(
