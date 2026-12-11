@@ -14,6 +14,9 @@ use s2_lite::handlers::v1::{
         __path_create_basin, __path_delete_basin, __path_ensure_basin, __path_get_basin_config,
         __path_list_basins, __path_reconfigure_basin,
     },
+    exports::{
+        __path_configure_export, __path_disable_export, __path_get_export, __path_get_export_setup,
+    },
     locations::{__path_get_default_location, __path_list_locations, __path_set_default_location},
     metrics::{__path_account_metrics, __path_basin_metrics, __path_stream_metrics},
     network_policies::{
@@ -53,6 +56,7 @@ use utoipa::{
     tags(
         (name = paths::metrics::TAG, description = paths::metrics::DESCRIPTION),
         (name = paths::basins::TAG, description = paths::basins::DESCRIPTION),
+        (name = paths::exports::TAG, description = paths::exports::DESCRIPTION),
         (name = paths::access_tokens::TAG, description = paths::access_tokens::DESCRIPTION),
         (name = paths::network_policies::TAG, description = paths::network_policies::DESCRIPTION),
         (name = paths::locations::TAG, description = paths::locations::DESCRIPTION),
@@ -78,6 +82,11 @@ use utoipa::{
         ensure_basin,
         delete_basin,
         reconfigure_basin,
+        // Export ops
+        get_export_setup,
+        get_export,
+        configure_export,
+        disable_export,
         // Access token ops
         list_access_tokens,
         issue_access_token,

@@ -132,6 +132,8 @@ pub enum Operation {
     CreateNetworkPolicy = 26,
     GetNetworkPolicy = 27,
     DeleteNetworkPolicy = 28,
+    GetBasinExport = 29,
+    ConfigureBasinExport = 30,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
