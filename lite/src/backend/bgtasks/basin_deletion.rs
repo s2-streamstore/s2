@@ -577,7 +577,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !task.is_finished() {
                 backend.db.flush().await.unwrap();
-                tokio::task::yield_now().await;
+                // Advance the paused clock so a stuck task trips the timeout
+                // instead of spinning forever on yield_now.
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
             task.await.unwrap()
         })
@@ -597,14 +599,21 @@ mod tests {
             .unwrap();
         let backend = Backend::new(db, ByteSize::mib(10));
 
-        let racing_basin = BasinName::from_str("racing-basin").unwrap();
-        let only_stream_basin = BasinName::from_str("only-stream-basin").unwrap();
-        let empty_basin = BasinName::from_str("empty-basin").unwrap();
+        // Fill all CONCURRENCY slots with basins whose first stream vanishes
+        // mid-tick so `queued_empty_basin` cannot start until a racing basin
+        // finishes without aborting the tick.
+        let racing_basins: Vec<BasinName> = (0..super::CONCURRENCY)
+            .map(|i| BasinName::from_str(&format!("basin-{i:02}")).unwrap())
+            .collect();
+        let queued_empty_basin = BasinName::from_str("zzz-empty-basin").unwrap();
         let vanished_stream = StreamName::from_str("stream-a").unwrap();
         let remaining_stream = StreamName::from_str("stream-b").unwrap();
 
         let mut batch = slatedb::WriteBatch::new();
-        for basin in [&racing_basin, &only_stream_basin, &empty_basin] {
+        for basin in racing_basins
+            .iter()
+            .chain(std::iter::once(&queued_empty_basin))
+        {
             batch.put(
                 kv::basin_meta::ser_key(basin),
                 kv::basin_meta::ser_value(&basin_meta(Some(Timestamp::now()))),
@@ -614,64 +623,82 @@ mod tests {
                 kv::basin_deletion_pending::ser_value(&StreamNameStartAfter::default()),
             );
         }
-        for (basin, stream) in [
-            (&racing_basin, &vanished_stream),
-            (&racing_basin, &remaining_stream),
-            (&only_stream_basin, &vanished_stream),
-        ] {
+        for basin in &racing_basins {
             batch.put(
-                kv::stream_meta::ser_key(basin, stream),
+                kv::stream_meta::ser_key(basin, &vanished_stream),
                 kv::stream_meta::ser_value(&stream_meta(None)),
             );
             batch.put(
-                kv::stream_id_mapping::ser_key(StreamId::new(basin, stream)),
-                kv::stream_id_mapping::ser_value(basin, stream),
+                kv::stream_id_mapping::ser_key(StreamId::new(basin, &vanished_stream)),
+                kv::stream_id_mapping::ser_value(basin, &vanished_stream),
             );
         }
+        batch.put(
+            kv::stream_meta::ser_key(&racing_basins[0], &remaining_stream),
+            kv::stream_meta::ser_value(&stream_meta(None)),
+        );
+        batch.put(
+            kv::stream_id_mapping::ser_key(StreamId::new(&racing_basins[0], &remaining_stream)),
+            kv::stream_id_mapping::ser_value(&racing_basins[0], &remaining_stream),
+        );
         backend.db.write(batch).await.unwrap();
         backend.db.flush().await.unwrap();
 
-        // Delete stream-a in memory without flushing yet: scan_streams (Remote)
-        // still observes it as live, while start_streamer's snapshot sees it
-        // removed once flushed and returns StreamNotFound.
-        backend
-            .db
-            .delete(kv::stream_meta::ser_key(&racing_basin, &vanished_stream))
-            .await
-            .unwrap();
-        backend
-            .db
-            .delete(kv::stream_meta::ser_key(
-                &only_stream_basin,
+        // Finalize stream-a in memory without flushing yet: scan_streams
+        // (Remote) still observes it as live, while start_streamer's snapshot
+        // sees it removed once flushed and returns StreamNotFound.
+        let mut delete_batch = slatedb::WriteBatch::new();
+        for basin in &racing_basins {
+            delete_batch.delete(kv::stream_meta::ser_key(basin, &vanished_stream));
+            delete_batch.delete(kv::stream_id_mapping::ser_key(StreamId::new(
+                basin,
                 &vanished_stream,
-            ))
-            .await
-            .unwrap();
+            )));
+        }
+        backend.db.write(delete_batch).await.unwrap();
+        let delete_seq = backend.db.snapshot().unwrap().seq();
 
         let tick = tokio::spawn(backend.clone().tick_basin_deletion());
-        // With start_paused = true, advancing the clock waits until the spawned
-        // tick has scanned durable state and parked awaiting durability.
+        // With start_paused = true, advancing the clock waits until all
+        // CONCURRENCY racing basins have scanned durable state and parked
+        // awaiting durability in start_streamer.
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!tick.is_finished());
+        assert!(
+            backend.db.status().durable_seq < delete_seq,
+            "stream deletions must still be unflushed while scan_streams runs"
+        );
+        assert!(
+            backend
+                .db
+                .get(kv::basin_meta::ser_key(&queued_empty_basin))
+                .await
+                .unwrap()
+                .is_some(),
+            "queued sibling basin must not have started before racing basins unblock"
+        );
 
         let has_more = flush_until_finished(&backend, tick).await.unwrap();
         assert!(!has_more);
 
-        // Sibling stream in racing_basin was still tombstoned.
+        // Remaining live stream in basin-00 was still tombstoned after stream-a vanished.
         let remaining_meta = backend
             .db
-            .get(kv::stream_meta::ser_key(&racing_basin, &remaining_stream))
+            .get(kv::stream_meta::ser_key(
+                &racing_basins[0],
+                &remaining_stream,
+            ))
             .await
             .unwrap()
             .expect("remaining stream meta present");
         let remaining_meta = kv::stream_meta::deser_value(remaining_meta).unwrap();
         assert!(remaining_meta.deleted_at.is_some());
 
-        // Sibling empty_basin completed in the same tick.
+        // Queued sibling basin past CONCURRENCY still ran and completed in the same tick.
         assert!(
             backend
                 .db
-                .get(kv::basin_meta::ser_key(&empty_basin))
+                .get(kv::basin_meta::ser_key(&queued_empty_basin))
                 .await
                 .unwrap()
                 .is_none()
@@ -679,18 +706,19 @@ mod tests {
         assert!(
             backend
                 .db
-                .get(kv::basin_deletion_pending::ser_key(&empty_basin))
+                .get(kv::basin_deletion_pending::ser_key(&queued_empty_basin))
                 .await
                 .unwrap()
                 .is_none()
         );
 
-        // only_stream_basin did not prematurely complete while its scanned page
-        // was non-empty, and completes on the next tick once the empty scan runs.
+        // A basin whose only scanned stream vanished did not prematurely
+        // complete on tick 1, and completes on the next empty scan.
+        let only_stream_basin = &racing_basins[1];
         assert!(
             backend
                 .db
-                .get(kv::basin_meta::ser_key(&only_stream_basin))
+                .get(kv::basin_meta::ser_key(only_stream_basin))
                 .await
                 .unwrap()
                 .is_some()
@@ -701,7 +729,7 @@ mod tests {
         assert!(
             backend
                 .db
-                .get(kv::basin_meta::ser_key(&only_stream_basin))
+                .get(kv::basin_meta::ser_key(only_stream_basin))
                 .await
                 .unwrap()
                 .is_none()
@@ -709,7 +737,7 @@ mod tests {
         assert!(
             backend
                 .db
-                .get(kv::basin_deletion_pending::ser_key(&only_stream_basin))
+                .get(kv::basin_deletion_pending::ser_key(only_stream_basin))
                 .await
                 .unwrap()
                 .is_none()
