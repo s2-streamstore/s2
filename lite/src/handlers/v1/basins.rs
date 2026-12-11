@@ -302,6 +302,7 @@ pub struct ReconfigureArgs {
     request_body = v1t::config::BasinReconfiguration,
     responses(
         (status = StatusCode::OK, body = v1t::config::BasinConfig),
+        (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (
             status = StatusCode::TOO_MANY_REQUESTS,

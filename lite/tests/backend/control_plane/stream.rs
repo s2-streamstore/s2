@@ -16,8 +16,8 @@ use s2_common::{
     },
 };
 use s2_lite::backend::error::{
-    AppendError, CheckTailError, DeleteStreamError, GetStreamConfigError, ProvisionStreamError,
-    ReadError, ReconfigureStreamError,
+    AppendError, CheckTailError, DeleteStreamError, GetStreamConfigError, ListStreamsError,
+    ProvisionStreamError, ReadError, ReconfigureStreamError,
 };
 
 use super::common::*;
@@ -850,6 +850,14 @@ async fn test_stream_ops_fail_when_basin_deleting() {
     assert!(matches!(
         delete_existing,
         Err(DeleteStreamError::BasinDeletionPending(_))
+    ));
+
+    let list_result = backend
+        .list_streams(basin_name.clone(), ListStreamsRequest::default())
+        .await;
+    assert!(matches!(
+        list_result,
+        Err(ListStreamsError::BasinDeletionPending(_))
     ));
 
     let delete_missing = backend.delete_stream(basin_name, stream_name).await;

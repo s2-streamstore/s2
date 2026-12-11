@@ -38,12 +38,14 @@ impl Backend {
         basin: BasinName,
         request: ListStreamsRequest,
     ) -> Result<Page<StreamInfo>, ListStreamsError> {
-        if self
+        let Some(basin_meta) = self
             .db_get(kv::basin_meta::ser_key(&basin), kv::basin_meta::deser_value)
             .await?
-            .is_none()
-        {
+        else {
             return Err(BasinNotFoundError { basin }.into());
+        };
+        if basin_meta.deleted_at.is_some() {
+            return Err(BasinDeletionPendingError { basin }.into());
         }
         Ok(self.scan_streams(basin, request).await?)
     }

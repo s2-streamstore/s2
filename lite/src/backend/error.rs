@@ -308,6 +308,8 @@ pub enum ListStreamsError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     BasinNotFound(#[from] BasinNotFoundError),
+    #[error(transparent)]
+    BasinDeletionPending(#[from] BasinDeletionPendingError),
 }
 
 #[derive(Debug, Clone, thiserror::Error)]

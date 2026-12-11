@@ -47,6 +47,7 @@ pub struct ListArgs {
         (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
         (status = StatusCode::BAD_REQUEST, body = v1t::error::ErrorInfo),
         (status = StatusCode::FORBIDDEN, body = v1t::error::ErrorInfo),
+        (status = StatusCode::CONFLICT, body = v1t::error::ErrorInfo),
         (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
     ),
     params(v1t::stream::ListStreamsRequest),
@@ -574,7 +575,11 @@ mod test {
         let (app, backend, basin) = setup_app("basin-errors").await;
         let missing_basin = "missing-basin-name";
 
-        for (method, uri) in [("GET", "/v1/streams/s"), ("DELETE", "/v1/streams/s")] {
+        for (method, uri) in [
+            ("GET", "/v1/streams"),
+            ("GET", "/v1/streams/s"),
+            ("DELETE", "/v1/streams/s"),
+        ] {
             let response = send(
                 &app,
                 Request::builder()
@@ -612,7 +617,11 @@ mod test {
             "basin_deletion_pending"
         );
 
-        for (method, uri) in [("GET", "/v1/streams/s"), ("DELETE", "/v1/streams/s")] {
+        for (method, uri) in [
+            ("GET", "/v1/streams"),
+            ("GET", "/v1/streams/s"),
+            ("DELETE", "/v1/streams/s"),
+        ] {
             let response = send(
                 &app,
                 Request::builder()
