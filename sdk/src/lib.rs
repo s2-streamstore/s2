@@ -53,6 +53,8 @@ HTTP/2 connection pool:
   [`RetryConfig::with_on_retry`](types::RetryConfig::with_on_retry) for structured retry
   notifications) while sharing the parent client's HTTP/2 connection pool and [`S2::close`]
   lifecycle.
+* Use [`S2::with_access_token`] to derive an [`S2`] handle authenticating with a different access
+  token while sharing the parent client's HTTP/2 connection pool and [`S2::close`] lifecycle.
 * Call [`S2::close`] to abort active sessions and in-flight requests and close pooled connections
   immediately. Dropping [`S2`] without calling `close()` keeps the underlying pool alive until all
   derived handles and sessions are dropped.
@@ -115,7 +117,7 @@ Every operation returns the narrowest flat error enum for its surface:
 * [`RequestError`](error::RequestError) — account, basin, stream-management, and metrics ops
 * [`ReadError`](error::ReadError) — `check_tail`, unary reads, and opening/iterating continuous read sessions
 * [`AppendError`](error::AppendError) — unary appends, and opening/using append sessions and producers
-* [`ValidationError`](error::ValidationError) — returned by client constructors, [`with_retry`](S2::with_retry), [`S2Stream::with_stream_config`], standalone batchers, and validated value types
+* [`ValidationError`](error::ValidationError) — returned by client constructors, [`with_retry`](S2::with_retry), [`S2::with_access_token`], [`S2Stream::with_stream_config`], standalone batchers, and validated value types
 
 All of these convert into [`S2Error`]; [`S2Error`] and the three operation error enums expose
 [`is_retryable`](S2Error::is_retryable),

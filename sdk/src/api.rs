@@ -198,12 +198,17 @@ impl Transport {
     }
 }
 
+#[derive(Clone)]
+enum BaseAuth {
+    Static(HeaderValue),
+    #[cfg(feature = "_hidden")]
+    Provider(Arc<dyn crate::types::AccessTokenProvider>),
+}
+
 struct BaseClientInner {
     client: Transport,
     shutdown: CancellationToken,
     default_headers: HeaderMap,
-    #[cfg(feature = "_hidden")]
-    access_token_provider: Option<Arc<dyn crate::types::AccessTokenProvider>>,
     request_timeout: Duration,
     compression: Compression,
 }
@@ -211,6 +216,7 @@ struct BaseClientInner {
 #[derive(Clone)]
 pub(crate) struct BaseClient {
     inner: Arc<BaseClientInner>,
+    auth: BaseAuth,
     retry: RetryConfig,
 }
 
@@ -224,14 +230,14 @@ impl BaseClient {
     pub(crate) fn init(config: &S2Config) -> Result<Self, ValidationError> {
         // Validate config and static token BEFORE initializing TLS so invalid configs never get
         // masked by missing TLS providers or native CA errors.
-        let (default_headers, provider) = Self::prepare(config)?;
+        let (default_headers, auth) = Self::prepare(config)?;
         let shutdown = CancellationToken::new();
         if config.endpoints.scheme == http::uri::Scheme::HTTP {
             let connector = client::default_http_connector(Some(config.connection_timeout));
             Ok(Self::from_parts(
                 config,
                 default_headers,
-                provider,
+                auth,
                 connector,
                 shutdown,
             ))
@@ -243,7 +249,7 @@ impl BaseClient {
             Ok(Self::from_parts(
                 config,
                 default_headers,
-                provider,
+                auth,
                 connector,
                 shutdown,
             ))
@@ -258,17 +264,17 @@ impl BaseClient {
     where
         C: client::Connect,
     {
-        let (default_headers, provider) = Self::prepare(config)?;
+        let (default_headers, auth) = Self::prepare(config)?;
         Ok(Self::from_parts(
             config,
             default_headers,
-            provider,
+            auth,
             connector,
             CancellationToken::new(),
         ))
     }
 
-    fn prepare(config: &S2Config) -> Result<(HeaderMap, PreparedTokenProvider), ValidationError> {
+    fn prepare(config: &S2Config) -> Result<(HeaderMap, BaseAuth), ValidationError> {
         let user_agent = config.validate_and_parse_user_agent()?;
         let mut default_headers = config.default_headers.clone();
         // Sanitize caller-supplied default headers before inserting SDK-managed headers so
@@ -277,30 +283,21 @@ impl BaseClient {
         client::strip_connection_headers(&mut default_headers);
         default_headers.remove(AUTHORIZATION);
         default_headers.remove(&BASIN_HEADER);
-        let provider = match &config.access_token {
+        let auth = match &config.access_token {
             AccessToken::Static(access_token) => {
-                default_headers.insert(
-                    AUTHORIZATION,
-                    authorization_header(access_token.expose_secret())?,
-                );
-                PreparedTokenProvider {
-                    #[cfg(feature = "_hidden")]
-                    provider: None,
-                }
+                BaseAuth::Static(authorization_header(access_token.expose_secret())?)
             }
             #[cfg(feature = "_hidden")]
-            AccessToken::Provider(provider) => PreparedTokenProvider {
-                provider: Some(provider.clone()),
-            },
+            AccessToken::Provider(provider) => BaseAuth::Provider(provider.clone()),
         };
         apply_standard_default_headers(&mut default_headers, user_agent, config.compression);
-        Ok((default_headers, provider))
+        Ok((default_headers, auth))
     }
 
     fn from_parts<C: client::Connect>(
         config: &S2Config,
         default_headers: HeaderMap,
-        access_token_provider: PreparedTokenProvider,
+        auth: BaseAuth,
         connector: C,
         shutdown: CancellationToken,
     ) -> Self {
@@ -315,18 +312,15 @@ impl BaseClient {
             // released its `BasinClient`.
             shutdown.child_token(),
         );
-        #[cfg(not(feature = "_hidden"))]
-        let _ = access_token_provider;
         Self {
             inner: Arc::new(BaseClientInner {
                 client: Transport::Pool(pool),
                 shutdown,
                 default_headers,
-                #[cfg(feature = "_hidden")]
-                access_token_provider: access_token_provider.provider,
                 request_timeout: config.request_timeout,
                 compression: config.compression,
             }),
+            auth,
             retry: config.retry.clone(),
         }
     }
@@ -340,6 +334,18 @@ impl BaseClient {
         retry.validate().map_err(|err| scope.validation(err))?;
         Ok(Self {
             retry,
+            ..self.clone()
+        })
+    }
+
+    pub(crate) fn with_access_token(
+        &self,
+        access_token: &str,
+        scope: OpScope<'_>,
+    ) -> Result<Self, ValidationError> {
+        let header = authorization_header(access_token).map_err(|err| scope.validation(err))?;
+        Ok(Self {
+            auth: BaseAuth::Static(header),
             ..self.clone()
         })
     }
@@ -361,13 +367,10 @@ impl BaseClient {
     }
 
     pub(crate) fn refreshes_tokens(&self) -> bool {
-        #[cfg(feature = "_hidden")]
-        {
-            self.inner.access_token_provider.is_some()
-        }
-        #[cfg(not(feature = "_hidden"))]
-        {
-            false
+        match &self.auth {
+            BaseAuth::Static(_) => false,
+            #[cfg(feature = "_hidden")]
+            BaseAuth::Provider(_) => true,
         }
     }
 
@@ -383,34 +386,35 @@ impl BaseClient {
         &self.retry
     }
 
-    pub(crate) fn get(&self, uri: Uri) -> client::RequestBuilder {
-        client::RequestBuilder::get(uri)
+    fn request_builder(&self, builder: client::RequestBuilder) -> client::RequestBuilder {
+        let builder = builder
             .timeout(self.inner.request_timeout)
-            .headers(&self.inner.default_headers)
+            .headers(&self.inner.default_headers);
+        match &self.auth {
+            BaseAuth::Static(header) => builder.header(AUTHORIZATION, header.clone()),
+            #[cfg(feature = "_hidden")]
+            BaseAuth::Provider(_) => builder,
+        }
+    }
+
+    pub(crate) fn get(&self, uri: Uri) -> client::RequestBuilder {
+        self.request_builder(client::RequestBuilder::get(uri))
     }
 
     pub(crate) fn post(&self, uri: Uri) -> client::RequestBuilder {
-        client::RequestBuilder::post(uri)
-            .timeout(self.inner.request_timeout)
-            .headers(&self.inner.default_headers)
+        self.request_builder(client::RequestBuilder::post(uri))
     }
 
     pub(crate) fn patch(&self, uri: Uri) -> client::RequestBuilder {
-        client::RequestBuilder::patch(uri)
-            .timeout(self.inner.request_timeout)
-            .headers(&self.inner.default_headers)
+        self.request_builder(client::RequestBuilder::patch(uri))
     }
 
     pub(crate) fn put(&self, uri: Uri) -> client::RequestBuilder {
-        client::RequestBuilder::put(uri)
-            .timeout(self.inner.request_timeout)
-            .headers(&self.inner.default_headers)
+        self.request_builder(client::RequestBuilder::put(uri))
     }
 
     pub(crate) fn delete(&self, uri: Uri) -> client::RequestBuilder {
-        client::RequestBuilder::delete(uri)
-            .timeout(self.inner.request_timeout)
-            .headers(&self.inner.default_headers)
+        self.request_builder(client::RequestBuilder::delete(uri))
     }
 
     pub(crate) fn unary<'a>(
@@ -501,7 +505,7 @@ impl BaseClient {
         _make_context: impl FnOnce() -> ErrorContext,
     ) -> Result<Option<String>, E> {
         #[cfg(feature = "_hidden")]
-        if let Some(provider) = self.inner.access_token_provider.as_ref() {
+        if let BaseAuth::Provider(provider) = &self.auth {
             let access_token = provider
                 .access_token()
                 .await
@@ -516,9 +520,7 @@ impl BaseClient {
 
     fn invalidate_access_token(&self, _access_token: Option<&str>) {
         #[cfg(feature = "_hidden")]
-        if let (Some(provider), Some(access_token)) =
-            (self.inner.access_token_provider.as_ref(), _access_token)
-        {
+        if let (BaseAuth::Provider(provider), Some(access_token)) = (&self.auth, _access_token) {
             provider.invalidate_access_token(access_token);
         }
     }
@@ -640,11 +642,6 @@ impl BaseClient {
             }
         }
     }
-}
-
-struct PreparedTokenProvider {
-    #[cfg(feature = "_hidden")]
-    provider: Option<Arc<dyn crate::types::AccessTokenProvider>>,
 }
 
 fn apply_standard_default_headers(
@@ -1298,16 +1295,16 @@ mod tests {
         mock: Arc<dyn MockTransport>,
         retry: RetryConfig,
     ) -> BaseClient {
-        let (default_headers, access_token_provider) = BaseClient::prepare(config).unwrap();
+        let (default_headers, auth) = BaseClient::prepare(config).unwrap();
         BaseClient {
             inner: Arc::new(BaseClientInner {
                 client: Transport::Mock(mock),
                 shutdown: CancellationToken::new(),
                 default_headers,
-                access_token_provider: access_token_provider.provider,
                 request_timeout: config.request_timeout,
                 compression: config.compression,
             }),
+            auth,
             retry,
         }
     }
@@ -1644,10 +1641,10 @@ mod tests {
                 client: Transport::Mock(executor.clone()),
                 shutdown: CancellationToken::new(),
                 default_headers: HeaderMap::new(),
-                access_token_provider: Some(provider.clone()),
                 request_timeout: Duration::from_secs(1),
                 compression: Compression::None,
             }),
+            auth: BaseAuth::Provider(provider.clone()),
             retry,
         };
         let request = client
@@ -2106,12 +2103,54 @@ mod tests {
         defaults.insert("x-keep", HeaderValue::from_static("ok"));
 
         let config = S2Config::new("secret-token").with_default_headers(defaults);
-        let (prepared, _) = BaseClient::prepare(&config).unwrap();
+        let (prepared, auth) = BaseClient::prepare(&config).unwrap();
 
-        assert!(prepared.contains_key(AUTHORIZATION));
+        assert!(!prepared.contains_key(AUTHORIZATION));
+        assert!(matches!(
+            auth,
+            BaseAuth::Static(ref h) if h == "Bearer secret-token" && h.is_sensitive()
+        ));
         assert!(!prepared.contains_key(http::header::CONNECTION));
         assert!(!prepared.contains_key("x-hop"));
         assert_eq!(prepared[http::header::TE], "trailers");
         assert_eq!(prepared["x-keep"], "ok");
+    }
+
+    #[cfg(feature = "_hidden")]
+    #[tokio::test]
+    async fn with_access_token_overrides_token_provider_without_affecting_parent() {
+        let config = S2Config::new("unused").with_access_token_provider(RotatingTokenProvider {
+            generation: AtomicUsize::new(1),
+        });
+        let parent = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
+        let derived = parent
+            .with_access_token(
+                "static-override",
+                OpScope::account("S2::with_access_token", true),
+            )
+            .unwrap();
+
+        assert!(parent.refreshes_tokens());
+        assert!(!derived.refreshes_tokens());
+
+        let uri: Uri = "http://example.test/v1/basins".parse().unwrap();
+        let mut derived_req = derived.get(uri.clone()).build().unwrap();
+        derived
+            .authorize::<RequestError>(&mut derived_req, ErrorContext::default)
+            .await
+            .unwrap();
+        let header = derived_req.headers_mut().get(AUTHORIZATION).unwrap();
+        assert_eq!(header, "Bearer static-override");
+        assert!(header.is_sensitive());
+
+        let mut parent_req = parent.get(uri).build().unwrap();
+        parent
+            .authorize::<RequestError>(&mut parent_req, ErrorContext::default)
+            .await
+            .unwrap();
+        assert_eq!(
+            parent_req.headers_mut().get(AUTHORIZATION).unwrap(),
+            "Bearer token-1"
+        );
     }
 }
