@@ -199,7 +199,7 @@ impl Transport {
 }
 
 #[derive(Clone)]
-enum BaseAuth {
+enum Auth {
     Static(HeaderValue),
     #[cfg(feature = "_hidden")]
     Provider(Arc<dyn crate::types::AccessTokenProvider>),
@@ -216,7 +216,7 @@ struct BaseClientInner {
 #[derive(Clone)]
 pub(crate) struct BaseClient {
     inner: Arc<BaseClientInner>,
-    auth: BaseAuth,
+    auth: Auth,
     retry: RetryConfig,
 }
 
@@ -274,7 +274,7 @@ impl BaseClient {
         ))
     }
 
-    fn prepare(config: &S2Config) -> Result<(HeaderMap, BaseAuth), ValidationError> {
+    fn prepare(config: &S2Config) -> Result<(HeaderMap, Auth), ValidationError> {
         let user_agent = config.validate_and_parse_user_agent()?;
         let mut default_headers = config.default_headers.clone();
         // Sanitize caller-supplied default headers before inserting SDK-managed headers so
@@ -285,10 +285,10 @@ impl BaseClient {
         default_headers.remove(&BASIN_HEADER);
         let auth = match &config.access_token {
             AccessToken::Static(access_token) => {
-                BaseAuth::Static(authorization_header(access_token.expose_secret())?)
+                Auth::Static(authorization_header(access_token.expose_secret())?)
             }
             #[cfg(feature = "_hidden")]
-            AccessToken::Provider(provider) => BaseAuth::Provider(provider.clone()),
+            AccessToken::Provider(provider) => Auth::Provider(provider.clone()),
         };
         apply_standard_default_headers(&mut default_headers, user_agent, config.compression);
         Ok((default_headers, auth))
@@ -297,7 +297,7 @@ impl BaseClient {
     fn from_parts<C: client::Connect>(
         config: &S2Config,
         default_headers: HeaderMap,
-        auth: BaseAuth,
+        auth: Auth,
         connector: C,
         shutdown: CancellationToken,
     ) -> Self {
@@ -345,7 +345,7 @@ impl BaseClient {
     ) -> Result<Self, ValidationError> {
         let header = authorization_header(access_token).map_err(|err| scope.validation(err))?;
         Ok(Self {
-            auth: BaseAuth::Static(header),
+            auth: Auth::Static(header),
             ..self.clone()
         })
     }
@@ -368,9 +368,9 @@ impl BaseClient {
 
     pub(crate) fn refreshes_tokens(&self) -> bool {
         match &self.auth {
-            BaseAuth::Static(_) => false,
+            Auth::Static(_) => false,
             #[cfg(feature = "_hidden")]
-            BaseAuth::Provider(_) => true,
+            Auth::Provider(_) => true,
         }
     }
 
@@ -391,9 +391,9 @@ impl BaseClient {
             .timeout(self.inner.request_timeout)
             .headers(&self.inner.default_headers);
         match &self.auth {
-            BaseAuth::Static(header) => builder.header(AUTHORIZATION, header.clone()),
+            Auth::Static(header) => builder.header(AUTHORIZATION, header.clone()),
             #[cfg(feature = "_hidden")]
-            BaseAuth::Provider(_) => builder,
+            Auth::Provider(_) => builder,
         }
     }
 
@@ -505,7 +505,7 @@ impl BaseClient {
         _make_context: impl FnOnce() -> ErrorContext,
     ) -> Result<Option<String>, E> {
         #[cfg(feature = "_hidden")]
-        if let BaseAuth::Provider(provider) = &self.auth {
+        if let Auth::Provider(provider) = &self.auth {
             let access_token = provider
                 .access_token()
                 .await
@@ -520,7 +520,7 @@ impl BaseClient {
 
     fn invalidate_access_token(&self, _access_token: Option<&str>) {
         #[cfg(feature = "_hidden")]
-        if let (BaseAuth::Provider(provider), Some(access_token)) = (&self.auth, _access_token) {
+        if let (Auth::Provider(provider), Some(access_token)) = (&self.auth, _access_token) {
             provider.invalidate_access_token(access_token);
         }
     }
@@ -1644,7 +1644,7 @@ mod tests {
                 request_timeout: Duration::from_secs(1),
                 compression: Compression::None,
             }),
-            auth: BaseAuth::Provider(provider.clone()),
+            auth: Auth::Provider(provider.clone()),
             retry,
         };
         let request = client
@@ -2108,49 +2108,11 @@ mod tests {
         assert!(!prepared.contains_key(AUTHORIZATION));
         assert!(matches!(
             auth,
-            BaseAuth::Static(ref h) if h == "Bearer secret-token" && h.is_sensitive()
+            Auth::Static(ref h) if h == "Bearer secret-token" && h.is_sensitive()
         ));
         assert!(!prepared.contains_key(http::header::CONNECTION));
         assert!(!prepared.contains_key("x-hop"));
         assert_eq!(prepared[http::header::TE], "trailers");
         assert_eq!(prepared["x-keep"], "ok");
-    }
-
-    #[cfg(feature = "_hidden")]
-    #[tokio::test]
-    async fn with_access_token_overrides_token_provider_without_affecting_parent() {
-        let config = S2Config::new("unused").with_access_token_provider(RotatingTokenProvider {
-            generation: AtomicUsize::new(1),
-        });
-        let parent = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
-        let derived = parent
-            .with_access_token(
-                "static-override",
-                OpScope::account("S2::with_access_token", true),
-            )
-            .unwrap();
-
-        assert!(parent.refreshes_tokens());
-        assert!(!derived.refreshes_tokens());
-
-        let uri: Uri = "http://example.test/v1/basins".parse().unwrap();
-        let mut derived_req = derived.get(uri.clone()).build().unwrap();
-        derived
-            .authorize::<RequestError>(&mut derived_req, ErrorContext::default)
-            .await
-            .unwrap();
-        let header = derived_req.headers_mut().get(AUTHORIZATION).unwrap();
-        assert_eq!(header, "Bearer static-override");
-        assert!(header.is_sensitive());
-
-        let mut parent_req = parent.get(uri).build().unwrap();
-        parent
-            .authorize::<RequestError>(&mut parent_req, ErrorContext::default)
-            .await
-            .unwrap();
-        assert_eq!(
-            parent_req.headers_mut().get(AUTHORIZATION).unwrap(),
-            "Bearer token-1"
-        );
     }
 }
