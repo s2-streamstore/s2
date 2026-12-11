@@ -2244,10 +2244,6 @@ async fn execute_unary_on_stream(
 
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
-        // Validate `Content-Encoding` before collecting the body (`C6`, `T9`) so an unadvertised
-        // or malformed encoding fails immediately with `ProtocolError` without buffering, timing
-        // out, retiring the connection, or retrying; returning early drops `recv` and
-        // `send_stream` (`ResetOnDrop`) before `_permit`.
         validate_content_encoding(&parts.headers, compression)?;
         let collect_res = with_deadline(
             deadline,
