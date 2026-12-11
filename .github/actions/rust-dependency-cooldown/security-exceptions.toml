@@ -1,5 +1,1 @@
-[[exception]]
-crate = "serde_json"
-version = "1.0.157"
-advisory = "RUSTSEC-2026-0649, RUSTSEC-2026-0650"
-reason = "Validates RawValue JSON when deserializing from Map and prevents stack overflow on nested RawValue payloads"
+exception = []
