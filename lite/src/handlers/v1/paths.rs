@@ -10,6 +10,16 @@ pub mod basins {
     pub const RECONFIGURE: &str = "/basins/{basin}";
 }
 
+pub mod exports {
+    pub const TAG: &str = "exports";
+    pub const DESCRIPTION: &str = "Export basins to object storage";
+
+    pub const SETUP: &str = "/basins/{basin}/export/setup";
+    pub const GET: &str = "/basins/{basin}/export";
+    pub const CONFIGURE: &str = "/basins/{basin}/export";
+    pub const DISABLE: &str = "/basins/{basin}/export";
+}
+
 pub mod metrics {
     pub const TAG: &str = "metrics";
     pub const DESCRIPTION: &str = "Usage metrics and data.";

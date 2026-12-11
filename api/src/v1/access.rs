@@ -107,6 +107,10 @@ pub enum Operation {
     GetNetworkPolicy,
     /// Delete a network policy.
     DeleteNetworkPolicy,
+    /// Get a basin's export and what is needed to set one up.
+    GetBasinExport,
+    /// Configure or disable a basin's export.
+    ConfigureBasinExport,
 }
 
 impl From<Operation> for s2_common::access::Operation {
@@ -140,6 +144,8 @@ impl From<Operation> for s2_common::access::Operation {
             Operation::CreateNetworkPolicy => Self::CreateNetworkPolicy,
             Operation::GetNetworkPolicy => Self::GetNetworkPolicy,
             Operation::DeleteNetworkPolicy => Self::DeleteNetworkPolicy,
+            Operation::GetBasinExport => Self::GetBasinExport,
+            Operation::ConfigureBasinExport => Self::ConfigureBasinExport,
         }
     }
 }
@@ -176,6 +182,8 @@ impl From<s2_common::access::Operation> for Operation {
             CreateNetworkPolicy => Self::CreateNetworkPolicy,
             GetNetworkPolicy => Self::GetNetworkPolicy,
             DeleteNetworkPolicy => Self::DeleteNetworkPolicy,
+            GetBasinExport => Self::GetBasinExport,
+            ConfigureBasinExport => Self::ConfigureBasinExport,
         }
     }
 }

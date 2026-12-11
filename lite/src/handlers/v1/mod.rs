@@ -3,6 +3,7 @@ use crate::backend::Backend;
 pub mod access_tokens;
 pub mod basins;
 mod error;
+pub mod exports;
 pub mod locations;
 pub mod metrics;
 pub mod network_policies;
@@ -19,6 +20,7 @@ pub fn router() -> axum::Router<Backend> {
         .merge(records::router())
         .merge(locations::router())
         .merge(access_tokens::router())
+        .merge(exports::router())
         .merge(network_policies::router())
         .merge(metrics::router())
         .route_layer((
