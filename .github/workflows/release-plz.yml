@@ -65,7 +65,7 @@ jobs:
       - name: Remove workspace patches from the user config
         run: rm -f "${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
-      - name: Refresh simulator lockfile in release PR
+      - name: Propagate breaking SDK releases and refresh the simulator lockfile
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
           RELEASE_PR: ${{ steps.release-plz.outputs.pr }}
@@ -82,16 +82,17 @@ jobs:
           fi
 
           gh pr checkout "$pr_number"
-          cargo metadata --manifest-path sim/Cargo.toml --format-version 1 >/dev/null
+          python3 .github/scripts/release_versions.py --base "$GITHUB_SHA" --apply-to-pr "$pr_number"
+          cargo update --workspace --manifest-path sim/Cargo.toml
           cargo metadata --locked --manifest-path sim/Cargo.toml --format-version 1 >/dev/null
 
-          if git diff --quiet -- sim/Cargo.lock; then
+          git add -u -- Cargo.toml Cargo.lock ':(glob)*/Cargo.toml' ':(glob)*/CHANGELOG.md' sim/Cargo.lock
+          if git diff --cached --quiet; then
             exit 0
           fi
 
           # Must stay a [bot] identity: release-plz closes and reopens release PRs with non-bot commits.
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sim/Cargo.lock
-          git commit -m "chore: refresh simulator lockfile"
+          git commit -m "chore: sync release versions and simulator lockfile"
           git push

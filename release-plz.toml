@@ -5,41 +5,45 @@ git_tag_name = "{{ package }}-v{{ version }}"
 git_release_enable = true
 pr_labels = ["release"]
 
+# The SDK re-exports types from both s2-api and s2-common. A breaking
+# change here also bumps the server group (see .github/scripts/release_versions.py).
 [[package]]
 name = "s2-api"
 git_release_enable = false
-version_group = "s2"
+version_group = "sdk"
 
 [[package]]
 name = "s2-common"
 git_release_enable = false
-version_group = "s2"
+version_group = "sdk"
 
+[[package]]
+name = "s2-sdk"
+version_group = "sdk"
+
+# Keep the CLI image tag in sync with the default in s2-testcontainers.
+# Server changes alone must leave the SDK group untouched.
 [[package]]
 name = "s2-resource-spec"
 git_release_enable = false
-version_group = "s2"
+version_group = "server"
 
 [[package]]
 name = "s2-storage"
 git_release_enable = false
-version_group = "s2"
-
-[[package]]
-name = "s2-sdk"
-version_group = "s2"
+version_group = "server"
 
 [[package]]
 name = "s2-cli"
 # Kept as a draft until `.github/workflows/release-cli.yml` uploads and verifies
 # all target archives and `SHA256SUMS`, preventing empty releases on CI failure.
 git_release_draft = true
-version_group = "s2"
+version_group = "server"
 
 [[package]]
 name = "s2-lite"
-version_group = "s2"
+version_group = "server"
 
 [[package]]
 name = "s2-testcontainers"
-version_group = "s2"
+version_group = "server"
