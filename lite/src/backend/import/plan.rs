@@ -34,7 +34,7 @@ pub struct ArchiveIndex {
     pub config_keys: BTreeSet<String>,
     pub catalog: BTreeMap<String, Vec<CatalogRow>>,
     pub checkpoints: BTreeMap<String, Vec<CheckpointRow>>,
-    /// `data/` objects seen in the listing.
+    /// Basin-relative `data/` object keys seen in the listing.
     pub data_keys: BTreeSet<String>,
 }
 
@@ -49,7 +49,7 @@ pub struct RestorePoint {
     /// Timestamp of the record before `end`. `None` only for an empty prefix.
     pub tail_timestamp: Option<Timestamp>,
     pub command_state: CommandState,
-    /// The data objects that hold `[start, end)`.
+    /// Basin-relative keys of the data objects that hold `[start, end)`.
     pub data_files: BTreeSet<String>,
     /// How far `end` falls short of the stream's stop target. Only an unconfirmed plan can
     /// carry a shortfall; a finished one reports it as an inconsistency.
