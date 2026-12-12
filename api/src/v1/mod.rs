@@ -2,6 +2,7 @@ pub mod access;
 pub mod basin;
 pub mod config;
 pub mod error;
+pub mod export;
 pub mod location;
 mod maybe_known;
 pub mod metrics;

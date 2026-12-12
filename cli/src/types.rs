@@ -1037,6 +1037,8 @@ pub enum Operation {
     CreateNetworkPolicy,
     GetNetworkPolicy,
     DeleteNetworkPolicy,
+    GetBasinExport,
+    ConfigureBasinExport,
     /// Not recognized by this version of the CLI; only ever seen in output.
     #[value(skip)]
     #[serde(untagged)]
@@ -1074,6 +1076,8 @@ impl From<Operation> for sdk::types::Operation {
             Operation::CreateNetworkPolicy => sdk::types::Operation::CreateNetworkPolicy,
             Operation::GetNetworkPolicy => sdk::types::Operation::GetNetworkPolicy,
             Operation::DeleteNetworkPolicy => sdk::types::Operation::DeleteNetworkPolicy,
+            Operation::GetBasinExport => sdk::types::Operation::GetBasinExport,
+            Operation::ConfigureBasinExport => sdk::types::Operation::ConfigureBasinExport,
             Operation::Unknown(name) => sdk::types::Operation::Unknown(name),
         }
     }
@@ -1110,6 +1114,8 @@ impl From<sdk::types::Operation> for Operation {
             sdk::types::Operation::CreateNetworkPolicy => Operation::CreateNetworkPolicy,
             sdk::types::Operation::GetNetworkPolicy => Operation::GetNetworkPolicy,
             sdk::types::Operation::DeleteNetworkPolicy => Operation::DeleteNetworkPolicy,
+            sdk::types::Operation::GetBasinExport => Operation::GetBasinExport,
+            sdk::types::Operation::ConfigureBasinExport => Operation::ConfigureBasinExport,
             sdk::types::Operation::Unknown(name) => Operation::Unknown(name),
             other => Operation::Unknown(other.as_str().to_owned()),
         }
