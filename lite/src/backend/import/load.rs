@@ -285,7 +285,7 @@ pub async fn import(
         None => RetentionPolicy::Infinite(),
     };
     let progress = options.progress.clone();
-    let (index, data_sizes) = read_index(source, &Path::from(basin_prefix), generation).await?;
+    let (index, data_objects) = read_index(source, &Path::from(basin_prefix), generation).await?;
     let plan = plan::plan(options.mode, &index);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
@@ -344,7 +344,10 @@ pub async fn import(
     // the bounded channel holds decoding back when the database is the slower side.
     let data_files: Vec<(&String, u64)> = data_files
         .into_iter()
-        .map(|key| (key, data_sizes[key]))
+        .map(|rel_key| {
+            let (full_key, size) = &data_objects[rel_key];
+            (full_key, *size)
+        })
         .collect();
     let data_bytes = data_files.iter().map(|(_, size)| size).sum();
     progress.data_bytes.store(data_bytes, Ordering::Relaxed);
@@ -458,15 +461,16 @@ fn stream_subject(stream_id: &SourceStreamId) -> String {
     format!("stream {stream_id}")
 }
 
-/// Lists the generation and reads its catalog and checkpoint objects. Also returns the size of
-/// each data object.
+/// Lists the generation and reads its catalog and checkpoint objects. Also returns the full object
+/// key and size of each data object, keyed by its basin-relative path.
 async fn read_index(
     source: &dyn ObjectStore,
     basin_prefix: &Path,
     generation: u64,
-) -> Result<(ArchiveIndex, HashMap<String, u64>), ImportError> {
+) -> Result<(ArchiveIndex, HashMap<String, (String, u64)>), ImportError> {
     let mut index = ArchiveIndex::default();
-    let mut data_sizes = HashMap::new();
+    let mut data_objects = HashMap::new();
+    let basin_str = basin_prefix.as_ref();
     // Each kind of object has the generations of the basin under its own prefix.
     let mut objects = Vec::new();
     for kind in ["config", "catalog", "checkpoints", "data"] {
@@ -484,8 +488,16 @@ async fn read_index(
                 index.config_keys.insert(key);
             }
             "data" => {
-                data_sizes.insert(key.clone(), object.size);
-                index.data_keys.insert(key);
+                let rel_key = if basin_str.is_empty() {
+                    key.clone()
+                } else {
+                    key.strip_prefix(basin_str)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .expect("listed data object is under basin_prefix")
+                        .to_owned()
+                };
+                data_objects.insert(rel_key.clone(), (key, object.size));
+                index.data_keys.insert(rel_key);
             }
             "catalog" => {
                 let rows = match format::decode_catalog(get(source, &key).await?) {
@@ -504,7 +516,7 @@ async fn read_index(
             _ => {}
         }
     }
-    Ok((index, data_sizes))
+    Ok((index, data_objects))
 }
 
 /// Lite derives a stream's ID from its name, so anything left under the basin's names by an
@@ -761,7 +773,7 @@ async fn write_stream_meta(
             FencingToken::from_str(token)
                 .map_err(|e| ImportError::invalid(&subject, "fencing token", e))
         })?;
-    let created_at = jiff::Timestamp::from_millisecond(stream.created_at)
+    let created_at = jiff::Timestamp::from_microsecond(stream.created_at)
         .map_err(|e| ImportError::invalid(&subject, "created_at", e))?;
     let tail = StreamPosition {
         seq_num: target.point.end,

@@ -11,7 +11,7 @@ use std::{
 
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Decimal128Array, Int32Array, Int64Array, ListArray,
-    RecordBatch, StringArray, StructArray,
+    RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
 };
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -168,7 +168,8 @@ pub struct CheckpointRow {
     /// First sequence number the generation protects for this stream.
     pub base: SeqNum,
     pub seqs: Range<SeqNum>,
-    /// Key of the data file holding the range. `None` for an empty range.
+    /// Basin-relative key (`data/gen=<gen>/lane=<lane>/<file>.parquet`) of the data file holding
+    /// the range. `None` for an empty range.
     pub data_file: Option<String>,
     pub evidence: CheckpointEvidence,
 }
@@ -191,7 +192,7 @@ pub struct CatalogRow {
     pub name_incarnation: u64,
     pub event: CatalogEvent,
     pub cipher: Option<String>,
-    /// Milliseconds since the Unix epoch.
+    /// Microseconds since the Unix epoch.
     pub created_at: i64,
     pub config_version: u64,
     pub config_json: String,
@@ -372,6 +373,9 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
 
         for i in 0..batch.num_rows() {
             let stream_id = stream_ids.value(i);
+            let tail_timestamp_overflow = optional(tail_timestamp_overflows, i, || {
+                tail_timestamp_overflows.value(i)
+            });
             let certificate = (
                 optional(tail_timestamps, i, || tail_timestamps.value(i)),
                 optional(applied_points, i, || applied_points.value(i)),
@@ -381,19 +385,16 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
                 optional(explicit_trim_points, i, || explicit_trim_points.value(i)),
             );
             let evidence = match certificate {
-                (None, None, None, None) => CheckpointEvidence::RangeOnly,
+                (None, None, None, None) if tail_timestamp_overflow.is_none() => {
+                    CheckpointEvidence::RangeOnly
+                }
                 (
                     Some(tail_timestamp),
                     Some(applied_point),
                     Some(fencing_token),
                     Some(explicit_trim_point),
                 ) => CheckpointEvidence::Certified {
-                    tail_timestamp: timestamp_of(
-                        tail_timestamp,
-                        optional(tail_timestamp_overflows, i, || {
-                            tail_timestamp_overflows.value(i)
-                        }),
-                    )?,
+                    tail_timestamp: timestamp_of(tail_timestamp, tail_timestamp_overflow)?,
                     command_state: CommandState {
                         applied_point: ..unsigned(applied_point, "applied_point")?,
                         fencing_token,
@@ -434,7 +435,7 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
         let seal_points = column::<Int64Array>(&batch, "seal_point")?;
         let stop_targets = column::<Int64Array>(&batch, "stop_target")?;
         let ciphers = column::<StringArray>(&batch, "cipher")?;
-        let created_ats = column::<Int64Array>(&batch, "created_at")?;
+        let created_ats = column::<TimestampMicrosecondArray>(&batch, "created_at")?;
         let config_versions = column::<Int64Array>(&batch, "config_version")?;
         let config_jsons = column::<StringArray>(&batch, "config_json")?;
         let has_datas = column::<BooleanArray>(&batch, "has_data")?;
