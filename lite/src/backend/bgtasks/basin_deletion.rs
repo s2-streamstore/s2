@@ -13,7 +13,7 @@ use tracing::instrument;
 use super::{ItemProgress, PageProgress};
 use crate::backend::{
     Backend,
-    error::{BasinDeletionError, StorageError},
+    error::{BasinDeletionError, DeleteStreamError, StorageError},
     kv,
     streamer::TerminalTrimCondition,
 };
@@ -85,12 +85,20 @@ impl Backend {
             if info.deleted_at.is_some() {
                 continue;
             }
-            self.delete_stream_with_condition(
-                basin.clone(),
-                stream.clone(),
-                TerminalTrimCondition::Always,
-            )
-            .await?;
+            match self
+                .delete_stream_with_condition(
+                    basin.clone(),
+                    stream.clone(),
+                    TerminalTrimCondition::Always,
+                )
+                .await
+            {
+                Ok(_) => {}
+                // Another actor (e.g. delete-on-empty or a racing delete_stream + stream_trim)
+                // may have finalized the stream since `scan_streams` observed it.
+                Err(DeleteStreamError::StreamNotFound(_)) => {}
+                Err(err) => return Err(err.into()),
+            }
         }
 
         if page.has_more {
