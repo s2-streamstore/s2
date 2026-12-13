@@ -25,7 +25,7 @@ pub struct AwsS3ExportDestination {
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
 pub enum ExportDestination {
     /// An AWS S3 bucket.
     AwsS3(AwsS3ExportDestination),
