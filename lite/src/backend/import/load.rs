@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     str::FromStr,
     sync::{
         Arc,
@@ -46,12 +46,38 @@ const DECODE_BATCH_ROWS: usize = 128;
 
 pub const DEFAULT_DATA_CONCURRENCY: usize = 8;
 
+/// Selects which streams of an export to restore. Empty selects every stream.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StreamFilter {
+    /// Exact stream names to restore.
+    pub names: BTreeSet<String>,
+    /// Stream name prefixes to restore.
+    pub prefixes: Vec<String>,
+}
+
+impl StreamFilter {
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.prefixes.is_empty()
+    }
+
+    pub fn matches(&self, stream_name: &str) -> bool {
+        self.is_empty()
+            || self.names.contains(stream_name)
+            || self
+                .prefixes
+                .iter()
+                .any(|prefix| stream_name.starts_with(prefix))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     /// Whether the exporting service reported the generation as delivered.
     pub mode: CatalogMode,
     /// Name of the basin to create. Defaults to the exported basin's name.
     pub basin: Option<BasinName>,
+    /// Restricts which streams are restored (and which data objects are fetched).
+    pub stream_filter: StreamFilter,
     /// Data objects fetched and decoded at once. Memory use grows with it: each holds its
     /// compressed bytes and a few batches of decoded records.
     pub data_concurrency: usize,
@@ -71,6 +97,9 @@ pub struct ImportOptions {
 /// How far a running import has got. Every counter only grows.
 #[derive(Debug, Default)]
 pub struct ImportProgress {
+    /// Catalog and checkpoint objects to read, and how many have finished.
+    pub index_objects: AtomicU64,
+    pub index_objects_read: AtomicU64,
     /// Data objects to read and their total size. Zero until planning is done.
     pub data_objects: AtomicU64,
     pub data_bytes: AtomicU64,
@@ -92,8 +121,16 @@ pub enum ImportError {
     #[error("the export has no basin configuration yet")]
     NoBasinConfig,
     /// The database already holds the basin, or part of an earlier import of it.
-    #[error("basin `{0}` already has data in the database; import into an empty database")]
+    #[error(
+        "basin `{0}` already has data or an incomplete import in the database; import into an empty database"
+    )]
     OutputNotEmpty(BasinName),
+    /// An explicitly requested `--stream` does not exist in the export.
+    #[error("stream `{0}` was not found in the export")]
+    StreamNotFound(String),
+    /// A `--stream-prefix` filter matched no streams in the export.
+    #[error("no streams in the export matched the stream filter")]
+    NoMatchingStreams,
     /// An object of the export could not be decoded.
     #[error("object {key}: {source}")]
     Object {
@@ -285,7 +322,15 @@ pub async fn import(
         None => RetentionPolicy::Infinite(),
     };
     let progress = options.progress.clone();
-    let (index, data_objects) = read_index(source, &Path::from(basin_prefix), generation).await?;
+    let concurrency = options.data_concurrency.max(1);
+    let (index, data_objects) = read_index(
+        source,
+        &Path::from(basin_prefix),
+        generation,
+        concurrency,
+        &progress,
+    )
+    .await?;
     let plan = plan::plan(options.mode, &index);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
@@ -306,12 +351,31 @@ pub async fn import(
     let basin_config = BasinConfig::try_from(snapshot.config)
         .map_err(|e| ImportError::invalid(&config_key, "config", e))?;
 
-    ensure_output_empty(db, &basin).await?;
+    if !options.stream_filter.names.is_empty() {
+        let available: std::collections::HashSet<&str> = plan
+            .streams
+            .iter()
+            .map(|s| s.stream_name.as_str())
+            .collect();
+        for name in &options.stream_filter.names {
+            if !available.contains(name.as_str()) {
+                return Err(ImportError::StreamNotFound(name.clone()));
+            }
+        }
+    }
+    let selected_streams: Vec<&StreamPlan> = plan
+        .streams
+        .iter()
+        .filter(|stream| options.stream_filter.matches(&stream.stream_name))
+        .collect();
+    if !options.stream_filter.is_empty() && selected_streams.is_empty() {
+        return Err(ImportError::NoMatchingStreams);
+    }
 
     let mut targets: HashMap<&SourceStreamId, Target<'_>> = HashMap::new();
     let mut routes = HashMap::new();
-    let mut data_files = std::collections::BTreeSet::new();
-    for stream in &plan.streams {
+    let mut data_files = BTreeSet::new();
+    for stream in &selected_streams {
         let StreamState::Ready(point) = &stream.state else {
             continue;
         };
@@ -339,6 +403,18 @@ pub async fn import(
         );
     }
 
+    ensure_output_empty(db, &basin, &targets).await?;
+
+    // Mark the basin as mid-import durably before writing any record keys so a crash before
+    // `write_stream_meta` / `basin_meta` cannot leave silent residue that passes a future
+    // `ensure_output_empty` check.
+    let pending_txn = db.begin(IsolationLevel::SerializableSnapshot)?;
+    pending_txn.put_bytes(
+        kv::basin_import_pending::ser_key(&basin),
+        kv::basin_import_pending::ser_value(),
+    )?;
+    db_txn_commit_durable(pending_txn).await?;
+
     // Data objects are fetched and decoded concurrently, on blocking threads since decoding is
     // CPU-bound. A single writer applies their records, so that it alone tracks what is loaded;
     // the bounded channel holds decoding back when the database is the slower side.
@@ -355,7 +431,6 @@ pub async fn import(
         .data_objects
         .store(data_files.len() as u64, Ordering::Relaxed);
 
-    let concurrency = options.data_concurrency.max(1);
     let routes = Arc::new(routes);
     let (entries_tx, entries_rx) = mpsc::channel(concurrency);
     let decode = async move {
@@ -398,7 +473,8 @@ pub async fn import(
         exported_retention.insert((*source_stream_id).clone(), exported);
     }
 
-    // The basin row makes the streams visible, so it goes last.
+    // The basin row makes the streams visible, so it goes last and atomically clears the
+    // in-flight import marker.
     let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
     txn.put_bytes(
         kv::basin_meta::ser_key(&basin),
@@ -409,11 +485,11 @@ pub async fn import(
             creation_idempotency_key: None,
         }),
     )?;
+    txn.delete(kv::basin_import_pending::ser_key(&basin))?;
     db_txn_commit_durable(txn).await?;
 
-    let streams = plan
-        .streams
-        .iter()
+    let streams = selected_streams
+        .into_iter()
         .map(|stream| StreamReport {
             name: stream.stream_name.clone(),
             name_incarnation: stream.name_incarnation,
@@ -461,73 +537,158 @@ fn stream_subject(stream_id: &SourceStreamId) -> String {
     format!("stream {stream_id}")
 }
 
-/// Lists the generation and reads its catalog and checkpoint objects. Also returns the full object
-/// key and size of each data object, keyed by its basin-relative path.
+enum IndexFileKind {
+    Catalog,
+    Checkpoints,
+}
+
+enum DecodedIndexFile {
+    Catalog(String, Vec<format::CatalogRow>),
+    Checkpoints(String, Vec<format::CheckpointRow>),
+}
+
+async fn list_kind(
+    source: &dyn ObjectStore,
+    basin_prefix: &Path,
+    kind: &'static str,
+    generation: u64,
+) -> Result<Vec<slatedb::object_store::ObjectMeta>, ImportError> {
+    let prefix = basin_prefix
+        .clone()
+        .join(kind)
+        .join(format!("gen={generation}"));
+    Ok(source.list(Some(&prefix)).try_collect().await?)
+}
+
+/// Lists the generation and reads its catalog and checkpoint objects concurrently. Also returns
+/// the full object key and size of each data object, keyed by its basin-relative path.
 async fn read_index(
     source: &dyn ObjectStore,
     basin_prefix: &Path,
     generation: u64,
+    concurrency: usize,
+    progress: &ImportProgress,
 ) -> Result<(ArchiveIndex, HashMap<String, (String, u64)>), ImportError> {
     let mut index = ArchiveIndex::default();
     let mut data_objects = HashMap::new();
     let basin_str = basin_prefix.as_ref();
+
     // Each kind of object has the generations of the basin under its own prefix.
-    let mut objects = Vec::new();
-    for kind in ["config", "catalog", "checkpoints", "data"] {
-        let prefix = basin_prefix
-            .clone()
-            .join(kind)
-            .join(format!("gen={generation}"));
-        let listed: Vec<_> = source.list(Some(&prefix)).try_collect().await?;
-        objects.extend(listed.into_iter().map(|object| (kind, object)));
+    let (config_objs, catalog_objs, checkpoint_objs, data_objs) = tokio::try_join!(
+        list_kind(source, basin_prefix, "config", generation),
+        list_kind(source, basin_prefix, "catalog", generation),
+        list_kind(source, basin_prefix, "checkpoints", generation),
+        list_kind(source, basin_prefix, "data", generation),
+    )?;
+
+    for object in config_objs {
+        index.config_keys.insert(object.location.to_string());
     }
-    for (kind, object) in objects {
+    for object in data_objs {
         let key = object.location.to_string();
-        match kind {
-            "config" => {
-                index.config_keys.insert(key);
-            }
-            "data" => {
-                let rel_key = if basin_str.is_empty() {
-                    key.clone()
-                } else {
-                    key.strip_prefix(basin_str)
-                        .and_then(|rest| rest.strip_prefix('/'))
-                        .expect("listed data object is under basin_prefix")
-                        .to_owned()
-                };
-                data_objects.insert(rel_key.clone(), (key, object.size));
-                index.data_keys.insert(rel_key);
-            }
-            "catalog" => {
-                let rows = match format::decode_catalog(get(source, &key).await?) {
-                    Ok(rows) => rows,
-                    Err(source) => return Err(ImportError::Object { key, source }),
-                };
+        let rel_key = if basin_str.is_empty() {
+            key.clone()
+        } else {
+            key.strip_prefix(basin_str)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .expect("listed data object is under basin_prefix")
+                .to_owned()
+        };
+        data_objects.insert(rel_key.clone(), (key, object.size));
+        index.data_keys.insert(rel_key);
+    }
+
+    let index_files: Vec<(IndexFileKind, String)> = catalog_objs
+        .into_iter()
+        .map(|obj| (IndexFileKind::Catalog, obj.location.to_string()))
+        .chain(
+            checkpoint_objs
+                .into_iter()
+                .map(|obj| (IndexFileKind::Checkpoints, obj.location.to_string())),
+        )
+        .collect();
+    progress
+        .index_objects
+        .store(index_files.len() as u64, Ordering::Relaxed);
+
+    let decoded: Vec<DecodedIndexFile> = futures::stream::iter(index_files)
+        .map(|(kind, key)| async move {
+            let bytes = get(source, &key).await?;
+            let decoded = tokio::task::spawn_blocking(move || match kind {
+                IndexFileKind::Catalog => format::decode_catalog(bytes)
+                    .map(|rows| DecodedIndexFile::Catalog(key.clone(), rows))
+                    .map_err(|source| ImportError::Object { key, source }),
+                IndexFileKind::Checkpoints => format::decode_checkpoints(bytes)
+                    .map(|rows| DecodedIndexFile::Checkpoints(key.clone(), rows))
+                    .map_err(|source| ImportError::Object { key, source }),
+            })
+            .await??;
+            progress.index_objects_read.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, ImportError>(decoded)
+        })
+        .buffer_unordered(concurrency)
+        .try_collect()
+        .await?;
+
+    for file in decoded {
+        match file {
+            DecodedIndexFile::Catalog(key, rows) => {
                 index.catalog.insert(key, rows);
             }
-            "checkpoints" => {
-                let rows = match format::decode_checkpoints(get(source, &key).await?) {
-                    Ok(rows) => rows,
-                    Err(source) => return Err(ImportError::Object { key, source }),
-                };
+            DecodedIndexFile::Checkpoints(key, rows) => {
                 index.checkpoints.insert(key, rows);
             }
-            _ => {}
         }
     }
     Ok((index, data_objects))
 }
 
+async fn prefix_non_empty(db: &slatedb::Db, prefix: Bytes) -> Result<bool, ImportError> {
+    let end = kv::increment_bytes(prefix.clone().into()).expect("non-empty");
+    Ok(db.scan(prefix..end).await?.next().await?.is_some())
+}
+
 /// Lite derives a stream's ID from its name, so anything left under the basin's names by an
-/// earlier import would surface as part of this one.
-async fn ensure_output_empty(db: &slatedb::Db, basin: &BasinName) -> Result<(), ImportError> {
+/// earlier import or pending deletion would surface as part of this one.
+async fn ensure_output_empty(
+    db: &slatedb::Db,
+    basin: &BasinName,
+    targets: &HashMap<&SourceStreamId, Target<'_>>,
+) -> Result<(), ImportError> {
     let stream_metas = kv::stream_meta::ser_key_prefix(basin, &StreamNamePrefix::default())
         ..kv::stream_meta::ser_key_prefix_end(basin, &StreamNamePrefix::default());
     if db.get(kv::basin_meta::ser_key(basin)).await?.is_some()
+        || db
+            .get(kv::basin_deletion_pending::ser_key(basin))
+            .await?
+            .is_some()
+        || db
+            .get(kv::basin_import_pending::ser_key(basin))
+            .await?
+            .is_some()
         || db.scan(stream_metas).await?.next().await?.is_some()
     {
         return Err(ImportError::OutputNotEmpty(basin.clone()));
+    }
+    for target in targets.values() {
+        let stream_id = target.stream_id;
+        if db
+            .get(kv::stream_id_mapping::ser_key(stream_id))
+            .await?
+            .is_some()
+            || db
+                .get(kv::stream_tail_position::ser_key(stream_id))
+                .await?
+                .is_some()
+            || db
+                .get(kv::stream_trim_point::ser_key(stream_id))
+                .await?
+                .is_some()
+            || prefix_non_empty(db, kv::stream_record_data::ser_key_prefix(stream_id)).await?
+            || prefix_non_empty(db, kv::stream_record_timestamp::ser_key_prefix(stream_id)).await?
+        {
+            return Err(ImportError::OutputNotEmpty(basin.clone()));
+        }
     }
     Ok(())
 }
@@ -812,4 +973,380 @@ async fn write_stream_meta(
     }
     txn.commit().await?;
     Ok(exported_retention)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{
+        ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Int32Array, Int64Array, RecordBatch,
+        StringArray, TimestampMicrosecondArray,
+        builder::{BinaryBuilder, ListBuilder, StructBuilder},
+    };
+    use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+    use parquet::{
+        arrow::ArrowWriter,
+        file::{metadata::KeyValue, properties::WriterProperties},
+    };
+    use slatedb::object_store::{PutPayload, memory::InMemory};
+
+    use super::*;
+
+    fn write_parquet(schema: Arc<Schema>, batch: &RecordBatch) -> Bytes {
+        let mut buf = Vec::new();
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "s2.export.format_version".to_owned(),
+                "1".to_owned(),
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    }
+
+    fn make_catalog_parquet(streams: &[(&str, &str)]) -> Bytes {
+        let ts_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("generation", DataType::Int64, false),
+            Field::new("event_time", ts_type.clone(), false),
+            Field::new("stream_id", DataType::Utf8, false),
+            Field::new("stream_name", DataType::Utf8, false),
+            Field::new("name_incarnation", DataType::Int64, false),
+            Field::new("event_kind", DataType::Utf8, false),
+            Field::new("seal_point", DataType::Int64, true),
+            Field::new("stop_target", DataType::Int64, true),
+            Field::new("cipher", DataType::Utf8, true),
+            Field::new("created_at", ts_type.clone(), false),
+            Field::new("deleted_at", ts_type, true),
+            Field::new("config_version", DataType::Int64, false),
+            Field::new("config_json", DataType::Utf8, false),
+            Field::new("has_data", DataType::Boolean, false),
+            Field::new("basin", DataType::Utf8, false),
+        ]));
+        let n = streams.len();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1i64; n])) as ArrayRef,
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from(
+                    streams.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    streams.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(vec![0i64; n])),
+                Arc::new(StringArray::from(vec!["snapshot"; n])),
+                Arc::new(Int64Array::from(vec![None; n])),
+                Arc::new(Int64Array::from(vec![None; n])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None; n])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Option::<i64>::None; n])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(vec![1i64; n])),
+                Arc::new(StringArray::from(vec!["{}"; n])),
+                Arc::new(BooleanArray::from(vec![true; n])),
+                Arc::new(StringArray::from(vec!["test-basin"; n])),
+            ],
+        )
+        .unwrap();
+        write_parquet(schema, &batch)
+    }
+
+    fn make_checkpoint_parquet(
+        stream_id: &str,
+        stream_name: &str,
+        end_seq: i64,
+        tail_ts: i64,
+        data_file: &str,
+    ) -> Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("stream_name", DataType::Utf8, false),
+            Field::new("stream_id", DataType::Utf8, false),
+            Field::new("base", DataType::Int64, false),
+            Field::new("first_seq", DataType::Int64, false),
+            Field::new("end_seq", DataType::Int64, false),
+            Field::new("data_file", DataType::Utf8, true),
+            Field::new("tail_timestamp", DataType::Int64, true),
+            Field::new("applied_point", DataType::Int64, true),
+            Field::new("fencing_token", DataType::Binary, true),
+            Field::new("explicit_trim_point", DataType::Int64, true),
+            Field::new("tail_timestamp_overflow", DataType::Decimal128(20, 0), true),
+            Field::new("basin", DataType::Utf8, false),
+            Field::new("generation", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![stream_name])) as ArrayRef,
+                Arc::new(StringArray::from(vec![stream_id])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![end_seq])),
+                Arc::new(StringArray::from(vec![Some(data_file)])),
+                Arc::new(Int64Array::from(vec![Some(tail_ts)])),
+                Arc::new(Int64Array::from(vec![Some(0)])),
+                Arc::new(BinaryArray::from_opt_vec(vec![Some(b"".as_slice())])),
+                Arc::new(Int64Array::from(vec![Some(0)])),
+                Arc::new(
+                    Decimal128Array::from(vec![Option::<i128>::None])
+                        .with_precision_and_scale(20, 0)
+                        .unwrap(),
+                ),
+                Arc::new(StringArray::from(vec!["test-basin"])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        write_parquet(schema, &batch)
+    }
+
+    fn make_data_parquet(stream_id: &str, stream_name: &str, body: &[u8], ts: i64) -> Bytes {
+        let header_fields = Fields::from(vec![
+            Field::new("name", DataType::Binary, false),
+            Field::new("value", DataType::Binary, false),
+        ]);
+        let headers_field = Arc::new(Field::new(
+            "element",
+            DataType::Struct(header_fields.clone()),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("stream_name", DataType::Utf8, false),
+            Field::new("stream_id", DataType::Utf8, false),
+            Field::new("seq_num", DataType::Int64, false),
+            Field::new("timestamp", DataType::Int64, false),
+            Field::new("kind", DataType::Utf8, false),
+            Field::new("headers", DataType::List(headers_field.clone()), true),
+            Field::new("body", DataType::Binary, true),
+            Field::new("ciphertext", DataType::Binary, true),
+            Field::new("metered_size", DataType::Int32, false),
+            Field::new("timestamp_overflow", DataType::Decimal128(20, 0), true),
+            Field::new("basin", DataType::Utf8, false),
+            Field::new("generation", DataType::Int64, false),
+        ]));
+        let mut headers = ListBuilder::new(StructBuilder::new(
+            header_fields,
+            vec![
+                Box::new(BinaryBuilder::new()),
+                Box::new(BinaryBuilder::new()),
+            ],
+        ))
+        .with_field(headers_field);
+        headers.append(true);
+        let metered_size = Record::try_from_parts(vec![], Bytes::copy_from_slice(body))
+            .unwrap()
+            .metered_size() as i32;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![stream_name])) as ArrayRef,
+                Arc::new(StringArray::from(vec![stream_id])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![ts])),
+                Arc::new(StringArray::from(vec!["envelope"])),
+                Arc::new(headers.finish()),
+                Arc::new(BinaryArray::from_opt_vec(vec![Some(body)])),
+                Arc::new(BinaryArray::from_opt_vec(vec![None])),
+                Arc::new(Int32Array::from(vec![metered_size])),
+                Arc::new(
+                    Decimal128Array::from(vec![Option::<i128>::None])
+                        .with_precision_and_scale(20, 0)
+                        .unwrap(),
+                ),
+                Arc::new(StringArray::from(vec!["test-basin"])),
+                Arc::new(Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        write_parquet(schema, &batch)
+    }
+
+    async fn put_obj(store: &InMemory, key: &str, bytes: Bytes) {
+        store
+            .put(&Path::from(key), PutPayload::from_bytes(bytes))
+            .await
+            .unwrap();
+    }
+
+    async fn seed_two_stream_export(store: &InMemory, corrupt_beta_data: bool) {
+        let prefix = "p/basin=test-basin";
+        let config_json = Bytes::from_static(
+            br#"{"format_version":1,"generation":1,"basin":"test-basin","revision":1,"config":{}}"#,
+        );
+        put_obj(
+            store,
+            &format!("{prefix}/config/gen=1/fffffffffffffffe_rev=1.json"),
+            config_json,
+        )
+        .await;
+        let id_a = "00000000000000000000000000000001";
+        let id_b = "00000000000000000000000000000002";
+        put_obj(
+            store,
+            &format!("{prefix}/catalog/gen=1/lane=r0/0000000000000001_0000000000000000.parquet"),
+            make_catalog_parquet(&[(id_a, "alpha"), (id_b, "beta")]),
+        )
+        .await;
+        let rel_a = "data/gen=1/lane=r0/0000000000000001_0000000000000000.parquet";
+        let rel_b = "data/gen=1/lane=r0/0000000000000001_0000000000000001.parquet";
+        put_obj(
+            store,
+            &format!(
+                "{prefix}/checkpoints/gen=1/lane=r0/0000000000000001_0000000000000000.parquet"
+            ),
+            make_checkpoint_parquet(id_a, "alpha", 1, 1000, rel_a),
+        )
+        .await;
+        put_obj(
+            store,
+            &format!(
+                "{prefix}/checkpoints/gen=1/lane=r0/0000000000000001_0000000000000001.parquet"
+            ),
+            make_checkpoint_parquet(id_b, "beta", 1, 2000, rel_b),
+        )
+        .await;
+        put_obj(
+            store,
+            &format!("{prefix}/{rel_a}"),
+            make_data_parquet(id_a, "alpha", b"hello-alpha", 1000),
+        )
+        .await;
+        let beta_bytes = if corrupt_beta_data {
+            Bytes::from_static(b"not-a-parquet-file")
+        } else {
+            make_data_parquet(id_b, "beta", b"hello-beta", 2000)
+        };
+        put_obj(store, &format!("{prefix}/{rel_b}"), beta_bytes).await;
+    }
+
+    #[tokio::test]
+    async fn stream_filter_skips_unrelated_data_files_and_rejects_unknown_streams() {
+        // `beta`'s data object is corrupt: if the filtered import ever fetched it, it would fail.
+        let source = InMemory::new();
+        seed_two_stream_export(&source, true).await;
+
+        let db_store = Arc::new(InMemory::new());
+        let db = slatedb::Db::builder("", db_store).build().await.unwrap();
+
+        // Unknown `--stream` fails before touching the database.
+        let missing = import(
+            &db,
+            &source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                mode: CatalogMode::Unconfirmed,
+                basin: None,
+                stream_filter: StreamFilter {
+                    names: BTreeSet::from(["nonexistent".to_owned()]),
+                    prefixes: vec![],
+                },
+                data_concurrency: 4,
+                retention: None,
+                progress: Default::default(),
+            },
+        )
+        .await;
+        assert!(matches!(missing, Err(ImportError::StreamNotFound(name)) if name == "nonexistent"));
+
+        // Selecting only `alpha` succeeds, skips `beta`'s corrupt data file, tracks index progress,
+        // and clears `BasinImportPending` on commit.
+        let progress = Arc::new(ImportProgress::default());
+        let report = import(
+            &db,
+            &source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                mode: CatalogMode::Unconfirmed,
+                basin: None,
+                stream_filter: StreamFilter {
+                    names: BTreeSet::from(["alpha".to_owned()]),
+                    prefixes: vec![],
+                },
+                data_concurrency: 4,
+                retention: None,
+                progress: progress.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.streams.len(), 1);
+        assert_eq!(report.streams[0].name, "alpha");
+        assert_eq!(report.stats.data_objects, 1);
+        assert_eq!(report.stats.records, 1);
+        assert_eq!(progress.index_objects.load(Ordering::Relaxed), 3);
+        assert_eq!(progress.index_objects_read.load(Ordering::Relaxed), 3);
+
+        let basin = BasinName::from_str("test-basin").unwrap();
+        assert!(
+            db.get(kv::basin_import_pending::ser_key(&basin))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_import_blocks_retry_into_same_basin() {
+        let broken_source = InMemory::new();
+        seed_two_stream_export(&broken_source, true).await;
+
+        let db_store = Arc::new(InMemory::new());
+        let db = slatedb::Db::builder("", db_store).build().await.unwrap();
+
+        // First import fails mid-load while decoding `beta`'s corrupt data file, before any
+        // `stream_meta` or `basin_meta` is written.
+        let first = import(
+            &db,
+            &broken_source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                mode: CatalogMode::Unconfirmed,
+                basin: None,
+                stream_filter: StreamFilter::default(),
+                data_concurrency: 1,
+                retention: None,
+                progress: Default::default(),
+            },
+        )
+        .await;
+        assert!(matches!(first, Err(ImportError::Object { .. })));
+
+        // Retrying even against a clean export must be rejected rather than mixing with orphaned
+        // record/timestamp keys from the failed run.
+        let clean_source = InMemory::new();
+        seed_two_stream_export(&clean_source, false).await;
+        let retry = import(
+            &db,
+            &clean_source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                mode: CatalogMode::Unconfirmed,
+                basin: None,
+                stream_filter: StreamFilter::default(),
+                data_concurrency: 4,
+                retention: None,
+                progress: Default::default(),
+            },
+        )
+        .await;
+        assert!(matches!(retry, Err(ImportError::OutputNotEmpty(_))));
+        db.close().await.unwrap();
+    }
 }
