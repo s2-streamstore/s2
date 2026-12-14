@@ -72,7 +72,8 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "version_check",
  "zerocopy",
