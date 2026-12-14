@@ -71,6 +71,14 @@ async fn show_import_progress(bar: ProgressBar, progress: Arc<ImportProgress>) {
                     ""
                 },
             ));
+        } else {
+            let index_objects = progress.index_objects.load(Ordering::Relaxed);
+            if index_objects > 0 {
+                let index_read = progress.index_objects_read.load(Ordering::Relaxed);
+                bar.set_message(format!(
+                    "reading the export's catalog and checkpoints ({index_read}/{index_objects} files)"
+                ));
+            }
         }
         bar.tick();
     }

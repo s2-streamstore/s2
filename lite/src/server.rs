@@ -48,7 +48,12 @@ pub struct LiteArgs {
     ///
     /// If not specified, in-memory storage is used unless --local-root is set.
     /// Uses the standard AWS configuration for the endpoint, region and credentials.
-    #[arg(long, group = "main_store")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "local_root",
+        group = "main_store"
+    )]
     pub bucket: Option<String>,
 
     /// Root directory to back the database on the local filesystem.
@@ -56,6 +61,7 @@ pub struct LiteArgs {
     /// Conflicts with --bucket.
     #[arg(
         long,
+        global = true,
         value_name = "DIR",
         conflicts_with = "bucket",
         group = "main_store"
@@ -66,11 +72,12 @@ pub struct LiteArgs {
     ///
     /// If not specified, the main store is used unless --wal-local-root is set.
     /// Uses the same AWS configuration as --bucket, with optional
-    /// S2LITE_WAL_AWS_* overrides for the endpoint, region and credentials.
+    /// S2LITE_WAL_AWS_* overrides for the profile, endpoint, region and credentials.
     ///
     /// Requires --bucket or --local-root. Conflicts with --wal-local-root.
     #[arg(
         long,
+        global = true,
         env = "S2LITE_WAL_BUCKET",
         requires = "main_store",
         conflicts_with = "wal_local_root"
@@ -82,14 +89,16 @@ pub struct LiteArgs {
     /// Requires --bucket or --local-root. Conflicts with --wal-bucket.
     #[arg(
         long,
+        global = true,
         env = "S2LITE_WAL_LOCAL_ROOT",
         value_name = "DIR",
-        requires = "main_store"
+        requires = "main_store",
+        conflicts_with = "wal_bucket"
     )]
     pub wal_local_root: Option<PathBuf>,
 
     /// Base path on object storage.
-    #[arg(long, default_value = "")]
+    #[arg(long, global = true, default_value = "")]
     pub path: String,
 
     /// TLS configuration (defaults to plain HTTP if not specified).
@@ -260,8 +269,31 @@ struct Stores {
     db_settings: slatedb::Settings,
 }
 
+impl LiteArgs {
+    /// Enforces mutually exclusive store flags even when split across parent and subcommand
+    /// positions (clap does not check `conflicts_with` across global/subcommand boundaries).
+    fn validate_store_args(&self) -> eyre::Result<()> {
+        eyre::ensure!(
+            !(self.bucket.is_some() && self.local_root.is_some()),
+            "--bucket and --local-root cannot be used together"
+        );
+        eyre::ensure!(
+            !(self.wal_bucket.is_some() && self.wal_local_root.is_some()),
+            "--wal-bucket and --wal-local-root cannot be used together"
+        );
+        eyre::ensure!(
+            (self.wal_bucket.is_none() && self.wal_local_root.is_none())
+                || self.bucket.is_some()
+                || self.local_root.is_some(),
+            "--wal-bucket and --wal-local-root require --bucket or --local-root"
+        );
+        Ok(())
+    }
+}
+
 impl Stores {
     async fn open(args: &LiteArgs) -> eyre::Result<Self> {
+        args.validate_store_args()?;
         let store_type = if let Some(bucket) = args.bucket.clone() {
             StoreType::S3Bucket(bucket)
         } else if let Some(local_root) = args.local_root.clone() {
@@ -279,7 +311,7 @@ impl Stores {
         let wal_object_store = match &wal_store_type {
             Some(wal_store_type) => {
                 let s3_overrides = match wal_store_type {
-                    StoreType::S3Bucket(_) => Some(WalS3Overrides::from_env()?),
+                    StoreType::S3Bucket(_) => Some(S3Overrides::from_env(WAL_S3_OVERRIDE_PREFIX)?),
                     StoreType::LocalFileSystem(_) | StoreType::InMemory => None,
                 };
                 Some(init_object_store(wal_store_type, s3_overrides).await?)
@@ -315,7 +347,8 @@ impl Stores {
 pub struct ImportArgs {
     /// Name of the S3 bucket that holds the export.
     ///
-    /// Uses the standard AWS configuration for the endpoint, region and credentials.
+    /// Uses the standard AWS configuration for the endpoint, region and credentials, with
+    /// optional S2LITE_IMPORT_AWS_* overrides for the profile, endpoint, region and credentials.
     #[arg(
         long,
         group = "import_source",
@@ -347,7 +380,19 @@ pub struct ImportArgs {
     #[arg(long)]
     pub basin: Option<s2_common::basin::BasinName>,
 
-    /// Data files to fetch and decode at once.
+    /// Restore only the named stream(s) (repeatable).
+    ///
+    /// Only data files referenced by matching streams' checkpoints are downloaded.
+    #[arg(long = "stream", value_name = "STREAM")]
+    pub streams: Vec<String>,
+
+    /// Restore only streams whose names start with one of these prefixes (repeatable).
+    ///
+    /// Only data files referenced by matching streams' checkpoints are downloaded.
+    #[arg(long = "stream-prefix", value_name = "PREFIX")]
+    pub stream_prefixes: Vec<String>,
+
+    /// Data and index files to fetch and decode at once.
     #[arg(long, default_value_t = crate::backend::import::DEFAULT_DATA_CONCURRENCY)]
     pub concurrency: usize,
 
@@ -372,6 +417,18 @@ pub enum LiteCommand {
     Import(ImportArgs),
 }
 
+fn prefix_ends_with_basin_segment(prefix: &str) -> bool {
+    prefix
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|segment| {
+            segment
+                .strip_prefix("basin=")
+                .is_some_and(|name| !name.is_empty())
+        })
+}
+
 /// Imports an export into the database that `args` selects, then closes it.
 ///
 /// `progress` is updated as the import runs. Prints the report to stdout as JSON.
@@ -380,7 +437,7 @@ pub async fn import(
     import: ImportArgs,
     progress: std::sync::Arc<crate::backend::import::ImportProgress>,
 ) -> eyre::Result<crate::backend::import::ImportReport> {
-    use crate::backend::import::{CatalogMode, ImportOptions};
+    use crate::backend::import::{CatalogMode, ImportError, ImportOptions, StreamFilter};
 
     let Stores {
         store_type,
@@ -402,7 +459,11 @@ pub async fn import(
         }
         (None, None) => unreachable!("clap requires a source"),
     };
-    let source = init_object_store(&source_type, None).await?;
+    let source_overrides = match &source_type {
+        StoreType::S3Bucket(_) => Some(S3Overrides::from_env(IMPORT_S3_OVERRIDE_PREFIX)?),
+        StoreType::LocalFileSystem(_) | StoreType::InMemory => None,
+    };
+    let source = init_object_store(&source_type, source_overrides).await?;
 
     let mut builder = slatedb::Db::builder(args.path, object_store).with_settings(db_settings);
     if let Some(wal_object_store) = wal_object_store {
@@ -416,6 +477,10 @@ pub async fn import(
             CatalogMode::Unconfirmed
         },
         basin: import.basin,
+        stream_filter: StreamFilter {
+            names: import.streams.into_iter().collect(),
+            prefixes: import.stream_prefixes,
+        },
         data_concurrency: import.concurrency,
         retention: import.retention,
         progress,
@@ -429,7 +494,22 @@ pub async fn import(
     )
     .await;
     db.close().await?;
-    let report = result?;
+    let report = match result {
+        Ok(report) => report,
+        Err(ImportError::NoBasinConfig) if !prefix_ends_with_basin_segment(&import.prefix) => {
+            let trimmed = import.prefix.trim_matches('/');
+            let example = if trimmed.is_empty() {
+                "basin=<basin>".to_owned()
+            } else {
+                format!("{trimmed}/basin=<basin>")
+            };
+            eyre::bail!(
+                "the export has no basin configuration yet (hint: --prefix must end with \
+                 `basin=<basin>`, e.g. `--prefix {example}`)"
+            );
+        }
+        Err(err) => return Err(err.into()),
+    };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(report)
 }
@@ -601,12 +681,13 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
 
 async fn init_object_store(
     store_type: &StoreType,
-    s3_overrides: Option<WalS3Overrides>,
+    s3_overrides: Option<S3Overrides>,
 ) -> eyre::Result<Arc<dyn object_store::ObjectStore>> {
     let store: Arc<dyn object_store::ObjectStore> = match store_type {
         StoreType::S3Bucket(bucket) => {
             info!(bucket, "using s3 object store");
-            let mut builder = s3_builder().await;
+            let profile = s3_overrides.as_ref().and_then(|o| o.profile.as_deref());
+            let mut builder = s3_builder(profile).await;
             if let Some(overrides) = s3_overrides {
                 builder = overrides.apply(builder);
             }
@@ -638,24 +719,40 @@ fn is_http_endpoint(endpoint: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
 }
 
-// Both buckets start with the same AWS configuration and credential chain.
-async fn s3_builder() -> object_store::aws::AmazonS3Builder {
-    let builder = object_store::aws::AmazonS3Builder::from_env();
-    let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-
-    let static_credentials = match (
-        std::env::var_os("AWS_ACCESS_KEY_ID").and_then(|s| s.into_string().ok()),
-        std::env::var_os("AWS_SECRET_ACCESS_KEY").and_then(|s| s.into_string().ok()),
-    ) {
-        (Some(key_id), Some(secret_key)) => {
-            let token = std::env::var_os("AWS_SESSION_TOKEN").and_then(|s| s.into_string().ok());
-            Some(object_store::aws::AwsCredential {
-                key_id,
-                secret_key,
-                token,
-            })
+// Both buckets start with the same AWS configuration and credential chain unless a distinct
+// override profile is supplied.
+async fn s3_builder(profile: Option<&str>) -> object_store::aws::AmazonS3Builder {
+    let (builder, aws_config, static_credentials) = match profile {
+        Some(profile) => {
+            // Isolate credentials and endpoints from ambient `AWS_*` variables targeting the
+            // main store when an explicit override profile is requested.
+            let aws_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .profile_name(profile)
+                .load()
+                .await;
+            (object_store::aws::AmazonS3Builder::new(), aws_config, None)
         }
-        _ => None,
+        None => {
+            let builder = object_store::aws::AmazonS3Builder::from_env();
+            let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+
+            let static_credentials = match (
+                std::env::var_os("AWS_ACCESS_KEY_ID").and_then(|s| s.into_string().ok()),
+                std::env::var_os("AWS_SECRET_ACCESS_KEY").and_then(|s| s.into_string().ok()),
+            ) {
+                (Some(key_id), Some(secret_key)) => {
+                    let token =
+                        std::env::var_os("AWS_SESSION_TOKEN").and_then(|s| s.into_string().ok());
+                    Some(object_store::aws::AwsCredential {
+                        key_id,
+                        secret_key,
+                        token,
+                    })
+                }
+                _ => None,
+            };
+            (builder, aws_config, static_credentials)
+        }
     };
 
     apply_aws_config(builder, &aws_config, static_credentials)
@@ -707,9 +804,13 @@ fn apply_aws_config(
     builder
 }
 
+const WAL_S3_OVERRIDE_PREFIX: &str = "S2LITE_WAL_AWS_";
+const IMPORT_S3_OVERRIDE_PREFIX: &str = "S2LITE_IMPORT_AWS_";
+
 // Keep credentials out of LiteArgs and its startup Debug log. Only supplied
 // fields override the shared AWS configuration; credentials are replaced as a set.
-struct WalS3Overrides {
+struct S3Overrides {
+    profile: Option<String>,
     endpoint: Option<String>,
     region: Option<String>,
     access_key_id: Option<String>,
@@ -717,9 +818,9 @@ struct WalS3Overrides {
     session_token: Option<String>,
 }
 
-impl WalS3Overrides {
-    fn from_env() -> eyre::Result<Self> {
-        Self::from_getter(|name| match std::env::var(name) {
+impl S3Overrides {
+    fn from_env(prefix: &str) -> eyre::Result<Self> {
+        Self::from_getter(prefix, |name| match std::env::var(name) {
             Ok(value) => Ok(Some(value)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => {
@@ -728,21 +829,28 @@ impl WalS3Overrides {
         })
     }
 
-    fn from_getter(get: impl Fn(&str) -> eyre::Result<Option<String>>) -> eyre::Result<Self> {
+    fn from_getter(
+        prefix: &str,
+        get: impl Fn(&str) -> eyre::Result<Option<String>>,
+    ) -> eyre::Result<Self> {
+        let key_var = format!("{prefix}ACCESS_KEY_ID");
+        let secret_var = format!("{prefix}SECRET_ACCESS_KEY");
+        let token_var = format!("{prefix}SESSION_TOKEN");
         let config = Self {
-            endpoint: get("S2LITE_WAL_AWS_ENDPOINT_URL_S3")?,
-            region: get("S2LITE_WAL_AWS_REGION")?,
-            access_key_id: get("S2LITE_WAL_AWS_ACCESS_KEY_ID")?,
-            secret_access_key: get("S2LITE_WAL_AWS_SECRET_ACCESS_KEY")?,
-            session_token: get("S2LITE_WAL_AWS_SESSION_TOKEN")?,
+            profile: get(&format!("{prefix}PROFILE"))?,
+            endpoint: get(&format!("{prefix}ENDPOINT_URL_S3"))?,
+            region: get(&format!("{prefix}REGION"))?,
+            access_key_id: get(&key_var)?,
+            secret_access_key: get(&secret_var)?,
+            session_token: get(&token_var)?,
         };
         eyre::ensure!(
             config.access_key_id.is_some() == config.secret_access_key.is_some(),
-            "S2LITE_WAL_AWS_ACCESS_KEY_ID and S2LITE_WAL_AWS_SECRET_ACCESS_KEY must be set together"
+            "{key_var} and {secret_var} must be set together"
         );
         eyre::ensure!(
             config.session_token.is_none() || config.access_key_id.is_some(),
-            "S2LITE_WAL_AWS_SESSION_TOKEN requires the WAL access key and secret key"
+            "{token_var} requires {key_var} and {secret_var}"
         );
         Ok(config)
     }
@@ -1005,7 +1113,10 @@ impl object_store::CredentialProvider for S3CredentialProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
+        path::PathBuf,
+    };
 
     use clap::Parser;
     use rstest::rstest;
@@ -1015,8 +1126,9 @@ mod tests {
     };
 
     use super::{
-        BoundSocket, LiteArgs, ServerProtocol, WalS3Overrides, apply_aws_config, cli_endpoint,
-        cli_env_hint,
+        BoundSocket, IMPORT_S3_OVERRIDE_PREFIX, LiteArgs, LiteCommand, S3Overrides, ServerProtocol,
+        WAL_S3_OVERRIDE_PREFIX, apply_aws_config, cli_endpoint, cli_env_hint,
+        prefix_ends_with_basin_segment,
     };
 
     const ANY_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -1143,8 +1255,8 @@ mod tests {
         );
     }
 
-    fn wal_config(values: &[(&str, &str)]) -> eyre::Result<WalS3Overrides> {
-        WalS3Overrides::from_getter(|name| {
+    fn wal_config(values: &[(&str, &str)]) -> eyre::Result<S3Overrides> {
+        S3Overrides::from_getter(WAL_S3_OVERRIDE_PREFIX, |name| {
             Ok(values
                 .iter()
                 .find(|(key, _)| *key == name)
@@ -1269,5 +1381,136 @@ mod tests {
                 "export S2_SSL_NO_VERIFY=true",
             )
         );
+    }
+
+    #[test]
+    fn import_accepts_store_flags_before_or_after_subcommand() {
+        let before = TestCli::try_parse_from([
+            "lite",
+            "--local-root",
+            "/tmp/db",
+            "--path",
+            "sub",
+            "import",
+            "--from-bucket",
+            "src-bucket",
+            "--prefix",
+            "p/basin=b",
+            "--generation",
+            "7",
+            "--stream",
+            "s1",
+            "--stream",
+            "s2",
+            "--stream-prefix",
+            "app/",
+        ])
+        .unwrap();
+        let after = TestCli::try_parse_from([
+            "lite",
+            "import",
+            "--local-root",
+            "/tmp/db",
+            "--path",
+            "sub",
+            "--from-bucket",
+            "src-bucket",
+            "--prefix",
+            "p/basin=b",
+            "--generation",
+            "7",
+            "--stream",
+            "s1",
+            "--stream",
+            "s2",
+            "--stream-prefix",
+            "app/",
+        ])
+        .unwrap();
+
+        for cli in [&before, &after] {
+            assert_eq!(cli.lite.local_root, Some(PathBuf::from("/tmp/db")));
+            assert_eq!(cli.lite.path, "sub");
+            let Some(LiteCommand::Import(import)) = &cli.lite.command else {
+                panic!("expected import command");
+            };
+            assert_eq!(import.streams, vec!["s1", "s2"]);
+            assert_eq!(import.stream_prefixes, vec!["app/"]);
+        }
+
+        // Cross-position conflicts between `--local-root` and `--bucket` must still be rejected
+        // (either by clap or by `validate_store_args`).
+        let split_conflict = TestCli::try_parse_from([
+            "lite",
+            "--local-root",
+            "/tmp/db",
+            "import",
+            "--bucket",
+            "dest-bucket",
+            "--from-bucket",
+            "src-bucket",
+            "--prefix",
+            "basin=b",
+            "--generation",
+            "7",
+        ]);
+        if let Ok(cli) = split_conflict {
+            assert!(cli.lite.validate_store_args().is_err());
+        }
+    }
+
+    #[test]
+    fn import_s3_overrides_validate_and_apply() {
+        let parse = |values: &[(&str, &str)]| {
+            S3Overrides::from_getter(IMPORT_S3_OVERRIDE_PREFIX, |name| {
+                Ok(values
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned()))
+            })
+        };
+
+        let err = parse(&[("S2LITE_IMPORT_AWS_ACCESS_KEY_ID", "key-only")])
+            .err()
+            .expect("incomplete creds")
+            .to_string();
+        assert!(err.contains("S2LITE_IMPORT_AWS_"));
+
+        let overrides = parse(&[
+            ("S2LITE_IMPORT_AWS_PROFILE", "export-ro"),
+            ("S2LITE_IMPORT_AWS_REGION", "eu-west-1"),
+            ("S2LITE_IMPORT_AWS_ENDPOINT_URL_S3", "http://127.0.0.1:9001"),
+        ])
+        .unwrap();
+        assert_eq!(overrides.profile.as_deref(), Some("export-ro"));
+        let builder = overrides.apply(AmazonS3Builder::new());
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Region)
+                .as_deref(),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                .as_deref(),
+            Some("http://127.0.0.1:9001")
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
+                .as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn prefix_basin_segment_check() {
+        assert!(prefix_ends_with_basin_segment("basin=orders"));
+        assert!(prefix_ends_with_basin_segment("prod/basin=orders"));
+        assert!(prefix_ends_with_basin_segment("prod/basin=orders/"));
+        assert!(!prefix_ends_with_basin_segment(""));
+        assert!(!prefix_ends_with_basin_segment("maclogs-demo"));
+        assert!(!prefix_ends_with_basin_segment("prod/basin="));
     }
 }

@@ -1,4 +1,5 @@
 pub mod basin_deletion_pending;
+pub mod basin_import_pending;
 pub mod basin_meta;
 pub mod stream_doe_check;
 pub mod stream_doe_deadline;
@@ -42,6 +43,7 @@ pub enum DeserializationError {
 pub enum KeyType {
     BasinMeta = 1,
     BasinDeletionPending = 8,
+    BasinImportPending = 13,
     StreamMeta = 2,
     StreamIdMapping = 9,
     StreamTailPosition = 3,
@@ -64,6 +66,10 @@ pub enum Key {
     /// Key: BasinName
     /// Value: StreamNameStartAfter (cursor for resumable deletion)
     BasinDeletionPending(BasinName),
+    /// (BIP) per-basin, deletable, present while an export import is in flight
+    /// Key: BasinName
+    /// Value: empty
+    BasinImportPending(BasinName),
     /// (SM) per-stream, updatable
     /// Key: BasinName \0 StreamName
     /// Value: StreamMeta
@@ -114,6 +120,7 @@ impl From<Key> for Bytes {
         match value {
             Key::BasinMeta(basin) => basin_meta::ser_key(&basin),
             Key::BasinDeletionPending(basin) => basin_deletion_pending::ser_key(&basin),
+            Key::BasinImportPending(basin) => basin_import_pending::ser_key(&basin),
             Key::StreamMeta(basin, stream) => stream_meta::ser_key(&basin, &stream),
             Key::StreamIdMapping(stream_id) => stream_id_mapping::ser_key(stream_id),
             Key::StreamTailPosition(stream_id) => stream_tail_position::ser_key(stream_id),
@@ -145,6 +152,9 @@ impl TryFrom<Bytes> for Key {
             KeyType::BasinMeta => basin_meta::deser_key(bytes).map(Key::BasinMeta),
             KeyType::BasinDeletionPending => {
                 basin_deletion_pending::deser_key(bytes).map(Key::BasinDeletionPending)
+            }
+            KeyType::BasinImportPending => {
+                basin_import_pending::deser_key(bytes).map(Key::BasinImportPending)
             }
             KeyType::StreamMeta => {
                 stream_meta::deser_key(bytes).map(|(basin, stream)| Key::StreamMeta(basin, stream))
