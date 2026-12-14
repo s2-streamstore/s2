@@ -10,6 +10,8 @@ pub mod plan;
 pub use format::FormatError;
 pub use load::{
     DEFAULT_DATA_CONCURRENCY, ImportError, ImportOptions, ImportProgress, ImportReport,
-    ImportStats, StreamFilter, StreamOutcome, StreamReport, import,
+    ImportStats, InspectOptions, InspectReport, InspectStats, InspectStreamReport,
+    InspectStreamState, InspectSummary, StreamFilter, StreamOutcome, StreamReport, import, inspect,
+    list_generations,
 };
 pub use plan::CatalogMode;

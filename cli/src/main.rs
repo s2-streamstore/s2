@@ -26,9 +26,9 @@ use std::{pin::Pin, process::ExitCode};
 
 use clap::Parser;
 use cli::{
-    AccessTokenCommand, ApplyArgs, AuthAccessTokenCommand, AuthCommand, BasinCommand, Cli, Command,
-    ConfigCommand, ListBasinsArgs, ListStreamsArgs, LocationCommand, MetricsCommand,
-    NetworkPolicyCommand, StreamCommand,
+    AccessTokenCommand, ApplyArgs, AuthAccessTokenCommand, AuthCommand, BasinCommand,
+    BasinExportCommand, Cli, Command, ConfigCommand, ListBasinsArgs, ListStreamsArgs,
+    LocationCommand, MetricsCommand, NetworkPolicyCommand, StreamCommand,
 };
 use colored::{Color, Colorize};
 use config::{
@@ -154,6 +154,9 @@ fn allows_passive_update_check(command: Option<&Command>) -> bool {
         command,
         Some(
             Command::Lite(_)
+                | Command::Basin(BasinCommand::Export {
+                    command: BasinExportCommand::Inspect(_),
+                })
                 | Command::Login(_)
                 | Command::Logout(_)
                 | Command::Auth(
@@ -287,6 +290,20 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 .init();
         }
         return lite::run(args).await.map(|()| RunOutcome::SUCCESS);
+    }
+
+    if let Command::Basin(BasinCommand::Export {
+        command: BasinExportCommand::Inspect(args),
+    }) = command
+    {
+        let filter =
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into());
+        // Keep stdout strictly JSON for `s2 basin export inspect` so callers can pipe into jq.
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .init();
+        return lite::run_inspect(args).await.map(|()| RunOutcome::SUCCESS);
     }
 
     tracing_subscriber::registry()
@@ -557,6 +574,43 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
             eprintln!("{}", "✓ Basin reconfigured".green().bold());
             println!("{}", json_to_table(&serde_json::to_value(&config)?));
         }
+
+        Command::Basin(BasinCommand::Export { command }) => match command {
+            BasinExportCommand::Setup { basin, json } => {
+                let info = ops::get_basin_export_setup(&s2, &basin.into()).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                } else {
+                    println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                }
+            }
+            BasinExportCommand::Get { basin, json } => {
+                let basin_name: s2_sdk::types::BasinName = basin.into();
+                let info = ops::get_basin_export(&s2, &basin_name).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                } else if info.generations.is_empty() {
+                    eprintln!("No export configured for basin '{basin_name}'");
+                } else {
+                    println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                }
+            }
+            BasinExportCommand::Configure(args) => {
+                let json = args.json;
+                let info = ops::configure_basin_export(&s2, args).await?;
+                eprintln!("{}", "✓ Basin export configured".green().bold());
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                } else {
+                    println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                }
+            }
+            BasinExportCommand::Disable { basin } => {
+                ops::disable_basin_export(&s2, &basin.into()).await?;
+                eprintln!("{}", "✓ Basin export disable requested".green().bold());
+            }
+            BasinExportCommand::Inspect(_) => unreachable!(),
+        },
 
         Command::ListAccessTokens(args) | Command::AccessToken(AccessTokenCommand::List(args)) => {
             let (tokens, _) = ops::list_access_tokens(&s2, args).await?;

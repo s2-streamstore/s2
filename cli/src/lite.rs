@@ -4,8 +4,11 @@ use std::{
 };
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use s2_lite::backend::import::{ImportProgress, ImportReport, StreamOutcome};
 pub use s2_lite::server::LiteArgs;
+use s2_lite::{
+    backend::import::{ImportProgress, ImportReport, InspectReport, StreamOutcome},
+    server::{ImportCommandReport, InspectArgs},
+};
 
 use crate::error::CliError;
 
@@ -21,11 +24,106 @@ pub async fn run(mut args: LiteArgs) -> Result<(), CliError> {
             let result = s2_lite::server::import(args, import, progress).await;
             ticker.abort();
             bar.finish_and_clear();
-            result.map(|report| eprintln!("{}", import_summary(&report)))
+            match result {
+                Ok(ImportCommandReport::Imported(report)) => {
+                    eprintln!("{}", import_summary(&report));
+                    Ok(())
+                }
+                Ok(ImportCommandReport::DryRun(report)) => return finish_inspect(report),
+                Err(e) => Err(e),
+            }
         }
         None => s2_lite::server::run(args).await,
     };
     result.map_err(|e| CliError::LiteServer(e.to_string()))
+}
+
+pub async fn run_inspect(args: InspectArgs) -> Result<(), CliError> {
+    let progress = Arc::new(ImportProgress::default());
+    let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
+    let ticker = tokio::spawn(show_import_progress(bar.clone(), progress.clone()));
+    let result = s2_lite::server::inspect(args, progress).await;
+    ticker.abort();
+    bar.finish_and_clear();
+    let report = result.map_err(|e| CliError::LiteServer(e.to_string()))?;
+    finish_inspect(report)
+}
+
+const MAX_STDERR_INCONSISTENCIES: usize = 20;
+
+fn finish_inspect(report: InspectReport) -> Result<(), CliError> {
+    eprintln!("{}", inspect_summary(&report));
+    if !report.inconsistencies.is_empty() {
+        let total = report.inconsistencies.len();
+        let shown = report
+            .inconsistencies
+            .iter()
+            .take(MAX_STDERR_INCONSISTENCIES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let suffix = if total > MAX_STDERR_INCONSISTENCIES {
+            format!(
+                "\n... and {} more (see JSON output)",
+                total - MAX_STDERR_INCONSISTENCIES
+            )
+        } else {
+            String::new()
+        };
+        return Err(CliError::LiteServer(format!(
+            "export validation failed with {total} inconsistencies:\n{shown}{suffix}"
+        )));
+    }
+    Ok(())
+}
+
+fn inspect_summary(report: &InspectReport) -> String {
+    let summary = &report.summary;
+    let stats = &report.stats;
+    let elapsed = stats.elapsed_ms as f64 / 1000.0;
+    let basin = &report.basin;
+    let mut lines = Vec::new();
+    if report.available_generations.len() > 1 {
+        let gens = report
+            .available_generations
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "Found {} generations [{gens}]; inspected newest {}. Pass --generation <gen> to \
+             inspect another.",
+            report.available_generations.len(),
+            report.generation
+        ));
+    }
+    let status = if report.inconsistencies.is_empty() {
+        "valid"
+    } else {
+        "INCONSISTENT"
+    };
+    let encrypted = if summary.streams_encrypted > 0 {
+        format!(", {} encrypted", summary.streams_encrypted)
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "Inspected basin {basin} gen {} ({status}) in {elapsed:.1}s: {} ready, {} pending, {} not \
+         covered{encrypted} ({} records); {} catalog + {} checkpoint files; {} referenced data \
+         files ({:.2} MiB) of {} total in bucket ({:.2} MiB)",
+        report.generation,
+        summary.streams_ready,
+        summary.streams_pending,
+        summary.streams_not_covered,
+        summary.records,
+        stats.catalog_objects,
+        stats.checkpoint_objects,
+        stats.data_objects,
+        stats.data_bytes as f64 / MIB,
+        stats.bucket_data_objects,
+        stats.bucket_data_bytes as f64 / MIB,
+    ));
+    lines.join("\n")
 }
 
 /// Redraws `bar` from `progress` until aborted.

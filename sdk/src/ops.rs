@@ -447,6 +447,70 @@ impl S2 {
         Ok(BasinConfig::from_api(config))
     }
 
+    /// Get what is needed to set up an export for a basin.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn get_basin_export_setup(
+        &self,
+        name: BasinName,
+    ) -> Result<api::export::ExportSetupInfo, RequestError> {
+        self.base
+            .unary(
+                self.get(crate::api::basin_export_setup_path(&name)).build(),
+                OpScope::basin("get_basin_export_setup", &name, true),
+            )
+            .send_json()
+            .await
+    }
+
+    /// Get a basin's export generations.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn get_basin_export(
+        &self,
+        name: BasinName,
+    ) -> Result<api::export::ExportInfo, RequestError> {
+        self.base
+            .unary(
+                self.get(crate::api::basin_export_path(&name)).build(),
+                OpScope::basin("get_basin_export", &name, true),
+            )
+            .send_json()
+            .await
+    }
+
+    /// Configure or switch a basin's export destination.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn configure_basin_export(
+        &self,
+        name: BasinName,
+        request: api::export::ConfigureExportRequest,
+    ) -> Result<api::export::ExportGenerationInfo, RequestError> {
+        self.base
+            .unary(
+                self.put(crate::api::basin_export_path(&name))
+                    .json(&request)
+                    .build(),
+                OpScope::basin("configure_basin_export", &name, false),
+            )
+            .send_json()
+            .await
+    }
+
+    /// Stop exporting a basin and drain pending files.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn disable_basin_export(&self, name: BasinName) -> Result<(), RequestError> {
+        self.base
+            .unary(
+                self.delete(crate::api::basin_export_path(&name)).build(),
+                OpScope::basin("disable_basin_export", &name, false),
+            )
+            .send_empty()
+            .await
+    }
+
     /// List a page of access tokens.
     ///
     /// See [`list_all_access_tokens`](Self::list_all_access_tokens) for automatic pagination.

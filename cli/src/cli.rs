@@ -467,6 +467,86 @@ pub enum BasinCommand {
 
     /// Reconfigure a basin.
     Reconfigure(ReconfigureBasinArgs),
+
+    /// Manage bucket export for a basin, or inspect an export archive offline.
+    Export {
+        #[command(subcommand)]
+        command: BasinExportCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BasinExportCommand {
+    /// Get what is needed to set up an export for a basin.
+    Setup {
+        /// Basin name to get export setup info for.
+        basin: S2BasinUri,
+
+        /// Print the API response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Get export generations and status for a basin.
+    Get {
+        /// Basin name to get export status for.
+        basin: S2BasinUri,
+
+        /// Print the API response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Configure or switch a basin's export destination.
+    Configure(ConfigureBasinExportArgs),
+
+    /// Stop exporting a basin and drain pending files.
+    Disable {
+        /// Basin name to disable export for.
+        basin: S2BasinUri,
+    },
+
+    /// Inspect and validate an export archive in S3 or locally (offline, without importing).
+    Inspect(s2_lite::server::InspectArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ConfigureBasinExportArgs {
+    /// Basin name to configure export for.
+    pub basin: S2BasinUri,
+
+    /// Print the API response as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Export destination configuration.
+    #[command(subcommand)]
+    pub destination: ExportDestinationCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ExportDestinationCommand {
+    /// Export to an AWS S3 bucket via an IAM role that S2 assumes.
+    AwsS3(AwsS3ExportDestinationArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AwsS3ExportDestinationArgs {
+    /// S3 bucket name (must be a general-purpose bucket in the setup region).
+    #[arg(long)]
+    pub bucket: String,
+
+    /// Optional key prefix under which objects are written (without a trailing slash).
+    #[arg(long, default_value = "")]
+    pub prefix: String,
+
+    /// ARN of the IAM role S2 assumes to write to the bucket.
+    #[arg(long)]
+    pub role_arn: String,
+
+    /// AWS account ID that owns the bucket (`ExpectedBucketOwner`).
+    #[arg(long)]
+    pub bucket_owner: String,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1860,5 +1940,120 @@ mod tests {
         ]);
 
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn basin_export_and_import_dry_run_parse() {
+        use super::{BasinCommand, BasinExportCommand, ExportDestinationCommand};
+
+        let setup = Cli::try_parse_from(["s2", "basin", "export", "setup", "my-basin", "--json"])
+            .expect("setup parses");
+        assert!(matches!(
+            setup.command,
+            Some(Command::Basin(BasinCommand::Export {
+                command: BasinExportCommand::Setup { json: true, .. }
+            }))
+        ));
+
+        let get =
+            Cli::try_parse_from(["s2", "basin", "export", "get", "my-basin"]).expect("get parses");
+        assert!(matches!(
+            get.command,
+            Some(Command::Basin(BasinCommand::Export {
+                command: BasinExportCommand::Get { json: false, .. }
+            }))
+        ));
+
+        let configure = Cli::try_parse_from([
+            "s2",
+            "basin",
+            "export",
+            "configure",
+            "my-basin",
+            "aws-s3",
+            "--bucket",
+            "my-bucket",
+            "--prefix",
+            "exports",
+            "--role-arn",
+            "arn:aws:iam::123456789012:role/s2-export",
+            "--bucket-owner",
+            "123456789012",
+            "--json",
+        ])
+        .expect("configure parses");
+        match configure.command {
+            Some(Command::Basin(BasinCommand::Export {
+                command: BasinExportCommand::Configure(args),
+            })) => {
+                assert!(args.json);
+                let ExportDestinationCommand::AwsS3(s3) = args.destination;
+                assert_eq!(s3.bucket, "my-bucket");
+                assert_eq!(s3.prefix, "exports");
+                assert_eq!(s3.bucket_owner, "123456789012");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let disable = Cli::try_parse_from(["s2", "basin", "export", "disable", "my-basin"])
+            .expect("disable parses");
+        assert!(matches!(
+            disable.command,
+            Some(Command::Basin(BasinCommand::Export {
+                command: BasinExportCommand::Disable { .. }
+            }))
+        ));
+
+        let inspect = Cli::try_parse_from([
+            "s2",
+            "basin",
+            "export",
+            "inspect",
+            "--from-bucket",
+            "my-bucket",
+            "--prefix",
+            "exports/basin=my-basin",
+            "--stream",
+            "events",
+            "--include-streams",
+            "--finished",
+        ])
+        .expect("inspect parses");
+        match inspect.command {
+            Some(Command::Basin(BasinCommand::Export {
+                command: BasinExportCommand::Inspect(args),
+            })) => {
+                assert_eq!(args.from_bucket.as_deref(), Some("my-bucket"));
+                assert_eq!(args.generation, None);
+                assert!(args.finished);
+                assert!(args.include_streams);
+                assert_eq!(args.streams, vec!["events"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let dry_run = Cli::try_parse_from([
+            "s2",
+            "lite",
+            "import",
+            "--from-local-root",
+            "/tmp/export",
+            "--prefix",
+            "basin=my-basin",
+            "--generation",
+            "42",
+            "--dry-run",
+        ])
+        .expect("dry-run import parses");
+        match dry_run.command {
+            Some(Command::Lite(lite)) => match lite.command {
+                Some(s2_lite::server::LiteCommand::Import(import)) => {
+                    assert!(import.dry_run);
+                    assert_eq!(import.generation, 42);
+                }
+                other => panic!("unexpected lite subcommand: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

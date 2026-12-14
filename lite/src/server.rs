@@ -342,6 +342,58 @@ impl Stores {
     }
 }
 
+/// Where an export is read from when inspecting an archive offline.
+#[derive(clap::Args, Debug, Clone)]
+pub struct InspectArgs {
+    /// Name of the S3 bucket that holds the export.
+    ///
+    /// Uses the standard AWS configuration for the endpoint, region and credentials, with
+    /// optional S2LITE_IMPORT_AWS_* overrides for the profile, endpoint, region and credentials.
+    #[arg(
+        long,
+        group = "inspect_source",
+        required_unless_present = "from_local_root"
+    )]
+    pub from_bucket: Option<String>,
+
+    /// Root directory of an export copied to the local filesystem.
+    #[arg(long, value_name = "DIR", group = "inspect_source")]
+    pub from_local_root: Option<PathBuf>,
+
+    /// Prefix of the exported basin, ending in `basin=<basin>`.
+    #[arg(long)]
+    pub prefix: String,
+
+    /// Export generation to inspect (`gen=<generation>`). Omit to inspect the newest generation
+    /// found under `--prefix`.
+    #[arg(long)]
+    pub generation: Option<u64>,
+
+    /// The export was reported as delivered before it was copied or read.
+    ///
+    /// Every file of a delivered export is present, so missing files, missing tombstones, or
+    /// stop-target shortfalls are reported as inconsistencies.
+    #[arg(long)]
+    pub finished: bool,
+
+    /// Inspect only the named stream(s) (repeatable).
+    #[arg(long = "stream", value_name = "STREAM")]
+    pub streams: Vec<String>,
+
+    /// Inspect only streams whose names start with one of these prefixes (repeatable).
+    #[arg(long = "stream-prefix", value_name = "PREFIX")]
+    pub stream_prefixes: Vec<String>,
+
+    /// Include per-stream details in the JSON output (enabled automatically when `--stream` is
+    /// set).
+    #[arg(long)]
+    pub include_streams: bool,
+
+    /// Index files (`catalog/` and `checkpoints/`) to fetch and decode at once.
+    #[arg(long, default_value_t = crate::backend::import::DEFAULT_DATA_CONCURRENCY)]
+    pub concurrency: usize,
+}
+
 /// Where `s2 lite import` reads an export from.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ImportArgs {
@@ -404,6 +456,11 @@ pub struct ImportArgs {
     /// stream and trim the imported records. Must be long enough for the import to finish.
     #[arg(long, value_name = "AGE", value_parser = humantime::parse_duration)]
     pub retention: Option<std::time::Duration>,
+
+    /// Inspect and plan the import from `config/`, `catalog/`, and `checkpoints/` without
+    /// downloading `data/` files or writing to a database.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -415,6 +472,13 @@ pub enum LiteCommand {
     /// by a running server and must not already hold the basin. Prints a JSON report of the
     /// position each stream was restored to.
     Import(ImportArgs),
+}
+
+/// Output of [`import`]: either an actual restore report or a `--dry-run` inspect report.
+#[derive(Debug, Clone)]
+pub enum ImportCommandReport {
+    Imported(crate::backend::import::ImportReport),
+    DryRun(crate::backend::import::InspectReport),
 }
 
 fn prefix_ends_with_basin_segment(prefix: &str) -> bool {
@@ -429,27 +493,24 @@ fn prefix_ends_with_basin_segment(prefix: &str) -> bool {
         })
 }
 
-/// Imports an export into the database that `args` selects, then closes it.
-///
-/// `progress` is updated as the import runs. Prints the report to stdout as JSON.
-pub async fn import(
-    args: LiteArgs,
-    import: ImportArgs,
-    progress: std::sync::Arc<crate::backend::import::ImportProgress>,
-) -> eyre::Result<crate::backend::import::ImportReport> {
-    use crate::backend::import::{CatalogMode, ImportError, ImportOptions, StreamFilter};
+fn no_basin_config_hint(prefix: &str) -> String {
+    let trimmed = prefix.trim_matches('/');
+    let example = if trimmed.is_empty() {
+        "basin=<basin>".to_owned()
+    } else {
+        format!("{trimmed}/basin=<basin>")
+    };
+    format!(
+        "the export has no basin configuration yet (hint: --prefix must end with \
+         `basin=<basin>`, e.g. `--prefix {example}`)"
+    )
+}
 
-    let Stores {
-        store_type,
-        object_store,
-        wal_object_store,
-        db_settings,
-        ..
-    } = Stores::open(&args).await?;
-    if matches!(store_type, StoreType::InMemory) {
-        eyre::bail!("import needs a database to write to: pass --bucket or --local-root");
-    }
-    let source_type = match (import.from_bucket, import.from_local_root) {
+async fn open_export_source(
+    from_bucket: Option<String>,
+    from_local_root: Option<PathBuf>,
+) -> eyre::Result<Arc<dyn object_store::ObjectStore>> {
+    let source_type = match (from_bucket, from_local_root) {
         (Some(bucket), _) => StoreType::S3Bucket(bucket),
         (None, Some(root)) => {
             if !root.is_dir() {
@@ -463,7 +524,103 @@ pub async fn import(
         StoreType::S3Bucket(_) => Some(S3Overrides::from_env(IMPORT_S3_OVERRIDE_PREFIX)?),
         StoreType::LocalFileSystem(_) | StoreType::InMemory => None,
     };
-    let source = init_object_store(&source_type, source_overrides).await?;
+    init_object_store(&source_type, source_overrides).await
+}
+
+/// Inspects an export generation offline without reading `data/` bytes or opening a database.
+/// Prints the report to stdout as JSON.
+pub async fn inspect(
+    args: InspectArgs,
+    progress: std::sync::Arc<crate::backend::import::ImportProgress>,
+) -> eyre::Result<crate::backend::import::InspectReport> {
+    use crate::backend::import::{CatalogMode, ImportError, InspectOptions, StreamFilter};
+
+    let source = open_export_source(args.from_bucket, args.from_local_root).await?;
+    let (generation, available_generations) = match args.generation {
+        Some(generation) => (generation, Vec::new()),
+        None => {
+            let generations =
+                crate::backend::import::list_generations(source.as_ref(), &args.prefix).await?;
+            let Some(&latest) = generations.last() else {
+                if !prefix_ends_with_basin_segment(&args.prefix) {
+                    eyre::bail!("{}", no_basin_config_hint(&args.prefix));
+                }
+                eyre::bail!("no export generations found under prefix `{}`", args.prefix);
+            };
+            (latest, generations)
+        }
+    };
+
+    let include_streams = args.include_streams || !args.streams.is_empty();
+    let options = InspectOptions {
+        mode: if args.finished {
+            CatalogMode::Finished
+        } else {
+            CatalogMode::Unconfirmed
+        },
+        stream_filter: StreamFilter {
+            names: args.streams.into_iter().collect(),
+            prefixes: args.stream_prefixes,
+        },
+        include_streams,
+        concurrency: args.concurrency,
+        progress,
+    };
+    let result =
+        crate::backend::import::inspect(source.as_ref(), &args.prefix, generation, options).await;
+    let mut report = match result {
+        Ok(report) => report,
+        Err(ImportError::NoBasinConfig) if !prefix_ends_with_basin_segment(&args.prefix) => {
+            eyre::bail!("{}", no_basin_config_hint(&args.prefix));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    report.available_generations = available_generations;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(report)
+}
+
+/// Imports an export into the database that `args` selects, then closes it.
+///
+/// `progress` is updated as the import runs. Prints the report to stdout as JSON.
+pub async fn import(
+    args: LiteArgs,
+    import: ImportArgs,
+    progress: std::sync::Arc<crate::backend::import::ImportProgress>,
+) -> eyre::Result<ImportCommandReport> {
+    use crate::backend::import::{CatalogMode, ImportError, ImportOptions, StreamFilter};
+
+    if import.dry_run {
+        args.validate_store_args()?;
+        let report = inspect(
+            InspectArgs {
+                from_bucket: import.from_bucket,
+                from_local_root: import.from_local_root,
+                prefix: import.prefix,
+                generation: Some(import.generation),
+                finished: import.finished,
+                streams: import.streams,
+                stream_prefixes: import.stream_prefixes,
+                include_streams: false,
+                concurrency: import.concurrency,
+            },
+            progress,
+        )
+        .await?;
+        return Ok(ImportCommandReport::DryRun(report));
+    }
+
+    let Stores {
+        store_type,
+        object_store,
+        wal_object_store,
+        db_settings,
+        ..
+    } = Stores::open(&args).await?;
+    if matches!(store_type, StoreType::InMemory) {
+        eyre::bail!("import needs a database to write to: pass --bucket or --local-root");
+    }
+    let source = open_export_source(import.from_bucket, import.from_local_root).await?;
 
     let mut builder = slatedb::Db::builder(args.path, object_store).with_settings(db_settings);
     if let Some(wal_object_store) = wal_object_store {
@@ -497,21 +654,12 @@ pub async fn import(
     let report = match result {
         Ok(report) => report,
         Err(ImportError::NoBasinConfig) if !prefix_ends_with_basin_segment(&import.prefix) => {
-            let trimmed = import.prefix.trim_matches('/');
-            let example = if trimmed.is_empty() {
-                "basin=<basin>".to_owned()
-            } else {
-                format!("{trimmed}/basin=<basin>")
-            };
-            eyre::bail!(
-                "the export has no basin configuration yet (hint: --prefix must end with \
-                 `basin=<basin>`, e.g. `--prefix {example}`)"
-            );
+            eyre::bail!("{}", no_basin_config_hint(&import.prefix));
         }
         Err(err) => return Err(err.into()),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(report)
+    Ok(ImportCommandReport::Imported(report))
 }
 
 pub async fn run(args: LiteArgs) -> eyre::Result<()> {
