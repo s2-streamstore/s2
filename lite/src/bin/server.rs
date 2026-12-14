@@ -41,9 +41,16 @@ async fn main() -> eyre::Result<()> {
 
     match args.command.take() {
         Some(s2_lite::server::LiteCommand::Import(import)) => {
-            s2_lite::server::import(args, import, Default::default())
-                .await
-                .map(drop)
+            let report = s2_lite::server::import(args, import, Default::default()).await?;
+            if let s2_lite::server::ImportCommandReport::DryRun(inspect) = report
+                && !inspect.inconsistencies.is_empty()
+            {
+                eyre::bail!(
+                    "export has {} inconsistencies",
+                    inspect.inconsistencies.len()
+                );
+            }
+            Ok(())
         }
         None => s2_lite::server::run(args).await,
     }

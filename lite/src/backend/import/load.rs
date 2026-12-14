@@ -244,6 +244,99 @@ pub enum StreamOutcome {
     NotCovered,
 }
 
+#[derive(Debug, Clone)]
+pub struct InspectOptions {
+    /// Whether the exporting service reported the generation as delivered.
+    pub mode: CatalogMode,
+    /// Restricts which streams are included in the report and byte totals.
+    pub stream_filter: StreamFilter,
+    /// When true, include per-stream details in [`InspectReport::streams`]; otherwise emit only
+    /// aggregate counts in [`InspectReport::summary`].
+    pub include_streams: bool,
+    /// Index files (`catalog/` and `checkpoints/`) to fetch and decode at once.
+    pub concurrency: usize,
+    /// Counters updated while reading the export's index.
+    pub progress: Arc<ImportProgress>,
+}
+
+/// Summary of an export generation built from `config/`, `catalog/`, `checkpoints/`, and a
+/// listing of `data/` keys, without reading any `data/` object bytes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InspectReport {
+    pub basin: String,
+    pub generation: u64,
+    pub mode: CatalogMode,
+    pub config_key: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub available_generations: Vec<u64>,
+    pub inconsistencies: Vec<String>,
+    pub summary: InspectSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<InspectStreamReport>,
+    pub stats: InspectStats,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct InspectSummary {
+    pub streams_total: u64,
+    pub streams_ready: u64,
+    pub streams_pending: u64,
+    pub streams_not_covered: u64,
+    pub streams_encrypted: u64,
+    pub streams_with_stop_shortfall: u64,
+    pub records: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_tail_timestamp: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tail_timestamp: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InspectStreamReport {
+    pub name: String,
+    pub name_incarnation: u64,
+    pub source_stream_id: SourceStreamId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+    pub state: InspectStreamState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectStreamState {
+    Ready {
+        base: SeqNum,
+        start: SeqNum,
+        end: SeqNum,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tail_timestamp: Option<Timestamp>,
+        applied_point: SeqNum,
+        explicit_trim_point: SeqNum,
+        has_fencing_token: bool,
+        data_files: u64,
+        data_bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_shortfall: Option<u64>,
+    },
+    Pending {
+        reason: String,
+    },
+    NotCovered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InspectStats {
+    pub catalog_objects: u64,
+    pub checkpoint_objects: u64,
+    /// Distinct data objects referenced by the selected streams' restore points, and their size.
+    pub data_objects: u64,
+    pub data_bytes: u64,
+    /// All data objects present under this generation in the bucket, and their size.
+    pub bucket_data_objects: u64,
+    pub bucket_data_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
 /// One stream being restored.
 struct Target<'a> {
     plan: &'a StreamPlan,
@@ -294,6 +387,189 @@ impl Target<'_> {
         self.loaded.insert(start, end);
         true
     }
+}
+
+fn select_streams<'a>(
+    streams: &'a [StreamPlan],
+    filter: &StreamFilter,
+) -> Result<Vec<&'a StreamPlan>, ImportError> {
+    if !filter.names.is_empty() {
+        let available: std::collections::HashSet<&str> =
+            streams.iter().map(|s| s.stream_name.as_str()).collect();
+        for name in &filter.names {
+            if !available.contains(name.as_str()) {
+                return Err(ImportError::StreamNotFound(name.clone()));
+            }
+        }
+    }
+    let selected: Vec<&StreamPlan> = streams
+        .iter()
+        .filter(|stream| filter.matches(&stream.stream_name))
+        .collect();
+    if !filter.is_empty() && selected.is_empty() {
+        return Err(ImportError::NoMatchingStreams);
+    }
+    Ok(selected)
+}
+
+/// Lists every export generation number (`gen=<generation>`) present under `basin_prefix`.
+pub async fn list_generations(
+    source: &dyn ObjectStore,
+    basin_prefix: &str,
+) -> Result<Vec<u64>, ImportError> {
+    let base = Path::from(basin_prefix);
+    let list_one = |kind: &'static str| {
+        let prefix = base.clone().join(kind);
+        async move { source.list_with_delimiter(Some(&prefix)).await }
+    };
+    let (config, catalog, checkpoints, data) = tokio::try_join!(
+        list_one("config"),
+        list_one("catalog"),
+        list_one("checkpoints"),
+        list_one("data"),
+    )?;
+    let mut generations = BTreeSet::new();
+    for result in [config, catalog, checkpoints, data] {
+        for prefix in result.common_prefixes {
+            if let Some(generation) = prefix.parts().next_back().and_then(|part| {
+                part.as_ref()
+                    .strip_prefix("gen=")
+                    .and_then(|rest| rest.parse::<u64>().ok())
+            }) {
+                generations.insert(generation);
+            }
+        }
+    }
+    Ok(generations.into_iter().collect())
+}
+
+/// Inspects and validates an export generation using only its `config/`, `catalog/`,
+/// `checkpoints/`, and `data/` key listing — without downloading any `data/` object bytes.
+pub async fn inspect(
+    source: &dyn ObjectStore,
+    basin_prefix: &str,
+    generation: u64,
+    options: InspectOptions,
+) -> Result<InspectReport, ImportError> {
+    let started = Instant::now();
+    let concurrency = options.concurrency.max(1);
+    let (index, data_objects) = read_index(
+        source,
+        &Path::from(basin_prefix),
+        generation,
+        concurrency,
+        &options.progress,
+    )
+    .await?;
+    let plan = plan::plan(options.mode, &index);
+    let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
+    let snapshot =
+        format::decode_basin_config(&get(source, &config_key).await?).map_err(|source| {
+            ImportError::Object {
+                key: config_key.clone(),
+                source,
+            }
+        })?;
+    let selected_streams = select_streams(&plan.streams, &options.stream_filter)?;
+
+    let mut referenced_data_files = BTreeSet::new();
+    let mut summary = InspectSummary::default();
+    let mut streams = if options.include_streams {
+        Vec::with_capacity(selected_streams.len())
+    } else {
+        Vec::new()
+    };
+    for stream in selected_streams {
+        summary.streams_total += 1;
+        if stream.cipher.is_some() {
+            summary.streams_encrypted += 1;
+        }
+        let state = match &stream.state {
+            StreamState::Ready(point) => {
+                summary.streams_ready += 1;
+                summary.records += point.end.saturating_sub(point.start);
+                if point.stop_shortfall.is_some() {
+                    summary.streams_with_stop_shortfall += 1;
+                }
+                if let Some(ts) = point.tail_timestamp {
+                    summary.min_tail_timestamp =
+                        Some(summary.min_tail_timestamp.map_or(ts, |cur| cur.min(ts)));
+                    summary.max_tail_timestamp =
+                        Some(summary.max_tail_timestamp.map_or(ts, |cur| cur.max(ts)));
+                }
+                let mut stream_data_bytes = 0u64;
+                for rel_key in &point.data_files {
+                    referenced_data_files.insert(rel_key.as_str());
+                    if options.include_streams
+                        && let Some((_, size)) = data_objects.get(rel_key)
+                    {
+                        stream_data_bytes += *size;
+                    }
+                }
+                options.include_streams.then(|| InspectStreamState::Ready {
+                    base: point.base,
+                    start: point.start,
+                    end: point.end,
+                    tail_timestamp: point.tail_timestamp,
+                    applied_point: point.command_state.applied_point.end,
+                    explicit_trim_point: point.command_state.explicit_trim_point.end,
+                    has_fencing_token: !point.command_state.fencing_token.is_empty(),
+                    data_files: point.data_files.len() as u64,
+                    data_bytes: stream_data_bytes,
+                    stop_shortfall: point.stop_shortfall,
+                })
+            }
+            StreamState::Pending(reason) => {
+                summary.streams_pending += 1;
+                options
+                    .include_streams
+                    .then(|| InspectStreamState::Pending {
+                        reason: reason.clone(),
+                    })
+            }
+            StreamState::NotCovered => {
+                summary.streams_not_covered += 1;
+                options
+                    .include_streams
+                    .then_some(InspectStreamState::NotCovered)
+            }
+        };
+        if let Some(state) = state {
+            streams.push(InspectStreamReport {
+                name: stream.stream_name.clone(),
+                name_incarnation: stream.name_incarnation,
+                source_stream_id: stream.stream_id.clone(),
+                cipher: stream.cipher.clone(),
+                state,
+            });
+        }
+    }
+
+    let data_bytes: u64 = referenced_data_files
+        .iter()
+        .filter_map(|rel_key| data_objects.get(*rel_key).map(|(_, size)| *size))
+        .sum();
+    let bucket_data_bytes: u64 = data_objects.values().map(|(_, size)| *size).sum();
+
+    Ok(InspectReport {
+        basin: snapshot.basin,
+        generation,
+        mode: options.mode,
+        config_key,
+        available_generations: Vec::new(),
+        inconsistencies: plan.inconsistencies,
+        summary,
+        streams,
+        stats: InspectStats {
+            catalog_objects: index.catalog.len() as u64,
+            checkpoint_objects: index.checkpoints.len() as u64,
+            data_objects: referenced_data_files.len() as u64,
+            data_bytes,
+            bucket_data_objects: data_objects.len() as u64,
+            bucket_data_bytes,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+    })
 }
 
 /// Imports generation `generation` of the basin under `basin_prefix` of `source` into `db` as
@@ -351,26 +627,7 @@ pub async fn import(
     let basin_config = BasinConfig::try_from(snapshot.config)
         .map_err(|e| ImportError::invalid(&config_key, "config", e))?;
 
-    if !options.stream_filter.names.is_empty() {
-        let available: std::collections::HashSet<&str> = plan
-            .streams
-            .iter()
-            .map(|s| s.stream_name.as_str())
-            .collect();
-        for name in &options.stream_filter.names {
-            if !available.contains(name.as_str()) {
-                return Err(ImportError::StreamNotFound(name.clone()));
-            }
-        }
-    }
-    let selected_streams: Vec<&StreamPlan> = plan
-        .streams
-        .iter()
-        .filter(|stream| options.stream_filter.matches(&stream.stream_name))
-        .collect();
-    if !options.stream_filter.is_empty() && selected_streams.is_empty() {
-        return Err(ImportError::NoMatchingStreams);
-    }
+    let selected_streams = select_streams(&plan.streams, &options.stream_filter)?;
 
     let mut targets: HashMap<&SourceStreamId, Target<'_>> = HashMap::new();
     let mut routes = HashMap::new();
@@ -1348,5 +1605,108 @@ mod tests {
         .await;
         assert!(matches!(retry, Err(ImportError::OutputNotEmpty(_))));
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_generations_discovers_sorted_generations_across_subprefixes() {
+        let source = InMemory::new();
+        let prefix = "p/basin=test-basin";
+        for key in [
+            format!("{prefix}/config/gen=100/fffffffffffffffe_rev=1.json"),
+            format!("{prefix}/data/gen=50/lane=r0/0000000000000001_0000000000000000.parquet"),
+            format!(
+                "{prefix}/checkpoints/gen=250/lane=r0/0000000000000001_0000000000000000.parquet"
+            ),
+            format!("{prefix}/config/gen=not-a-number/ignore.json"),
+        ] {
+            put_obj(&source, &key, Bytes::from_static(b"{}")).await;
+        }
+        assert_eq!(
+            list_generations(&source, prefix).await.unwrap(),
+            vec![50, 100, 250]
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_validates_index_without_reading_data_and_reports_inconsistencies() {
+        // `beta`'s data object is corrupt: `inspect` must never fetch `data/` bytes.
+        let source = InMemory::new();
+        seed_two_stream_export(&source, true).await;
+        let prefix = "p/basin=test-basin";
+
+        let full = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: CatalogMode::Unconfirmed,
+                stream_filter: StreamFilter::default(),
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(full.basin, "test-basin");
+        assert!(full.inconsistencies.is_empty());
+        assert!(full.streams.is_empty());
+        assert_eq!(full.summary.streams_total, 2);
+        assert_eq!(full.summary.streams_ready, 2);
+        assert_eq!(full.summary.records, 2);
+        assert_eq!(full.summary.min_tail_timestamp, Some(1000));
+        assert_eq!(full.summary.max_tail_timestamp, Some(2000));
+        assert_eq!(full.stats.data_objects, 2);
+        assert_eq!(full.stats.bucket_data_objects, 2);
+        assert_eq!(full.stats.data_bytes, full.stats.bucket_data_bytes);
+
+        let filtered = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: CatalogMode::Unconfirmed,
+                stream_filter: StreamFilter {
+                    names: BTreeSet::from(["alpha".to_owned()]),
+                    prefixes: vec![],
+                },
+                include_streams: true,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.summary.streams_total, 1);
+        assert_eq!(filtered.streams.len(), 1);
+        assert_eq!(filtered.streams[0].name, "alpha");
+        assert_eq!(filtered.stats.data_objects, 1);
+        assert_eq!(filtered.stats.bucket_data_objects, 2);
+        assert!(filtered.stats.data_bytes < filtered.stats.bucket_data_bytes);
+
+        // Removing a checkpointed data file surfaces an inconsistency under `--finished` without
+        // hiding the structured report.
+        source
+            .delete(&Path::from(format!(
+                "{prefix}/data/gen=1/lane=r0/0000000000000001_0000000000000001.parquet"
+            )))
+            .await
+            .unwrap();
+        let broken = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: CatalogMode::Finished,
+                stream_filter: StreamFilter::default(),
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!broken.inconsistencies.is_empty());
+        assert_eq!(broken.stats.bucket_data_objects, 1);
     }
 }
