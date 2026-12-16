@@ -1420,7 +1420,20 @@ async fn spec_t6_connection_retirement_on_server_draining_and_hot_server() {
         "ordinary 503 unavailable should reuse pooled connection"
     );
 
-    // 4. Session hot_server retires connection AND consumes retry budget even after progress (T6c).
+    // 4. Ordinary retryable definite 503 unprocessed also keeps using the same pooled connection.
+    let conns = run_unary_retirement_case(
+        fast_retry_2.clone(),
+        503,
+        br#"{"code":"unprocessed","message":"unprocessed"}"#,
+    )
+    .await;
+    assert_eq!(conns.len(), 2);
+    assert_eq!(
+        conns[0], conns[1],
+        "ordinary 503 unprocessed should reuse pooled connection"
+    );
+
+    // 5. Session hot_server retires connection AND consumes retry budget even after progress (T6c).
     let session_conns = Arc::new(Mutex::new(Vec::<usize>::new()));
     let session_server = MockH2Server::start({
         let session_conns = session_conns.clone();
