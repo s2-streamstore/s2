@@ -80,6 +80,9 @@ pub enum ErrorCode {
     TransactionConflict,
     /// The service is temporarily unavailable or busy (HTTP 503).
     Unavailable,
+    /// The request was not processed due to a temporary server condition and had no side effects
+    /// (HTTP 503).
+    Unprocessed,
     /// The server timed out waiting for internal or upstream processing to complete (HTTP 504).
     UpstreamTimeout,
 }
@@ -125,7 +128,9 @@ impl ErrorCode {
             Self::ClientHangup => http::StatusCode::from_u16(499).expect("valid status code"),
             Self::Other | Self::Storage => http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::HotServer => http::StatusCode::BAD_GATEWAY,
-            Self::ServerDraining | Self::Unavailable => http::StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServerDraining | Self::Unavailable | Self::Unprocessed => {
+                http::StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::UpstreamTimeout => http::StatusCode::GATEWAY_TIMEOUT,
         }
     }
@@ -142,6 +147,7 @@ impl ErrorCode {
             | Self::Storage
             | Self::HotServer
             | Self::Unavailable
+            | Self::Unprocessed
             | Self::UpstreamTimeout => true,
             Self::AccessTokenNotFound
             | Self::Authn
@@ -196,7 +202,8 @@ impl ErrorCode {
             | Self::ServerDraining
             | Self::StreamDeletionPending
             | Self::StreamNotFound
-            | Self::TransactionConflict => true,
+            | Self::TransactionConflict
+            | Self::Unprocessed => true,
             Self::ClientHangup
             | Self::Other
             | Self::RequestTimeout
