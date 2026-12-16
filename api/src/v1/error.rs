@@ -18,73 +18,74 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 #[non_exhaustive]
-// Append new variants at the end so existing discriminants stay stable.
+// Keep this alphabetized. Assign each new variant the next unused discriminant so existing
+// discriminants stay stable.
 pub enum ErrorCode {
     /// The referenced access token does not exist (HTTP 404).
-    AccessTokenNotFound,
+    AccessTokenNotFound = 0,
     /// Authentication failed: access token is missing, invalid, expired, or revoked (HTTP 401).
-    Authn,
+    Authn = 1,
     /// An S2S session frame was malformed or exceeded wire limits (HTTP 400).
-    BadFrame,
+    BadFrame = 2,
     /// A request HTTP header was missing, malformed, or invalid for the request (HTTP 400).
-    BadHeader,
+    BadHeader = 3,
     /// A JSON request body could not be parsed (HTTP 400).
-    BadJson,
+    BadJson = 4,
     /// The request URL path was malformed (HTTP 400).
-    BadPath,
+    BadPath = 5,
     /// A Protobuf request body could not be decoded (HTTP 400).
-    BadProto,
+    BadProto = 6,
     /// A query string parameter was malformed (HTTP 400).
-    BadQuery,
+    BadQuery = 7,
     /// The basin is currently being deleted (HTTP 409).
-    BasinDeletionPending,
+    BasinDeletionPending = 8,
     /// The referenced basin does not exist or is not accessible to the caller's account (HTTP 404).
-    BasinNotFound,
+    BasinNotFound = 9,
     /// The client disconnected or aborted the request before handling completed (HTTP 499).
-    ClientHangup,
+    ClientHangup = 10,
     /// The server could not decrypt records with the supplied encryption key (HTTP 400).
-    DecryptionFailed,
+    DecryptionFailed = 11,
     /// The server instance is overloaded and shedding load; retry on a new connection (HTTP 502).
-    HotServer,
+    HotServer = 12,
     /// The request had invalid arguments, configuration, or violated a constraint (HTTP 422).
-    Invalid,
+    Invalid = 13,
     /// The request was blocked by the access token's network policy (HTTP 403).
-    NetworkPolicyDenied,
+    NetworkPolicyDenied = 14,
     /// The network policy cannot be deleted while still bound to access tokens (HTTP 409).
-    NetworkPolicyInUse,
+    NetworkPolicyInUse = 15,
     /// The referenced network policy does not exist (HTTP 404).
-    NetworkPolicyNotFound,
+    NetworkPolicyNotFound = 16,
     /// The requested endpoint or capability is not implemented (HTTP 501).
-    NotImplemented,
+    NotImplemented = 17,
     /// An unspecified internal server error occurred (HTTP 500).
-    Other,
+    Other = 18,
     /// Not authorized for this operation or resource, or the account is restricted (HTTP 403).
-    PermissionDenied,
+    PermissionDenied = 19,
     /// An account or resource quota has been exhausted (HTTP 403).
-    QuotaExhausted,
+    QuotaExhausted = 20,
     /// The request was throttled due to rate limiting (HTTP 429).
-    RateLimited,
+    RateLimited = 21,
     /// The server timed out while receiving the request body from the client (HTTP 408).
-    RequestTimeout,
+    RequestTimeout = 22,
     /// A resource with the same identifier already exists (HTTP 409).
-    ResourceAlreadyExists,
+    ResourceAlreadyExists = 23,
     /// The server instance is draining for shutdown; reconnect on a new connection (HTTP 503).
-    ServerDraining,
+    ServerDraining = 24,
     /// An error occurred in the underlying storage backend (HTTP 500).
-    Storage,
+    Storage = 25,
     /// The stream is currently being deleted (HTTP 409).
-    StreamDeletionPending,
+    StreamDeletionPending = 26,
     /// The referenced stream does not exist (HTTP 404).
-    StreamNotFound,
+    StreamNotFound = 27,
     /// A concurrent operation conflicted with this request; retrying may succeed (HTTP 409).
-    TransactionConflict,
+    TransactionConflict = 28,
     /// The service is temporarily unavailable or busy (HTTP 503).
-    Unavailable,
-    /// The server timed out waiting for internal or upstream processing to complete (HTTP 504).
-    UpstreamTimeout,
+    Unavailable = 29,
     /// The request was not processed due to a temporary server condition and had no side effects
     /// (HTTP 503).
-    Unprocessed,
+    Unprocessed = 31,
+    /// The server timed out waiting for internal or upstream processing to complete (HTTP 504).
+    UpstreamTimeout = 30,
 }
 
 impl ErrorCode {
