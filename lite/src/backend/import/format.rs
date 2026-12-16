@@ -290,7 +290,7 @@ pub fn decode_records(
 fn record_rows(batch: RecordBatch) -> Result<Vec<RecordRow>> {
     let mut out = Vec::with_capacity(batch.num_rows());
     {
-        let stream_names = column::<StringArray>(&batch, "stream_name")?;
+        let stream_names = column::<StringArray>(&batch, "stream")?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
         let seq_nums = column::<Int64Array>(&batch, "seq_num")?;
         let timestamps = column::<Int64Array>(&batch, "timestamp")?;
@@ -358,7 +358,7 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
     let mut out = Vec::new();
     for batch in batches(bytes, INDEX_BATCH_ROWS)? {
         let batch = batch?;
-        let stream_names = column::<StringArray>(&batch, "stream_name")?;
+        let stream_names = column::<StringArray>(&batch, "stream")?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
         let bases = column::<Int64Array>(&batch, "base")?;
         let first_seqs = column::<Int64Array>(&batch, "first_seq")?;
@@ -429,8 +429,8 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
     for batch in batches(bytes, INDEX_BATCH_ROWS)? {
         let batch = batch?;
         let stream_ids = column::<StringArray>(&batch, "stream_id")?;
-        let stream_names = column::<StringArray>(&batch, "stream_name")?;
-        let name_incarnations = column::<Int64Array>(&batch, "name_incarnation")?;
+        let stream_names = column::<StringArray>(&batch, "stream")?;
+        let name_incarnations = column::<Int64Array>(&batch, "stream_name_incarnation")?;
         let event_kinds = column::<StringArray>(&batch, "event_kind")?;
         let seal_points = column::<Int64Array>(&batch, "seal_point")?;
         let stop_targets = column::<Int64Array>(&batch, "stop_target")?;
@@ -460,7 +460,7 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
             out.push(CatalogRow {
                 stream_id: stream_id.into(),
                 stream_name: stream_names.value(i).to_owned(),
-                name_incarnation: unsigned(name_incarnations.value(i), "name_incarnation")?,
+                name_incarnation: unsigned(name_incarnations.value(i), "stream_name_incarnation")?,
                 event,
                 cipher: optional(ciphers, i, || ciphers.value(i).to_owned()),
                 created_at: created_ats.value(i),
