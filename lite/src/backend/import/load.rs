@@ -1270,8 +1270,8 @@ mod tests {
             Field::new("generation", DataType::Int64, false),
             Field::new("event_time", ts_type.clone(), false),
             Field::new("stream_id", DataType::Utf8, false),
-            Field::new("stream_name", DataType::Utf8, false),
-            Field::new("name_incarnation", DataType::Int64, false),
+            Field::new("stream", DataType::Utf8, false),
+            Field::new("stream_name_incarnation", DataType::Int64, false),
             Field::new("event_kind", DataType::Utf8, false),
             Field::new("seal_point", DataType::Int64, true),
             Field::new("stop_target", DataType::Int64, true),
@@ -1329,7 +1329,7 @@ mod tests {
         data_file: &str,
     ) -> Bytes {
         let schema = Arc::new(Schema::new(vec![
-            Field::new("stream_name", DataType::Utf8, false),
+            Field::new("stream", DataType::Utf8, false),
             Field::new("stream_id", DataType::Utf8, false),
             Field::new("base", DataType::Int64, false),
             Field::new("first_seq", DataType::Int64, false),
@@ -1380,7 +1380,7 @@ mod tests {
             false,
         ));
         let schema = Arc::new(Schema::new(vec![
-            Field::new("stream_name", DataType::Utf8, false),
+            Field::new("stream", DataType::Utf8, false),
             Field::new("stream_id", DataType::Utf8, false),
             Field::new("seq_num", DataType::Int64, false),
             Field::new("timestamp", DataType::Int64, false),
