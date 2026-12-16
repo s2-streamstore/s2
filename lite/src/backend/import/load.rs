@@ -215,8 +215,8 @@ pub struct ImportStats {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StreamReport {
-    pub name: String,
-    pub name_incarnation: u64,
+    pub stream: String,
+    pub stream_name_incarnation: u64,
     pub source_stream_id: SourceStreamId,
     pub outcome: StreamOutcome,
 }
@@ -293,8 +293,8 @@ pub struct InspectSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InspectStreamReport {
-    pub name: String,
-    pub name_incarnation: u64,
+    pub stream: String,
+    pub stream_name_incarnation: u64,
     pub source_stream_id: SourceStreamId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cipher: Option<String>,
@@ -536,8 +536,8 @@ pub async fn inspect(
         };
         if let Some(state) = state {
             streams.push(InspectStreamReport {
-                name: stream.stream_name.clone(),
-                name_incarnation: stream.name_incarnation,
+                stream: stream.stream_name.clone(),
+                stream_name_incarnation: stream.name_incarnation,
                 source_stream_id: stream.stream_id.clone(),
                 cipher: stream.cipher.clone(),
                 state,
@@ -748,8 +748,8 @@ pub async fn import(
     let streams = selected_streams
         .into_iter()
         .map(|stream| StreamReport {
-            name: stream.stream_name.clone(),
-            name_incarnation: stream.name_incarnation,
+            stream: stream.stream_name.clone(),
+            stream_name_incarnation: stream.name_incarnation,
             source_stream_id: stream.stream_id.clone(),
             outcome: match &stream.state {
                 StreamState::Ready(point) => StreamOutcome::Restored {
@@ -1541,7 +1541,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.streams.len(), 1);
-        assert_eq!(report.streams[0].name, "alpha");
+        assert_eq!(report.streams[0].stream, "alpha");
         assert_eq!(report.stats.data_objects, 1);
         assert_eq!(report.stats.records, 1);
         assert_eq!(progress.index_objects.load(Ordering::Relaxed), 3);
@@ -1679,7 +1679,7 @@ mod tests {
         .unwrap();
         assert_eq!(filtered.summary.streams_total, 1);
         assert_eq!(filtered.streams.len(), 1);
-        assert_eq!(filtered.streams[0].name, "alpha");
+        assert_eq!(filtered.streams[0].stream, "alpha");
         assert_eq!(filtered.stats.data_objects, 1);
         assert_eq!(filtered.stats.bucket_data_objects, 2);
         assert!(filtered.stats.data_bytes < filtered.stats.bucket_data_bytes);
