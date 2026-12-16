@@ -4,6 +4,7 @@ pub const MAX_LOCATION_NAME_LEN: usize = 64;
 
 pub const MIN_STREAM_NAME_LEN: usize = 1;
 pub const MAX_STREAM_NAME_LEN: usize = 253;
+pub const MAX_LEGACY_STREAM_NAME_LEN: usize = 512;
 
 pub const MAX_ACCESS_TOKEN_ID_LEN: usize = 96;
 
