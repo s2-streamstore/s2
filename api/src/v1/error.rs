@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 #[non_exhaustive]
-// Keep this alphabetized.
+// Append new variants at the end so existing discriminants stay stable.
 pub enum ErrorCode {
     /// The referenced access token does not exist (HTTP 404).
     AccessTokenNotFound,
@@ -80,11 +80,11 @@ pub enum ErrorCode {
     TransactionConflict,
     /// The service is temporarily unavailable or busy (HTTP 503).
     Unavailable,
+    /// The server timed out waiting for internal or upstream processing to complete (HTTP 504).
+    UpstreamTimeout,
     /// The request was not processed due to a temporary server condition and had no side effects
     /// (HTTP 503).
     Unprocessed,
-    /// The server timed out waiting for internal or upstream processing to complete (HTTP 504).
-    UpstreamTimeout,
 }
 
 impl ErrorCode {
