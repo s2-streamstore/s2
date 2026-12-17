@@ -174,12 +174,28 @@ pub struct CheckpointRow {
     pub evidence: CheckpointEvidence,
 }
 
+/// The request that first marked a stream for deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeletionReason {
+    /// The stream itself was deleted.
+    StreamDeleted,
+    /// The stream was empty and configured to be deleted when empty.
+    DeleteOnEmpty,
+    /// The stream's basin was deleted, directly or with its account.
+    BasinDeleted,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogEvent {
     /// The stream as it was observed while capturing.
     Snapshot,
-    /// The stream was deleted.
-    Deleted,
+    /// The stream was deleted and sealed at `seal_point`: it holds no record at or past it.
+    Deleted {
+        seal_point: SeqNum,
+        /// `None` when the export does not say, as in files written before it recorded one, or
+        /// names a reason this reader does not know.
+        reason: Option<DeletionReason>,
+    },
     /// The generation stopped and covers at least the stream's records before `stop_target`.
     Stop { stop_target: RangeTo<SeqNum> },
 }
@@ -439,17 +455,37 @@ pub fn decode_catalog(bytes: Bytes) -> Result<Vec<CatalogRow>> {
         let config_versions = column::<Int64Array>(&batch, "config_version")?;
         let config_jsons = column::<StringArray>(&batch, "config_json")?;
         let has_datas = column::<BooleanArray>(&batch, "has_data")?;
+        // Files written before the export recorded a deletion reason have no such column.
+        let deletion_reasons = match batch.column_by_name("deletion_reason") {
+            Some(reasons) => Some(
+                reasons
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or(FormatError::Column("deletion_reason"))?,
+            ),
+            None => None,
+        };
 
         for i in 0..batch.num_rows() {
             let stream_id = stream_ids.value(i);
             let event = match (
                 event_kinds.value(i),
-                seal_points.is_null(i),
+                optional(seal_points, i, || seal_points.value(i)),
                 optional(stop_targets, i, || stop_targets.value(i)),
             ) {
-                ("snapshot", true, None) => CatalogEvent::Snapshot,
-                ("deleted", false, None) => CatalogEvent::Deleted,
-                ("stop", true, Some(stop_target)) => CatalogEvent::Stop {
+                ("snapshot", None, None) => CatalogEvent::Snapshot,
+                ("deleted", Some(seal_point), None) => CatalogEvent::Deleted {
+                    seal_point: unsigned(seal_point, "seal_point")?,
+                    reason: deletion_reasons
+                        .filter(|reasons| !reasons.is_null(i))
+                        .and_then(|reasons| match reasons.value(i) {
+                            "stream_deleted" => Some(DeletionReason::StreamDeleted),
+                            "delete_on_empty" => Some(DeletionReason::DeleteOnEmpty),
+                            "basin_deleted" => Some(DeletionReason::BasinDeleted),
+                            _ => None,
+                        }),
+                },
+                ("stop", None, Some(stop_target)) => CatalogEvent::Stop {
                     stop_target: ..unsigned(stop_target, "stop_target")?,
                 },
                 (kind, ..) => bail!(

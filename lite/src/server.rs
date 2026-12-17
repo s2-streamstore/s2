@@ -382,6 +382,15 @@ pub struct InspectArgs {
     #[arg(long)]
     pub finished: bool,
 
+    /// Leave out the streams that were deleted along with their basin.
+    ///
+    /// A stream deleted on its own is never restored. A stream that was deleted only because
+    /// its basin was is restored through the position it was sealed at, so that an export of a
+    /// deleted basin restores what the basin held. With this flag those streams are left out
+    /// as well.
+    #[arg(long)]
+    pub apply_basin_deletion: bool,
+
     /// Inspect only the named stream(s) (repeatable).
     #[arg(long = "stream", value_name = "STREAM")]
     pub streams: Vec<String>,
@@ -436,6 +445,15 @@ pub struct ImportArgs {
     /// last position the files certify, and streams without one are skipped.
     #[arg(long)]
     pub finished: bool,
+
+    /// Leave out the streams that were deleted along with their basin.
+    ///
+    /// A stream deleted on its own is never restored. A stream that was deleted only because
+    /// its basin was is restored through the position it was sealed at, so that an export of a
+    /// deleted basin restores what the basin held. With this flag those streams are left out
+    /// as well.
+    #[arg(long)]
+    pub apply_basin_deletion: bool,
 
     /// Name of the basin to create [default: the exported basin's name]
     #[arg(long)]
@@ -657,6 +675,7 @@ pub async fn inspect(
             names: args.streams.into_iter().collect(),
             prefixes: args.stream_prefixes,
         },
+        apply_basin_deletion: args.apply_basin_deletion,
         include_streams,
         concurrency: args.concurrency,
         progress,
@@ -694,6 +713,7 @@ pub async fn import(
                 prefix: import.prefix,
                 generation: Some(import.generation),
                 finished: import.finished,
+                apply_basin_deletion: import.apply_basin_deletion,
                 streams: import.streams,
                 stream_prefixes: import.stream_prefixes,
                 include_streams: false,
@@ -735,6 +755,7 @@ pub async fn import(
             names: import.streams.into_iter().collect(),
             prefixes: import.stream_prefixes,
         },
+        apply_basin_deletion: import.apply_basin_deletion,
         data_concurrency: import.concurrency,
         retention: import.retention,
         progress,
