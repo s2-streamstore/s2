@@ -2,6 +2,28 @@ apiVersion: v1
 entries:
   s2-lite-helm:
   - apiVersion: v2
+    appVersion: 0.58.0
+    created: "2026-12-17T00:33:06.432769455Z"
+    description: Self-hostable S2 streaming datastore using SlateDB on object storage
+    digest: 2b5bf1166c601e07da239e4c886225a572fbeb7e1901da0d4735b698ba8b156e
+    home: https://s2.dev
+    keywords:
+    - s2
+    - streaming
+    - datastore
+    - slatedb
+    - object-storage
+    maintainers:
+    - email: hi@s2.dev
+      name: S2 Team
+    name: s2-lite-helm
+    sources:
+    - https://github.com/s2-streamstore/s2
+    type: application
+    urls:
+    - https://github.com/s2-streamstore/s2/releases/download/s2-lite-helm-0.1.94/s2-lite-helm-0.1.94.tgz
+    version: 0.1.94
+  - apiVersion: v2
     appVersion: 0.57.1
     created: "2026-12-16T15:24:42.767319444Z"
     description: Self-hostable S2 streaming datastore using SlateDB on object storage
@@ -2069,4 +2091,4 @@ entries:
     urls:
     - https://github.com/s2-streamstore/s2/releases/download/s2-lite-helm-0.1.0/s2-lite-helm-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-16T15:24:42.767630372Z"
+generated: "2026-12-17T00:33:06.433016015Z"
