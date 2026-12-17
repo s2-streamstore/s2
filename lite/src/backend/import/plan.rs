@@ -12,7 +12,8 @@ use std::{
 use s2_common::record::{SeqNum, Timestamp};
 
 use super::format::{
-    CatalogEvent, CatalogRow, CheckpointEvidence, CheckpointRow, CommandState, SourceStreamId,
+    CatalogEvent, CatalogRow, CheckpointEvidence, CheckpointRow, CommandState, DeletionReason,
+    SourceStreamId,
 };
 
 /// How much the caller knows about the generation.
@@ -75,7 +76,35 @@ pub struct StreamPlan {
     pub created_at: i64,
     pub config_json: String,
     pub stop_target: Option<RangeTo<SeqNum>>,
+    /// The position the stream was sealed at when its basin was deleted. `None` for a stream
+    /// that was still live when last observed.
+    pub basin_deletion_seal: Option<SeqNum>,
     pub state: StreamState,
+}
+
+/// Stream names the plan leaves out because their latest holder was deleted, by what deleted it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DeletedStreams {
+    pub stream_deleted: u64,
+    pub delete_on_empty: u64,
+    pub basin_deleted: u64,
+    /// The export does not say what deleted the stream.
+    pub unknown: u64,
+}
+
+impl DeletedStreams {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn count(&mut self, reason: Option<DeletionReason>) {
+        *match reason {
+            Some(DeletionReason::StreamDeleted) => &mut self.stream_deleted,
+            Some(DeletionReason::DeleteOnEmpty) => &mut self.delete_on_empty,
+            Some(DeletionReason::BasinDeleted) => &mut self.basin_deleted,
+            None => &mut self.unknown,
+        } += 1;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,21 +112,32 @@ pub struct RestorePlan {
     pub mode: CatalogMode,
     /// The highest basin config revision listed. `None` means the basin cannot be imported yet.
     pub config_key: Option<String>,
-    /// One entry per stream name that has a live holder, by name.
+    /// One entry per stream name to restore, by name: those whose latest holder is live or,
+    /// unless basin deletion is applied, was deleted only because its basin was.
     pub streams: Vec<StreamPlan>,
+    /// The stream names left out.
+    pub deleted: DeletedStreams,
     /// Evidence that contradicts itself. A plan with any is not safe to load.
     pub inconsistencies: Vec<String>,
 }
 
+struct Tombstone {
+    seal_point: SeqNum,
+    reason: Option<DeletionReason>,
+}
+
 struct Holder<'a> {
-    tombstoned: bool,
+    tombstone: Option<Tombstone>,
     stop_target: Option<RangeTo<SeqNum>>,
     has_data: bool,
     /// The row with the highest config version.
     descriptor: &'a CatalogRow,
 }
 
-pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
+/// A stream deleted along with its basin was not deleted on its own account, and the export holds
+/// it through its seal, so it is restored unless `apply_basin_deletion` is set. A stream deleted
+/// for any other reason, or for none the export gives, is always left out.
+pub fn plan(mode: CatalogMode, index: &ArchiveIndex, apply_basin_deletion: bool) -> RestorePlan {
     let mut inconsistencies = Vec::new();
 
     // Config revisions sort newest first by key.
@@ -106,7 +146,7 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
     let mut holders: BTreeMap<&SourceStreamId, Holder<'_>> = BTreeMap::new();
     for row in index.catalog.values().flatten() {
         let holder = holders.entry(&row.stream_id).or_insert(Holder {
-            tombstoned: false,
+            tombstone: None,
             stop_target: None,
             has_data: false,
             descriptor: row,
@@ -126,7 +166,18 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
         holder.has_data |= row.has_data;
         match row.event {
             CatalogEvent::Snapshot => {}
-            CatalogEvent::Deleted => holder.tombstoned = true,
+            CatalogEvent::Deleted { seal_point, reason } => {
+                if let Some(seen) = &holder.tombstone
+                    && (seen.seal_point, seen.reason) != (seal_point, reason)
+                {
+                    inconsistencies.push(format!(
+                        "stream {} has two tombstones: sealed at {} for {:?} and at \
+                         {seal_point} for {reason:?}",
+                        row.stream_id, seen.seal_point, seen.reason
+                    ));
+                }
+                holder.tombstone = Some(Tombstone { seal_point, reason });
+            }
             CatalogEvent::Stop { stop_target } => {
                 if holder.stop_target.is_some_and(|seen| seen != stop_target) {
                     inconsistencies.push(format!(
@@ -156,6 +207,7 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
     }
 
     let mut streams = Vec::new();
+    let mut deleted = DeletedStreams::default();
     for (name, mut candidates) in by_name {
         candidates.sort_by_key(|(_, holder)| holder.descriptor.name_incarnation);
         for pair in candidates.windows(2) {
@@ -171,17 +223,36 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
         if mode == CatalogMode::Finished {
             // Every increment of the incarnation retired the holder before it, and all those
             // rows were delivered.
-            for (earlier, _) in candidates.iter().filter(|(_, h)| !h.tombstoned) {
+            for (earlier, _) in candidates.iter().filter(|(_, h)| h.tombstone.is_none()) {
                 inconsistencies.push(format!(
                     "name {name:?}: {earlier} was superseded by {stream_id} but has no tombstone"
                 ));
             }
         }
-        if holder.tombstoned {
-            continue;
-        }
+        let basin_deletion_seal = match &holder.tombstone {
+            None => None,
+            Some(Tombstone {
+                seal_point,
+                reason: Some(DeletionReason::BasinDeleted),
+            }) if !apply_basin_deletion => Some(*seal_point),
+            Some(tombstone) => {
+                deleted.count(tombstone.reason);
+                continue;
+            }
+        };
         let rows = checkpoints.get(stream_id).map_or(&[][..], Vec::as_slice);
-        let state = position(mode, index, stream_id, holder, rows, &mut inconsistencies);
+        let state = match basin_deletion_seal {
+            None => position(mode, index, stream_id, holder, rows, &mut inconsistencies),
+            Some(seal_point) => sealed_position(
+                mode,
+                index,
+                stream_id,
+                holder,
+                rows,
+                seal_point,
+                &mut inconsistencies,
+            ),
+        };
         streams.push(StreamPlan {
             stream_name: name.to_owned(),
             name_incarnation: holder.descriptor.name_incarnation,
@@ -190,6 +261,7 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
             created_at: holder.descriptor.created_at,
             config_json: holder.descriptor.config_json.clone(),
             stop_target: holder.stop_target,
+            basin_deletion_seal,
             state,
         });
     }
@@ -198,8 +270,52 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex) -> RestorePlan {
         mode,
         config_key,
         streams,
+        deleted,
         inconsistencies,
     }
+}
+
+/// The position of a stream that was sealed at `seal_point` and then deleted. Its tombstone is
+/// written only once the export holds it through the seal, so anything else is a file that has
+/// not arrived yet or, in a finished generation, an inconsistency.
+fn sealed_position(
+    mode: CatalogMode,
+    index: &ArchiveIndex,
+    stream_id: &SourceStreamId,
+    holder: &Holder<'_>,
+    rows: &[&CheckpointRow],
+    seal_point: SeqNum,
+    inconsistencies: &mut Vec<String>,
+) -> StreamState {
+    let end = if seal_point == 0 {
+        // Sealed empty: the tombstone alone certifies the empty prefix.
+        return StreamState::Ready(empty_prefix());
+    } else {
+        // The seal is the stream's final tail, at or past any stop target, so it stands in
+        // for one.
+        let holder = Holder {
+            tombstone: None,
+            stop_target: Some(..seal_point),
+            has_data: holder.has_data,
+            descriptor: holder.descriptor,
+        };
+        match position(mode, index, stream_id, &holder, rows, inconsistencies) {
+            StreamState::Ready(point) if point.end == seal_point => {
+                return StreamState::Ready(point);
+            }
+            StreamState::Ready(point) => point.end,
+            other => return other,
+        }
+    };
+    // `position` already reports a finished generation that falls short of the seal.
+    if end > seal_point {
+        inconsistencies.push(format!(
+            "stream {stream_id}: certified through {end} but sealed at {seal_point}"
+        ));
+    }
+    StreamState::Pending(format!(
+        "certified through {end}, not yet through its seal at {seal_point}"
+    ))
 }
 
 fn position(

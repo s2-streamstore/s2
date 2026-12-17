@@ -27,7 +27,9 @@ use tokio::sync::mpsc;
 
 use super::{
     format::{self, FormatError, RecordBody, RecordRow, SourceStreamId},
-    plan::{self, ArchiveIndex, CatalogMode, RestorePoint, StreamPlan, StreamState},
+    plan::{
+        self, ArchiveIndex, CatalogMode, DeletedStreams, RestorePoint, StreamPlan, StreamState,
+    },
 };
 use crate::{
     backend::{
@@ -78,6 +80,10 @@ pub struct ImportOptions {
     pub basin: Option<BasinName>,
     /// Restricts which streams are restored (and which data objects are fetched).
     pub stream_filter: StreamFilter,
+    /// Leave out the streams that were deleted along with their basin, as streams deleted on
+    /// their own always are. Without it they are restored through the position they were
+    /// sealed at, so an export of a basin that was later deleted restores what it held.
+    pub apply_basin_deletion: bool,
     /// Data objects fetched and decoded at once. Memory use grows with it: each holds its
     /// compressed bytes and a few batches of decoded records.
     pub data_concurrency: usize,
@@ -195,8 +201,13 @@ pub struct ImportReport {
     /// expire.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_secs: Option<u64>,
-    /// Every stream name the export holds a live stream for, by name.
+    /// Every stream name the import considered, by name: those whose latest holder is live or,
+    /// unless basin deletion was applied, was deleted only because its basin was.
     pub streams: Vec<StreamReport>,
+    /// Stream names left out because their latest holder was deleted, by what deleted it. Not
+    /// narrowed by a stream filter.
+    #[serde(skip_serializing_if = "DeletedStreams::is_empty")]
+    pub deleted_streams: DeletedStreams,
     pub stats: ImportStats,
 }
 
@@ -237,6 +248,9 @@ pub enum StreamOutcome {
         /// How far `end` falls short of the position the export promised when it stopped.
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_shortfall: Option<u64>,
+        /// The stream was deleted along with its basin, and `end` is where it was sealed.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        basin_deleted: bool,
     },
     /// The export does not certify a position for the stream yet, so it was skipped.
     Pending { reason: String },
@@ -250,6 +264,8 @@ pub struct InspectOptions {
     pub mode: CatalogMode,
     /// Restricts which streams are included in the report and byte totals.
     pub stream_filter: StreamFilter,
+    /// See [`ImportOptions::apply_basin_deletion`].
+    pub apply_basin_deletion: bool,
     /// When true, include per-stream details in [`InspectReport::streams`]; otherwise emit only
     /// aggregate counts in [`InspectReport::summary`].
     pub include_streams: bool,
@@ -270,6 +286,10 @@ pub struct InspectReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub available_generations: Vec<u64>,
     pub inconsistencies: Vec<String>,
+    /// Stream names left out because their latest holder was deleted, by what deleted it. Not
+    /// narrowed by a stream filter.
+    #[serde(skip_serializing_if = "DeletedStreams::is_empty")]
+    pub deleted_streams: DeletedStreams,
     pub summary: InspectSummary,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub streams: Vec<InspectStreamReport>,
@@ -284,6 +304,9 @@ pub struct InspectSummary {
     pub streams_not_covered: u64,
     pub streams_encrypted: u64,
     pub streams_with_stop_shortfall: u64,
+    /// Streams included although they were deleted along with their basin.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub streams_basin_deleted: u64,
     pub records: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_tail_timestamp: Option<Timestamp>,
@@ -298,7 +321,14 @@ pub struct InspectStreamReport {
     pub source_stream_id: SourceStreamId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cipher: Option<String>,
+    /// The stream was deleted along with its basin, and is restored through its seal.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub basin_deleted: bool,
     pub state: InspectStreamState,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -461,7 +491,7 @@ pub async fn inspect(
         &options.progress,
     )
     .await?;
-    let plan = plan::plan(options.mode, &index);
+    let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
     let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
     let snapshot =
         format::decode_basin_config(&get(source, &config_key).await?).map_err(|source| {
@@ -483,6 +513,9 @@ pub async fn inspect(
         summary.streams_total += 1;
         if stream.cipher.is_some() {
             summary.streams_encrypted += 1;
+        }
+        if stream.basin_deletion_seal.is_some() {
+            summary.streams_basin_deleted += 1;
         }
         let state = match &stream.state {
             StreamState::Ready(point) => {
@@ -540,6 +573,7 @@ pub async fn inspect(
                 stream_name_incarnation: stream.name_incarnation,
                 source_stream_id: stream.stream_id.clone(),
                 cipher: stream.cipher.clone(),
+                basin_deleted: stream.basin_deletion_seal.is_some(),
                 state,
             });
         }
@@ -558,6 +592,7 @@ pub async fn inspect(
         config_key,
         available_generations: Vec::new(),
         inconsistencies: plan.inconsistencies,
+        deleted_streams: plan.deleted,
         summary,
         streams,
         stats: InspectStats {
@@ -607,7 +642,7 @@ pub async fn import(
         &progress,
     )
     .await?;
-    let plan = plan::plan(options.mode, &index);
+    let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
     }
@@ -761,6 +796,7 @@ pub async fn import(
                         .and_then(|policy| policy.age())
                         .map(|age| age.as_secs()),
                     stop_shortfall: point.stop_shortfall,
+                    basin_deleted: stream.basin_deletion_seal.is_some(),
                 },
                 StreamState::Pending(reason) => StreamOutcome::Pending {
                     reason: reason.clone(),
@@ -775,6 +811,7 @@ pub async fn import(
         config_key,
         retention_secs: options.retention.map(|age| age.as_secs()),
         streams,
+        deleted_streams: plan.deleted,
         stats: ImportStats {
             data_objects: options.progress.data_objects.load(Ordering::Relaxed),
             data_bytes,
@@ -1264,9 +1301,21 @@ mod tests {
         Bytes::from(buf)
     }
 
+    /// A catalog row: `(stream_id, name)` and, for a tombstone, its seal point and reason.
+    type CatalogFixture<'a> = (&'a str, &'a str, Option<(i64, Option<&'a str>)>);
+
     fn make_catalog_parquet(streams: &[(&str, &str)]) -> Bytes {
+        let rows: Vec<CatalogFixture<'_>> = streams
+            .iter()
+            .map(|(id, name)| (*id, *name, None))
+            .collect();
+        make_catalog_rows_parquet(&rows, false)
+    }
+
+    /// `with_reason_column: false` writes the file as before the export recorded a reason.
+    fn make_catalog_rows_parquet(rows: &[CatalogFixture<'_>], with_reason_column: bool) -> Bytes {
         let ts_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let schema = Arc::new(Schema::new(vec![
+        let mut fields = vec![
             Field::new("generation", DataType::Int64, false),
             Field::new("event_time", ts_type.clone(), false),
             Field::new("stream_id", DataType::Utf8, false),
@@ -1282,42 +1331,58 @@ mod tests {
             Field::new("config_json", DataType::Utf8, false),
             Field::new("has_data", DataType::Boolean, false),
             Field::new("basin", DataType::Utf8, false),
-        ]));
-        let n = streams.len();
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(vec![1i64; n])) as ArrayRef,
-                Arc::new(
-                    TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
-                        .with_timezone("UTC"),
-                ),
-                Arc::new(StringArray::from(
-                    streams.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                )),
-                Arc::new(StringArray::from(
-                    streams.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
-                )),
-                Arc::new(Int64Array::from(vec![0i64; n])),
-                Arc::new(StringArray::from(vec!["snapshot"; n])),
-                Arc::new(Int64Array::from(vec![None; n])),
-                Arc::new(Int64Array::from(vec![None; n])),
-                Arc::new(StringArray::from(vec![Option::<&str>::None; n])),
-                Arc::new(
-                    TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
-                        .with_timezone("UTC"),
-                ),
-                Arc::new(
-                    TimestampMicrosecondArray::from(vec![Option::<i64>::None; n])
-                        .with_timezone("UTC"),
-                ),
-                Arc::new(Int64Array::from(vec![1i64; n])),
-                Arc::new(StringArray::from(vec!["{}"; n])),
-                Arc::new(BooleanArray::from(vec![true; n])),
-                Arc::new(StringArray::from(vec!["test-basin"; n])),
-            ],
-        )
-        .unwrap();
+        ];
+        let n = rows.len();
+        let mut columns = vec![
+            Arc::new(Int64Array::from(vec![1i64; n])) as ArrayRef,
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(StringArray::from(
+                rows.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|(_, name, _)| *name).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(vec![0i64; n])),
+            Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|(.., tombstone)| match tombstone {
+                        Some(_) => "deleted",
+                        None => "snapshot",
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter()
+                    .map(|(.., tombstone)| tombstone.map(|(seal_point, _)| seal_point))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(vec![None; n])),
+            Arc::new(StringArray::from(vec![Option::<&str>::None; n])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![Option::<i64>::None; n]).with_timezone("UTC"),
+            ),
+            Arc::new(Int64Array::from(vec![1i64; n])),
+            Arc::new(StringArray::from(vec!["{}"; n])),
+            Arc::new(BooleanArray::from(vec![true; n])),
+            Arc::new(StringArray::from(vec!["test-basin"; n])),
+        ];
+        if with_reason_column {
+            fields.push(Field::new("deletion_reason", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|(.., tombstone)| tombstone.and_then(|(_, reason)| reason))
+                    .collect::<Vec<_>>(),
+            )));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
         write_parquet(schema, &batch)
     }
 
@@ -1510,6 +1575,7 @@ mod tests {
                     names: BTreeSet::from(["nonexistent".to_owned()]),
                     prefixes: vec![],
                 },
+                apply_basin_deletion: false,
                 data_concurrency: 4,
                 retention: None,
                 progress: Default::default(),
@@ -1533,6 +1599,7 @@ mod tests {
                     names: BTreeSet::from(["alpha".to_owned()]),
                     prefixes: vec![],
                 },
+                apply_basin_deletion: false,
                 data_concurrency: 4,
                 retention: None,
                 progress: progress.clone(),
@@ -1576,6 +1643,7 @@ mod tests {
                 mode: CatalogMode::Unconfirmed,
                 basin: None,
                 stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
                 data_concurrency: 1,
                 retention: None,
                 progress: Default::default(),
@@ -1597,6 +1665,7 @@ mod tests {
                 mode: CatalogMode::Unconfirmed,
                 basin: None,
                 stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
                 data_concurrency: 4,
                 retention: None,
                 progress: Default::default(),
@@ -1641,6 +1710,7 @@ mod tests {
             InspectOptions {
                 mode: CatalogMode::Unconfirmed,
                 stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
                 include_streams: false,
                 concurrency: 4,
                 progress: Default::default(),
@@ -1670,6 +1740,7 @@ mod tests {
                     names: BTreeSet::from(["alpha".to_owned()]),
                     prefixes: vec![],
                 },
+                apply_basin_deletion: false,
                 include_streams: true,
                 concurrency: 4,
                 progress: Default::default(),
@@ -1699,6 +1770,7 @@ mod tests {
             InspectOptions {
                 mode: CatalogMode::Finished,
                 stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
                 include_streams: false,
                 concurrency: 4,
                 progress: Default::default(),
@@ -1708,5 +1780,142 @@ mod tests {
         .unwrap();
         assert!(!broken.inconsistencies.is_empty());
         assert_eq!(broken.stats.bucket_data_objects, 1);
+    }
+
+    /// A stream deleted with its basin is restored through its seal unless basin deletion is
+    /// applied; a stream deleted for another reason, or for one the export does not give, never
+    /// is.
+    #[tokio::test]
+    async fn basin_deleted_streams_are_restored_through_their_seal_unless_applied() {
+        let source = InMemory::new();
+        seed_two_stream_export(&source, false).await;
+        let prefix = "p/basin=test-basin";
+        let id_a = "00000000000000000000000000000001";
+        let id_b = "00000000000000000000000000000002";
+        let id_c = "00000000000000000000000000000003";
+        let id_d = "00000000000000000000000000000004";
+        let id_e = "00000000000000000000000000000005";
+        // `alpha` and `beta` are certified through 1. `beta`'s seal is there; `alpha`'s is past
+        // it, as when its final checkpoint has not been delivered yet.
+        put_obj(
+            &source,
+            &format!("{prefix}/catalog/gen=1/lane=r0/0000000000000001_0000000000000001.parquet"),
+            make_catalog_rows_parquet(
+                &[
+                    (id_a, "alpha", Some((2, Some("basin_deleted")))),
+                    (id_b, "beta", Some((1, Some("basin_deleted")))),
+                    (id_c, "gamma", Some((0, Some("stream_deleted")))),
+                    (id_e, "epsilon", Some((0, Some("basin_deleted")))),
+                ],
+                true,
+            ),
+        )
+        .await;
+        put_obj(
+            &source,
+            &format!("{prefix}/catalog/gen=1/lane=r0/0000000000000001_0000000000000002.parquet"),
+            make_catalog_rows_parquet(&[(id_d, "delta", Some((0, None)))], false),
+        )
+        .await;
+
+        let inspect_with = |mode, apply_basin_deletion| {
+            let source = &source;
+            async move {
+                inspect(
+                    source,
+                    prefix,
+                    1,
+                    InspectOptions {
+                        mode,
+                        stream_filter: StreamFilter::default(),
+                        apply_basin_deletion,
+                        include_streams: true,
+                        concurrency: 4,
+                        progress: Default::default(),
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let applied = inspect_with(CatalogMode::Unconfirmed, true).await;
+        assert!(applied.streams.is_empty());
+        assert_eq!(
+            applied.deleted_streams,
+            DeletedStreams {
+                stream_deleted: 1,
+                delete_on_empty: 0,
+                basin_deleted: 3,
+                unknown: 1,
+            }
+        );
+
+        // A finished generation holds every stream through its seal.
+        let finished = inspect_with(CatalogMode::Finished, false).await;
+        assert_eq!(finished.inconsistencies.len(), 1, "{finished:?}");
+        assert!(finished.inconsistencies[0].contains(id_a));
+
+        let db = slatedb::Db::builder("", Arc::new(InMemory::new()))
+            .build()
+            .await
+            .unwrap();
+        let report = import(
+            &db,
+            &source,
+            prefix,
+            1,
+            ImportOptions {
+                mode: CatalogMode::Unconfirmed,
+                basin: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                data_concurrency: 4,
+                retention: None,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        assert_eq!(
+            report.deleted_streams,
+            DeletedStreams {
+                stream_deleted: 1,
+                unknown: 1,
+                ..Default::default()
+            }
+        );
+        let outcomes: Vec<_> = report
+            .streams
+            .iter()
+            .map(|stream| (stream.stream.as_str(), &stream.outcome))
+            .collect();
+        assert!(
+            matches!(
+                outcomes[..],
+                [
+                    ("alpha", StreamOutcome::Pending { .. }),
+                    (
+                        "beta",
+                        StreamOutcome::Restored {
+                            end: 1,
+                            basin_deleted: true,
+                            ..
+                        }
+                    ),
+                    (
+                        "epsilon",
+                        StreamOutcome::Restored {
+                            end: 0,
+                            basin_deleted: true,
+                            ..
+                        }
+                    ),
+                ]
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(report.stats.records, 1);
     }
 }
