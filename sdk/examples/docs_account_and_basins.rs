@@ -7,7 +7,7 @@ use s2_sdk::{
     types::{
         AccessTokenScope, BasinName, CreateBasinInput, CreateStreamInput, IssueAccessTokenInput,
         ListAccessTokensInput, ListAllStreamsInput, ListBasinsInput, ListStreamsInput,
-        OperationGroupPermissions, ReadWritePermissions, ResourceSet,
+        OperationGroupPermissions, ReadWritePermissions, ResourceSet, StreamConfig,
     },
 };
 
@@ -132,6 +132,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{} {:?}", info.name, info.deleted_at);
         }
         // ANCHOR_END: pagination-deleted
+
+        // ANCHOR: storage-classes
+        let locations = client.list_locations().await?;
+        let config = StreamConfig::new().with_storage_class("express");
+        // ANCHOR_END: storage-classes
+        println!("Locations: {:?}, config: {:?}", locations, config);
     }
 
     Ok(())

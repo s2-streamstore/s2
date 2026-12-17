@@ -242,6 +242,7 @@ impl ServiceError {
                 CheckTailError::StreamDeletionPending(e) => {
                     standard(ErrorCode::StreamDeletionPending, e.to_string())
                 }
+                CheckTailError::Validation(e) => standard(ErrorCode::Invalid, e.to_string()),
             },
             ServiceError::Append(e) => match e {
                 AppendError::Storage(e) => standard(ErrorCode::Storage, e.to_string()),
@@ -265,6 +266,7 @@ impl ServiceError {
                 AppendError::StreamDeletionPending(e) => {
                     standard(ErrorCode::StreamDeletionPending, e.to_string())
                 }
+                AppendError::Validation(e) => standard(ErrorCode::Invalid, e.to_string()),
                 AppendError::ConditionFailed(e) => ErrorResponse::AppendConditionFailed(match e {
                     AppendConditionFailedError::FencingTokenMismatch { actual, .. } => {
                         v1t::stream::AppendConditionFailed::FencingTokenMismatch(actual.clone())
@@ -306,6 +308,7 @@ impl ServiceError {
                 ReadError::StreamDeletionPending(e) => {
                     standard(ErrorCode::StreamDeletionPending, e.to_string())
                 }
+                ReadError::Validation(e) => standard(ErrorCode::Invalid, e.to_string()),
                 ReadError::Unwritten(tail) => ErrorResponse::Unwritten(v1t::stream::TailResponse {
                     tail: tail.0.into(),
                 }),

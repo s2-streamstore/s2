@@ -7,6 +7,7 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use s2_common::{
+    ValidationError,
     basin::BasinName,
     config::{BasinConfig, OptionalStreamConfig, StreamConfig},
     encryption::{EncryptionAlgorithm, EncryptionSpec},
@@ -403,7 +404,8 @@ impl Backend {
             + From<TransactionConflictError>
             + From<BasinDeletionPendingError>
             + From<StreamDeletionPendingError>
-            + From<StreamNotFoundError>,
+            + From<StreamNotFoundError>
+            + From<ValidationError>,
     {
         let client = match self.streamer_client_guarded(basin, stream).await {
             Ok(client) => client,
@@ -442,9 +444,7 @@ impl Backend {
                         ProvisionStreamError::StreamDeletionPending(e) => Err(e)?,
                         ProvisionStreamError::BasinNotFound(e) => Err(e)?,
                         ProvisionStreamError::StreamAlreadyExists(_) => break,
-                        ProvisionStreamError::Validation(e) => {
-                            unreachable!("auto-create config is validated at the API boundary: {e}")
-                        }
+                        ProvisionStreamError::Validation(e) => Err(e)?,
                     }
                 }
                 // The stream now exists durably. Initializations from after this fence will see it.

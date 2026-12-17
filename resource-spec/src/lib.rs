@@ -299,6 +299,15 @@ pub fn validate(spec: &Resources) -> Result<(), String> {
                 ));
             }
 
+            if stream_spec.name.len() > s2_common::caps::MAX_STREAM_NAME_LEN {
+                errors.push(format!(
+                    "stream {:?} in basin {:?} must not exceed {} bytes in length",
+                    stream_spec.name.as_ref(),
+                    basin_spec.name.as_ref(),
+                    s2_common::caps::MAX_STREAM_NAME_LEN
+                ));
+            }
+
             if let Some(config) = stream_spec.config.as_ref() {
                 validate_stream_config(
                     config,
@@ -537,6 +546,16 @@ mod tests {
         );
         let err = validate(&spec).unwrap_err();
         assert!(err.to_string().contains("duplicate stream name"));
+    }
+
+    #[test]
+    fn validate_stream_name_over_limit() {
+        let name = "a".repeat(s2_common::caps::MAX_STREAM_NAME_LEN + 1);
+        let spec = parse_spec(&format!(
+            r#"{{"basins":[{{"name":"my-basin","streams":[{{"name":"{name}"}}]}}]}}"#
+        ));
+        let err = validate(&spec).unwrap_err();
+        assert!(err.contains("must not exceed"));
     }
 
     #[test]
