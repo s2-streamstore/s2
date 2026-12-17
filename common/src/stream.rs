@@ -42,11 +42,11 @@ impl<T: StrProps> StreamNameStr<T> {
             return Err(format!("stream {} must not contain NUL bytes", T::FIELD_NAME).into());
         }
 
-        if name.len() > caps::MAX_STREAM_NAME_LEN {
+        if name.len() > caps::MAX_LEGACY_STREAM_NAME_LEN {
             return Err(format!(
                 "stream {} must not exceed {} bytes in length",
                 T::FIELD_NAME,
-                caps::MAX_STREAM_NAME_LEN
+                caps::MAX_LEGACY_STREAM_NAME_LEN
             )
             .into());
         }
@@ -335,7 +335,7 @@ mod test {
     #[case::control_chars("a\tb\nc\rd\x01e".to_owned())]
     #[case::unicode("stream/名前 😀?#%20".to_owned())]
     #[case::min_len("a".repeat(crate::caps::MIN_STREAM_NAME_LEN))]
-    #[case::max_len("a".repeat(crate::caps::MAX_STREAM_NAME_LEN))]
+    #[case::max_len("a".repeat(crate::caps::MAX_LEGACY_STREAM_NAME_LEN))]
     fn validate_name_ok(#[case] name: String) {
         assert_eq!(StreamNameStr::<NameProps>::validate_str(&name), Ok(()));
     }
@@ -345,7 +345,7 @@ mod test {
     #[case::too_short("a".repeat(crate::caps::MIN_STREAM_NAME_LEN - 1))]
     #[case::dot(".".to_owned())]
     #[case::dot_dot("..".to_owned())]
-    #[case::too_long("a".repeat(crate::caps::MAX_STREAM_NAME_LEN + 1))]
+    #[case::too_long("a".repeat(crate::caps::MAX_LEGACY_STREAM_NAME_LEN + 1))]
     #[case::nul("a\0b".to_owned())]
     #[case::leading_nul("\0a".to_owned())]
     #[case::trailing_nul("a\0".to_owned())]
@@ -358,13 +358,13 @@ mod test {
     #[case::empty("".to_owned())]
     #[case::dot(".".to_owned())]
     #[case::dot_dot("..".to_owned())]
-    #[case::max_len("a".repeat(crate::caps::MAX_STREAM_NAME_LEN))]
+    #[case::max_len("a".repeat(crate::caps::MAX_LEGACY_STREAM_NAME_LEN))]
     fn validate_prefix_ok(#[case] prefix: String) {
         assert_eq!(StreamNameStr::<PrefixProps>::validate_str(&prefix), Ok(()));
     }
 
     #[rstest]
-    #[case::too_long("a".repeat(crate::caps::MAX_STREAM_NAME_LEN + 1))]
+    #[case::too_long("a".repeat(crate::caps::MAX_LEGACY_STREAM_NAME_LEN + 1))]
     #[case::nul("a\0b".to_owned())]
     #[case::only_nul("\0".to_owned())]
     fn validate_prefix_err(#[case] prefix: String) {
@@ -375,7 +375,7 @@ mod test {
     #[case::empty("".to_owned())]
     #[case::dot(".".to_owned())]
     #[case::dot_dot("..".to_owned())]
-    #[case::max_len("a".repeat(crate::caps::MAX_STREAM_NAME_LEN))]
+    #[case::max_len("a".repeat(crate::caps::MAX_LEGACY_STREAM_NAME_LEN))]
     fn validate_start_after_ok(#[case] start_after: String) {
         assert_eq!(
             StreamNameStr::<StartAfterProps>::validate_str(&start_after),
@@ -384,7 +384,7 @@ mod test {
     }
 
     #[rstest]
-    #[case::too_long("a".repeat(crate::caps::MAX_STREAM_NAME_LEN + 1))]
+    #[case::too_long("a".repeat(crate::caps::MAX_LEGACY_STREAM_NAME_LEN + 1))]
     #[case::nul("a\0b".to_owned())]
     #[case::only_nul("\0".to_owned())]
     fn validate_start_after_err(#[case] start_after: String) {

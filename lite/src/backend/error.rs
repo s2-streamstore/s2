@@ -155,6 +155,8 @@ pub enum CheckTailError {
     BasinDeletionPending(#[from] BasinDeletionPendingError),
     #[error(transparent)]
     StreamDeletionPending(#[from] StreamDeletionPendingError),
+    #[error(transparent)]
+    Validation(#[from] s2_common::ValidationError),
 }
 
 impl From<StreamerError> for CheckTailError {
@@ -193,6 +195,8 @@ pub enum AppendError {
     TimestampMissing(#[from] AppendTimestampRequiredError),
     #[error(transparent)]
     MaxSeqNum(#[from] MaxSeqNumError),
+    #[error(transparent)]
+    Validation(#[from] s2_common::ValidationError),
 }
 
 impl From<AppendErrorInternal> for AppendError {
@@ -278,6 +282,8 @@ pub enum ReadError {
     StreamDeletionPending(#[from] StreamDeletionPendingError),
     #[error(transparent)]
     Unwritten(#[from] UnwrittenError),
+    #[error(transparent)]
+    Validation(#[from] s2_common::ValidationError),
 }
 
 impl From<StreamerError> for ReadError {

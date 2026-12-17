@@ -1039,6 +1039,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn append_does_not_auto_create_stream_over_name_limit() {
+        let (app, _backend, basin, _) = setup_app_without_stream(
+            "append-create-long",
+            basin_config_with_create_stream_on_append(),
+        )
+        .await;
+        let stream = "a".repeat(s2_common::caps::MAX_STREAM_NAME_LEN + 1);
+
+        let body = serde_json::json!({"records": [{"body": "hello"}]});
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response_json(response, "append error body").await["code"],
+            "invalid"
+        );
+    }
+
+    #[tokio::test]
     async fn append_with_invalid_stream_config_header_is_rejected_without_creating() {
         let (app, backend, basin, stream) = setup_app_without_stream(
             "append-create-config-invalid",

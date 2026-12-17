@@ -469,6 +469,19 @@ mod test {
         backend.close().await.expect("close backend");
     }
 
+    #[tokio::test]
+    async fn create_stream_over_name_limit_is_invalid() {
+        let (app, backend, basin) = setup_app("create-long").await;
+
+        let name = "a".repeat(s2_common::caps::MAX_STREAM_NAME_LEN + 1);
+        let response = create_stream(&app, &basin, &name).await;
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response_json(response).await["code"], "invalid");
+
+        backend.close().await.expect("close backend");
+    }
+
     #[rstest]
     #[case::control_chars("a\tb\nc\rd\x01e")]
     #[case::unicode("stream/名前 😀?#%20")]

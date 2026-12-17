@@ -1,6 +1,8 @@
 use jiff::Timestamp;
 use s2_common::{
+    ValidationError,
     basin::BasinName,
+    caps,
     config::{DeleteOnEmptyConfig, OptionalStreamConfig, StreamConfig, StreamReconfiguration},
     record::{NonZeroSeqNum, StreamPosition},
     resources::{Page, ProvisionMode, ProvisionResult, RequestToken},
@@ -137,6 +139,15 @@ impl Backend {
             return Err(ProvisionStreamError::StreamDeletionPending(
                 StreamDeletionPendingError,
             ));
+        }
+
+        // Names over the current limit belong to streams created before it was lowered.
+        if existing_meta.is_none() && stream.len() > caps::MAX_STREAM_NAME_LEN {
+            return Err(ValidationError::from(format!(
+                "stream name must not exceed {} bytes in length",
+                caps::MAX_STREAM_NAME_LEN
+            ))
+            .into());
         }
 
         let prior_doe = existing_meta
