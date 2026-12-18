@@ -469,6 +469,7 @@ pub enum BasinCommand {
     Reconfigure(ReconfigureBasinArgs),
 
     /// Manage bucket export for a basin, or inspect an export archive offline.
+    #[command(hide = true)]
     Export {
         #[command(subcommand)]
         command: BasinExportCommand,

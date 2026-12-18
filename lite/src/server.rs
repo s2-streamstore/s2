@@ -498,6 +498,7 @@ pub enum LiteCommand {
     /// Writes to the database selected by --bucket or --local-root, which must not be in use
     /// by a running server and must not already hold the basin. Prints a JSON report of the
     /// position each stream was restored to.
+    #[command(hide = true)]
     Import(ImportArgs),
 }
 
