@@ -27,7 +27,7 @@ use std::{pin::Pin, process::ExitCode};
 use clap::Parser;
 use cli::{
     AccessTokenCommand, ApplyArgs, AuthAccessTokenCommand, AuthCommand, BasinCommand,
-    BasinExportCommand, Cli, Command, ConfigCommand, ListBasinsArgs, ListStreamsArgs,
+    BasinExportCommand, Cli, Command, ConfigCommand, ExportOutput, ListBasinsArgs, ListStreamsArgs,
     LocationCommand, MetricsCommand, NetworkPolicyCommand, StreamCommand,
 };
 use colored::{Color, Colorize};
@@ -582,33 +582,37 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
         }
 
         Command::Basin(BasinCommand::Export { command }) => match command {
-            BasinExportCommand::Setup { basin, json } => {
+            BasinExportCommand::Setup { basin, output } => {
                 let info = ops::get_basin_export_setup(&s2, &basin.into()).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&info)?);
-                } else {
-                    println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty => {
+                        println!("{}", json_to_table(&serde_json::to_value(&info)?))
+                    }
                 }
             }
-            BasinExportCommand::Get { basin, json } => {
+            BasinExportCommand::Get { basin, output } => {
                 let basin_name: s2_sdk::types::BasinName = basin.into();
                 let info = ops::get_basin_export(&s2, &basin_name).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&info)?);
-                } else if info.generations.is_empty() {
-                    eprintln!("No export configured for basin '{basin_name}'");
-                } else {
-                    println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty if info.generations.is_empty() => {
+                        eprintln!("No export configured for basin '{basin_name}'");
+                    }
+                    ExportOutput::Pretty => {
+                        println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                    }
                 }
             }
             BasinExportCommand::Configure(args) => {
-                let json = args.json;
+                let output = args.output;
                 let info = ops::configure_basin_export(&s2, args).await?;
                 eprintln!("{}", "✓ Basin export configured".green().bold());
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&info)?);
-                } else {
-                    println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty => {
+                        println!("{}", json_to_table(&serde_json::to_value(&info)?))
+                    }
                 }
             }
             BasinExportCommand::Disable { basin } => {
