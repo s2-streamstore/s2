@@ -35,7 +35,7 @@ pub enum ExportDestination {
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct AwsS3ExportSetup {
+pub struct AwsS3ExportRequirements {
     /// Region the bucket must be in.
     pub region: String,
     /// ARN of the principal that assumes the role. The role's trust policy must allow it.
@@ -53,7 +53,7 @@ pub struct AwsS3ExportSetup {
 pub struct ExportSetupInfo {
     /// For an AWS S3 bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aws_s3: Option<AwsS3ExportSetup>,
+    pub aws_s3: Option<AwsS3ExportRequirements>,
 }
 
 #[rustfmt::skip]
