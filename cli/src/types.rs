@@ -1037,7 +1037,9 @@ pub enum Operation {
     CreateNetworkPolicy,
     GetNetworkPolicy,
     DeleteNetworkPolicy,
+    #[value(hide = true)]
     GetBasinExport,
+    #[value(hide = true)]
     ConfigureBasinExport,
     /// Not recognized by this version of the CLI; only ever seen in output.
     #[value(skip)]

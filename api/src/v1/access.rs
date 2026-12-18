@@ -108,8 +108,10 @@ pub enum Operation {
     /// Delete a network policy.
     DeleteNetworkPolicy,
     /// Get a basin's export and what is needed to set one up.
+    #[doc(hidden)]
     GetBasinExport,
     /// Configure or disable a basin's export.
+    #[doc(hidden)]
     ConfigureBasinExport,
 }
 
