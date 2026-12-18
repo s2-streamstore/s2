@@ -274,7 +274,13 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
 
     if let Command::Lite(args) = command {
         let is_import = matches!(args.command, Some(s2_lite::server::LiteCommand::Import(_)));
-        let default_filter = if is_import { "warn" } else { "info" };
+        // Silence SlateDB's per-batch backpressure WARN spam during bulk imports while letting
+        // periodic progress lines through; callers can still override via RUST_LOG.
+        let default_filter = if is_import {
+            "warn,s2::lite=info,slatedb::db=error"
+        } else {
+            "info"
+        };
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| default_filter.into());
         if is_import {
@@ -296,8 +302,8 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
         command: BasinExportCommand::Inspect(args),
     }) = command
     {
-        let filter =
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into());
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "warn,s2::lite=info".into());
         // Keep stdout strictly JSON for `s2 basin export inspect` so callers can pipe into jq.
         tracing_subscriber::registry()
             .with(filter)
