@@ -476,6 +476,15 @@ pub enum BasinCommand {
     },
 }
 
+#[derive(ValueEnum, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExportOutput {
+    /// Human-readable table.
+    #[default]
+    Pretty,
+    /// The API response as JSON.
+    Json,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum BasinExportCommand {
     /// Get what is needed to set up an export for a basin.
@@ -483,9 +492,9 @@ pub enum BasinExportCommand {
         /// Basin name to get export setup info for.
         basin: S2BasinUri,
 
-        /// Print the API response as JSON.
-        #[arg(long)]
-        json: bool,
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t)]
+        output: ExportOutput,
     },
 
     /// Get export generations and status for a basin.
@@ -493,9 +502,9 @@ pub enum BasinExportCommand {
         /// Basin name to get export status for.
         basin: S2BasinUri,
 
-        /// Print the API response as JSON.
-        #[arg(long)]
-        json: bool,
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t)]
+        output: ExportOutput,
     },
 
     /// Configure or switch a basin's export destination.
@@ -516,9 +525,9 @@ pub struct ConfigureBasinExportArgs {
     /// Basin name to configure export for.
     pub basin: S2BasinUri,
 
-    /// Print the API response as JSON.
-    #[arg(long, global = true)]
-    pub json: bool,
+    /// Output format.
+    #[arg(short, long, value_enum, default_value_t, global = true)]
+    pub output: ExportOutput,
 
     /// Export destination configuration.
     #[command(subcommand)]
@@ -1762,14 +1771,19 @@ mod tests {
 
     #[test]
     fn basin_export_and_import_dry_run_parse() {
-        use super::{BasinCommand, BasinExportCommand, ExportDestinationCommand};
+        use super::{BasinCommand, BasinExportCommand, ExportDestinationCommand, ExportOutput};
 
-        let setup = Cli::try_parse_from(["s2", "basin", "export", "setup", "my-basin", "--json"])
-            .expect("setup parses");
+        let setup = Cli::try_parse_from([
+            "s2", "basin", "export", "setup", "my-basin", "--output", "json",
+        ])
+        .expect("setup parses");
         assert!(matches!(
             setup.command,
             Some(Command::Basin(BasinCommand::Export {
-                command: BasinExportCommand::Setup { json: true, .. }
+                command: BasinExportCommand::Setup {
+                    output: ExportOutput::Json,
+                    ..
+                }
             }))
         ));
 
@@ -1778,7 +1792,10 @@ mod tests {
         assert!(matches!(
             get.command,
             Some(Command::Basin(BasinCommand::Export {
-                command: BasinExportCommand::Get { json: false, .. }
+                command: BasinExportCommand::Get {
+                    output: ExportOutput::Pretty,
+                    ..
+                }
             }))
         ));
 
@@ -1797,14 +1814,15 @@ mod tests {
             "arn:aws:iam::123456789012:role/s2-export",
             "--bucket-owner",
             "123456789012",
-            "--json",
+            "-o",
+            "json",
         ])
         .expect("configure parses");
         match configure.command {
             Some(Command::Basin(BasinCommand::Export {
                 command: BasinExportCommand::Configure(args),
             })) => {
-                assert!(args.json);
+                assert_eq!(args.output, ExportOutput::Json);
                 let ExportDestinationCommand::AwsS3(s3) = args.destination;
                 assert_eq!(s3.bucket, "my-bucket");
                 assert_eq!(s3.prefix, "exports");
