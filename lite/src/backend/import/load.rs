@@ -297,16 +297,21 @@ pub struct InspectReport {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct InspectSummary {
-    pub streams_total: u64,
-    pub streams_ready: u64,
-    pub streams_pending: u64,
-    pub streams_not_covered: u64,
-    pub streams_encrypted: u64,
-    pub streams_with_stop_shortfall: u64,
+pub struct InspectStreamSummary {
+    pub total: u64,
+    pub ready: u64,
+    pub pending: u64,
+    pub not_covered: u64,
+    pub encrypted: u64,
+    pub with_stop_shortfall: u64,
     /// Streams included although they were deleted along with their basin.
     #[serde(skip_serializing_if = "is_zero")]
-    pub streams_basin_deleted: u64,
+    pub basin_deleted: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct InspectSummary {
+    pub streams: InspectStreamSummary,
     pub records: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_tail_timestamp: Option<Timestamp>,
@@ -510,19 +515,19 @@ pub async fn inspect(
         Vec::new()
     };
     for stream in selected_streams {
-        summary.streams_total += 1;
+        summary.streams.total += 1;
         if stream.cipher.is_some() {
-            summary.streams_encrypted += 1;
+            summary.streams.encrypted += 1;
         }
         if stream.basin_deletion_seal.is_some() {
-            summary.streams_basin_deleted += 1;
+            summary.streams.basin_deleted += 1;
         }
         let state = match &stream.state {
             StreamState::Ready(point) => {
-                summary.streams_ready += 1;
+                summary.streams.ready += 1;
                 summary.records += point.end.saturating_sub(point.start);
                 if point.stop_shortfall.is_some() {
-                    summary.streams_with_stop_shortfall += 1;
+                    summary.streams.with_stop_shortfall += 1;
                 }
                 if let Some(ts) = point.tail_timestamp {
                     summary.min_tail_timestamp =
@@ -553,7 +558,7 @@ pub async fn inspect(
                 })
             }
             StreamState::Pending(reason) => {
-                summary.streams_pending += 1;
+                summary.streams.pending += 1;
                 options
                     .include_streams
                     .then(|| InspectStreamState::Pending {
@@ -561,7 +566,7 @@ pub async fn inspect(
                     })
             }
             StreamState::NotCovered => {
-                summary.streams_not_covered += 1;
+                summary.streams.not_covered += 1;
                 options
                     .include_streams
                     .then_some(InspectStreamState::NotCovered)
@@ -1721,8 +1726,8 @@ mod tests {
         assert_eq!(full.basin, "test-basin");
         assert!(full.inconsistencies.is_empty());
         assert!(full.streams.is_empty());
-        assert_eq!(full.summary.streams_total, 2);
-        assert_eq!(full.summary.streams_ready, 2);
+        assert_eq!(full.summary.streams.total, 2);
+        assert_eq!(full.summary.streams.ready, 2);
         assert_eq!(full.summary.records, 2);
         assert_eq!(full.summary.min_tail_timestamp, Some(1000));
         assert_eq!(full.summary.max_tail_timestamp, Some(2000));
@@ -1748,7 +1753,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(filtered.summary.streams_total, 1);
+        assert_eq!(filtered.summary.streams.total, 1);
         assert_eq!(filtered.streams.len(), 1);
         assert_eq!(filtered.streams[0].stream, "alpha");
         assert_eq!(filtered.stats.data_objects, 1);

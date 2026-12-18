@@ -3,7 +3,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 pub use s2_lite::server::LiteArgs;
 use s2_lite::{
     backend::import::{ImportProgress, ImportReport, InspectReport, StreamOutcome},
@@ -13,17 +12,16 @@ use s2_lite::{
 use crate::error::CliError;
 
 const MIB: f64 = 1024.0 * 1024.0;
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub async fn run(mut args: LiteArgs) -> Result<(), CliError> {
     let result = match args.command.take() {
         Some(s2_lite::server::LiteCommand::Import(import)) => {
             let progress = Arc::new(ImportProgress::default());
-            // Hidden unless stderr is a terminal.
-            let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
-            let ticker = tokio::spawn(show_import_progress(bar.clone(), progress.clone()));
+            let ticker = tokio::spawn(log_import_progress(progress.clone()));
             let result = s2_lite::server::import(args, import, progress).await;
             ticker.abort();
-            bar.finish_and_clear();
             match result {
                 Ok(ImportCommandReport::Imported(report)) => {
                     eprintln!("{}", import_summary(&report));
@@ -40,11 +38,9 @@ pub async fn run(mut args: LiteArgs) -> Result<(), CliError> {
 
 pub async fn run_inspect(args: InspectArgs) -> Result<(), CliError> {
     let progress = Arc::new(ImportProgress::default());
-    let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
-    let ticker = tokio::spawn(show_import_progress(bar.clone(), progress.clone()));
+    let ticker = tokio::spawn(log_import_progress(progress.clone()));
     let result = s2_lite::server::inspect(args, progress).await;
     ticker.abort();
-    bar.finish_and_clear();
     let report = result.map_err(|e| CliError::LiteServer(e.to_string()))?;
     finish_inspect(report)
 }
@@ -102,8 +98,8 @@ fn inspect_summary(report: &InspectReport) -> String {
     } else {
         "INCONSISTENT"
     };
-    let encrypted = if summary.streams_encrypted > 0 {
-        format!(", {} encrypted", summary.streams_encrypted)
+    let encrypted = if summary.streams.encrypted > 0 {
+        format!(", {} encrypted", summary.streams.encrypted)
     } else {
         String::new()
     };
@@ -112,9 +108,9 @@ fn inspect_summary(report: &InspectReport) -> String {
          covered{encrypted} ({} records); {} catalog + {} checkpoint files; {} referenced data \
          files ({:.2} MiB) of {} total in bucket ({:.2} MiB)",
         report.generation,
-        summary.streams_ready,
-        summary.streams_pending,
-        summary.streams_not_covered,
+        summary.streams.ready,
+        summary.streams.pending,
+        summary.streams.not_covered,
         summary.records,
         stats.catalog_objects,
         stats.checkpoint_objects,
@@ -126,59 +122,75 @@ fn inspect_summary(report: &InspectReport) -> String {
     lines.join("\n")
 }
 
-/// Redraws `bar` from `progress` until aborted.
-async fn show_import_progress(bar: ProgressBar, progress: Arc<ImportProgress>) {
-    bar.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner} {msg}")
-            .expect("valid template"),
-    );
-    bar.set_message("reading the export's catalog and checkpoints");
+/// Logs periodic import/inspect progress via `tracing::info!` until aborted.
+async fn log_import_progress(progress: Arc<ImportProgress>) {
     let started = Instant::now();
+    let mut last_logged = started;
     let mut loading = false;
-    let mut ticks = tokio::time::interval(Duration::from_millis(200));
+    let mut loading_started = started;
+    let mut logged_verifying = false;
+    let mut ticks = tokio::time::interval(PROGRESS_POLL_INTERVAL);
+    ticks.tick().await;
     loop {
         ticks.tick().await;
+        let now = Instant::now();
         let data_objects = progress.data_objects.load(Ordering::Relaxed);
         if data_objects > 0 && !loading {
             loading = true;
-            bar.set_length(progress.data_bytes.load(Ordering::Relaxed));
-            bar.set_style(
-                ProgressStyle::default_bar()
-                    .template(
-                        "{spinner} [{elapsed_precise}] {wide_bar} {bytes}/{total_bytes} read, \
-                         eta {eta}\n  {msg}",
-                    )
-                    .expect("valid template"),
+            loading_started = now;
+            let total_bytes = progress.data_bytes.load(Ordering::Relaxed);
+            tracing::info!(
+                "importing {data_objects} data files ({:.2} MiB)",
+                total_bytes as f64 / MIB,
             );
+            last_logged = now;
+            continue;
         }
         if loading {
             let data_objects_read = progress.data_objects_read.load(Ordering::Relaxed);
-            bar.set_position(progress.data_bytes_read.load(Ordering::Relaxed));
+            let verifying = data_objects_read == data_objects;
+            let due = now.duration_since(last_logged) >= PROGRESS_LOG_INTERVAL
+                || (verifying && !logged_verifying);
+            if !due {
+                continue;
+            }
+            if verifying {
+                logged_verifying = true;
+            }
+            let data_bytes_read = progress.data_bytes_read.load(Ordering::Relaxed);
+            let data_bytes_total = progress.data_bytes.load(Ordering::Relaxed);
             let records = progress.records.load(Ordering::Relaxed);
             let record_bytes = progress.record_bytes.load(Ordering::Relaxed);
-            let elapsed = started.elapsed().as_secs_f64();
-            bar.set_message(format!(
-                "{data_objects_read}/{data_objects} data files, {records} records written \
-                 ({:.0} records/s, {:.2} MiB/s){}",
+            let elapsed = now.duration_since(loading_started).as_secs_f64().max(0.001);
+            let eta = if !verifying && data_bytes_read > 0 && data_bytes_total > data_bytes_read {
+                let remaining_secs =
+                    elapsed * (data_bytes_total - data_bytes_read) as f64 / data_bytes_read as f64;
+                format!(", eta {remaining_secs:.0}s")
+            } else {
+                String::new()
+            };
+            tracing::info!(
+                "{data_objects_read}/{data_objects} data files ({:.2}/{:.2} MiB read), \
+                 {records} records written ({:.0} records/s, {:.2} MiB/s){}{eta}",
+                data_bytes_read as f64 / MIB,
+                data_bytes_total as f64 / MIB,
                 records as f64 / elapsed,
                 record_bytes as f64 / MIB / elapsed,
-                if data_objects_read == data_objects {
-                    ", verifying"
-                } else {
-                    ""
-                },
-            ));
-        } else {
+                if verifying { ", verifying" } else { "" },
+            );
+            last_logged = now;
+        } else if now.duration_since(last_logged) >= PROGRESS_LOG_INTERVAL {
             let index_objects = progress.index_objects.load(Ordering::Relaxed);
             if index_objects > 0 {
                 let index_read = progress.index_objects_read.load(Ordering::Relaxed);
-                bar.set_message(format!(
-                    "reading the export's catalog and checkpoints ({index_read}/{index_objects} files)"
-                ));
+                tracing::info!(
+                    "reading export catalog and checkpoints ({index_read}/{index_objects} files)"
+                );
+            } else {
+                tracing::info!("listing export catalog and checkpoints");
             }
+            last_logged = now;
         }
-        bar.tick();
     }
 }
 

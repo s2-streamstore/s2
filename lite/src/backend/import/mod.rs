@@ -11,7 +11,7 @@ pub use format::FormatError;
 pub use load::{
     DEFAULT_DATA_CONCURRENCY, ImportError, ImportOptions, ImportProgress, ImportReport,
     ImportStats, InspectOptions, InspectReport, InspectStats, InspectStreamReport,
-    InspectStreamState, InspectSummary, StreamFilter, StreamOutcome, StreamReport, import, inspect,
-    list_generations,
+    InspectStreamState, InspectStreamSummary, InspectSummary, StreamFilter, StreamOutcome,
+    StreamReport, import, inspect, list_generations,
 };
 pub use plan::CatalogMode;
