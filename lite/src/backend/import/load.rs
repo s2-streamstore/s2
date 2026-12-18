@@ -544,18 +544,20 @@ pub async fn inspect(
                         stream_data_bytes += *size;
                     }
                 }
-                options.include_streams.then(|| InspectStreamState::Ready {
-                    base: point.base,
-                    start: point.start,
-                    end: point.end,
-                    tail_timestamp: point.tail_timestamp,
-                    applied_point: point.command_state.applied_point.end,
-                    explicit_trim_point: point.command_state.explicit_trim_point.end,
-                    has_fencing_token: !point.command_state.fencing_token.is_empty(),
-                    data_files: point.data_files.len() as u64,
-                    data_bytes: stream_data_bytes,
-                    stop_shortfall: point.stop_shortfall,
-                })
+                options
+                    .include_streams
+                    .then_some(InspectStreamState::Ready {
+                        base: point.base,
+                        start: point.start,
+                        end: point.end,
+                        tail_timestamp: point.tail_timestamp,
+                        applied_point: point.command_state.applied_point.end,
+                        explicit_trim_point: point.command_state.explicit_trim_point.end,
+                        has_fencing_token: !point.command_state.fencing_token.is_empty(),
+                        data_files: point.data_files.len() as u64,
+                        data_bytes: stream_data_bytes,
+                        stop_shortfall: point.stop_shortfall,
+                    })
             }
             StreamState::Pending(reason) => {
                 summary.streams.pending += 1;
@@ -1227,12 +1229,8 @@ async fn write_stream_meta(
         ),
         None => None,
     };
-    let fencing_token = std::str::from_utf8(&target.point.command_state.fencing_token)
-        .map_err(|e| ImportError::invalid(&subject, "fencing token", e))
-        .and_then(|token| {
-            FencingToken::from_str(token)
-                .map_err(|e| ImportError::invalid(&subject, "fencing token", e))
-        })?;
+    let fencing_token = FencingToken::from_str(&target.point.command_state.fencing_token)
+        .map_err(|e| ImportError::invalid(&subject, "fencing token", e))?;
     let created_at = jiff::Timestamp::from_microsecond(stream.created_at)
         .map_err(|e| ImportError::invalid(&subject, "created_at", e))?;
     let tail = StreamPosition {
@@ -1321,36 +1319,30 @@ mod tests {
     fn make_catalog_rows_parquet(rows: &[CatalogFixture<'_>], with_reason_column: bool) -> Bytes {
         let ts_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         let mut fields = vec![
+            Field::new("basin", DataType::Utf8, false),
             Field::new("generation", DataType::Int64, false),
-            Field::new("event_time", ts_type.clone(), false),
-            Field::new("stream_id", DataType::Utf8, false),
             Field::new("stream", DataType::Utf8, false),
+            Field::new("stream_id", DataType::Utf8, false),
             Field::new("stream_name_incarnation", DataType::Int64, false),
+            Field::new("event_time", ts_type.clone(), false),
             Field::new("event_kind", DataType::Utf8, false),
             Field::new("seal_point", DataType::Int64, true),
-            Field::new("stop_target", DataType::Int64, true),
-            Field::new("cipher", DataType::Utf8, true),
-            Field::new("created_at", ts_type.clone(), false),
-            Field::new("deleted_at", ts_type, true),
-            Field::new("config_version", DataType::Int64, false),
-            Field::new("config_json", DataType::Utf8, false),
-            Field::new("has_data", DataType::Boolean, false),
-            Field::new("basin", DataType::Utf8, false),
         ];
         let n = rows.len();
         let mut columns = vec![
-            Arc::new(Int64Array::from(vec![1i64; n])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["test-basin"; n])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1i64; n])),
+            Arc::new(StringArray::from(
+                rows.iter().map(|(_, name, _)| *name).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(vec![0i64; n])),
             Arc::new(
                 TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
                     .with_timezone("UTC"),
             ),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-            )),
-            Arc::new(StringArray::from(
-                rows.iter().map(|(_, name, _)| *name).collect::<Vec<_>>(),
-            )),
-            Arc::new(Int64Array::from(vec![0i64; n])),
             Arc::new(StringArray::from(
                 rows.iter()
                     .map(|(.., tombstone)| match tombstone {
@@ -1364,7 +1356,26 @@ mod tests {
                     .map(|(.., tombstone)| tombstone.map(|(seal_point, _)| seal_point))
                     .collect::<Vec<_>>(),
             )),
-            Arc::new(Int64Array::from(vec![None; n])),
+        ];
+        if with_reason_column {
+            fields.push(Field::new("deletion_reason", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from(
+                rows.iter()
+                    .map(|(.., tombstone)| tombstone.and_then(|(_, reason)| reason))
+                    .collect::<Vec<_>>(),
+            )));
+        }
+        fields.extend([
+            Field::new("stop_target", DataType::Int64, true),
+            Field::new("cipher", DataType::Utf8, true),
+            Field::new("created_at", ts_type.clone(), false),
+            Field::new("deleted_at", ts_type, true),
+            Field::new("config_version", DataType::Int64, false),
+            Field::new("config_json", DataType::Utf8, false),
+            Field::new("has_data", DataType::Boolean, false),
+        ]);
+        columns.extend([
+            Arc::new(Int64Array::from(vec![None; n])) as ArrayRef,
             Arc::new(StringArray::from(vec![Option::<&str>::None; n])),
             Arc::new(
                 TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64; n])
@@ -1376,16 +1387,7 @@ mod tests {
             Arc::new(Int64Array::from(vec![1i64; n])),
             Arc::new(StringArray::from(vec!["{}"; n])),
             Arc::new(BooleanArray::from(vec![true; n])),
-            Arc::new(StringArray::from(vec!["test-basin"; n])),
-        ];
-        if with_reason_column {
-            fields.push(Field::new("deletion_reason", DataType::Utf8, true));
-            columns.push(Arc::new(StringArray::from(
-                rows.iter()
-                    .map(|(.., tombstone)| tombstone.and_then(|(_, reason)| reason))
-                    .collect::<Vec<_>>(),
-            )));
-        }
+        ]);
         let schema = Arc::new(Schema::new(fields));
         let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
         write_parquet(schema, &batch)
@@ -1399,6 +1401,8 @@ mod tests {
         data_file: &str,
     ) -> Bytes {
         let schema = Arc::new(Schema::new(vec![
+            Field::new("basin", DataType::Utf8, false),
+            Field::new("generation", DataType::Int64, false),
             Field::new("stream", DataType::Utf8, false),
             Field::new("stream_id", DataType::Utf8, false),
             Field::new("base", DataType::Int64, false),
@@ -1406,33 +1410,31 @@ mod tests {
             Field::new("end_seq", DataType::Int64, false),
             Field::new("data_file", DataType::Utf8, true),
             Field::new("tail_timestamp", DataType::Int64, true),
-            Field::new("applied_point", DataType::Int64, true),
-            Field::new("fencing_token", DataType::Binary, true),
-            Field::new("explicit_trim_point", DataType::Int64, true),
             Field::new("tail_timestamp_overflow", DataType::Decimal128(20, 0), true),
-            Field::new("basin", DataType::Utf8, false),
-            Field::new("generation", DataType::Int64, false),
+            Field::new("applied_point", DataType::Int64, true),
+            Field::new("fencing_token", DataType::Utf8, true),
+            Field::new("explicit_trim_point", DataType::Int64, true),
         ]));
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(StringArray::from(vec![stream_name])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["test-basin"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![stream_name])),
                 Arc::new(StringArray::from(vec![stream_id])),
                 Arc::new(Int64Array::from(vec![0])),
                 Arc::new(Int64Array::from(vec![0])),
                 Arc::new(Int64Array::from(vec![end_seq])),
                 Arc::new(StringArray::from(vec![Some(data_file)])),
                 Arc::new(Int64Array::from(vec![Some(tail_ts)])),
-                Arc::new(Int64Array::from(vec![Some(0)])),
-                Arc::new(BinaryArray::from_opt_vec(vec![Some(b"".as_slice())])),
-                Arc::new(Int64Array::from(vec![Some(0)])),
                 Arc::new(
                     Decimal128Array::from(vec![Option::<i128>::None])
                         .with_precision_and_scale(20, 0)
                         .unwrap(),
                 ),
-                Arc::new(StringArray::from(vec!["test-basin"])),
-                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![Some(0)])),
+                Arc::new(StringArray::from(vec![Some("")])),
+                Arc::new(Int64Array::from(vec![Some(0)])),
             ],
         )
         .unwrap();
@@ -1450,18 +1452,18 @@ mod tests {
             false,
         ));
         let schema = Arc::new(Schema::new(vec![
+            Field::new("basin", DataType::Utf8, false),
+            Field::new("generation", DataType::Int64, false),
             Field::new("stream", DataType::Utf8, false),
             Field::new("stream_id", DataType::Utf8, false),
             Field::new("seq_num", DataType::Int64, false),
             Field::new("timestamp", DataType::Int64, false),
+            Field::new("timestamp_overflow", DataType::Decimal128(20, 0), true),
             Field::new("kind", DataType::Utf8, false),
             Field::new("headers", DataType::List(headers_field.clone()), true),
             Field::new("body", DataType::Binary, true),
             Field::new("ciphertext", DataType::Binary, true),
             Field::new("metered_size", DataType::Int32, false),
-            Field::new("timestamp_overflow", DataType::Decimal128(20, 0), true),
-            Field::new("basin", DataType::Utf8, false),
-            Field::new("generation", DataType::Int64, false),
         ]));
         let mut headers = ListBuilder::new(StructBuilder::new(
             header_fields,
@@ -1478,22 +1480,22 @@ mod tests {
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(StringArray::from(vec![stream_name])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["test-basin"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![stream_name])),
                 Arc::new(StringArray::from(vec![stream_id])),
                 Arc::new(Int64Array::from(vec![0])),
                 Arc::new(Int64Array::from(vec![ts])),
-                Arc::new(StringArray::from(vec!["envelope"])),
-                Arc::new(headers.finish()),
-                Arc::new(BinaryArray::from_opt_vec(vec![Some(body)])),
-                Arc::new(BinaryArray::from_opt_vec(vec![None])),
-                Arc::new(Int32Array::from(vec![metered_size])),
                 Arc::new(
                     Decimal128Array::from(vec![Option::<i128>::None])
                         .with_precision_and_scale(20, 0)
                         .unwrap(),
                 ),
-                Arc::new(StringArray::from(vec!["test-basin"])),
-                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["envelope"])),
+                Arc::new(headers.finish()),
+                Arc::new(BinaryArray::from_opt_vec(vec![Some(body)])),
+                Arc::new(BinaryArray::from_opt_vec(vec![None])),
+                Arc::new(Int32Array::from(vec![metered_size])),
             ],
         )
         .unwrap();
@@ -1510,7 +1512,7 @@ mod tests {
     async fn seed_two_stream_export(store: &InMemory, corrupt_beta_data: bool) {
         let prefix = "p/basin=test-basin";
         let config_json = Bytes::from_static(
-            br#"{"format_version":1,"generation":1,"basin":"test-basin","revision":1,"config":{}}"#,
+            br#"{"format_version":1,"generation":1,"basin":"test-basin","revision":1,"observed_at":"2026-12-18T00:00:00Z","config":{}}"#,
         );
         put_obj(
             store,

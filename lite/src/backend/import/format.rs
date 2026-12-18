@@ -89,6 +89,8 @@ pub struct BasinConfigSnapshot {
     pub generation: u64,
     pub basin: String,
     pub revision: u64,
+    #[serde(default)]
+    pub observed_at: Option<jiff::Timestamp>,
     pub config: s2_api::v1::config::BasinConfig,
 }
 
@@ -133,7 +135,7 @@ pub enum RecordBody {
 pub struct CommandState {
     /// The commands before this position are reflected in the state.
     pub applied_point: RangeTo<SeqNum>,
-    pub fencing_token: Bytes,
+    pub fencing_token: String,
     /// The records before this position were trimmed by command.
     pub explicit_trim_point: RangeTo<SeqNum>,
 }
@@ -142,7 +144,7 @@ impl Default for CommandState {
     fn default() -> Self {
         Self {
             applied_point: ..0,
-            fencing_token: Bytes::new(),
+            fencing_token: String::new(),
             explicit_trim_point: ..0,
         }
     }
@@ -384,7 +386,7 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
         let tail_timestamp_overflows =
             column::<Decimal128Array>(&batch, "tail_timestamp_overflow")?;
         let applied_points = column::<Int64Array>(&batch, "applied_point")?;
-        let fencing_tokens = column::<BinaryArray>(&batch, "fencing_token")?;
+        let fencing_tokens = column::<StringArray>(&batch, "fencing_token")?;
         let explicit_trim_points = column::<Int64Array>(&batch, "explicit_trim_point")?;
 
         for i in 0..batch.num_rows() {
@@ -395,9 +397,7 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
             let certificate = (
                 optional(tail_timestamps, i, || tail_timestamps.value(i)),
                 optional(applied_points, i, || applied_points.value(i)),
-                optional(fencing_tokens, i, || {
-                    Bytes::copy_from_slice(fencing_tokens.value(i))
-                }),
+                optional(fencing_tokens, i, || fencing_tokens.value(i).to_owned()),
                 optional(explicit_trim_points, i, || explicit_trim_points.value(i)),
             );
             let evidence = match certificate {
