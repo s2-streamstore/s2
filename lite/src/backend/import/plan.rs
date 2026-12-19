@@ -202,8 +202,23 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex, apply_basin_deletion: bool)
     }
 
     let mut checkpoints: BTreeMap<&SourceStreamId, Vec<&CheckpointRow>> = BTreeMap::new();
+    let mut checkpointed_data_files: BTreeSet<&str> = BTreeSet::new();
     for row in index.checkpoints.values().flatten() {
         checkpoints.entry(&row.stream_id).or_default().push(row);
+        if let Some(data_file) = row.data_file.as_deref() {
+            checkpointed_data_files.insert(data_file);
+        }
+    }
+    if mode == CatalogMode::Finished {
+        // Every published data object in a delivered generation has a companion checkpoint
+        // naming it; an unreferenced `data/` object means its checkpoint file is missing.
+        for data_key in &index.data_keys {
+            if !checkpointed_data_files.contains(data_key.as_str()) {
+                inconsistencies.push(format!(
+                    "data object {data_key} has no companion checkpoint"
+                ));
+            }
+        }
     }
 
     let mut streams = Vec::new();

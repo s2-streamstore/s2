@@ -487,13 +487,17 @@ impl S2 {
         name: BasinName,
         request: api::export::ConfigureExportRequest,
     ) -> Result<api::export::ExportGenerationInfo, RequestError> {
+        // Cloud waits up to 15s for the destination validation probe before returning 202.
+        const VALIDATION_WAIT: Duration = Duration::from_secs(15);
         self.base
             .unary(
                 self.put(crate::api::basin_export_path(&name))
+                    .timeout(self.base.request_timeout().saturating_add(VALIDATION_WAIT))
                     .json(&request)
                     .build(),
                 OpScope::basin("configure_basin_export", &name, false),
             )
+            .definite_retries_only()
             .send_json()
             .await
     }

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::MaybeKnown;
+pub use super::MaybeKnown;
 
 /// An S3 bucket, written to through an IAM role that S2 assumes.
 #[rustfmt::skip]
@@ -11,7 +11,7 @@ use super::MaybeKnown;
 pub struct AwsS3ExportDestination {
     /// Bucket name. It must be a general purpose bucket in the region reported by export setup.
     pub bucket: String,
-    /// Key prefix under which objects are written, without a trailing slash.
+    /// Key prefix under which objects are written, without leading or trailing slashes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
     /// ARN of the role S2 assumes to write to the bucket.
@@ -61,8 +61,8 @@ pub struct ExportSetupInfo {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ConfigureExportRequest {
     /// Where to export to.
-    /// A different bucket or prefix starts a new generation, which exports the basin from the beginning.
-    /// The same bucket and prefix with a different role only replaces the role.
+    /// A different bucket, prefix, or bucket owner starts a new generation, which exports the basin from the beginning.
+    /// The same destination with a different role only replaces the role.
     pub destination: ExportDestination,
 }
 

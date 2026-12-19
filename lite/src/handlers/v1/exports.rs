@@ -116,7 +116,7 @@ pub struct ConfigureArgs {
         ),
         (
             status = StatusCode::CONFLICT,
-            description = "A previous change to the export has not taken effect yet.",
+            description = "A previous change to the export has not taken effect yet, or too many generations are still unfinished.",
             body = v1t::error::ErrorInfo,
         ),
         (

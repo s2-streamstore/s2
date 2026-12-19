@@ -12,9 +12,9 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use s2_common::{
     basin::BasinName,
-    config::{BasinConfig, OptionalStreamConfig, RetentionPolicy},
+    config::{BasinConfig, OptionalStreamConfig, RetentionPolicy, StreamConfig},
     encryption::EncryptionAlgorithm,
-    record::{FencingToken, Metered, MeteredSize, Record, SeqNum, StreamPosition, Timestamp},
+    record::{FencingToken, Metered, Record, SeqNum, StreamPosition, Timestamp},
     stream::{StreamName, StreamNamePrefix},
 };
 use s2_storage::record::{EncryptedRecord, StoredRecord};
@@ -372,14 +372,81 @@ pub struct InspectStats {
     pub elapsed_ms: u64,
 }
 
+/// Maximum `metered_size` representable in `s2-storage`'s 3-byte varlen record frame.
+const MAX_STORED_METERED_SIZE: usize = 0xFF_FFFF;
+
 /// One stream being restored.
 struct Target<'a> {
     plan: &'a StreamPlan,
     point: &'a RestorePoint,
     name: StreamName,
     stream_id: StreamId,
+    meta: PreparedStreamMeta,
     /// Disjoint, non-adjacent runs of loaded sequence numbers, by start.
     loaded: BTreeMap<SeqNum, SeqNum>,
+}
+
+/// Stream metadata validated before any write to the database.
+struct PreparedStreamMeta {
+    config: StreamConfig,
+    exported_retention: RetentionPolicy,
+    cipher: Option<EncryptionAlgorithm>,
+    encryption_aad: Option<Bytes>,
+    fencing_token: FencingToken,
+    created_at: jiff::Timestamp,
+    tail: StreamPosition,
+}
+
+impl PreparedStreamMeta {
+    fn prepare(
+        stream: &StreamPlan,
+        point: &RestorePoint,
+        basin_config: &BasinConfig,
+        retention_policy: RetentionPolicy,
+    ) -> Result<Self, ImportError> {
+        let subject = stream_subject(&stream.stream_id);
+        let config: s2_api::v1::config::StreamConfig = serde_json::from_str(&stream.config_json)
+            .map_err(|e| ImportError::invalid(&subject, "config", e))?;
+        let config = OptionalStreamConfig::try_from(config)
+            .map_err(|e| ImportError::invalid(&subject, "config", e))?;
+        let mut config = resolve_stream_config(config, basin_config.default_stream_config.clone());
+        // The imported records carry the import's expiry, and the stream's later appends must
+        // expire no earlier, or the stream would end up with a gap.
+        let exported_retention = std::mem::replace(&mut config.retention_policy, retention_policy);
+        let cipher = stream
+            .cipher
+            .as_deref()
+            .map(EncryptionAlgorithm::from_str)
+            .transpose()
+            .map_err(|e| ImportError::invalid(&subject, "cipher", e))?;
+        // The records stay encrypted as they were, authenticated by the ID the stream had then.
+        let encryption_aad = match cipher {
+            Some(_) => Some(
+                stream
+                    .stream_id
+                    .to_bytes()
+                    .map_err(|e| ImportError::invalid(&subject, "ID", e))?,
+            ),
+            None => None,
+        };
+        let fencing_token = FencingToken::from_str(&point.command_state.fencing_token)
+            .map_err(|e| ImportError::invalid(&subject, "fencing token", e))?;
+        let created_at = jiff::Timestamp::from_microsecond(stream.created_at)
+            .map_err(|e| ImportError::invalid(&subject, "created_at", e))?;
+        let tail = StreamPosition {
+            seq_num: point.end,
+            timestamp: point.tail_timestamp.unwrap_or_default(),
+        };
+        Ok(Self {
+            config,
+            exported_retention,
+            cipher,
+            encryption_aad,
+            fencing_token,
+            created_at,
+            tail,
+        })
+    }
 }
 
 /// What decoding needs to know of a stream being restored.
@@ -447,12 +514,18 @@ fn select_streams<'a>(
     Ok(selected)
 }
 
+/// Parses a caller-supplied basin prefix verbatim, avoiding `Path::from`'s percent-encoding of
+/// valid S3 key characters such as `#`, `%`, or `~`.
+fn parse_basin_prefix(basin_prefix: &str) -> Result<Path, ImportError> {
+    Path::parse(basin_prefix.trim_matches('/')).map_err(|err| ImportError::Source(err.into()))
+}
+
 /// Lists every export generation number (`gen=<generation>`) present under `basin_prefix`.
 pub async fn list_generations(
     source: &dyn ObjectStore,
     basin_prefix: &str,
 ) -> Result<Vec<u64>, ImportError> {
-    let base = Path::from(basin_prefix);
+    let base = parse_basin_prefix(basin_prefix)?;
     let list_one = |kind: &'static str| {
         let prefix = base.clone().join(kind);
         async move { source.list_with_delimiter(Some(&prefix)).await }
@@ -488,18 +561,14 @@ pub async fn inspect(
 ) -> Result<InspectReport, ImportError> {
     let started = Instant::now();
     let concurrency = options.concurrency.max(1);
-    let (index, data_objects) = read_index(
-        source,
-        &Path::from(basin_prefix),
-        generation,
-        concurrency,
-        &options.progress,
-    )
-    .await?;
+    let base = parse_basin_prefix(basin_prefix)?;
+    let (index, config_objects, data_objects) =
+        read_index(source, &base, generation, concurrency, &options.progress).await?;
     let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
     let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
+    let config_path = &config_objects[&config_key];
     let snapshot =
-        format::decode_basin_config(&get(source, &config_key).await?).map_err(|source| {
+        format::decode_basin_config(&get(source, config_path).await?).map_err(|source| {
             ImportError::Object {
                 key: config_key.clone(),
                 source,
@@ -628,34 +697,32 @@ pub async fn import(
     options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
     let started = Instant::now();
-    let ttl = match options.retention {
-        Some(age) => {
+    let retention_policy = match options.retention {
+        Some(age) => RetentionPolicy::Age(age)
+            .validate()
+            .map_err(|e| ImportError::invalid("import options", "retention", e))?,
+        None => RetentionPolicy::Infinite(),
+    };
+    let ttl = match retention_policy {
+        RetentionPolicy::Age(age) => {
             let age = i64::try_from(age.as_millis()).unwrap_or(i64::MAX);
             Ttl::ExpireAtMillis(jiff::Timestamp::now().as_millisecond().saturating_add(age))
         }
-        None => Ttl::NoExpiry,
-    };
-    let retention_policy = match options.retention {
-        Some(age) => RetentionPolicy::Age(age),
-        None => RetentionPolicy::Infinite(),
+        RetentionPolicy::Infinite() => Ttl::NoExpiry,
     };
     let progress = options.progress.clone();
     let concurrency = options.data_concurrency.max(1);
-    let (index, data_objects) = read_index(
-        source,
-        &Path::from(basin_prefix),
-        generation,
-        concurrency,
-        &progress,
-    )
-    .await?;
+    let base = parse_basin_prefix(basin_prefix)?;
+    let (index, config_objects, data_objects) =
+        read_index(source, &base, generation, concurrency, &progress).await?;
     let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
     }
     let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
+    let config_path = &config_objects[&config_key];
     let snapshot =
-        format::decode_basin_config(&get(source, &config_key).await?).map_err(|source| {
+        format::decode_basin_config(&get(source, config_path).await?).map_err(|source| {
             ImportError::Object {
                 key: config_key.clone(),
                 source,
@@ -680,6 +747,7 @@ pub async fn import(
         };
         let name = StreamName::from_str(&stream.stream_name)
             .map_err(|e| ImportError::invalid(stream_subject(&stream.stream_id), "name", e))?;
+        let meta = PreparedStreamMeta::prepare(stream, point, &basin_config, retention_policy)?;
         data_files.extend(&point.data_files);
         routes.insert(
             stream.stream_id.clone(),
@@ -697,6 +765,7 @@ pub async fn import(
                 point,
                 stream_id: StreamId::new(&basin, &name),
                 name,
+                meta,
                 loaded: BTreeMap::new(),
             },
         );
@@ -706,7 +775,7 @@ pub async fn import(
 
     // Mark the basin as mid-import durably before writing any record keys so a crash before
     // `write_stream_meta` / `basin_meta` cannot leave silent residue that passes a future
-    // `ensure_output_empty` check.
+    // `ensure_output_empty` check or becomes visible on restart.
     let pending_txn = db.begin(IsolationLevel::SerializableSnapshot)?;
     pending_txn.put_bytes(
         kv::basin_import_pending::ser_key(&basin),
@@ -717,11 +786,11 @@ pub async fn import(
     // Data objects are fetched and decoded concurrently, on blocking threads since decoding is
     // CPU-bound. A single writer applies their records, so that it alone tracks what is loaded;
     // the bounded channel holds decoding back when the database is the slower side.
-    let data_files: Vec<(&String, u64)> = data_files
+    let data_files: Vec<(&Path, u64)> = data_files
         .into_iter()
         .map(|rel_key| {
-            let (full_key, size) = &data_objects[rel_key];
-            (full_key, *size)
+            let (full_path, size) = &data_objects[rel_key];
+            (full_path, *size)
         })
         .collect();
     let data_bytes = data_files.iter().map(|(_, size)| size).sum();
@@ -743,7 +812,7 @@ pub async fn import(
                         .await?
                         .map_err(|error| match error {
                             DecodeError::Format(source) => ImportError::Object {
-                                key: data_file.clone(),
+                                key: data_file.to_string(),
                                 source,
                             },
                             DecodeError::Records { stream, problem } => {
@@ -759,33 +828,46 @@ pub async fn import(
             .try_collect::<()>()
             .await
     };
-    tokio::try_join!(
-        decode,
-        load_entries(db, &mut targets, entries_rx, ttl, &options.progress)
-    )?;
 
-    let mut exported_retention = HashMap::new();
-    for (source_stream_id, target) in &targets {
-        verify_records(db, target).await?;
-        let exported =
-            write_stream_meta(db, &basin, &basin_config, retention_policy, target).await?;
-        exported_retention.insert((*source_stream_id).clone(), exported);
+    let load_result = async {
+        tokio::try_join!(
+            decode,
+            load_entries(db, &mut targets, entries_rx, ttl, &options.progress)
+        )?;
+
+        for target in targets.values() {
+            verify_records(db, target).await?;
+        }
+        for target in targets.values() {
+            write_stream_meta(db, &basin, target).await?;
+        }
+
+        // The basin row makes the streams visible, so it goes last and atomically clears the
+        // in-flight import marker.
+        let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
+        txn.put_bytes(
+            kv::basin_meta::ser_key(&basin),
+            kv::basin_meta::ser_value(&kv::basin_meta::BasinMeta {
+                config: basin_config,
+                created_at: jiff::Timestamp::now(),
+                deleted_at: None,
+                creation_idempotency_key: None,
+            }),
+        )?;
+        txn.delete(kv::basin_import_pending::ser_key(&basin))?;
+        db_txn_commit_durable(txn).await?;
+        Ok::<(), ImportError>(())
     }
-
-    // The basin row makes the streams visible, so it goes last and atomically clears the
-    // in-flight import marker.
-    let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
-    txn.put_bytes(
-        kv::basin_meta::ser_key(&basin),
-        kv::basin_meta::ser_value(&kv::basin_meta::BasinMeta {
-            config: basin_config,
-            created_at: jiff::Timestamp::now(),
-            deleted_at: None,
-            creation_idempotency_key: None,
-        }),
-    )?;
-    txn.delete(kv::basin_import_pending::ser_key(&basin))?;
-    db_txn_commit_durable(txn).await?;
+    .await;
+    if let Err(err) = load_result {
+        // Best-effort rollback of keys written by this failed run. `BasinImportPending` is
+        // removed only if every delete commits durably, so a failed cleanup or crash leaves
+        // the basin blocked from exposure, adoption, or dirty retry.
+        if let Err(cleanup_err) = cleanup_failed_import(db, &basin, &targets).await {
+            tracing::warn!(%basin, error = %cleanup_err, "failed to clean up incomplete import");
+        }
+        return Err(err);
+    }
 
     let streams = selected_streams
         .into_iter()
@@ -798,9 +880,9 @@ pub async fn import(
                     base: point.base,
                     start: point.start,
                     end: point.end,
-                    exported_retention_secs: exported_retention
+                    exported_retention_secs: targets
                         .get(&stream.stream_id)
-                        .and_then(|policy| policy.age())
+                        .and_then(|target| target.meta.exported_retention.age())
                         .map(|age| age.as_secs()),
                     stop_shortfall: point.stop_shortfall,
                     basin_deleted: stream.basin_deletion_seal.is_some(),
@@ -830,8 +912,8 @@ pub async fn import(
     })
 }
 
-async fn get(source: &dyn ObjectStore, key: &str) -> Result<Bytes, ImportError> {
-    Ok(source.get(&Path::from(key)).await?.bytes().await?)
+async fn get(source: &dyn ObjectStore, path: &Path) -> Result<Bytes, ImportError> {
+    Ok(source.get(path).await?.bytes().await?)
 }
 
 fn stream_subject(stream_id: &SourceStreamId) -> String {
@@ -862,15 +944,24 @@ async fn list_kind(
 }
 
 /// Lists the generation and reads its catalog and checkpoint objects concurrently. Also returns
-/// the full object key and size of each data object, keyed by its basin-relative path.
+/// the parsed `Path` of each config object and the parsed `Path` and size of each data object
+/// keyed by its basin-relative path, so listed keys are never re-encoded through `Path::from`.
 async fn read_index(
     source: &dyn ObjectStore,
     basin_prefix: &Path,
     generation: u64,
     concurrency: usize,
     progress: &ImportProgress,
-) -> Result<(ArchiveIndex, HashMap<String, (String, u64)>), ImportError> {
+) -> Result<
+    (
+        ArchiveIndex,
+        HashMap<String, Path>,
+        HashMap<String, (Path, u64)>,
+    ),
+    ImportError,
+> {
     let mut index = ArchiveIndex::default();
+    let mut config_objects = HashMap::new();
     let mut data_objects = HashMap::new();
     let basin_str = basin_prefix.as_ref();
 
@@ -883,29 +974,31 @@ async fn read_index(
     )?;
 
     for object in config_objs {
-        index.config_keys.insert(object.location.to_string());
+        let key = object.location.to_string();
+        config_objects.insert(key.clone(), object.location);
+        index.config_keys.insert(key);
     }
     for object in data_objs {
         let key = object.location.to_string();
         let rel_key = if basin_str.is_empty() {
-            key.clone()
+            key
         } else {
             key.strip_prefix(basin_str)
                 .and_then(|rest| rest.strip_prefix('/'))
                 .expect("listed data object is under basin_prefix")
                 .to_owned()
         };
-        data_objects.insert(rel_key.clone(), (key, object.size));
+        data_objects.insert(rel_key.clone(), (object.location, object.size));
         index.data_keys.insert(rel_key);
     }
 
-    let index_files: Vec<(IndexFileKind, String)> = catalog_objs
+    let index_files: Vec<(IndexFileKind, Path)> = catalog_objs
         .into_iter()
-        .map(|obj| (IndexFileKind::Catalog, obj.location.to_string()))
+        .map(|obj| (IndexFileKind::Catalog, obj.location))
         .chain(
             checkpoint_objs
                 .into_iter()
-                .map(|obj| (IndexFileKind::Checkpoints, obj.location.to_string())),
+                .map(|obj| (IndexFileKind::Checkpoints, obj.location)),
         )
         .collect();
     progress
@@ -913,8 +1006,9 @@ async fn read_index(
         .store(index_files.len() as u64, Ordering::Relaxed);
 
     let decoded: Vec<DecodedIndexFile> = futures::stream::iter(index_files)
-        .map(|(kind, key)| async move {
-            let bytes = get(source, &key).await?;
+        .map(|(kind, path)| async move {
+            let bytes = get(source, &path).await?;
+            let key = path.to_string();
             let decoded = tokio::task::spawn_blocking(move || match kind {
                 IndexFileKind::Catalog => format::decode_catalog(bytes)
                     .map(|rows| DecodedIndexFile::Catalog(key.clone(), rows))
@@ -941,7 +1035,7 @@ async fn read_index(
             }
         }
     }
-    Ok((index, data_objects))
+    Ok((index, config_objects, data_objects))
 }
 
 async fn prefix_non_empty(db: &slatedb::Db, prefix: Bytes) -> Result<bool, ImportError> {
@@ -996,6 +1090,11 @@ async fn ensure_output_empty(
 
 fn stored_record(row: &RecordRow) -> Result<Metered<StoredRecord>, String> {
     let metered_size = row.metered_size as usize;
+    if metered_size > MAX_STORED_METERED_SIZE {
+        return Err(format!(
+            "metered size {metered_size} exceeds maximum {MAX_STORED_METERED_SIZE}"
+        ));
+    }
     let record = match &row.body {
         RecordBody::Envelope { headers, body } | RecordBody::Command { headers, body } => {
             let record =
@@ -1004,12 +1103,8 @@ fn stored_record(row: &RecordRow) -> Result<Metered<StoredRecord>, String> {
             if is_command != matches!(row.body, RecordBody::Command { .. }) {
                 return Err("the record's kind does not match its headers".to_owned());
             }
-            if record.metered_size() != metered_size {
-                return Err(format!(
-                    "the record's metered size is {} but the export says {metered_size}",
-                    record.metered_size()
-                ));
-            }
+            // Trust the exported `metered_size` just like `s2-storage`'s framing decoder does, so
+            // historical records sized under an earlier metering formula still import cleanly.
             StoredRecord::Plaintext(record)
         }
         RecordBody::Encrypted { ciphertext } => StoredRecord::Encrypted {
@@ -1199,56 +1294,20 @@ async fn verify_records(db: &slatedb::Db, target: &Target<'_>) -> Result<(), Imp
 async fn write_stream_meta(
     db: &slatedb::Db,
     basin: &BasinName,
-    basin_config: &BasinConfig,
-    retention_policy: RetentionPolicy,
     target: &Target<'_>,
-) -> Result<RetentionPolicy, ImportError> {
-    let stream = target.plan;
-    let subject = stream_subject(&stream.stream_id);
-    let config: s2_api::v1::config::StreamConfig = serde_json::from_str(&stream.config_json)
-        .map_err(|e| ImportError::invalid(&subject, "config", e))?;
-    let config = OptionalStreamConfig::try_from(config)
-        .map_err(|e| ImportError::invalid(&subject, "config", e))?;
-    let mut config = resolve_stream_config(config, basin_config.default_stream_config.clone());
-    // The imported records carry the import's expiry, and the stream's later appends must
-    // expire no earlier, or the stream would end up with a gap.
-    let exported_retention = std::mem::replace(&mut config.retention_policy, retention_policy);
-    let cipher = stream
-        .cipher
-        .as_deref()
-        .map(EncryptionAlgorithm::from_str)
-        .transpose()
-        .map_err(|e| ImportError::invalid(&subject, "cipher", e))?;
-    // The records stay encrypted as they were, authenticated by the ID the stream had then.
-    let encryption_aad = match cipher {
-        Some(_) => Some(
-            stream
-                .stream_id
-                .to_bytes()
-                .map_err(|e| ImportError::invalid(&subject, "ID", e))?,
-        ),
-        None => None,
-    };
-    let fencing_token = FencingToken::from_str(&target.point.command_state.fencing_token)
-        .map_err(|e| ImportError::invalid(&subject, "fencing token", e))?;
-    let created_at = jiff::Timestamp::from_microsecond(stream.created_at)
-        .map_err(|e| ImportError::invalid(&subject, "created_at", e))?;
-    let tail = StreamPosition {
-        seq_num: target.point.end,
-        timestamp: target.point.tail_timestamp.unwrap_or_default(),
-    };
-
+) -> Result<(), ImportError> {
+    let meta = &target.meta;
     let stream_id = target.stream_id;
     let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
     txn.put_bytes(
         kv::stream_meta::ser_key(basin, &target.name),
         kv::stream_meta::ser_value(&kv::stream_meta::StreamMeta {
-            config: config.clone(),
-            cipher,
-            created_at,
+            config: meta.config.clone(),
+            cipher: meta.cipher,
+            created_at: meta.created_at,
             deleted_at: None,
             creation_idempotency_key: None,
-            encryption_aad,
+            encryption_aad: meta.encryption_aad.clone(),
         }),
     )?;
     txn.put_bytes(
@@ -1257,19 +1316,73 @@ async fn write_stream_meta(
     )?;
     txn.put_bytes(
         kv::stream_tail_position::ser_key(stream_id),
-        kv::stream_tail_position::ser_value(tail),
+        kv::stream_tail_position::ser_value(meta.tail),
     )?;
-    if fencing_token != FencingToken::default() {
+    if meta.fencing_token != FencingToken::default() {
         txn.put_bytes(
             kv::stream_fencing_token::ser_key(stream_id),
-            kv::stream_fencing_token::ser_value(&fencing_token),
+            kv::stream_fencing_token::ser_value(&meta.fencing_token),
         )?;
     }
-    if let Some(min_age) = config.delete_on_empty.min_age() {
+    if let Some(min_age) = meta.config.delete_on_empty.min_age() {
         doe::schedule(&txn, stream_id, TimestampSecs::after(min_age)).await?;
     }
     txn.commit().await?;
-    Ok(exported_retention)
+    Ok(())
+}
+
+async fn delete_prefix(db: &slatedb::Db, prefix: Bytes) -> Result<(), StorageError> {
+    const DELETE_BATCH_KEYS: usize = 10_000;
+    let end = kv::increment_bytes(prefix.clone().into()).expect("non-empty");
+    let mut it = db.scan(prefix..end).await?;
+    let mut batch = WriteBatch::new();
+    let mut count = 0;
+    while let Some(entry) = it.next().await? {
+        batch.delete(entry.key);
+        count += 1;
+        if count >= DELETE_BATCH_KEYS {
+            db.write(batch).await?.await_durable().await?;
+            batch = WriteBatch::new();
+            count = 0;
+        }
+    }
+    if !batch.is_empty() {
+        db.write(batch).await?.await_durable().await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_failed_import(
+    db: &slatedb::Db,
+    basin: &BasinName,
+    targets: &HashMap<&SourceStreamId, Target<'_>>,
+) -> Result<(), StorageError> {
+    if db
+        .get(kv::basin_import_pending::ser_key(basin))
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
+    for target in targets.values() {
+        delete_prefix(db, kv::stream_record_data::ser_key_prefix(target.stream_id)).await?;
+        delete_prefix(
+            db,
+            kv::stream_record_timestamp::ser_key_prefix(target.stream_id),
+        )
+        .await?;
+        let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
+        txn.delete(kv::stream_meta::ser_key(basin, &target.name))?;
+        txn.delete(kv::stream_id_mapping::ser_key(target.stream_id))?;
+        txn.delete(kv::stream_tail_position::ser_key(target.stream_id))?;
+        txn.delete(kv::stream_fencing_token::ser_key(target.stream_id))?;
+        doe::clear(&txn, target.stream_id).await?;
+        db_txn_commit_durable(txn).await?;
+    }
+    let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
+    txn.delete(kv::basin_import_pending::ser_key(basin))?;
+    db_txn_commit_durable(txn).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1286,6 +1399,7 @@ mod tests {
         arrow::ArrowWriter,
         file::{metadata::KeyValue, properties::WriterProperties},
     };
+    use s2_common::record::MeteredSize as _;
     use slatedb::object_store::{PutPayload, memory::InMemory};
 
     use super::*;
@@ -1504,19 +1618,18 @@ mod tests {
 
     async fn put_obj(store: &InMemory, key: &str, bytes: Bytes) {
         store
-            .put(&Path::from(key), PutPayload::from_bytes(bytes))
+            .put(&Path::parse(key).unwrap(), PutPayload::from_bytes(bytes))
             .await
             .unwrap();
     }
 
-    async fn seed_two_stream_export(store: &InMemory, corrupt_beta_data: bool) {
-        let prefix = "p/basin=test-basin";
+    async fn seed_two_stream_export_at(store: &InMemory, prefix: &str, corrupt_beta_data: bool) {
         let config_json = Bytes::from_static(
             br#"{"format_version":1,"generation":1,"basin":"test-basin","revision":1,"observed_at":"2026-12-18T00:00:00Z","config":{}}"#,
         );
         put_obj(
             store,
-            &format!("{prefix}/config/gen=1/fffffffffffffffe_rev=1.json"),
+            &format!("{prefix}/config/gen=1/fffffffe_rev=1.json"),
             config_json,
         )
         .await;
@@ -1524,25 +1637,21 @@ mod tests {
         let id_b = "00000000000000000000000000000002";
         put_obj(
             store,
-            &format!("{prefix}/catalog/gen=1/lane=r0/0000000000000001_0000000000000000.parquet"),
+            &format!("{prefix}/catalog/gen=1/lane=r0/00000001_00000000.parquet"),
             make_catalog_parquet(&[(id_a, "alpha"), (id_b, "beta")]),
         )
         .await;
-        let rel_a = "data/gen=1/lane=r0/0000000000000001_0000000000000000.parquet";
-        let rel_b = "data/gen=1/lane=r0/0000000000000001_0000000000000001.parquet";
+        let rel_a = "data/gen=1/lane=r0/00000001_00000000.parquet";
+        let rel_b = "data/gen=1/lane=r0/00000001_00000001.parquet";
         put_obj(
             store,
-            &format!(
-                "{prefix}/checkpoints/gen=1/lane=r0/0000000000000001_0000000000000000.parquet"
-            ),
+            &format!("{prefix}/checkpoints/gen=1/lane=r0/00000001_00000000.parquet"),
             make_checkpoint_parquet(id_a, "alpha", 1, 1000, rel_a),
         )
         .await;
         put_obj(
             store,
-            &format!(
-                "{prefix}/checkpoints/gen=1/lane=r0/0000000000000001_0000000000000001.parquet"
-            ),
+            &format!("{prefix}/checkpoints/gen=1/lane=r0/00000001_00000001.parquet"),
             make_checkpoint_parquet(id_b, "beta", 1, 2000, rel_b),
         )
         .await;
@@ -1558,6 +1667,10 @@ mod tests {
             make_data_parquet(id_b, "beta", b"hello-beta", 2000)
         };
         put_obj(store, &format!("{prefix}/{rel_b}"), beta_bytes).await;
+    }
+
+    async fn seed_two_stream_export(store: &InMemory, corrupt_beta_data: bool) {
+        seed_two_stream_export_at(store, "p/basin=test-basin", corrupt_beta_data).await;
     }
 
     #[tokio::test]
@@ -1632,15 +1745,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_import_blocks_retry_into_same_basin() {
+    async fn failed_import_rolls_back_and_pending_marker_blocks_exposure_and_adoption() {
+        use bytesize::ByteSize;
+        use s2_common::{
+            basin::ListBasinsRequest, resources::ProvisionMode, stream::ListStreamsRequest,
+        };
+
+        use crate::backend::{
+            Backend,
+            error::{CheckTailError, ListStreamsError, ProvisionBasinError},
+        };
+
+        // 1. An in-process failure mid-load rolls back written records and clears the pending
+        // marker, allowing a clean retry against a repaired export.
         let broken_source = InMemory::new();
         seed_two_stream_export(&broken_source, true).await;
 
         let db_store = Arc::new(InMemory::new());
-        let db = slatedb::Db::builder("", db_store).build().await.unwrap();
-
-        // First import fails mid-load while decoding `beta`'s corrupt data file, before any
-        // `stream_meta` or `basin_meta` is written.
+        let db = slatedb::Db::builder("", db_store.clone())
+            .build()
+            .await
+            .unwrap();
         let first = import(
             &db,
             &broken_source,
@@ -1659,8 +1784,6 @@ mod tests {
         .await;
         assert!(matches!(first, Err(ImportError::Object { .. })));
 
-        // Retrying even against a clean export must be rejected rather than mixing with orphaned
-        // record/timestamp keys from the failed run.
         let clean_source = InMemory::new();
         seed_two_stream_export(&clean_source, false).await;
         let retry = import(
@@ -1678,9 +1801,241 @@ mod tests {
                 progress: Default::default(),
             },
         )
-        .await;
-        assert!(matches!(retry, Err(ImportError::OutputNotEmpty(_))));
+        .await
+        .unwrap();
+        assert_eq!(retry.stats.records, 2);
         db.close().await.unwrap();
+
+        // 2. A crash that leaves `BasinImportPending` plus partially written `stream_meta` and
+        // record keys must stay invisible after restart, refuse basin creation/adoption, and
+        // reject a dirty re-import into the same basin.
+        let crashed_store = Arc::new(InMemory::new());
+        let db = slatedb::Db::builder("", crashed_store.clone())
+            .build()
+            .await
+            .unwrap();
+        let basin = BasinName::from_str("test-basin").unwrap();
+        let stream = StreamName::from_str("alpha").unwrap();
+        let stream_id = StreamId::new(&basin, &stream);
+        let txn = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        txn.put_bytes(
+            kv::basin_import_pending::ser_key(&basin),
+            kv::basin_import_pending::ser_value(),
+        )
+        .unwrap();
+        txn.put_bytes(
+            kv::stream_meta::ser_key(&basin, &stream),
+            kv::stream_meta::ser_value(&kv::stream_meta::StreamMeta {
+                config: StreamConfig::default(),
+                cipher: None,
+                created_at: jiff::Timestamp::now(),
+                deleted_at: None,
+                creation_idempotency_key: None,
+                encryption_aad: None,
+            }),
+        )
+        .unwrap();
+        txn.put_bytes(
+            kv::stream_id_mapping::ser_key(stream_id),
+            kv::stream_id_mapping::ser_value(&basin, &stream),
+        )
+        .unwrap();
+        txn.put_bytes(
+            kv::stream_tail_position::ser_key(stream_id),
+            kv::stream_tail_position::ser_value(StreamPosition::MIN),
+        )
+        .unwrap();
+        db_txn_commit_durable(txn).await.unwrap();
+        db.close().await.unwrap();
+
+        let reopened = slatedb::Db::builder("", crashed_store.clone())
+            .build()
+            .await
+            .unwrap();
+        let dirty_retry = import(
+            &reopened,
+            &clean_source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                mode: CatalogMode::Unconfirmed,
+                basin: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                data_concurrency: 4,
+                retention: None,
+                progress: Default::default(),
+            },
+        )
+        .await;
+        assert!(matches!(dirty_retry, Err(ImportError::OutputNotEmpty(_))));
+
+        let backend = Backend::new(reopened, ByteSize::mib(10));
+        let basins = backend
+            .list_basins(ListBasinsRequest::default())
+            .await
+            .unwrap();
+        assert!(basins.values.is_empty());
+        assert!(matches!(
+            backend
+                .list_streams(basin.clone(), ListStreamsRequest::default())
+                .await,
+            Err(ListStreamsError::BasinNotFound(_))
+        ));
+        assert!(matches!(
+            backend
+                .open_for_check_tail(&basin, &stream, OptionalStreamConfig::default())
+                .await,
+            Err(CheckTailError::BasinNotFound(_))
+        ));
+        for mode in [
+            ProvisionMode::CreateOnly {
+                request_token: None,
+            },
+            ProvisionMode::Ensure,
+        ] {
+            assert!(matches!(
+                backend
+                    .provision_basin(basin.clone(), BasinConfig::default(), mode)
+                    .await,
+                Err(ProvisionBasinError::Storage(
+                    StorageError::InvariantViolation(_)
+                ))
+            ));
+        }
+        backend.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_retention_and_special_prefix_and_orphaned_data_file() {
+        // 1. Sub-second and zero retention values fail before touching the source or database.
+        let source = InMemory::new();
+        let prefix = "archive#1/a%20b~c/basin=test-basin";
+        seed_two_stream_export_at(&source, prefix, false).await;
+
+        let db = slatedb::Db::builder("", Arc::new(InMemory::new()))
+            .build()
+            .await
+            .unwrap();
+        for bad in [
+            Duration::ZERO,
+            Duration::from_millis(500),
+            Duration::from_millis(1500),
+        ] {
+            let err = import(
+                &db,
+                &source,
+                prefix,
+                1,
+                ImportOptions {
+                    mode: CatalogMode::Unconfirmed,
+                    basin: None,
+                    stream_filter: StreamFilter::default(),
+                    apply_basin_deletion: false,
+                    data_concurrency: 4,
+                    retention: Some(bad),
+                    progress: Default::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, ImportError::Invalid { .. }),
+                "expected invalid retention for {bad:?}, got {err:?}"
+            );
+        }
+
+        // 2. Special characters (`#`, `%`, `~`) in the prefix round-trip verbatim without
+        // double percent-encoding across `list_generations`, `inspect`, and `import`.
+        assert_eq!(list_generations(&source, prefix).await.unwrap(), vec![1]);
+        let inspected = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: CatalogMode::Finished,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inspected.inconsistencies.is_empty());
+        let imported = import(
+            &db,
+            &source,
+            prefix,
+            1,
+            ImportOptions {
+                mode: CatalogMode::Finished,
+                basin: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                data_concurrency: 4,
+                retention: Some(Duration::from_secs(60)),
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.stats.records, 2);
+        assert_eq!(imported.retention_secs, Some(60));
+        db.close().await.unwrap();
+
+        // 3. Removing a companion checkpoint file leaves an orphaned `data/` object: `Finished`
+        // flags an inconsistency while `Unconfirmed` remains tolerant.
+        source
+            .delete(
+                &Path::parse(format!(
+                    "{prefix}/checkpoints/gen=1/lane=r0/00000001_00000001.parquet"
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let unconfirmed = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: CatalogMode::Unconfirmed,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(unconfirmed.inconsistencies.is_empty());
+
+        let finished = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: CatalogMode::Finished,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            finished
+                .inconsistencies
+                .iter()
+                .any(|msg| msg.contains("has no companion checkpoint")),
+            "{:?}",
+            finished.inconsistencies
+        );
     }
 
     #[tokio::test]
@@ -1688,11 +2043,9 @@ mod tests {
         let source = InMemory::new();
         let prefix = "p/basin=test-basin";
         for key in [
-            format!("{prefix}/config/gen=100/fffffffffffffffe_rev=1.json"),
-            format!("{prefix}/data/gen=50/lane=r0/0000000000000001_0000000000000000.parquet"),
-            format!(
-                "{prefix}/checkpoints/gen=250/lane=r0/0000000000000001_0000000000000000.parquet"
-            ),
+            format!("{prefix}/config/gen=100/fffffffe_rev=1.json"),
+            format!("{prefix}/data/gen=50/lane=r0/00000001_00000000.parquet"),
+            format!("{prefix}/checkpoints/gen=250/lane=r0/00000001_00000000.parquet"),
             format!("{prefix}/config/gen=not-a-number/ignore.json"),
         ] {
             put_obj(&source, &key, Bytes::from_static(b"{}")).await;
@@ -1765,9 +2118,12 @@ mod tests {
         // Removing a checkpointed data file surfaces an inconsistency under `--finished` without
         // hiding the structured report.
         source
-            .delete(&Path::from(format!(
-                "{prefix}/data/gen=1/lane=r0/0000000000000001_0000000000000001.parquet"
-            )))
+            .delete(
+                &Path::parse(format!(
+                    "{prefix}/data/gen=1/lane=r0/00000001_00000001.parquet"
+                ))
+                .unwrap(),
+            )
             .await
             .unwrap();
         let broken = inspect(
@@ -1806,7 +2162,7 @@ mod tests {
         // it, as when its final checkpoint has not been delivered yet.
         put_obj(
             &source,
-            &format!("{prefix}/catalog/gen=1/lane=r0/0000000000000001_0000000000000001.parquet"),
+            &format!("{prefix}/catalog/gen=1/lane=r0/00000001_00000001.parquet"),
             make_catalog_rows_parquet(
                 &[
                     (id_a, "alpha", Some((2, Some("basin_deleted")))),
@@ -1820,7 +2176,7 @@ mod tests {
         .await;
         put_obj(
             &source,
-            &format!("{prefix}/catalog/gen=1/lane=r0/0000000000000001_0000000000000002.parquet"),
+            &format!("{prefix}/catalog/gen=1/lane=r0/00000001_00000002.parquet"),
             make_catalog_rows_parquet(&[(id_d, "delta", Some((0, None)))], false),
         )
         .await;

@@ -120,38 +120,48 @@ impl Backend {
         self.await_durable_seq(snapshot.seq()).await?;
         let stream_id = StreamId::new(&basin, &stream);
 
-        let (meta, persisted_tail, fencing_token, trim_point, stream_creation_seq) = tokio::try_join!(
-            db_snapshot_get_with(
-                &snapshot,
-                kv::stream_meta::ser_key(&basin, &stream),
-                |entry| { Ok((kv::stream_meta::deser_value(entry.value)?, entry.seq)) }
-            ),
-            db_snapshot_get_with(
-                &snapshot,
-                kv::stream_tail_position::ser_key(stream_id),
-                |entry| {
-                    Ok((
-                        kv::stream_tail_position::deser_value(entry.value)?,
-                        TimestampSecs::from_millis(entry.create_ts),
-                    ))
-                }
-            ),
-            db_snapshot_get_with(
-                &snapshot,
-                kv::stream_fencing_token::ser_key(stream_id),
-                |entry| kv::stream_fencing_token::deser_value(entry.value),
-            ),
-            db_snapshot_get_with(
-                &snapshot,
-                kv::stream_trim_point::ser_key(stream_id),
-                |entry| kv::stream_trim_point::deser_value(entry.value),
-            ),
-            db_snapshot_get_with(
-                &snapshot,
-                kv::stream_id_mapping::ser_key(stream_id),
-                |entry| Ok(entry.seq)
-            ),
-        )?;
+        let (import_pending, meta, persisted_tail, fencing_token, trim_point, stream_creation_seq) =
+            tokio::try_join!(
+                db_snapshot_get_with(
+                    &snapshot,
+                    kv::basin_import_pending::ser_key(&basin),
+                    |_| Ok(()),
+                ),
+                db_snapshot_get_with(
+                    &snapshot,
+                    kv::stream_meta::ser_key(&basin, &stream),
+                    |entry| { Ok((kv::stream_meta::deser_value(entry.value)?, entry.seq)) }
+                ),
+                db_snapshot_get_with(
+                    &snapshot,
+                    kv::stream_tail_position::ser_key(stream_id),
+                    |entry| {
+                        Ok((
+                            kv::stream_tail_position::deser_value(entry.value)?,
+                            TimestampSecs::from_millis(entry.create_ts),
+                        ))
+                    }
+                ),
+                db_snapshot_get_with(
+                    &snapshot,
+                    kv::stream_fencing_token::ser_key(stream_id),
+                    |entry| kv::stream_fencing_token::deser_value(entry.value),
+                ),
+                db_snapshot_get_with(
+                    &snapshot,
+                    kv::stream_trim_point::ser_key(stream_id),
+                    |entry| kv::stream_trim_point::deser_value(entry.value),
+                ),
+                db_snapshot_get_with(
+                    &snapshot,
+                    kv::stream_id_mapping::ser_key(stream_id),
+                    |entry| Ok(entry.seq)
+                ),
+            )?;
+
+        if import_pending.is_some() {
+            return Err(StreamNotFoundError { basin, stream }.into());
+        }
 
         let Some((meta, config_seq)) = meta else {
             return Err(StreamNotFoundError { basin, stream }.into());
