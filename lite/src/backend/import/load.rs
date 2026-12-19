@@ -99,6 +99,23 @@ pub struct ImportOptions {
     pub retention: Option<Duration>,
     /// Counters the import updates as it runs, for the caller to show progress from.
     pub progress: Arc<ImportProgress>,
+    /// Cancelling this token aborts the import cleanly and rolls back any keys already written.
+    pub cancel: CancellationToken,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            mode: CatalogMode::Unconfirmed,
+            basin: None,
+            stream_filter: StreamFilter::default(),
+            apply_basin_deletion: false,
+            data_concurrency: DEFAULT_DATA_CONCURRENCY,
+            retention: None,
+            progress: Arc::default(),
+            cancel: CancellationToken::new(),
+        }
+    }
 }
 
 /// How far a running import has got. Every counter only grows.
@@ -127,11 +144,14 @@ pub enum ImportError {
     Inconsistent(Vec<String>),
     #[error("the export has no basin configuration yet")]
     NoBasinConfig,
-    /// The database already holds the basin, or part of an earlier import of it.
+    /// The database already holds the basin, or preexisting data for its streams.
     #[error(
-        "basin `{0}` already has data or an incomplete import in the database; import into an empty database"
+        "basin `{0}` already exists or has data in the database; import into a new basin or empty database"
     )]
     OutputNotEmpty(BasinName),
+    /// The import was interrupted by a cancellation signal and rolled back.
+    #[error("import interrupted")]
+    Interrupted,
     /// An explicitly requested `--stream` does not exist in the export.
     #[error("stream `{0}` was not found in the export")]
     StreamNotFound(String),
@@ -563,8 +583,16 @@ pub async fn inspect(
     let started = Instant::now();
     let concurrency = options.concurrency.max(1);
     let base = parse_basin_prefix(basin_prefix)?;
-    let (index, config_objects, data_objects) =
-        read_index(source, &base, generation, concurrency, &options.progress).await?;
+    let no_cancel = CancellationToken::new();
+    let (index, config_objects, data_objects) = read_index(
+        source,
+        &base,
+        generation,
+        concurrency,
+        &options.progress,
+        &no_cancel,
+    )
+    .await?;
     let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
     let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
     let config_path = &config_objects[&config_key];
@@ -714,20 +742,33 @@ pub async fn import(
     let progress = options.progress.clone();
     let concurrency = options.data_concurrency.max(1);
     let base = parse_basin_prefix(basin_prefix)?;
-    let (index, config_objects, data_objects) =
-        read_index(source, &base, generation, concurrency, &progress).await?;
+    let (index, config_objects, data_objects) = read_index(
+        source,
+        &base,
+        generation,
+        concurrency,
+        &progress,
+        &options.cancel,
+    )
+    .await?;
+    if options.cancel.is_cancelled() {
+        return Err(ImportError::Interrupted);
+    }
     let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
     }
     let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
     let config_path = &config_objects[&config_key];
+    let config_bytes = tokio::select! {
+        biased;
+        () = options.cancel.cancelled() => return Err(ImportError::Interrupted),
+        res = get(source, config_path) => res?,
+    };
     let snapshot =
-        format::decode_basin_config(&get(source, config_path).await?).map_err(|source| {
-            ImportError::Object {
-                key: config_key.clone(),
-                source,
-            }
+        format::decode_basin_config(&config_bytes).map_err(|source| ImportError::Object {
+            key: config_key.clone(),
+            source,
         })?;
     let basin = match options.basin {
         Some(basin) => basin,
@@ -772,15 +813,44 @@ pub async fn import(
         );
     }
 
-    ensure_output_empty(db, &basin, &targets).await?;
+    if options.cancel.is_cancelled() {
+        return Err(ImportError::Interrupted);
+    }
 
-    // Mark the basin as mid-import durably before writing any record keys so a crash before
-    // `write_stream_meta` / `basin_meta` cannot leave silent residue that passes a future
-    // `ensure_output_empty` check or becomes visible on restart.
+    // SlateDB fences out any earlier writer when opened, so an existing `BasinImportPending`
+    // without a committed `BasinMeta` belongs to a crashed or killed import. Clean up its
+    // recorded target streams before re-checking `ensure_output_empty`.
+    if db
+        .get(kv::basin_import_pending::ser_key(&basin))
+        .await?
+        .is_some()
+        && db.get(kv::basin_meta::ser_key(&basin)).await?.is_none()
+        && db
+            .get(kv::basin_deletion_pending::ser_key(&basin))
+            .await?
+            .is_none()
+    {
+        tracing::warn!(%basin, "cleaning up incomplete import from a previous run");
+        cleanup_pending_import(db, &basin).await?;
+    }
+
+    ensure_output_empty(db, &basin, &targets).await?;
+    if options.cancel.is_cancelled() {
+        return Err(ImportError::Interrupted);
+    }
+
+    // Mark the basin as mid-import durably (including every target stream name) before writing
+    // any record keys so a crash or kill before `write_stream_meta` / `basin_meta` cannot leave
+    // silent residue and can always be cleaned up by a later run or `--abort`.
+    let mut pending_streams: Vec<StreamName> =
+        targets.values().map(|target| target.name.clone()).collect();
+    pending_streams.sort();
     let pending_txn = db.begin(IsolationLevel::SerializableSnapshot)?;
     pending_txn.put_bytes(
         kv::basin_import_pending::ser_key(&basin),
-        kv::basin_import_pending::ser_value(),
+        kv::basin_import_pending::ser_value(&kv::basin_import_pending::BasinImportPending {
+            streams: pending_streams,
+        }),
     )?;
     db_txn_commit_durable(pending_txn).await?;
 
@@ -801,7 +871,9 @@ pub async fn import(
         .store(data_files.len() as u64, Ordering::Relaxed);
 
     let routes = Arc::new(routes);
-    let cancel = CancellationToken::new();
+    // Child token so internal decode/write failures stop sibling tasks without masking their
+    // error as `ImportError::Interrupted`, while external cancellation stops everything.
+    let cancel = options.cancel.child_token();
     let (entries_tx, entries_rx) = mpsc::channel(concurrency);
     let decode_cancel = cancel.clone();
     let decode = async move {
@@ -863,12 +935,24 @@ pub async fn import(
         );
         decode_res?;
         write_res?;
+        if options.cancel.is_cancelled() {
+            return Err(ImportError::Interrupted);
+        }
 
         for target in targets.values() {
+            if options.cancel.is_cancelled() {
+                return Err(ImportError::Interrupted);
+            }
             verify_records(db, target).await?;
         }
         for target in targets.values() {
+            if options.cancel.is_cancelled() {
+                return Err(ImportError::Interrupted);
+            }
             write_stream_meta(db, &basin, target).await?;
+        }
+        if options.cancel.is_cancelled() {
+            return Err(ImportError::Interrupted);
         }
 
         // The basin row makes the streams visible, so it goes last and atomically clears the
@@ -889,10 +973,10 @@ pub async fn import(
     }
     .await;
     if let Err(err) = load_result {
-        // Best-effort rollback of keys written by this failed run. `BasinImportPending` is
-        // removed only if every delete commits durably, so a failed cleanup or crash leaves
-        // the basin blocked from exposure, adoption, or dirty retry.
-        if let Err(cleanup_err) = cleanup_failed_import(db, &basin, &targets).await {
+        // Best-effort rollback of keys written by this failed or interrupted run.
+        // `BasinImportPending` is removed only if every delete commits durably, so a failed
+        // cleanup or crash can always be finished by a later run or `--abort`.
+        if let Err(cleanup_err) = cleanup_pending_import(db, &basin).await {
             tracing::warn!(%basin, error = %cleanup_err, "failed to clean up incomplete import");
         }
         return Err(err);
@@ -981,6 +1065,7 @@ async fn read_index(
     generation: u64,
     concurrency: usize,
     progress: &ImportProgress,
+    cancel: &CancellationToken,
 ) -> Result<
     (
         ArchiveIndex,
@@ -995,12 +1080,18 @@ async fn read_index(
     let basin_str = basin_prefix.as_ref();
 
     // Each kind of object has the generations of the basin under its own prefix.
-    let (config_objs, catalog_objs, checkpoint_objs, data_objs) = tokio::try_join!(
-        list_kind(source, basin_prefix, "config", generation),
-        list_kind(source, basin_prefix, "catalog", generation),
-        list_kind(source, basin_prefix, "checkpoints", generation),
-        list_kind(source, basin_prefix, "data", generation),
-    )?;
+    let (config_objs, catalog_objs, checkpoint_objs, data_objs) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ImportError::Interrupted),
+        res = async {
+            tokio::try_join!(
+                list_kind(source, basin_prefix, "config", generation),
+                list_kind(source, basin_prefix, "catalog", generation),
+                list_kind(source, basin_prefix, "checkpoints", generation),
+                list_kind(source, basin_prefix, "data", generation),
+            )
+        } => res?,
+    };
 
     for object in config_objs {
         let key = object.location.to_string();
@@ -1035,20 +1126,30 @@ async fn read_index(
         .store(index_files.len() as u64, Ordering::Relaxed);
 
     let decoded: Vec<DecodedIndexFile> = futures::stream::iter(index_files)
-        .map(|(kind, path)| async move {
-            let bytes = get(source, &path).await?;
-            let key = path.to_string();
-            let decoded = tokio::task::spawn_blocking(move || match kind {
-                IndexFileKind::Catalog => format::decode_catalog(bytes)
-                    .map(|rows| DecodedIndexFile::Catalog(key.clone(), rows))
-                    .map_err(|source| ImportError::Object { key, source }),
-                IndexFileKind::Checkpoints => format::decode_checkpoints(bytes)
-                    .map(|rows| DecodedIndexFile::Checkpoints(key.clone(), rows))
-                    .map_err(|source| ImportError::Object { key, source }),
-            })
-            .await??;
-            progress.index_objects_read.fetch_add(1, Ordering::Relaxed);
-            Ok::<_, ImportError>(decoded)
+        .map(|(kind, path)| {
+            let cancel = cancel.clone();
+            async move {
+                let bytes = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(ImportError::Interrupted),
+                    res = get(source, &path) => res?,
+                };
+                if cancel.is_cancelled() {
+                    return Err(ImportError::Interrupted);
+                }
+                let key = path.to_string();
+                let decoded = tokio::task::spawn_blocking(move || match kind {
+                    IndexFileKind::Catalog => format::decode_catalog(bytes)
+                        .map(|rows| DecodedIndexFile::Catalog(key.clone(), rows))
+                        .map_err(|source| ImportError::Object { key, source }),
+                    IndexFileKind::Checkpoints => format::decode_checkpoints(bytes)
+                        .map(|rows| DecodedIndexFile::Checkpoints(key.clone(), rows))
+                        .map_err(|source| ImportError::Object { key, source }),
+                })
+                .await??;
+                progress.index_objects_read.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, ImportError>(decoded)
+            }
         })
         .buffer_unordered(concurrency)
         .try_collect()
@@ -1224,10 +1325,15 @@ async fn load_entries(
         let put_options = PutOptions { ttl };
         let mut batch = WriteBatch::new();
         let mut batch_bytes = 0;
-        while let Some(entries) = entries.recv().await {
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
+        loop {
+            let entries = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                maybe = entries.recv() => match maybe {
+                    Some(entries) => entries,
+                    None => break,
+                },
+            };
             for entry in entries {
                 if cancel.is_cancelled() {
                     return Ok(());
@@ -1402,37 +1508,56 @@ async fn delete_prefix(db: &slatedb::Db, prefix: Bytes) -> Result<(), StorageErr
     Ok(())
 }
 
-async fn cleanup_failed_import(
-    db: &slatedb::Db,
-    basin: &BasinName,
-    targets: &HashMap<&SourceStreamId, Target<'_>>,
-) -> Result<(), StorageError> {
-    if db
-        .get(kv::basin_import_pending::ser_key(basin))
-        .await?
-        .is_none()
+/// Cleans up an incomplete import for `basin` left by a crashed or killed import run.
+///
+/// Returns `Ok(true)` if a pending import marker was found and cleaned up, or `Ok(false)` if
+/// no incomplete import existed for `basin`.
+pub async fn abort_import(db: &slatedb::Db, basin: &BasinName) -> Result<bool, ImportError> {
+    Ok(cleanup_pending_import(db, basin).await?)
+}
+
+async fn cleanup_pending_import(db: &slatedb::Db, basin: &BasinName) -> Result<bool, StorageError> {
+    let Some(raw) = db.get(kv::basin_import_pending::ser_key(basin)).await? else {
+        return Ok(false);
+    };
+    if db.get(kv::basin_meta::ser_key(basin)).await?.is_some()
+        || db
+            .get(kv::basin_deletion_pending::ser_key(basin))
+            .await?
+            .is_some()
     {
-        return Ok(());
+        return Err(StorageError::InvariantViolation(format!(
+            "basin `{basin}` already exists or is being deleted alongside an incomplete import marker"
+        )));
     }
-    for target in targets.values() {
-        delete_prefix(db, kv::stream_record_data::ser_key_prefix(target.stream_id)).await?;
-        delete_prefix(
-            db,
-            kv::stream_record_timestamp::ser_key_prefix(target.stream_id),
-        )
-        .await?;
+    let pending = kv::basin_import_pending::deser_value(raw)?;
+    let mut streams: BTreeSet<StreamName> = pending.streams.into_iter().collect();
+
+    // Also include any `StreamMeta` rows already written under `basin`, defensively.
+    let stream_metas = kv::stream_meta::ser_key_prefix(basin, &StreamNamePrefix::default())
+        ..kv::stream_meta::ser_key_prefix_end(basin, &StreamNamePrefix::default());
+    let mut it = db.scan(stream_metas).await?;
+    while let Some(entry) = it.next().await? {
+        let (_, name) = kv::stream_meta::deser_key(entry.key)?;
+        streams.insert(name);
+    }
+
+    for name in streams {
+        let stream_id = StreamId::new(basin, &name);
+        delete_prefix(db, kv::stream_record_data::ser_key_prefix(stream_id)).await?;
+        delete_prefix(db, kv::stream_record_timestamp::ser_key_prefix(stream_id)).await?;
         let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
-        txn.delete(kv::stream_meta::ser_key(basin, &target.name))?;
-        txn.delete(kv::stream_id_mapping::ser_key(target.stream_id))?;
-        txn.delete(kv::stream_tail_position::ser_key(target.stream_id))?;
-        txn.delete(kv::stream_fencing_token::ser_key(target.stream_id))?;
-        doe::clear(&txn, target.stream_id).await?;
+        txn.delete(kv::stream_meta::ser_key(basin, &name))?;
+        txn.delete(kv::stream_id_mapping::ser_key(stream_id))?;
+        txn.delete(kv::stream_tail_position::ser_key(stream_id))?;
+        txn.delete(kv::stream_fencing_token::ser_key(stream_id))?;
+        doe::clear(&txn, stream_id).await?;
         db_txn_commit_durable(txn).await?;
     }
     let txn = db.begin(IsolationLevel::SerializableSnapshot)?;
     txn.delete(kv::basin_import_pending::ser_key(basin))?;
     db_txn_commit_durable(txn).await?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1739,16 +1864,12 @@ mod tests {
             "p/basin=test-basin",
             1,
             ImportOptions {
-                mode: CatalogMode::Unconfirmed,
-                basin: None,
                 stream_filter: StreamFilter {
                     names: BTreeSet::from(["nonexistent".to_owned()]),
                     prefixes: vec![],
                 },
-                apply_basin_deletion: false,
                 data_concurrency: 4,
-                retention: None,
-                progress: Default::default(),
+                ..Default::default()
             },
         )
         .await;
@@ -1763,16 +1884,13 @@ mod tests {
             "p/basin=test-basin",
             1,
             ImportOptions {
-                mode: CatalogMode::Unconfirmed,
-                basin: None,
                 stream_filter: StreamFilter {
                     names: BTreeSet::from(["alpha".to_owned()]),
                     prefixes: vec![],
                 },
-                apply_basin_deletion: false,
                 data_concurrency: 4,
-                retention: None,
                 progress: progress.clone(),
+                ..Default::default()
             },
         )
         .await
@@ -1822,17 +1940,29 @@ mod tests {
             "p/basin=test-basin",
             1,
             ImportOptions {
-                mode: CatalogMode::Unconfirmed,
-                basin: None,
-                stream_filter: StreamFilter::default(),
-                apply_basin_deletion: false,
                 data_concurrency: 1,
-                retention: None,
-                progress: Default::default(),
+                ..Default::default()
             },
         )
         .await;
         assert!(matches!(first, Err(ImportError::Object { .. })));
+
+        // 1b. An interrupted import (Ctrl-C / cancellation token) returns `Interrupted` and
+        // leaves no pending marker or partial data behind.
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let interrupted = import(
+            &db,
+            &broken_source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                cancel: pre_cancelled,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(interrupted, Err(ImportError::Interrupted)));
 
         let clean_source = InMemory::new();
         seed_two_stream_export(&clean_source, false).await;
@@ -1842,13 +1972,8 @@ mod tests {
             "p/basin=test-basin",
             1,
             ImportOptions {
-                mode: CatalogMode::Unconfirmed,
-                basin: None,
-                stream_filter: StreamFilter::default(),
-                apply_basin_deletion: false,
                 data_concurrency: 4,
-                retention: None,
-                progress: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -1856,70 +1981,89 @@ mod tests {
         assert_eq!(retry.stats.records, 2);
         db.close().await.unwrap();
 
-        // 2. A crash that leaves `BasinImportPending` plus partially written `stream_meta` and
-        // record keys must stay invisible after restart, refuse basin creation/adoption, and
-        // reject a dirty re-import into the same basin.
-        let crashed_store = Arc::new(InMemory::new());
-        let db = slatedb::Db::builder("", crashed_store.clone())
-            .build()
-            .await
-            .unwrap();
+        // 2. A crash/SIGKILL that leaves `BasinImportPending` plus partially written records
+        // (including records written before `StreamMeta`) must stay invisible after restart,
+        // refuse basin creation with a clear non-retryable 409 error, and be recoverable via
+        // either `abort_import` or re-running `import` (even with a different stream filter).
         let basin = BasinName::from_str("test-basin").unwrap();
-        let stream = StreamName::from_str("alpha").unwrap();
-        let stream_id = StreamId::new(&basin, &stream);
-        let txn = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
-        txn.put_bytes(
-            kv::basin_import_pending::ser_key(&basin),
-            kv::basin_import_pending::ser_value(),
-        )
-        .unwrap();
-        txn.put_bytes(
-            kv::stream_meta::ser_key(&basin, &stream),
-            kv::stream_meta::ser_value(&kv::stream_meta::StreamMeta {
-                config: StreamConfig::default(),
-                cipher: None,
-                created_at: jiff::Timestamp::now(),
-                deleted_at: None,
-                creation_idempotency_key: None,
-                encryption_aad: None,
-            }),
-        )
-        .unwrap();
-        txn.put_bytes(
-            kv::stream_id_mapping::ser_key(stream_id),
-            kv::stream_id_mapping::ser_value(&basin, &stream),
-        )
-        .unwrap();
-        txn.put_bytes(
-            kv::stream_tail_position::ser_key(stream_id),
-            kv::stream_tail_position::ser_value(StreamPosition::MIN),
-        )
-        .unwrap();
-        db_txn_commit_durable(txn).await.unwrap();
-        db.close().await.unwrap();
+        let alpha = StreamName::from_str("alpha").unwrap();
+        let beta = StreamName::from_str("beta").unwrap();
+        let alpha_id = StreamId::new(&basin, &alpha);
+        let beta_id = StreamId::new(&basin, &beta);
 
+        let seed_crashed_db = || {
+            let basin = basin.clone();
+            let alpha = alpha.clone();
+            let beta = beta.clone();
+            async move {
+                let crashed_store = Arc::new(InMemory::new());
+                let db = slatedb::Db::builder("", crashed_store.clone())
+                    .build()
+                    .await
+                    .unwrap();
+                let pos = StreamPosition {
+                    seq_num: 0,
+                    timestamp: 1000,
+                };
+                let rec = Record::try_from_parts(vec![], Bytes::from_static(b"leftover")).unwrap();
+                let stored = StoredRecord::Plaintext(rec);
+                let txn = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+                txn.put_bytes(
+                    kv::basin_import_pending::ser_key(&basin),
+                    kv::basin_import_pending::ser_value(
+                        &kv::basin_import_pending::BasinImportPending {
+                            streams: vec![alpha.clone(), beta.clone()],
+                        },
+                    ),
+                )
+                .unwrap();
+                // `alpha` has records written before any `StreamMeta`; `beta` has partial metadata.
+                txn.put_bytes(
+                    kv::stream_record_data::ser_key(alpha_id, pos),
+                    kv::stream_record_data::ser_value((&stored).into()),
+                )
+                .unwrap();
+                txn.put_bytes(
+                    kv::stream_record_timestamp::ser_key(alpha_id, pos),
+                    kv::stream_record_timestamp::ser_value(),
+                )
+                .unwrap();
+                txn.put_bytes(
+                    kv::stream_meta::ser_key(&basin, &beta),
+                    kv::stream_meta::ser_value(&kv::stream_meta::StreamMeta {
+                        config: StreamConfig::default(),
+                        cipher: None,
+                        created_at: jiff::Timestamp::now(),
+                        deleted_at: None,
+                        creation_idempotency_key: None,
+                        encryption_aad: None,
+                    }),
+                )
+                .unwrap();
+                txn.put_bytes(
+                    kv::stream_id_mapping::ser_key(beta_id),
+                    kv::stream_id_mapping::ser_value(&basin, &beta),
+                )
+                .unwrap();
+                txn.put_bytes(
+                    kv::stream_tail_position::ser_key(beta_id),
+                    kv::stream_tail_position::ser_value(StreamPosition::MIN),
+                )
+                .unwrap();
+                db_txn_commit_durable(txn).await.unwrap();
+                db.close().await.unwrap();
+                crashed_store
+            }
+        };
+
+        // 2a. Before recovery, the crashed basin stays invisible and `provision_basin` returns
+        // a non-retryable 409 `basin_import_pending` error. After `abort_import`, creating the
+        // basin and stream `alpha` starts cleanly at `StreamPosition::MIN`.
+        let crashed_store = seed_crashed_db().await;
         let reopened = slatedb::Db::builder("", crashed_store.clone())
             .build()
             .await
             .unwrap();
-        let dirty_retry = import(
-            &reopened,
-            &clean_source,
-            "p/basin=test-basin",
-            1,
-            ImportOptions {
-                mode: CatalogMode::Unconfirmed,
-                basin: None,
-                stream_filter: StreamFilter::default(),
-                apply_basin_deletion: false,
-                data_concurrency: 4,
-                retention: None,
-                progress: Default::default(),
-            },
-        )
-        .await;
-        assert!(matches!(dirty_retry, Err(ImportError::OutputNotEmpty(_))));
-
         let backend = Backend::new(reopened, ByteSize::mib(10));
         let basins = backend
             .list_basins(ListBasinsRequest::default())
@@ -1934,7 +2078,7 @@ mod tests {
         ));
         assert!(matches!(
             backend
-                .open_for_check_tail(&basin, &stream, OptionalStreamConfig::default())
+                .open_for_check_tail(&basin, &beta, OptionalStreamConfig::default())
                 .await,
             Err(CheckTailError::BasinNotFound(_))
         ));
@@ -1944,16 +2088,90 @@ mod tests {
             },
             ProvisionMode::Ensure,
         ] {
-            assert!(matches!(
-                backend
-                    .provision_basin(basin.clone(), BasinConfig::default(), mode)
-                    .await,
-                Err(ProvisionBasinError::Storage(
-                    StorageError::InvariantViolation(_)
-                ))
-            ));
+            let err = backend
+                .provision_basin(basin.clone(), BasinConfig::default(), mode)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ProvisionBasinError::BasinImportPending(_)));
+            let resp = crate::handlers::v1::error::ServiceError::from(err).to_response();
+            match resp {
+                s2_api::v1::error::ErrorResponse::Standard(std_err) => {
+                    assert_eq!(std_err.status, http::StatusCode::CONFLICT);
+                    assert_eq!(std_err.info.code, "basin_import_pending");
+                }
+                other => panic!("expected Standard 409 error, got {other:?}"),
+            }
         }
         backend.close().await.unwrap();
+
+        let db_for_abort = slatedb::Db::builder("", crashed_store.clone())
+            .build()
+            .await
+            .unwrap();
+        assert!(abort_import(&db_for_abort, &basin).await.unwrap());
+        assert!(!abort_import(&db_for_abort, &basin).await.unwrap());
+        let backend = Backend::new(db_for_abort, ByteSize::mib(10));
+        backend
+            .provision_basin(
+                basin.clone(),
+                BasinConfig::default(),
+                ProvisionMode::CreateOnly {
+                    request_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        backend
+            .provision_stream(
+                basin.clone(),
+                alpha.clone(),
+                OptionalStreamConfig::default(),
+                ProvisionMode::CreateOnly {
+                    request_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        let tail = backend
+            .open_for_check_tail(&basin, &alpha, OptionalStreamConfig::default())
+            .await
+            .unwrap()
+            .check_tail()
+            .await
+            .unwrap();
+        assert_eq!(tail, StreamPosition::MIN);
+        backend.close().await.unwrap();
+
+        // 2b. Re-running `import` directly over a crashed import automatically cleans up all
+        // streams recorded in `BasinImportPending` (even ones excluded by a new stream filter).
+        let crashed_store2 = seed_crashed_db().await;
+        let reopened2 = slatedb::Db::builder("", crashed_store2.clone())
+            .build()
+            .await
+            .unwrap();
+        let recovered = import(
+            &reopened2,
+            &clean_source,
+            "p/basin=test-basin",
+            1,
+            ImportOptions {
+                stream_filter: StreamFilter {
+                    names: BTreeSet::from(["beta".to_owned()]),
+                    prefixes: vec![],
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.streams.len(), 1);
+        assert_eq!(recovered.streams[0].stream, "beta");
+        assert!(
+            !prefix_non_empty(&reopened2, kv::stream_record_data::ser_key_prefix(alpha_id))
+                .await
+                .unwrap()
+        );
+        reopened2.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -1978,13 +2196,9 @@ mod tests {
                 prefix,
                 1,
                 ImportOptions {
-                    mode: CatalogMode::Unconfirmed,
-                    basin: None,
-                    stream_filter: StreamFilter::default(),
-                    apply_basin_deletion: false,
                     data_concurrency: 4,
                     retention: Some(bad),
-                    progress: Default::default(),
+                    ..Default::default()
                 },
             )
             .await
@@ -2021,12 +2235,9 @@ mod tests {
             1,
             ImportOptions {
                 mode: CatalogMode::Finished,
-                basin: None,
-                stream_filter: StreamFilter::default(),
-                apply_basin_deletion: false,
                 data_concurrency: 4,
                 retention: Some(Duration::from_secs(60)),
-                progress: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -2279,13 +2490,8 @@ mod tests {
             prefix,
             1,
             ImportOptions {
-                mode: CatalogMode::Unconfirmed,
-                basin: None,
-                stream_filter: StreamFilter::default(),
-                apply_basin_deletion: false,
                 data_concurrency: 4,
-                retention: None,
-                progress: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -2476,13 +2682,8 @@ mod tests {
                 prefix,
                 1,
                 ImportOptions {
-                    mode: CatalogMode::Unconfirmed,
-                    basin: None,
-                    stream_filter: StreamFilter::default(),
-                    apply_basin_deletion: false,
                     data_concurrency: 4,
-                    retention: None,
-                    progress: Default::default(),
+                    ..Default::default()
                 },
             )
             .await

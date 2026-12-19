@@ -18,9 +18,9 @@ use super::{
 };
 use crate::backend::{
     error::{
-        BasinAlreadyExistsError, BasinDeletionPendingError, BasinNotFoundError, DeleteBasinError,
-        GetBasinConfigError, ListBasinsError, ProvisionBasinError, ReconfigureBasinError,
-        StorageError,
+        BasinAlreadyExistsError, BasinDeletionPendingError, BasinImportPendingError,
+        BasinNotFoundError, DeleteBasinError, GetBasinConfigError, ListBasinsError,
+        ProvisionBasinError, ReconfigureBasinError,
     },
     kv,
 };
@@ -88,10 +88,7 @@ impl Backend {
             }),
         )?;
         if import_pending.is_some() {
-            return Err(StorageError::InvariantViolation(format!(
-                "basin `{basin}` has an incomplete import"
-            ))
-            .into());
+            return Err(BasinImportPendingError { basin }.into());
         }
         let (existing_meta, existing_seq) = existing.unzip();
         if let Some(existing_meta) = &existing_meta

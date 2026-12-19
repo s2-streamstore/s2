@@ -419,7 +419,7 @@ pub struct ImportArgs {
     #[arg(
         long,
         group = "import_source",
-        required_unless_present = "from_local_root"
+        required_unless_present_any = ["from_local_root", "abort"]
     )]
     pub from_bucket: Option<String>,
 
@@ -491,6 +491,15 @@ pub struct ImportArgs {
     /// downloading `data/` files or writing to a database.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Clean up an incomplete import for `--basin` left by a crashed or killed run, without
+    /// importing.
+    #[arg(
+        long,
+        requires = "basin",
+        conflicts_with_all = ["from_bucket", "from_local_root", "dry_run"]
+    )]
+    pub abort: bool,
 }
 
 #[derive(clap::Subcommand, Debug, Clone)]
@@ -505,11 +514,16 @@ pub enum LiteCommand {
     Import(ImportArgs),
 }
 
-/// Output of [`import`]: either an actual restore report or a `--dry-run` inspect report.
+/// Output of [`import`]: an actual restore report, a `--dry-run` inspect report, or an `--abort`
+/// cleanup result.
 #[derive(Debug, Clone)]
 pub enum ImportCommandReport {
     Imported(crate::backend::import::ImportReport),
     DryRun(crate::backend::import::InspectReport),
+    Aborted {
+        basin: s2_common::basin::BasinName,
+        cleaned: bool,
+    },
 }
 
 fn prefix_ends_with_basin_segment(prefix: &str) -> bool {
@@ -740,6 +754,44 @@ pub async fn import(
 ) -> eyre::Result<ImportCommandReport> {
     use crate::backend::import::{CatalogMode, ImportError, ImportOptions, StreamFilter};
 
+    if import.abort {
+        let basin = import
+            .basin
+            .ok_or_else(|| eyre::eyre!("--basin is required with --abort"))?;
+        let Stores {
+            store_type,
+            object_store,
+            wal_object_store,
+            db_settings,
+            ..
+        } = Stores::open(&args).await?;
+        if matches!(store_type, StoreType::InMemory) {
+            eyre::bail!("import --abort needs a database: pass --bucket or --local-root");
+        }
+        let mut builder = slatedb::Db::builder(args.path, object_store).with_settings(db_settings);
+        if let Some(wal_object_store) = wal_object_store {
+            builder = builder.with_wal_object_store(wal_object_store);
+        }
+        let db = builder.build().await?;
+        let result = crate::backend::import::abort_import(&db, &basin).await;
+        let close_result = db.close().await;
+        let cleaned = match result {
+            Ok(cleaned) => {
+                close_result?;
+                cleaned
+            }
+            Err(err) => return Err(err.into()),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "basin": basin,
+                "cleaned": cleaned,
+            }))?
+        );
+        return Ok(ImportCommandReport::Aborted { basin, cleaned });
+    }
+
     if let Some(age) = import.retention {
         s2_common::config::RetentionPolicy::Age(age)
             .validate()
@@ -805,6 +857,8 @@ pub async fn import(
         builder = builder.with_wal_object_store(wal_object_store);
     }
     let db = builder.build().await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let signal_task = tokio::spawn(import_interrupt_signal(cancel.clone()));
     let options = ImportOptions {
         mode: if import.finished {
             CatalogMode::Finished
@@ -820,9 +874,11 @@ pub async fn import(
         data_concurrency: import.concurrency,
         retention: import.retention,
         progress,
+        cancel,
     };
     let result =
         crate::backend::import::import(&db, source.as_ref(), &prefix, generation, options).await;
+    signal_task.abort();
     let close_result = db.close().await;
     let report = match result {
         Ok(report) => {
@@ -1407,7 +1463,7 @@ fn listen_error(addr: SocketAddr, error: io::Error) -> eyre::Report {
     eyre::eyre!("failed to listen on {addr}: {error}")
 }
 
-async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
+async fn wait_for_interrupt_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.expect("ctrl-c");
     };
@@ -1425,14 +1481,32 @@ async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
 
     tokio::select! {
         _ = ctrl_c => {
-            info!("received Ctrl+C, starting graceful shutdown");
+            info!("received Ctrl+C");
         },
         _ = term => {
-            info!("received SIGTERM, starting graceful shutdown");
+            info!("received SIGTERM");
         },
     }
+}
 
+async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
+    wait_for_interrupt_signal().await;
+    info!("starting graceful shutdown");
     handle.graceful_shutdown(Some(Duration::from_secs(10)));
+}
+
+async fn import_interrupt_signal(cancel: tokio_util::sync::CancellationToken) {
+    wait_for_interrupt_signal().await;
+    tracing::warn!(
+        "interrupt received; rolling back incomplete import (press Ctrl+C again to exit immediately)"
+    );
+    cancel.cancel();
+    wait_for_interrupt_signal().await;
+    tracing::warn!(
+        "second interrupt received; exiting immediately (clean up with `s2 lite import --abort` \
+         or by re-running import)"
+    );
+    std::process::exit(130);
 }
 
 #[derive(Debug)]
@@ -2034,5 +2108,69 @@ mod tests {
         assert!(has_basin);
         assert!(resolve_export_source(None, Some(dir.clone()), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_abort_args_parse_without_source() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            lite: LiteArgs,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "s2-lite",
+            "--local-root",
+            "/tmp/db",
+            "import",
+            "--abort",
+            "--basin",
+            "test-basin",
+        ])
+        .unwrap();
+        match parsed.lite.command {
+            Some(LiteCommand::Import(import)) => {
+                assert!(import.abort);
+                assert_eq!(import.basin.as_ref().map(AsRef::as_ref), Some("test-basin"));
+                assert!(import.from_bucket.is_none());
+                assert!(import.from_local_root.is_none());
+            }
+            other => panic!("expected Import command, got {other:?}"),
+        }
+
+        // `--abort` requires `--basin` and conflicts with `--from-bucket` / `--dry-run`.
+        assert!(
+            Wrapper::try_parse_from(["s2-lite", "--local-root", "/tmp/db", "import", "--abort"])
+                .is_err()
+        );
+        assert!(
+            Wrapper::try_parse_from([
+                "s2-lite",
+                "--local-root",
+                "/tmp/db",
+                "import",
+                "--abort",
+                "--basin",
+                "test-basin",
+                "--dry-run",
+            ])
+            .is_err()
+        );
+        assert!(
+            Wrapper::try_parse_from([
+                "s2-lite",
+                "--local-root",
+                "/tmp/db",
+                "import",
+                "--abort",
+                "--basin",
+                "test-basin",
+                "--from-bucket",
+                "b",
+            ])
+            .is_err()
+        );
     }
 }

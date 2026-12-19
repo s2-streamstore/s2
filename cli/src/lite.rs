@@ -19,15 +19,26 @@ pub async fn run(mut args: LiteArgs) -> Result<(), CliError> {
     let result = match args.command.take() {
         Some(s2_lite::server::LiteCommand::Import(import)) => {
             let progress = Arc::new(ImportProgress::default());
-            let ticker = tokio::spawn(log_import_progress(progress.clone()));
+            let ticker =
+                (!import.abort).then(|| tokio::spawn(log_import_progress(progress.clone())));
             let result = s2_lite::server::import(args, import, progress).await;
-            ticker.abort();
+            if let Some(ticker) = ticker {
+                ticker.abort();
+            }
             match result {
                 Ok(ImportCommandReport::Imported(report)) => {
                     eprintln!("{}", import_summary(&report));
                     Ok(())
                 }
                 Ok(ImportCommandReport::DryRun(report)) => return finish_inspect(report),
+                Ok(ImportCommandReport::Aborted { basin, cleaned }) => {
+                    if cleaned {
+                        eprintln!("Cleaned up incomplete import for basin {basin}");
+                    } else {
+                        eprintln!("No incomplete import found for basin {basin}");
+                    }
+                    Ok(())
+                }
                 Err(e) => Err(e),
             }
         }
