@@ -3748,6 +3748,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-types",
  "axum",
  "axum-server",
  "bytes",

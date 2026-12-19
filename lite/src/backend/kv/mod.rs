@@ -68,7 +68,7 @@ pub enum Key {
     BasinDeletionPending(BasinName),
     /// (BIP) per-basin, deletable, present while an export import is in flight
     /// Key: BasinName
-    /// Value: empty
+    /// Value: BasinImportPending
     BasinImportPending(BasinName),
     /// (SM) per-stream, updatable
     /// Key: BasinName \0 StreamName
