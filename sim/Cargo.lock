@@ -3642,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "s2-lite"
-version = "0.58.0"
+version = "0.58.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "s2-resource-spec"
-version = "0.58.0"
+version = "0.58.1"
 dependencies = [
  "humantime",
  "s2-common",
@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "s2-storage"
-version = "0.58.0"
+version = "0.58.1"
 dependencies = [
  "aegis",
  "aes-gcm",
