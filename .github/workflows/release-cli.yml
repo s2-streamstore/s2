@@ -236,7 +236,7 @@ jobs:
         with:
           name: image_digest_${{ matrix.arch }}
           path: image-digest
-          retention-days: 30 # release-cli-followup reads these
+          retention-days: 1
 
   create_manifest:
     name: Create multi-arch Docker manifest
@@ -307,6 +307,14 @@ jobs:
           actual=$(jq -r '.manifests[].digest' index.json | sort -u)
           [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "unexpected manifest for $VERSION"; exit 1; }
           echo "digest=$(sha index.json)" >> "$GITHUB_OUTPUT"
+          sha index.json > image-index-digest
+
+      - name: Upload verified index digest
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: image_index_digest
+          path: image-index-digest
+          retention-days: 30 # release-cli-followup reads it
 
   upload_release_artifacts:
     needs: [build_binaries, create_manifest]
