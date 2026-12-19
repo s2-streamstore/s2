@@ -434,9 +434,12 @@ pub struct ImportArgs {
     #[arg(long)]
     pub prefix: Option<String>,
 
-    /// The export generation to import, as in the `gen=<generation>` part of its object keys.
+    /// Export generation to import (`gen=<generation>`).
+    ///
+    /// May be omitted when the prefix holds a single generation; if multiple generations exist,
+    /// pass `--generation` explicitly.
     #[arg(long)]
-    pub generation: u64,
+    pub generation: Option<u64>,
 
     /// The export was reported as delivered before it was copied or read.
     ///
@@ -695,6 +698,38 @@ pub async fn inspect(
     Ok(report)
 }
 
+async fn resolve_import_generation(
+    source: &dyn object_store::ObjectStore,
+    prefix: &str,
+    has_basin_segment: bool,
+    requested: Option<u64>,
+) -> eyre::Result<u64> {
+    if let Some(generation) = requested {
+        return Ok(generation);
+    }
+    let generations = crate::backend::import::list_generations(source, prefix).await?;
+    match generations.as_slice() {
+        [] => {
+            if !has_basin_segment {
+                eyre::bail!("{}", no_basin_config_hint(prefix));
+            }
+            eyre::bail!("no export generations found under prefix `{prefix}`");
+        }
+        [only] => Ok(*only),
+        many => {
+            let list = many
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            eyre::bail!(
+                "multiple export generations found under prefix `{prefix}`: [{list}]; \
+                 pass --generation <gen> to choose one"
+            );
+        }
+    }
+}
+
 /// Imports an export into the database that `args` selects, then closes it.
 ///
 /// `progress` is updated as the import runs. Prints the report to stdout as JSON.
@@ -705,14 +740,28 @@ pub async fn import(
 ) -> eyre::Result<ImportCommandReport> {
     use crate::backend::import::{CatalogMode, ImportError, ImportOptions, StreamFilter};
 
+    let (source_type, prefix, has_basin_segment) = resolve_export_source(
+        import.from_bucket.clone(),
+        import.from_local_root.clone(),
+        import.prefix.clone(),
+    )?;
+
     if import.dry_run {
         args.validate_store_args()?;
+        let source = open_export_source(&source_type).await?;
+        let generation = resolve_import_generation(
+            source.as_ref(),
+            &prefix,
+            has_basin_segment,
+            import.generation,
+        )
+        .await?;
         let report = inspect(
             InspectArgs {
                 from_bucket: import.from_bucket,
                 from_local_root: import.from_local_root,
                 prefix: import.prefix,
-                generation: Some(import.generation),
+                generation: Some(generation),
                 finished: import.finished,
                 apply_basin_deletion: import.apply_basin_deletion,
                 streams: import.streams,
@@ -726,8 +775,6 @@ pub async fn import(
         return Ok(ImportCommandReport::DryRun(report));
     }
 
-    let (source_type, prefix, has_basin_segment) =
-        resolve_export_source(import.from_bucket, import.from_local_root, import.prefix)?;
     let Stores {
         store_type,
         object_store,
@@ -739,6 +786,13 @@ pub async fn import(
         eyre::bail!("import needs a database to write to: pass --bucket or --local-root");
     }
     let source = open_export_source(&source_type).await?;
+    let generation = resolve_import_generation(
+        source.as_ref(),
+        &prefix,
+        has_basin_segment,
+        import.generation,
+    )
+    .await?;
 
     let mut builder = slatedb::Db::builder(args.path, object_store).with_settings(db_settings);
     if let Some(wal_object_store) = wal_object_store {
@@ -762,8 +816,7 @@ pub async fn import(
         progress,
     };
     let result =
-        crate::backend::import::import(&db, source.as_ref(), &prefix, import.generation, options)
-            .await;
+        crate::backend::import::import(&db, source.as_ref(), &prefix, generation, options).await;
     db.close().await?;
     let report = match result {
         Ok(report) => report,

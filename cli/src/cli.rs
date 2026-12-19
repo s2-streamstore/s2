@@ -2068,7 +2068,7 @@ mod tests {
             Some(Command::Lite(lite)) => match lite.command {
                 Some(s2_lite::server::LiteCommand::Import(import)) => {
                     assert!(import.dry_run);
-                    assert_eq!(import.generation, 42);
+                    assert_eq!(import.generation, Some(42));
                 }
                 other => panic!("unexpected lite subcommand: {other:?}"),
             },
