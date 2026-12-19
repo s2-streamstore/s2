@@ -302,25 +302,32 @@ fn sealed_position(
     seal_point: SeqNum,
     inconsistencies: &mut Vec<String>,
 ) -> StreamState {
-    let end = if seal_point == 0 {
-        // Sealed empty: the tombstone alone certifies the empty prefix.
-        return StreamState::Ready(empty_prefix());
-    } else {
-        // The seal is the stream's final tail, at or past any stop target, so it stands in
-        // for one.
-        let holder = Holder {
-            tombstone: None,
-            stop_target: Some(..seal_point),
-            has_data: holder.has_data,
-            descriptor: holder.descriptor,
-        };
-        match position(mode, index, stream_id, &holder, rows, inconsistencies) {
-            StreamState::Ready(point) if point.end == seal_point => {
-                return StreamState::Ready(point);
+    // The seal is the stream's final tail, at or past any stop target, so it stands in for one.
+    // Even a zero seal runs through `position` so checkpoints certifying records past the seal
+    // are caught as inconsistencies rather than silently discarded.
+    let holder = Holder {
+        tombstone: None,
+        stop_target: Some(..seal_point),
+        has_data: holder.has_data,
+        descriptor: holder.descriptor,
+    };
+    let end = match position(mode, index, stream_id, &holder, rows, inconsistencies) {
+        StreamState::Ready(point) if point.end == seal_point => {
+            if let Some(max_end) = rows.iter().map(|row| row.seqs.end).max()
+                && max_end > seal_point
+            {
+                inconsistencies.push(format!(
+                    "stream {stream_id}: checkpoint range reaches {max_end} but sealed at \
+                     {seal_point}"
+                ));
+                return StreamState::Pending(format!(
+                    "checkpoint range reaches {max_end}, past its seal at {seal_point}"
+                ));
             }
-            StreamState::Ready(point) => point.end,
-            other => return other,
+            return StreamState::Ready(point);
         }
+        StreamState::Ready(point) => point.end,
+        other => return other,
     };
     // `position` already reports a finished generation that falls short of the seal.
     if end > seal_point {
