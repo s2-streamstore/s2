@@ -41,7 +41,12 @@ jobs:
         run: |
           set -euo pipefail
           TAG="s2-cli-v${VERSION}"
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+          # release-cli-followup only trusts runs on the release tag.
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            echo "ERROR: Run release-cli on the $TAG tag, not on ${GITHUB_REF_NAME:-a branch}" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
             echo "ERROR: Tag $GITHUB_REF_NAME does not match cli/Cargo.toml version $VERSION ($TAG)" >&2
             exit 1
           fi
