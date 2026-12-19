@@ -302,6 +302,18 @@ fn sealed_position(
     seal_point: SeqNum,
     inconsistencies: &mut Vec<String>,
 ) -> StreamState {
+    if let Some(stop_target) = holder.stop_target
+        && stop_target.end > seal_point
+    {
+        inconsistencies.push(format!(
+            "stream {stream_id}: stop target {} exceeds seal at {seal_point}",
+            stop_target.end
+        ));
+        return StreamState::Pending(format!(
+            "stop target {} exceeds its seal at {seal_point}",
+            stop_target.end
+        ));
+    }
     // The seal is the stream's final tail, at or past any stop target, so it stands in for one.
     // Even a zero seal runs through `position` so checkpoints certifying records past the seal
     // are caught as inconsistencies rather than silently discarded.

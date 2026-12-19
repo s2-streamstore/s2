@@ -31,7 +31,7 @@ arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-aws-config = { workspace = true }
+aws-config = { workspace = true, features = ["test-util"] }
 aws-credential-types = { workspace = true }
 aws-types = { workspace = true }
 axum = { workspace = true, features = ["macros"] }
