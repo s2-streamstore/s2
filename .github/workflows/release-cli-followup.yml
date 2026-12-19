@@ -18,10 +18,16 @@ jobs:
   resolve:
     name: Resolve latest published CLI release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       digest: ${{ steps.resolve.outputs.digest }}
-      sums: ${{ steps.resolve.outputs.sums }}
+      linux_intel: ${{ steps.resolve.outputs.linux_intel }}
+      linux_arm: ${{ steps.resolve.outputs.linux_arm }}
+      mac_intel: ${{ steps.resolve.outputs.mac_intel }}
+      mac_arm: ${{ steps.resolve.outputs.mac_arm }}
     steps:
       - name: Resolve version, image digest and checksums
         id: resolve
@@ -35,24 +41,45 @@ jobs:
           [ -n "$tag" ] || { echo "no published s2-cli release"; exit 1; }
           version=${tag#s2-cli-v}
 
-          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS
-          want=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name == "SHA256SUMS") | .digest')
-          [ "$want" = "sha256:$(sha256sum SHA256SUMS | cut -d' ' -f1)" ] || { echo "SHA256SUMS does not match its release digest"; exit 1; }
-          grep -Eq '^[0-9a-f]{64}  s2-[a-z0-9_-]+\.zip$' SHA256SUMS
-          ! grep -Evq '^[0-9a-f]{64}  s2-[a-z0-9_-]+\.zip$' SHA256SUMS || { echo "unexpected SHA256SUMS line"; exit 1; }
+          # Values come from the release-cli run that built this tag (tags are ruleset-protected),
+          # not from mutable release assets or GHCR tags.
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-cli.yml/runs?branch=$tag&per_page=20" \
+            --jq "[.workflow_runs[] | select(.conclusion == \"success\" and .head_branch == \"$tag\" and .head_sha == \"$tag_sha\")][0].id // empty")
+          [ -n "$run_id" ] || { echo "no successful release-cli run for $tag"; exit 1; }
+          echo "Release $tag from run $run_id"
 
+          gh run download "$run_id" -R "$GITHUB_REPOSITORY" -p 'image_digest_*' -D image-digests
           token=$(curl -fsS "https://ghcr.io/token?scope=repository:$IMAGE_NAME:pull" | jq -r .token)
-          accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json'
-          curl -fsS -H "Authorization: Bearer $token" -H "Accept: $accept" -o index.json "https://ghcr.io/v2/$IMAGE_NAME/manifests/$version"
-          platforms=$(jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(",")' index.json)
-          [ "$platforms" = "amd64,arm64" ] || { echo "unexpected platforms for $version: $platforms"; exit 1; }
-          digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
+          accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+          fetch() { curl -fsS -H "Authorization: Bearer $token" -H "Accept: $accept" -o "$2" "https://ghcr.io/v2/$IMAGE_NAME/manifests/$1"; }
+          sha() { echo "sha256:$(sha256sum "$1" | cut -d' ' -f1)"; }
+          expected=$(for f in image-digests/*/image-digest; do
+            d=$(cat "$f")
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+            fetch "$d" part.json
+            [ "$(sha part.json)" = "$d" ] || exit 1
+            jq -r --arg d "$d" 'if .manifests then .manifests[].digest else $d end' part.json
+          done | sort -u)
+          fetch "$version" index.json
+          actual=$(jq -r '.manifests[].digest' index.json | sort -u)
+          [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "ghcr $version does not match run $run_id"; exit 1; }
 
-          echo "Release $tag, image $digest"
+          targets="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin"
+          for t in $targets; do gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n "$t" -D "zips/$t"; done
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS
+          zsum() { sha256sum "zips/$1/s2-$1.zip" | cut -d' ' -f1; }
+          for t in $targets; do
+            grep -qxF "$(zsum "$t")  s2-$t.zip" SHA256SUMS || { echo "release asset for $t does not match run $run_id"; exit 1; }
+          done
+
           {
             echo "version=$version"
-            echo "digest=$digest"
-            echo "sums=$(base64 -w0 SHA256SUMS)"
+            echo "digest=$(sha index.json)"
+            echo "linux_intel=$(zsum x86_64-unknown-linux-gnu)"
+            echo "linux_arm=$(zsum aarch64-unknown-linux-gnu)"
+            echo "mac_intel=$(zsum x86_64-apple-darwin)"
+            echo "mac_arm=$(zsum aarch64-apple-darwin)"
           } >> "$GITHUB_OUTPUT"
 
   update_helm_chart:
@@ -128,24 +155,6 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Read checksums
-        env:
-          SUMS: ${{ needs.resolve.outputs.sums }}
-        run: |
-          set -euo pipefail
-          echo "$SUMS" | base64 -d > SHA256SUMS
-          sum() { awk -v f="s2-$1.zip" '$2 == f { print $1 }' SHA256SUMS; }
-          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
-            [[ "$(sum "$t")" =~ ^[0-9a-f]{64}$ ]] || { echo "missing checksum for $t"; exit 1; }
-          done
-          {
-            echo "LINUX_INTEL_SHA256=$(sum x86_64-unknown-linux-gnu)"
-            echo "LINUX_ARM_SHA256=$(sum aarch64-unknown-linux-gnu)"
-            echo "MAC_INTEL_SHA256=$(sum x86_64-apple-darwin)"
-            echo "MAC_ARM_SHA256=$(sum aarch64-apple-darwin)"
-          } >> "$GITHUB_ENV"
-          rm SHA256SUMS
-
       - name: Generate GitHub token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: generate-token
@@ -164,9 +173,16 @@ jobs:
       - name: Update formula
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          LINUX_INTEL_SHA256: ${{ needs.resolve.outputs.linux_intel }}
+          LINUX_ARM_SHA256: ${{ needs.resolve.outputs.linux_arm }}
+          MAC_INTEL_SHA256: ${{ needs.resolve.outputs.mac_intel }}
+          MAC_ARM_SHA256: ${{ needs.resolve.outputs.mac_arm }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected version: $VERSION"; exit 1; }
+          for h in "$MAC_INTEL_SHA256" "$MAC_ARM_SHA256" "$LINUX_INTEL_SHA256" "$LINUX_ARM_SHA256"; do
+            [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected checksum: $h"; exit 1; }
+          done
           CURRENT_BREW_VERSION=$(sed -n 's/^  version "\(.*\)"$/\1/p' s2.rb | head -n1)
           if [ -n "$CURRENT_BREW_VERSION" ] && [ "$CURRENT_BREW_VERSION" != "$VERSION" ] \
             && [[ "${CURRENT_BREW_VERSION%%+*}" != *-* ]] \

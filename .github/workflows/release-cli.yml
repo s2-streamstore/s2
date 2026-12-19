@@ -236,7 +236,7 @@ jobs:
         with:
           name: image_digest_${{ matrix.arch }}
           path: image-digest
-          retention-days: 1
+          retention-days: 30 # release-cli-followup reads these
 
   create_manifest:
     name: Create multi-arch Docker manifest
