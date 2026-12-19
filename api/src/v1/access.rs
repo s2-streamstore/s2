@@ -48,7 +48,6 @@ where
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum Operation {
     /// List basins.
@@ -107,7 +106,97 @@ pub enum Operation {
     GetNetworkPolicy,
     /// Delete a network policy.
     DeleteNetworkPolicy,
+    /// Get a basin's export and what is needed to set one up.
+    #[doc(hidden)]
+    GetBasinExport,
+    /// Configure or disable a basin's export.
+    #[doc(hidden)]
+    ConfigureBasinExport,
 }
+
+#[cfg(feature = "utoipa")]
+const _: () = {
+    // Keep pre-GA hidden operations out of the generated OpenAPI schema while `#[doc(hidden)]`
+    // alone does not exclude enum variants from `#[derive(utoipa::ToSchema)]`.
+    #[derive(Serialize, utoipa::ToSchema)]
+    #[serde(rename_all = "kebab-case")]
+    #[allow(dead_code)]
+    enum OperationSchema {
+        /// List basins.
+        ListBasins,
+        /// Create a basin.
+        CreateBasin,
+        /// Delete a basin.
+        DeleteBasin,
+        /// Reconfigure a basin.
+        ReconfigureBasin,
+        /// Get basin configuration.
+        GetBasinConfig,
+        /// Issue an access token.
+        IssueAccessToken,
+        /// Revoke an access token.
+        RevokeAccessToken,
+        /// List access tokens.
+        ListAccessTokens,
+        /// List streams.
+        ListStreams,
+        /// Create a stream.
+        CreateStream,
+        /// Delete a stream.
+        DeleteStream,
+        /// Get stream configuration.
+        GetStreamConfig,
+        /// Reconfigure a stream.
+        ReconfigureStream,
+        /// Check the tail of a stream.
+        CheckTail,
+        /// Append records to a stream.
+        Append,
+        /// Read records from a stream.
+        Read,
+        /// Trim records on a stream.
+        Trim,
+        /// Set the fencing token on a stream.
+        Fence,
+        /// Retrieve account-level metrics.
+        AccountMetrics,
+        /// Retrieve basin-level metrics.
+        BasinMetrics,
+        /// Retrieve stream-level metrics.
+        StreamMetrics,
+        /// List locations.
+        ListLocations,
+        /// Get the default location.
+        GetDefaultLocation,
+        /// Set the default location.
+        SetDefaultLocation,
+        /// List network policies.
+        ListNetworkPolicies,
+        /// Create a network policy.
+        CreateNetworkPolicy,
+        /// Get a network policy.
+        GetNetworkPolicy,
+        /// Delete a network policy.
+        DeleteNetworkPolicy,
+    }
+
+    impl utoipa::PartialSchema for Operation {
+        fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+            <OperationSchema as utoipa::PartialSchema>::schema()
+        }
+    }
+
+    impl utoipa::ToSchema for Operation {
+        fn schemas(
+            schemas: &mut Vec<(
+                String,
+                utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+            )>,
+        ) {
+            <OperationSchema as utoipa::ToSchema>::schemas(schemas);
+        }
+    }
+};
 
 impl From<Operation> for s2_common::access::Operation {
     fn from(value: Operation) -> Self {
@@ -140,6 +229,8 @@ impl From<Operation> for s2_common::access::Operation {
             Operation::CreateNetworkPolicy => Self::CreateNetworkPolicy,
             Operation::GetNetworkPolicy => Self::GetNetworkPolicy,
             Operation::DeleteNetworkPolicy => Self::DeleteNetworkPolicy,
+            Operation::GetBasinExport => Self::GetBasinExport,
+            Operation::ConfigureBasinExport => Self::ConfigureBasinExport,
         }
     }
 }
@@ -176,6 +267,8 @@ impl From<s2_common::access::Operation> for Operation {
             CreateNetworkPolicy => Self::CreateNetworkPolicy,
             GetNetworkPolicy => Self::GetNetworkPolicy,
             DeleteNetworkPolicy => Self::DeleteNetworkPolicy,
+            GetBasinExport => Self::GetBasinExport,
+            ConfigureBasinExport => Self::ConfigureBasinExport,
         }
     }
 }

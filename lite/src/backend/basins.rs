@@ -18,8 +18,9 @@ use super::{
 };
 use crate::backend::{
     error::{
-        BasinAlreadyExistsError, BasinDeletionPendingError, BasinNotFoundError, DeleteBasinError,
-        GetBasinConfigError, ListBasinsError, ProvisionBasinError, ReconfigureBasinError,
+        BasinAlreadyExistsError, BasinDeletionPendingError, BasinImportPendingError,
+        BasinNotFoundError, DeleteBasinError, GetBasinConfigError, ListBasinsError,
+        ProvisionBasinError, ReconfigureBasinError,
     },
     kv,
 };
@@ -80,11 +81,16 @@ impl Backend {
         let txn = self.db.begin(IsolationLevel::SerializableSnapshot)?;
 
         // A transaction can see metadata that has not been flushed yet.
-        let (existing_meta, existing_seq) = db_txn_get_with(&txn, &meta_key, |entry| {
-            Ok((kv::basin_meta::deser_value(entry.value)?, entry.seq))
-        })
-        .await?
-        .unzip();
+        let (import_pending, existing) = tokio::try_join!(
+            db_txn_get(&txn, kv::basin_import_pending::ser_key(&basin), |_| Ok(())),
+            db_txn_get_with(&txn, &meta_key, |entry| {
+                Ok((kv::basin_meta::deser_value(entry.value)?, entry.seq))
+            }),
+        )?;
+        if import_pending.is_some() {
+            return Err(BasinImportPendingError { basin }.into());
+        }
+        let (existing_meta, existing_seq) = existing.unzip();
         if let Some(existing_meta) = &existing_meta
             && existing_meta.deleted_at.is_some()
         {

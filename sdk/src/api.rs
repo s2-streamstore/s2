@@ -112,6 +112,16 @@ pub(crate) fn basin_path(name: &BasinName) -> String {
     format!("/v1/basins/{}", urlencoding::encode(name))
 }
 
+#[cfg(feature = "_hidden")]
+pub(crate) fn basin_export_path(name: &BasinName) -> String {
+    format!("{}/export", basin_path(name))
+}
+
+#[cfg(feature = "_hidden")]
+pub(crate) fn basin_export_setup_path(name: &BasinName) -> String {
+    format!("{}/export/setup", basin_path(name))
+}
+
 pub(crate) fn stream_path(name: &StreamName) -> String {
     format!("/v1/streams/{}", urlencoding::encode(name))
 }
@@ -901,6 +911,13 @@ impl<'a> UnaryCall<'a> {
             Err(err) if err.has_error_code(ignore_not_found) => Ok(()),
             Err(err) => Err(err),
         }
+    }
+
+    #[cfg(feature = "_hidden")]
+    pub(crate) async fn send_empty(self) -> Result<(), crate::error::RequestError> {
+        self.send_raw::<crate::error::RequestError>()
+            .await
+            .map(|_| ())
     }
 }
 

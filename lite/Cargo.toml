@@ -21,11 +21,19 @@ name = "server"
 [features]
 utoipa = ["dep:utoipa", "s2-api/utoipa", "s2-common/utoipa"]
 
+# tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
+# Rust falls back to the system allocator (HeapAlloc).
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 [dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-types = { workspace = true }
 axum = { workspace = true, features = ["macros"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
 bytes = { workspace = true }
@@ -35,11 +43,13 @@ dashmap = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+humantime.workspace = true
 include_dir = "0.7.4"
 indexmap = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
 parking_lot = { workspace = true, features = ["arc_lock"] }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
 prometheus = { workspace = true, features = ["process"] }
 prost = { workspace = true }
 rand = { workspace = true }
@@ -61,11 +71,6 @@ tower-http = { workspace = true, features = ["cors", "trace", "sensitive-headers
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 utoipa = { workspace = true, optional = true }
-
-# tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
-# Rust falls back to the system allocator (HeapAlloc).
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

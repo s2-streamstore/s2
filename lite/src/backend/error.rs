@@ -65,6 +65,15 @@ pub struct BasinDeletionPendingError {
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "basin `{basin}` has an incomplete import; re-run `s2 lite import` or clean it up with \
+     `s2 lite import --abort --basin {basin}`"
+)]
+pub struct BasinImportPendingError {
+    pub basin: BasinName,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("stream deletion pending")]
 pub struct StreamDeletionPendingError;
 
@@ -472,6 +481,8 @@ pub enum ProvisionBasinError {
     BasinAlreadyExists(#[from] BasinAlreadyExistsError),
     #[error(transparent)]
     BasinDeletionPending(#[from] BasinDeletionPendingError),
+    #[error(transparent)]
+    BasinImportPending(#[from] BasinImportPendingError),
 }
 
 impl From<slatedb::Error> for ProvisionBasinError {

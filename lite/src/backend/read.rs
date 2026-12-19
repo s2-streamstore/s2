@@ -82,14 +82,13 @@ impl StreamHandle {
         start: ReadStart,
         end: ReadEnd,
     ) -> Result<impl Stream<Item = Result<ReadSessionOutput, ReadError>> + 'static, ReadError> {
-        let stream_id = self.client.stream_id();
         let session = read_session(self.db, self.client, start, end).await?;
         Ok(async_stream::stream! {
             tokio::pin!(session);
             while let Some(output) = session.next().await {
                 let output = match output {
                     Ok(output) => {
-                        decrypt_read_session_output(output, &self.encryption, stream_id.as_bytes())
+                        decrypt_read_session_output(output, &self.encryption, &self.encryption_aad)
                             .map_err(ReadError::from)
                     }
                     Err(err) => Err(err),
