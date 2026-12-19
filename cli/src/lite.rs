@@ -198,6 +198,20 @@ fn import_summary(report: &ImportReport) -> String {
     let stats = &report.stats;
     let elapsed = stats.elapsed_ms as f64 / 1000.0;
     let rate = |count: u64| count as f64 / elapsed.max(0.001);
+    let (mut restored, mut pending, mut not_covered) = (0u64, 0u64, 0u64);
+    for stream in &report.streams {
+        match stream.outcome {
+            StreamOutcome::Restored { .. } => restored += 1,
+            StreamOutcome::Pending { .. } => pending += 1,
+            StreamOutcome::NotCovered => not_covered += 1,
+        }
+    }
+    let skipped = match (pending, not_covered) {
+        (0, 0) => String::new(),
+        (p, 0) => format!(", {p} pending skipped"),
+        (0, n) => format!(", {n} not covered skipped"),
+        (p, n) => format!(", {p} pending and {n} not covered skipped"),
+    };
     let retention = match report.retention_secs {
         Some(secs) => format!(
             "Imported records expire {} after the import started",
@@ -224,8 +238,9 @@ fn import_summary(report: &ImportReport) -> String {
         }
     };
     format!(
-        "Imported basin {}: {} records ({:.2} MiB) from {} data files ({:.2} MiB) in {elapsed:.1}s: \
-         {:.0} records/s, {:.2} MiB/s, {} duplicate records skipped\n{retention}",
+        "Imported basin {}: {restored} streams{skipped}, {} records ({:.2} MiB) from {} data files \
+         ({:.2} MiB) in {elapsed:.1}s: {:.0} records/s, {:.2} MiB/s, {} duplicate records skipped\n\
+         {retention}",
         report.basin,
         stats.records,
         stats.record_bytes as f64 / MIB,

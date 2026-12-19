@@ -16,7 +16,7 @@ use arrow_array::{
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use s2_common::{
-    base32::{CrockfordDecodeError, decode_crockford_lower},
+    base32::decode_crockford_lower,
     record::{Header, SeqNum, Timestamp},
 };
 
@@ -64,9 +64,20 @@ const FORMAT_VERSION_METADATA_KEY: &str = "s2.export.format_version";
 pub struct SourceStreamId(Arc<str>);
 
 impl SourceStreamId {
+    /// Byte length of an exported stream ID (`Ubid160`).
+    const BYTE_LEN: usize = 20;
+
     /// The ID's bytes: 20 of them, as lowercase Crockford base32.
-    pub fn to_bytes(&self) -> std::result::Result<Bytes, CrockfordDecodeError> {
-        decode_crockford_lower(&self.0).map(Bytes::from)
+    pub fn to_bytes(&self) -> std::result::Result<Bytes, String> {
+        let bytes = decode_crockford_lower(&self.0).map_err(|e| e.to_string())?;
+        if bytes.len() != Self::BYTE_LEN {
+            return Err(format!(
+                "expected {} bytes, got {}",
+                Self::BYTE_LEN,
+                bytes.len()
+            ));
+        }
+        Ok(Bytes::from(bytes))
     }
 }
 
@@ -427,12 +438,18 @@ pub fn decode_checkpoints(bytes: Bytes) -> Result<Vec<CheckpointRow>> {
             if seqs.start > seqs.end {
                 bail!("checkpoint row of {stream_id} has inverted range {seqs:?}");
             }
+            let data_file = optional(data_files, i, || data_files.value(i).to_owned());
+            if seqs.start < seqs.end && data_file.is_none() {
+                bail!(
+                    "checkpoint row of {stream_id} covers non-empty range {seqs:?} without data_file"
+                );
+            }
             out.push(CheckpointRow {
                 stream_name: stream_names.value(i).into(),
                 stream_id: stream_id.into(),
                 base: unsigned(bases.value(i), "base")?,
                 seqs,
-                data_file: optional(data_files, i, || data_files.value(i).to_owned()),
+                data_file,
                 evidence,
             });
         }

@@ -740,6 +740,12 @@ pub async fn import(
 ) -> eyre::Result<ImportCommandReport> {
     use crate::backend::import::{CatalogMode, ImportError, ImportOptions, StreamFilter};
 
+    if let Some(age) = import.retention {
+        s2_common::config::RetentionPolicy::Age(age)
+            .validate()
+            .map_err(|e| eyre::eyre!("invalid --retention: {e}"))?;
+    }
+
     let (source_type, prefix, has_basin_segment) = resolve_export_source(
         import.from_bucket.clone(),
         import.from_local_root.clone(),
@@ -817,9 +823,12 @@ pub async fn import(
     };
     let result =
         crate::backend::import::import(&db, source.as_ref(), &prefix, generation, options).await;
-    db.close().await?;
+    let close_result = db.close().await;
     let report = match result {
-        Ok(report) => report,
+        Ok(report) => {
+            close_result?;
+            report
+        }
         Err(ImportError::NoBasinConfig) if !has_basin_segment => {
             eyre::bail!("{}", no_basin_config_hint(&prefix));
         }
@@ -1037,16 +1046,8 @@ fn is_http_endpoint(endpoint: &str) -> bool {
 // Both buckets start with the same AWS configuration and credential chain unless a distinct
 // override profile is supplied.
 async fn s3_builder(profile: Option<&str>) -> object_store::aws::AmazonS3Builder {
-    let (builder, aws_config, static_credentials) = match profile {
-        Some(profile) => {
-            // Isolate credentials and endpoints from ambient `AWS_*` variables targeting the
-            // main store when an explicit override profile is requested.
-            let aws_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .profile_name(profile)
-                .load()
-                .await;
-            (object_store::aws::AmazonS3Builder::new(), aws_config, None)
-        }
+    match profile {
+        Some(profile) => s3_builder_for_profile(profile, None, None).await,
         None => {
             let builder = object_store::aws::AmazonS3Builder::from_env();
             let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
@@ -1066,11 +1067,159 @@ async fn s3_builder(profile: Option<&str>) -> object_store::aws::AmazonS3Builder
                 }
                 _ => None,
             };
-            (builder, aws_config, static_credentials)
+            apply_aws_config(builder, &aws_config, static_credentials)
         }
-    };
+    }
+}
 
-    apply_aws_config(builder, &aws_config, static_credentials)
+/// Builds an S3 client strictly from a named AWS profile without reading ambient
+/// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`,
+/// `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, or `AWS_ENDPOINT_URL_S3` environment variables.
+#[allow(deprecated)]
+async fn s3_builder_for_profile(
+    profile: &str,
+    profile_files: Option<aws_config::profile::profile_file::ProfileFiles>,
+    config_file_override: Option<&std::path::Path>,
+) -> object_store::aws::AmazonS3Builder {
+    use aws_config::meta::region::ProvideRegion as _;
+
+    let mut region_builder =
+        aws_config::profile::ProfileFileRegionProvider::builder().profile_name(profile);
+    if let Some(files) = profile_files.clone() {
+        region_builder = region_builder.profile_files(files);
+    }
+    let region = region_builder.build().region().await;
+
+    let provider_config = aws_config::provider_config::ProviderConfig::without_region()
+        .with_behavior_version(Some(aws_config::BehaviorVersion::latest()))
+        .with_region(region.clone());
+    let mut creds_builder = aws_config::profile::ProfileFileCredentialsProvider::builder()
+        .configure(&provider_config)
+        .profile_name(profile);
+    if let Some(files) = profile_files {
+        creds_builder = creds_builder.profile_files(files);
+    }
+    let credentials_provider =
+        aws_credential_types::provider::SharedCredentialsProvider::new(creds_builder.build());
+
+    let mut builder = object_store::aws::AmazonS3Builder::new();
+    let endpoint = config_file_override
+        .map(PathBuf::from)
+        .or_else(aws_config_file_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|contents| parse_profile_endpoint_url(&contents, profile));
+    if let Some(endpoint) = endpoint {
+        if is_http_endpoint(&endpoint) {
+            builder = builder.with_allow_http(true);
+        }
+        builder = builder.with_endpoint(endpoint);
+    }
+    if let Some(region) = region {
+        info!(profile, region = region.as_ref());
+        builder = builder.with_region(region.to_string());
+    }
+    info!(profile, "using profile credentials provider");
+    builder.with_credentials(Arc::new(S3CredentialProvider {
+        aws: credentials_provider,
+        cache: tokio::sync::Mutex::new(None),
+    }))
+}
+
+fn aws_config_file_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("AWS_CONFIG_FILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".aws").join("config"))
+}
+
+fn parse_profile_endpoint_url(contents: &str, profile: &str) -> Option<String> {
+    let mut in_profile = false;
+    let mut in_nested = false;
+    let mut profile_endpoint = None;
+    let mut services_section = None;
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let header = header.trim();
+            let section_profile = if header == "default" {
+                Some("default")
+            } else {
+                header
+                    .strip_prefix("profile")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .map(str::trim)
+            };
+            in_profile = section_profile == Some(profile);
+            in_nested = false;
+            continue;
+        }
+        if !in_profile {
+            continue;
+        }
+        if raw_line.starts_with(char::is_whitespace) {
+            if in_nested {
+                continue;
+            }
+        } else {
+            in_nested = false;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if value.is_empty() {
+                in_nested = true;
+                continue;
+            }
+            if key == "endpoint_url" {
+                profile_endpoint = Some(value.to_owned());
+            } else if key == "services" {
+                services_section = Some(value.to_owned());
+            }
+        }
+    }
+    if let Some(services_name) = services_section {
+        let mut in_services = false;
+        let mut in_s3 = false;
+        for raw_line in contents.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let header = header.trim();
+                let name = header
+                    .strip_prefix("services")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .map(str::trim);
+                in_services = name == Some(services_name.as_str());
+                in_s3 = false;
+                continue;
+            }
+            if !in_services {
+                continue;
+            }
+            if raw_line.starts_with(char::is_whitespace) {
+                if in_s3
+                    && let Some((key, value)) = trimmed.split_once('=')
+                    && key.trim() == "endpoint_url"
+                    && !value.trim().is_empty()
+                {
+                    return Some(value.trim().to_owned());
+                }
+            } else {
+                in_s3 = trimmed
+                    .split_once('=')
+                    .is_some_and(|(k, v)| k.trim() == "s3" && v.trim().is_empty());
+            }
+        }
+    }
+    profile_endpoint
 }
 
 fn apply_aws_config(
@@ -1769,9 +1918,67 @@ mod tests {
             "--generation",
             "7",
         ]);
-        if let Ok(cli) = split_conflict {
-            assert!(cli.lite.validate_store_args().is_err());
+        match split_conflict {
+            Err(err) => assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "unexpected clap error: {err}"
+            ),
+            Ok(cli) => assert!(
+                cli.lite.validate_store_args().is_err(),
+                "expected store args conflict to be rejected"
+            ),
         }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn profile_s3_builder_uses_named_profile_config_and_credentials() {
+        use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
+
+        let dir = std::env::temp_dir().join(format!("s2-lite-aws-prof-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config");
+        let creds_path = dir.join("credentials");
+        std::fs::write(
+            &config_path,
+            "[default]\nregion = us-east-1\nendpoint_url = http://127.0.0.1:9000\n\n\
+             [profile export-ro]\nregion = eu-west-1\nservices = export-s3\n\n\
+             [services export-s3]\ns3 =\n  endpoint_url = http://127.0.0.1:9999\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &creds_path,
+            "[default]\naws_access_key_id = DEFAULTKEY\naws_secret_access_key = DEFAULTSECRET\n\n\
+             [export-ro]\naws_access_key_id = EXPORTKEY\naws_secret_access_key = EXPORTSECRET\n",
+        )
+        .unwrap();
+
+        let files = ProfileFiles::builder()
+            .with_file(ProfileFileKind::Config, &config_path)
+            .with_file(ProfileFileKind::Credentials, &creds_path)
+            .build();
+        let builder =
+            super::s3_builder_for_profile("export-ro", Some(files), Some(&config_path)).await;
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Region)
+                .as_deref(),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                .as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+        assert_eq!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
+                .as_deref(),
+            Some("true")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

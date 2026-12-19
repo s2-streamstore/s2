@@ -605,9 +605,29 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 }
             }
             BasinExportCommand::Configure(args) => {
+                use s2_sdk::types::export_api::{ExportDestinationState, MaybeKnown};
+
                 let output = args.output;
                 let info = ops::configure_basin_export(&s2, args).await?;
-                eprintln!("{}", "✓ Basin export configured".green().bold());
+                match info.destination_state {
+                    MaybeKnown::Known(ExportDestinationState::Validated) => {
+                        eprintln!("{}", "✓ Basin export configured".green().bold());
+                    }
+                    MaybeKnown::Known(ExportDestinationState::Unchecked) => {
+                        eprintln!(
+                            "{}",
+                            "✓ Basin export accepted (destination validation still in progress)"
+                                .green()
+                                .bold()
+                        );
+                    }
+                    MaybeKnown::Known(ExportDestinationState::Rejected) => {
+                        eprintln!("{}", "! Basin export destination rejected".yellow().bold());
+                    }
+                    MaybeKnown::Unknown(_) => {
+                        eprintln!("{}", "✓ Basin export configured".green().bold());
+                    }
+                }
                 match output {
                     ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
                     ExportOutput::Pretty => {
