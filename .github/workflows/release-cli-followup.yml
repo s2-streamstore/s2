@@ -47,7 +47,7 @@ jobs:
           # Wait for that run: release-cli dispatches this workflow before it finishes.
           for _ in $(seq 60); do
             run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-cli.yml/runs?branch=$tag&per_page=20" \
-              --jq "[.workflow_runs[] | select(.head_branch == \"$tag\" and .head_sha == \"$tag_sha\")][0] // empty | \"\\(.id) \\(.status) \\(.conclusion)\"")
+              --jq "[.workflow_runs[] | select(.head_branch == \"$tag\" and .head_sha == \"$tag_sha\" and (.event == \"push\" or .event == \"workflow_dispatch\"))][0] // empty | \"\\(.id) \\(.status) \\(.conclusion)\"")
             [ -n "$run" ] || { echo "no release-cli run for $tag"; exit 1; }
             read -r run_id status conclusion <<<"$run"
             [ "$status" = "completed" ] && break
