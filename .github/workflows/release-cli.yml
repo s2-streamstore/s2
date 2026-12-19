@@ -41,7 +41,12 @@ jobs:
         run: |
           set -euo pipefail
           TAG="s2-cli-v${VERSION}"
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
+          # release-cli-followup only trusts runs on the release tag.
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            echo "ERROR: Run release-cli on the $TAG tag, not on ${GITHUB_REF_NAME:-a branch}" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_NAME:-}" != "$TAG" ]; then
             echo "ERROR: Tag $GITHUB_REF_NAME does not match cli/Cargo.toml version $VERSION ($TAG)" >&2
             exit 1
           fi
@@ -56,92 +61,6 @@ jobs:
           elif ! grep -qi "release not found" "$err_file"; then
             echo "ERROR: Failed to query release $TAG: $(cat "$err_file")" >&2
             exit 1
-          fi
-
-  update_helm_chart:
-    needs: [create_manifest, upload_release_artifacts]
-    if: needs.upload_release_artifacts.outputs.is_latest == 'true'
-    runs-on: ubuntu-latest
-    environment: release
-    concurrency:
-      group: release-cli-helm
-      cancel-in-progress: false
-    steps:
-      - name: Generate GitHub token
-        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
-        id: generate-token
-        with:
-          app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
-          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
-          permission-contents: write
-
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          ref: main
-          token: ${{ steps.generate-token.outputs.token }}
-
-      - name: Get version from tag
-        id: version
-        run: |
-          if [[ "$GITHUB_REF_NAME" == s2-cli-v* ]]; then
-            VERSION="${GITHUB_REF_NAME#s2-cli-v}"
-          else
-            VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' cli/Cargo.toml | head -n1)
-          fi
-          if [ -z "$VERSION" ]; then
-            echo "ERROR: Could not determine CLI version (GITHUB_REF_NAME=$GITHUB_REF_NAME)"
-            exit 1
-          fi
-          echo "CLI version: $VERSION"
-          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Update Helm chart version, appVersion and image digest
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
-          DIGEST: ${{ needs.create_manifest.outputs.digest }}
-        run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "unexpected version: $VERSION"; exit 1; }
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest: $DIGEST"; exit 1; }
-          CURRENT_APP_VERSION=$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' charts/s2-lite-helm/Chart.yaml | head -n1)
-          if [ -n "$CURRENT_APP_VERSION" ] && [ "$CURRENT_APP_VERSION" != "$VERSION" ] \
-            && [[ "${CURRENT_APP_VERSION%%+*}" != *-* ]] \
-            && [ "$(printf '%s\n%s\n' "$CURRENT_APP_VERSION" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
-            echo "Helm chart appVersion ($CURRENT_APP_VERSION) is already newer than $VERSION; skipping"
-            exit 0
-          fi
-          # Get current chart version
-          CURRENT_VERSION=$(grep '^version:' charts/s2-lite-helm/Chart.yaml | awk '{print $2}')
-          if [ -z "$CURRENT_VERSION" ]; then
-            echo "ERROR: Could not read current chart version"
-            exit 1
-          fi
-          echo "Current chart version: $CURRENT_VERSION"
-
-          # Increment patch version (e.g., 0.1.0 -> 0.1.1)
-          NEW_VERSION=$(echo "$CURRENT_VERSION" | awk -F. '{$NF = $NF + 1; print}' OFS=.)
-          echo "New chart version: $NEW_VERSION"
-
-          # Update both version and appVersion in Chart.yaml
-          sed -i "s/^version: .*/version: $NEW_VERSION/" charts/s2-lite-helm/Chart.yaml
-          sed -i "s/^appVersion: \".*\"\$/appVersion: \"$VERSION\"/" charts/s2-lite-helm/Chart.yaml
-          sed -i -E "s|^  digest: \".*\"$|  digest: \"$DIGEST\"|" charts/s2-lite-helm/values.yaml
-          grep -qxF "  digest: \"$DIGEST\"" charts/s2-lite-helm/values.yaml || { echo "could not set image digest"; exit 1; }
-
-      - name: Commit and push
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          git config user.name "$GITHUB_ACTOR"
-          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
-          git add charts/s2-lite-helm/Chart.yaml charts/s2-lite-helm/values.yaml
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Bump s2-lite-helm chart to appVersion $VERSION"
-            git pull --rebase
-            git push
           fi
 
   build_binaries:
@@ -393,6 +312,14 @@ jobs:
           actual=$(jq -r '.manifests[].digest' index.json | sort -u)
           [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "unexpected manifest for $VERSION"; exit 1; }
           echo "digest=$(sha index.json)" >> "$GITHUB_OUTPUT"
+          sha index.json > image-index-digest
+
+      - name: Upload verified index digest
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: image_index_digest
+          path: image-index-digest
+          retention-days: 30 # release-cli-followup reads it
 
   upload_release_artifacts:
     needs: [build_binaries, create_manifest]
@@ -558,77 +485,15 @@ jobs:
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest: $DIGEST" >&2; exit 1; }
           docker buildx imagetools create -t "$REGISTRY/$IMAGE_NAME:latest" "$REGISTRY/$IMAGE_NAME@$DIGEST"
 
-  update_homebrew:
+  dispatch_followup:
+    # Chart and Homebrew updates run on main, where release-pleaze trusts the workflow via OIDC.
     needs: upload_release_artifacts
     if: needs.upload_release_artifacts.outputs.is_latest == 'true'
-    runs-on: ubuntu-22.04
-    environment: release
-    concurrency:
-      group: release-cli-homebrew
-      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Get version
-        id: version
-        uses: SebRollen/toml-action@b1b3628f55fc3a28208d4203ada8b737e9687876 # v1.2.0
-        with:
-          file: cli/Cargo.toml
-          field: package.version
-      - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: '*-*-*'
-      - name: Calculate checksums
-        run: |
-          LINUX_INTEL_SHA256=$(shasum -a 256 x86_64-unknown-linux-gnu/s2-x86_64-unknown-linux-gnu.zip | awk '{print $1}')
-          echo "LINUX_INTEL_SHA256=$LINUX_INTEL_SHA256" >> $GITHUB_ENV
-          LINUX_ARM_SHA256=$(shasum -a 256 aarch64-unknown-linux-gnu/s2-aarch64-unknown-linux-gnu.zip | awk '{print $1}')
-          echo "LINUX_ARM_SHA256=$LINUX_ARM_SHA256" >> $GITHUB_ENV
-          MAC_INTEL_SHA256=$(shasum -a 256 x86_64-apple-darwin/s2-x86_64-apple-darwin.zip | awk '{print $1}')
-          echo "MAC_INTEL_SHA256=$MAC_INTEL_SHA256" >> $GITHUB_ENV
-          MAC_ARM_SHA256=$(shasum -a 256 aarch64-apple-darwin/s2-aarch64-apple-darwin.zip | awk '{print $1}')
-          echo "MAC_ARM_SHA256=$MAC_ARM_SHA256" >> $GITHUB_ENV
-      - name: Generate GitHub token
-        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
-        id: generate-token
-        with:
-          app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
-          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
-          permission-contents: write
-          owner: s2-streamstore
-          repositories: homebrew-s2
-      - name: Checkout homebrew repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          repository: 's2-streamstore/homebrew-s2'
-          token: ${{ steps.generate-token.outputs.token }}
-      - name: Update formula
-        shell: bash
+      - name: Dispatch release-cli-followup
         env:
-          VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          set -euo pipefail
-          CURRENT_BREW_VERSION=$(sed -n 's/^  version "\(.*\)"$/\1/p' s2.rb | head -n1)
-          if [ -n "$CURRENT_BREW_VERSION" ] && [ "$CURRENT_BREW_VERSION" != "$VERSION" ] \
-            && [[ "${CURRENT_BREW_VERSION%%+*}" != *-* ]] \
-            && [ "$(printf '%s\n%s\n' "$CURRENT_BREW_VERSION" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
-            echo "Homebrew formula version ($CURRENT_BREW_VERSION) is already newer than $VERSION; skipping"
-            exit 0
-          fi
-          sed -i.bak "s/^  version \".*\"$/  version \"$VERSION\"/" s2.rb
-          sed -z -i -e "s/[0-9a-f]\\{64\\}/$MAC_INTEL_SHA256/1" s2.rb
-          sed -z -i -e "s/[0-9a-f]\\{64\\}/$MAC_ARM_SHA256/2" s2.rb
-          sed -z -i -e "s/[0-9a-f]\\{64\\}/$LINUX_INTEL_SHA256/3" s2.rb
-          sed -z -i -e "s/[0-9a-f]\\{64\\}/$LINUX_ARM_SHA256/4" s2.rb
-      - name: Push formula
-        run: |
-          git config user.name "$GITHUB_ACTOR"
-          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
-          git add s2.rb
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Update S2 to ${{ steps.version.outputs.value }}"
-            git push
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release-cli-followup.yml -R "$GITHUB_REPOSITORY" --ref main
