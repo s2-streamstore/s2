@@ -43,11 +43,20 @@ jobs:
 
           # Values come from the release-cli run that built this tag (tags are ruleset-protected),
           # not from mutable release assets or GHCR tags.
-          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          # A branch named like the tag would shadow it and run its own workflow file.
+          if branch=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$tag" 2>&1); then
+            echo "a branch named $tag exists; refusing"; exit 1
+          fi
+          grep -q 'HTTP 404' <<<"$branch" || { echo "branch check failed: $branch"; exit 1; }
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
           # Wait for that run: release-cli dispatches this workflow before it finishes.
           for _ in $(seq 60); do
             run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-cli.yml/runs?branch=$tag&per_page=20" \
-              --jq "[.workflow_runs[] | select(.head_branch == \"$tag\" and .head_sha == \"$tag_sha\" and (.event == \"push\" or .event == \"workflow_dispatch\"))][0] // empty | \"\\(.id) \\(.status) \\(.conclusion)\"")
+              --jq "[.workflow_runs[] | select(.head_branch == \"$tag\" and .head_sha == \"$tag_sha\"
+                and .head_repository.full_name == \"$GITHUB_REPOSITORY\"
+                and (.event == \"push\" or .event == \"workflow_dispatch\")
+                and (.status != \"completed\" or .conclusion == \"success\"))][0] // empty
+                | \"\\(.id) \\(.status) \\(.conclusion)\"")
             [ -n "$run" ] || { echo "no release-cli run for $tag"; exit 1; }
             read -r run_id status conclusion <<<"$run"
             [ "$status" = "completed" ] && break
