@@ -1,0 +1,196 @@
+name: release-cli-followup
+
+# Runs on main so release-pleaze trusts it via OIDC; release-cli dispatches it after publishing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cli-followup
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: s2-streamstore/s2
+
+jobs:
+  resolve:
+    name: Resolve latest published CLI release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      digest: ${{ steps.resolve.outputs.digest }}
+      sums: ${{ steps.resolve.outputs.sums }}
+    steps:
+      - name: Resolve version, image digest and checksums
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # No inputs: always reconcile to the highest published stable release.
+          tag=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName --jq '.[].tagName | select(test("^s2-cli-v[0-9]+\\.[0-9]+\\.[0-9]+$"))' | sort -V | tail -n 1)
+          [ -n "$tag" ] || { echo "no published s2-cli release"; exit 1; }
+          version=${tag#s2-cli-v}
+
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS
+          want=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name == "SHA256SUMS") | .digest')
+          [ "$want" = "sha256:$(sha256sum SHA256SUMS | cut -d' ' -f1)" ] || { echo "SHA256SUMS does not match its release digest"; exit 1; }
+          grep -Eq '^[0-9a-f]{64}  s2-[a-z0-9_-]+\.zip$' SHA256SUMS
+          ! grep -Evq '^[0-9a-f]{64}  s2-[a-z0-9_-]+\.zip$' SHA256SUMS || { echo "unexpected SHA256SUMS line"; exit 1; }
+
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:$IMAGE_NAME:pull" | jq -r .token)
+          accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json'
+          curl -fsS -H "Authorization: Bearer $token" -H "Accept: $accept" -o index.json "https://ghcr.io/v2/$IMAGE_NAME/manifests/$version"
+          platforms=$(jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(",")' index.json)
+          [ "$platforms" = "amd64,arm64" ] || { echo "unexpected platforms for $version: $platforms"; exit 1; }
+          digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
+
+          echo "Release $tag, image $digest"
+          {
+            echo "version=$version"
+            echo "digest=$digest"
+            echo "sums=$(base64 -w0 SHA256SUMS)"
+          } >> "$GITHUB_OUTPUT"
+
+  update_helm_chart:
+    needs: resolve
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: generate-token
+        with:
+          client-id: Iv23li4aVgdH7um2KuZj # release-pleaze
+          permission-contents: write
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          ref: main
+          token: ${{ steps.generate-token.outputs.token }}
+
+      - name: Update Helm chart version, appVersion and image digest
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          DIGEST: ${{ needs.resolve.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected version: $VERSION"; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest: $DIGEST"; exit 1; }
+          CURRENT_APP_VERSION=$(sed -n 's/^appVersion: "\(.*\)"$/\1/p' charts/s2-lite-helm/Chart.yaml | head -n1)
+          if [ "$CURRENT_APP_VERSION" = "$VERSION" ] && grep -qxF "  digest: \"$DIGEST\"" charts/s2-lite-helm/values.yaml; then
+            echo "Helm chart already at $VERSION; skipping"
+            exit 0
+          fi
+          if [ -n "$CURRENT_APP_VERSION" ] && [ "$CURRENT_APP_VERSION" != "$VERSION" ] \
+            && [[ "${CURRENT_APP_VERSION%%+*}" != *-* ]] \
+            && [ "$(printf '%s\n%s\n' "$CURRENT_APP_VERSION" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            echo "Helm chart appVersion ($CURRENT_APP_VERSION) is already newer than $VERSION; skipping"
+            exit 0
+          fi
+          CURRENT_VERSION=$(grep '^version:' charts/s2-lite-helm/Chart.yaml | awk '{print $2}')
+          [ -n "$CURRENT_VERSION" ] || { echo "ERROR: Could not read current chart version"; exit 1; }
+          NEW_VERSION=$(echo "$CURRENT_VERSION" | awk -F. '{$NF = $NF + 1; print}' OFS=.)
+          echo "Chart $CURRENT_VERSION -> $NEW_VERSION, appVersion $VERSION"
+          sed -i "s/^version: .*/version: $NEW_VERSION/" charts/s2-lite-helm/Chart.yaml
+          sed -i "s/^appVersion: \".*\"\$/appVersion: \"$VERSION\"/" charts/s2-lite-helm/Chart.yaml
+          sed -i -E "s|^  digest: \".*\"$|  digest: \"$DIGEST\"|" charts/s2-lite-helm/values.yaml
+          grep -qxF "  digest: \"$DIGEST\"" charts/s2-lite-helm/values.yaml || { echo "could not set image digest"; exit 1; }
+
+      - name: Commit and push
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          git add charts/s2-lite-helm/Chart.yaml charts/s2-lite-helm/values.yaml
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Bump s2-lite-helm chart to appVersion $VERSION"
+            git pull --rebase
+            git push
+          fi
+
+  update_homebrew:
+    needs: resolve
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Read checksums
+        env:
+          SUMS: ${{ needs.resolve.outputs.sums }}
+        run: |
+          set -euo pipefail
+          echo "$SUMS" | base64 -d > SHA256SUMS
+          sum() { awk -v f="s2-$1.zip" '$2 == f { print $1 }' SHA256SUMS; }
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            [[ "$(sum "$t")" =~ ^[0-9a-f]{64}$ ]] || { echo "missing checksum for $t"; exit 1; }
+          done
+          {
+            echo "LINUX_INTEL_SHA256=$(sum x86_64-unknown-linux-gnu)"
+            echo "LINUX_ARM_SHA256=$(sum aarch64-unknown-linux-gnu)"
+            echo "MAC_INTEL_SHA256=$(sum x86_64-apple-darwin)"
+            echo "MAC_ARM_SHA256=$(sum aarch64-apple-darwin)"
+          } >> "$GITHUB_ENV"
+          rm SHA256SUMS
+
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: generate-token
+        with:
+          client-id: Iv23li4aVgdH7um2KuZj # release-pleaze
+          permission-contents: write
+          owner: s2-streamstore
+          repositories: homebrew-s2
+
+      - name: Checkout homebrew repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: 's2-streamstore/homebrew-s2'
+          token: ${{ steps.generate-token.outputs.token }}
+
+      - name: Update formula
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected version: $VERSION"; exit 1; }
+          CURRENT_BREW_VERSION=$(sed -n 's/^  version "\(.*\)"$/\1/p' s2.rb | head -n1)
+          if [ -n "$CURRENT_BREW_VERSION" ] && [ "$CURRENT_BREW_VERSION" != "$VERSION" ] \
+            && [[ "${CURRENT_BREW_VERSION%%+*}" != *-* ]] \
+            && [ "$(printf '%s\n%s\n' "$CURRENT_BREW_VERSION" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            echo "Homebrew formula version ($CURRENT_BREW_VERSION) is already newer than $VERSION; skipping"
+            exit 0
+          fi
+          sed -i.bak "s/^  version \".*\"$/  version \"$VERSION\"/" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$MAC_INTEL_SHA256/1" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$MAC_ARM_SHA256/2" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$LINUX_INTEL_SHA256/3" s2.rb
+          sed -z -i -e "s/[0-9a-f]\\{64\\}/$LINUX_ARM_SHA256/4" s2.rb
+          rm -f s2.rb.bak
+
+      - name: Push formula
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          git add s2.rb
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update S2 to $VERSION"
+            git push
+          fi
