@@ -39,10 +39,6 @@ pub enum ErrorCode {
     BadQuery = 7,
     /// The basin is currently being deleted (HTTP 409).
     BasinDeletionPending = 8,
-    /// A basin export change is already pending or too many generations are still unfinished (HTTP
-    /// 409).
-    #[doc(hidden)]
-    BasinExportConflict = 32,
     /// The referenced basin does not exist or is not accessible to the caller's account (HTTP 404).
     BasinNotFound = 9,
     /// The client disconnected or aborted the request before handling completed (HTTP 499).
@@ -123,7 +119,6 @@ impl ErrorCode {
             | Self::StreamNotFound => http::StatusCode::NOT_FOUND,
             Self::RequestTimeout => http::StatusCode::REQUEST_TIMEOUT,
             Self::BasinDeletionPending
-            | Self::BasinExportConflict
             | Self::NetworkPolicyInUse
             | Self::ResourceAlreadyExists
             | Self::StreamDeletionPending
@@ -164,7 +159,6 @@ impl ErrorCode {
             | Self::BadProto
             | Self::BadQuery
             | Self::BasinDeletionPending
-            | Self::BasinExportConflict
             | Self::BasinNotFound
             | Self::ClientHangup
             | Self::DecryptionFailed
@@ -194,7 +188,6 @@ impl ErrorCode {
             | Self::BadProto
             | Self::BadQuery
             | Self::BasinDeletionPending
-            | Self::BasinExportConflict
             | Self::BasinNotFound
             | Self::DecryptionFailed
             | Self::HotServer

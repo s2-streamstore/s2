@@ -24,6 +24,7 @@ use slatedb::{
     object_store::{ObjectStore, ObjectStoreExt, path::Path},
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     format::{self, FormatError, RecordBody, RecordRow, SourceStreamId},
@@ -800,25 +801,37 @@ pub async fn import(
         .store(data_files.len() as u64, Ordering::Relaxed);
 
     let routes = Arc::new(routes);
+    let cancel = CancellationToken::new();
     let (entries_tx, entries_rx) = mpsc::channel(concurrency);
+    let decode_cancel = cancel.clone();
     let decode = async move {
-        futures::stream::iter(data_files)
+        let result = futures::stream::iter(data_files)
             .map(|(data_file, size)| {
-                let (routes, entries_tx) = (routes.clone(), entries_tx.clone());
+                let (routes, entries_tx, cancel) =
+                    (routes.clone(), entries_tx.clone(), decode_cancel.clone());
                 let progress = &progress;
                 async move {
-                    let bytes = get(source, data_file).await?;
-                    tokio::task::spawn_blocking(move || decode_rows(bytes, &routes, &entries_tx))
-                        .await?
-                        .map_err(|error| match error {
-                            DecodeError::Format(source) => ImportError::Object {
-                                key: data_file.to_string(),
-                                source,
-                            },
-                            DecodeError::Records { stream, problem } => {
-                                ImportError::Records { stream, problem }
-                            }
-                        })?;
+                    let bytes = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Ok(()),
+                        res = get(source, data_file) => res?,
+                    };
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        decode_rows(bytes, &routes, &entries_tx, &cancel)
+                    })
+                    .await?
+                    .map_err(|error| match error {
+                        DecodeError::Format(source) => ImportError::Object {
+                            key: data_file.to_string(),
+                            source,
+                        },
+                        DecodeError::Records { stream, problem } => {
+                            ImportError::Records { stream, problem }
+                        }
+                    })?;
                     progress.data_objects_read.fetch_add(1, Ordering::Relaxed);
                     progress.data_bytes_read.fetch_add(size, Ordering::Relaxed);
                     Ok::<(), ImportError>(())
@@ -826,14 +839,30 @@ pub async fn import(
             })
             .buffer_unordered(concurrency)
             .try_collect::<()>()
-            .await
+            .await;
+        if result.is_err() {
+            decode_cancel.cancel();
+        }
+        result
     };
 
     let load_result = async {
-        tokio::try_join!(
+        // Wait for both tasks rather than short-circuiting with `try_join!`: dropping
+        // `load_entries` mid-`db.write(batch)` lets SlateDB apply an already-queued batch after
+        // `cleanup_failed_import` has scanned and cleared `BasinImportPending`.
+        let (decode_res, write_res) = tokio::join!(
             decode,
-            load_entries(db, &mut targets, entries_rx, ttl, &options.progress)
-        )?;
+            load_entries(
+                db,
+                &mut targets,
+                entries_rx,
+                ttl,
+                &options.progress,
+                &cancel
+            )
+        );
+        decode_res?;
+        write_res?;
 
         for target in targets.values() {
             verify_records(db, target).await?;
@@ -1138,9 +1167,13 @@ fn decode_rows(
     bytes: Bytes,
     routes: &HashMap<SourceStreamId, Route>,
     entries: &mpsc::Sender<Vec<Entry>>,
+    cancel: &CancellationToken,
 ) -> Result<(), DecodeError> {
     let batches = format::decode_records(bytes, DECODE_BATCH_ROWS).map_err(DecodeError::Format)?;
     for rows in batches {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let mut batch = Vec::new();
         for row in rows.map_err(DecodeError::Format)? {
             let Some(route) = routes.get(&row.stream_id) else {
@@ -1185,54 +1218,71 @@ async fn load_entries(
     mut entries: mpsc::Receiver<Vec<Entry>>,
     ttl: Ttl,
     progress: &ImportProgress,
+    cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
-    let put_options = PutOptions { ttl };
-    let mut batch = WriteBatch::new();
-    let mut batch_bytes = 0;
-    while let Some(entries) = entries.recv().await {
-        for entry in entries {
-            let Entry {
-                source,
-                position,
-                key,
-                value,
-            } = entry;
-            let target = targets.get_mut(&source).expect("routed to a target");
-            if !target.mark_loaded(position.seq_num) {
-                // Data objects can overlap. Every copy of a position must be the same record.
-                write(db, std::mem::take(&mut batch), batch_bytes).await?;
-                batch_bytes = 0;
-                if db.get(&key).await?.as_ref() != Some(&value) {
-                    return Err(ImportError::Records {
-                        stream: source,
-                        problem: format!(
-                            "seq {}: two copies of the record differ",
-                            position.seq_num
-                        ),
-                    });
-                }
-                progress.duplicate_records.fetch_add(1, Ordering::Relaxed);
-                continue;
+    let result = async {
+        let put_options = PutOptions { ttl };
+        let mut batch = WriteBatch::new();
+        let mut batch_bytes = 0;
+        while let Some(entries) = entries.recv().await {
+            if cancel.is_cancelled() {
+                return Ok(());
             }
-            progress.records.fetch_add(1, Ordering::Relaxed);
-            progress
-                .record_bytes
-                .fetch_add(value.len() as u64, Ordering::Relaxed);
-            batch_bytes += key.len() + value.len();
-            batch.put_with_options(key, value, &put_options);
-            batch.put_with_options(
-                kv::stream_record_timestamp::ser_key(target.stream_id, position),
-                kv::stream_record_timestamp::ser_value(),
-                &put_options,
-            );
-            if batch_bytes >= WRITE_BATCH_BYTES {
-                write(db, std::mem::take(&mut batch), batch_bytes).await?;
-                batch_bytes = 0;
+            for entry in entries {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let Entry {
+                    source,
+                    position,
+                    key,
+                    value,
+                } = entry;
+                let target = targets.get_mut(&source).expect("routed to a target");
+                if !target.mark_loaded(position.seq_num) {
+                    // Data objects can overlap. Every copy of a position must be the same record.
+                    write(db, std::mem::take(&mut batch), batch_bytes).await?;
+                    batch_bytes = 0;
+                    if db.get(&key).await?.as_ref() != Some(&value) {
+                        return Err(ImportError::Records {
+                            stream: source,
+                            problem: format!(
+                                "seq {}: two copies of the record differ",
+                                position.seq_num
+                            ),
+                        });
+                    }
+                    progress.duplicate_records.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                progress.records.fetch_add(1, Ordering::Relaxed);
+                progress
+                    .record_bytes
+                    .fetch_add(value.len() as u64, Ordering::Relaxed);
+                batch_bytes += key.len() + value.len();
+                batch.put_with_options(key, value, &put_options);
+                batch.put_with_options(
+                    kv::stream_record_timestamp::ser_key(target.stream_id, position),
+                    kv::stream_record_timestamp::ser_value(),
+                    &put_options,
+                );
+                if batch_bytes >= WRITE_BATCH_BYTES {
+                    write(db, std::mem::take(&mut batch), batch_bytes).await?;
+                    batch_bytes = 0;
+                }
             }
         }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        write(db, batch, batch_bytes).await?;
+        Ok(())
     }
-    write(db, batch, batch_bytes).await?;
-    Ok(())
+    .await;
+    if result.is_err() {
+        cancel.cancel();
+    }
+    result
 }
 
 /// Checks that the database holds exactly the records of the target's range, in order.
@@ -2280,5 +2330,198 @@ mod tests {
             "{outcomes:?}"
         );
         assert_eq!(report.stats.records, 1);
+
+        // A zero `basin_deleted` seal that contradicts a certified positive checkpoint must be
+        // flagged as inconsistent rather than silently restoring an empty stream.
+        put_obj(
+            &source,
+            &format!("{prefix}/catalog/gen=1/lane=r0/00000001_00000003.parquet"),
+            make_catalog_rows_parquet(&[(id_b, "beta", Some((0, Some("basin_deleted"))))], true),
+        )
+        .await;
+        let contradicted = inspect_with(CatalogMode::Finished, false).await;
+        assert!(
+            contradicted
+                .inconsistencies
+                .iter()
+                .any(|msg| msg.contains(id_b) && msg.contains("sealed at 0")),
+            "{:?}",
+            contradicted.inconsistencies
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_waits_for_inflight_write_batch_before_cleanup() {
+        use bytesize::ByteSize;
+        use s2_common::resources::ProvisionMode;
+
+        use crate::backend::Backend;
+
+        // Build a single data object whose first `DECODE_BATCH_ROWS` rows exceed
+        // `WRITE_BATCH_BYTES` (triggering an async `db.write(batch)` in `load_entries`),
+        // immediately followed by a malformed row in the next decode batch.
+        let id = "00000000000000000000000000000001";
+        let prefix = "p/basin=test-basin";
+        let rel = "data/gen=1/lane=r0/00000001_00000000.parquet";
+        let valid_rows = DECODE_BATCH_ROWS;
+        let total_rows = valid_rows + 1;
+        let body = vec![b'x'; (WRITE_BATCH_BYTES / valid_rows) + 4096];
+        let metered_size = Record::try_from_parts(vec![], Bytes::copy_from_slice(&body))
+            .unwrap()
+            .metered_size() as i32;
+
+        let header_fields = Fields::from(vec![
+            Field::new("name", DataType::Binary, false),
+            Field::new("value", DataType::Binary, false),
+        ]);
+        let headers_field = Arc::new(Field::new(
+            "element",
+            DataType::Struct(header_fields.clone()),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("basin", DataType::Utf8, false),
+            Field::new("generation", DataType::Int64, false),
+            Field::new("stream", DataType::Utf8, false),
+            Field::new("stream_id", DataType::Utf8, false),
+            Field::new("seq_num", DataType::Int64, false),
+            Field::new("timestamp", DataType::Int64, false),
+            Field::new("timestamp_overflow", DataType::Decimal128(20, 0), true),
+            Field::new("kind", DataType::Utf8, false),
+            Field::new("headers", DataType::List(headers_field.clone()), true),
+            Field::new("body", DataType::Binary, true),
+            Field::new("ciphertext", DataType::Binary, true),
+            Field::new("metered_size", DataType::Int32, false),
+        ]));
+        let mut headers = ListBuilder::new(StructBuilder::new(
+            header_fields,
+            vec![
+                Box::new(BinaryBuilder::new()),
+                Box::new(BinaryBuilder::new()),
+            ],
+        ))
+        .with_field(headers_field);
+        for _ in 0..total_rows {
+            headers.append(true);
+        }
+        let mut names = vec!["stream1"; valid_rows];
+        names.push("wrong-name");
+        let seqs: Vec<i64> = (0..total_rows as i64).collect();
+        let timestamps: Vec<i64> = (1000..1000 + total_rows as i64).collect();
+        let bodies: Vec<Option<&[u8]>> = vec![Some(body.as_slice()); total_rows];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["test-basin"; total_rows])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1; total_rows])),
+                Arc::new(StringArray::from(names)),
+                Arc::new(StringArray::from(vec![id; total_rows])),
+                Arc::new(Int64Array::from(seqs)),
+                Arc::new(Int64Array::from(timestamps)),
+                Arc::new(
+                    Decimal128Array::from(vec![Option::<i128>::None; total_rows])
+                        .with_precision_and_scale(20, 0)
+                        .unwrap(),
+                ),
+                Arc::new(StringArray::from(vec!["envelope"; total_rows])),
+                Arc::new(headers.finish()),
+                Arc::new(BinaryArray::from_opt_vec(bodies)),
+                Arc::new(BinaryArray::from_opt_vec(vec![None; total_rows])),
+                Arc::new(Int32Array::from(vec![metered_size; total_rows])),
+            ],
+        )
+        .unwrap();
+        let bad_data = write_parquet(schema, &batch);
+
+        let source = InMemory::new();
+        put_obj(
+            &source,
+            &format!("{prefix}/config/gen=1/fffffffe_rev=1.json"),
+            Bytes::from_static(
+                br#"{"format_version":1,"generation":1,"basin":"test-basin","revision":1,"observed_at":"2026-12-18T00:00:00Z","config":{}}"#,
+            ),
+        )
+        .await;
+        put_obj(
+            &source,
+            &format!("{prefix}/catalog/gen=1/lane=r0/00000001_00000000.parquet"),
+            make_catalog_parquet(&[(id, "stream1")]),
+        )
+        .await;
+        put_obj(
+            &source,
+            &format!("{prefix}/checkpoints/gen=1/lane=r0/00000001_00000000.parquet"),
+            make_checkpoint_parquet(
+                id,
+                "stream1",
+                total_rows as i64,
+                1000 + total_rows as i64 - 1,
+                rel,
+            ),
+        )
+        .await;
+        put_obj(&source, &format!("{prefix}/{rel}"), bad_data).await;
+
+        let basin = BasinName::from_str("test-basin").unwrap();
+        let stream = StreamName::from_str("stream1").unwrap();
+        for _ in 0..3 {
+            let db_store = Arc::new(InMemory::new());
+            let db = slatedb::Db::builder("", db_store.clone())
+                .build()
+                .await
+                .unwrap();
+            let err = import(
+                &db,
+                &source,
+                prefix,
+                1,
+                ImportOptions {
+                    mode: CatalogMode::Unconfirmed,
+                    basin: None,
+                    stream_filter: StreamFilter::default(),
+                    apply_basin_deletion: false,
+                    data_concurrency: 4,
+                    retention: None,
+                    progress: Default::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ImportError::Records { .. }), "{err:?}");
+
+            // No orphaned record keys or pending marker may survive rollback; recreating the basin
+            // and stream fresh and checking tail must succeed with `StreamPosition::MIN`.
+            let backend = Backend::new(db, ByteSize::mib(10));
+            backend
+                .provision_basin(
+                    basin.clone(),
+                    BasinConfig::default(),
+                    ProvisionMode::CreateOnly {
+                        request_token: None,
+                    },
+                )
+                .await
+                .unwrap();
+            backend
+                .provision_stream(
+                    basin.clone(),
+                    stream.clone(),
+                    OptionalStreamConfig::default(),
+                    ProvisionMode::CreateOnly {
+                        request_token: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let tail = backend
+                .open_for_check_tail(&basin, &stream, OptionalStreamConfig::default())
+                .await
+                .unwrap()
+                .check_tail()
+                .await
+                .unwrap();
+            assert_eq!(tail, StreamPosition::MIN);
+            backend.close().await.unwrap();
+        }
     }
 }
