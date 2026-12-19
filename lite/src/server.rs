@@ -1106,7 +1106,13 @@ async fn s3_builder(profile: Option<&str>) -> object_store::aws::AmazonS3Builder
         Some(profile) => s3_builder_for_profile(profile, None).await,
         None => {
             let builder = object_store::aws::AmazonS3Builder::from_env();
-            let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+            // Override `retry_config` so `AWS_RETRY_MODE=legacy` or `retry_mode = legacy` in
+            // `~/.aws/config` does not panic inside `aws_config` (S3 retries are owned by
+            // `object_store`).
+            let aws_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .retry_config(aws_config::retry::RetryConfig::standard())
+                .load()
+                .await;
 
             let static_credentials = match (
                 std::env::var_os("AWS_ACCESS_KEY_ID").and_then(|s| s.into_string().ok()),
@@ -1128,54 +1134,125 @@ async fn s3_builder(profile: Option<&str>) -> object_store::aws::AmazonS3Builder
     }
 }
 
+/// Builds an isolated environment for a named AWS profile: forwards only host config-file /
+/// home-directory locators (so `~/.aws/{config,credentials,sso/cache}` and `AWS_CONFIG_FILE`
+/// still work) and strips all ambient credential, region, endpoint, and retry variables so
+/// neither S3 nor inner STS/SSO clients (e.g. `AssumeRole`) can inherit them.
+fn profile_isolated_env(
+    base_env: &aws_types::os_shim_internal::Env,
+    allow_imds: bool,
+) -> aws_types::os_shim_internal::Env {
+    const FORWARDED: &[&str] = &[
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+    ];
+    let mut vars: std::collections::HashMap<String, String> = FORWARDED
+        .iter()
+        .filter_map(|key| base_env.get(key).ok().map(|val| ((*key).to_owned(), val)))
+        .collect();
+    if !allow_imds {
+        vars.insert("AWS_EC2_METADATA_DISABLED".to_owned(), "true".to_owned());
+    }
+    aws_types::os_shim_internal::Env::from(vars)
+}
+
+#[allow(deprecated)]
+async fn profile_chain_uses_imds(
+    profile: &str,
+    profile_files: Option<&aws_config::profile::profile_file::ProfileFiles>,
+    env: &aws_types::os_shim_internal::Env,
+) -> bool {
+    let default_files = aws_config::profile::profile_file::ProfileFiles::default();
+    let files = profile_files.unwrap_or(&default_files);
+    let Ok(profile_set) = aws_config::profile::load(
+        &aws_types::os_shim_internal::Fs::real(),
+        env,
+        files,
+        Some(profile.to_owned().into()),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut current = Some(profile);
+    while let Some(name) = current {
+        if !visited.insert(name) {
+            break;
+        }
+        let Some(prof) = profile_set.get_profile(name) else {
+            break;
+        };
+        if prof
+            .get("credential_source")
+            .is_some_and(|src| src.eq_ignore_ascii_case("Ec2InstanceMetadata"))
+        {
+            return true;
+        }
+        current = prof.get("source_profile");
+    }
+    false
+}
+
+#[allow(deprecated)]
+async fn load_profile_sdk_config(
+    profile: &str,
+    profile_files: Option<aws_config::profile::profile_file::ProfileFiles>,
+    base_env: aws_types::os_shim_internal::Env,
+) -> aws_config::SdkConfig {
+    let probe_env = profile_isolated_env(&base_env, false);
+    let allow_imds = profile_chain_uses_imds(profile, profile_files.as_ref(), &probe_env).await;
+    let isolated_env = if allow_imds {
+        profile_isolated_env(&base_env, true)
+    } else {
+        probe_env
+    };
+
+    // Pin `retry_config` to `standard` so `retry_mode = legacy` in `~/.aws/config` never panics,
+    // and pass `isolated_env` so S3, region resolution, and inner AssumeRole/SSO clients cannot
+    // inherit ambient `AWS_*` env vars (`AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_STS`, etc.).
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .env(isolated_env)
+        .retry_config(aws_config::retry::RetryConfig::standard())
+        .profile_name(profile);
+    if let Some(files) = profile_files {
+        loader = loader.profile_files(files);
+    }
+    loader.load().await
+}
+
 /// Builds an S3 client strictly from a named AWS profile without reading ambient
 /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`,
-/// `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, or `AWS_ENDPOINT_URL_S3` environment variables.
+/// `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL_STS`,
+/// or `AWS_RETRY_MODE` environment variables.
 #[allow(deprecated)]
 async fn s3_builder_for_profile(
     profile: &str,
     profile_files: Option<aws_config::profile::profile_file::ProfileFiles>,
 ) -> object_store::aws::AmazonS3Builder {
-    use aws_config::meta::region::ProvideRegion as _;
+    s3_builder_for_profile_with_env(
+        profile,
+        profile_files,
+        aws_types::os_shim_internal::Env::real(),
+    )
+    .await
+}
 
-    let build_region_provider = || {
-        let mut builder =
-            aws_config::profile::ProfileFileRegionProvider::builder().profile_name(profile);
-        if let Some(files) = profile_files.clone() {
-            builder = builder.profile_files(files);
-        }
-        builder.build()
-    };
-    let region = build_region_provider().region().await;
-
-    let provider_config = aws_config::provider_config::ProviderConfig::without_region()
-        .with_behavior_version(Some(aws_config::BehaviorVersion::latest()))
-        .with_region(region.clone());
-    let mut creds_builder = aws_config::profile::ProfileFileCredentialsProvider::builder()
-        .configure(&provider_config)
-        .profile_name(profile);
-    if let Some(files) = profile_files.clone() {
-        creds_builder = creds_builder.profile_files(files);
-    }
-    let credentials_provider =
-        aws_credential_types::provider::SharedCredentialsProvider::new(creds_builder.build());
-
-    // Resolve the profile's S3/global `endpoint_url` via AWS's official profile parser.
-    // Using an env key containing `=` guarantees `EnvConfigValue` never matches ambient
-    // `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_S3`, while still reading `[services]` S3
-    // `endpoint_url` and profile-level `endpoint_url` from the selected profile.
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .profile_name(profile)
-        .region(build_region_provider())
-        .credentials_provider(credentials_provider.clone());
-    if let Some(files) = profile_files {
-        loader = loader.profile_files(files);
-    }
-    let sdk_config = loader.load().await;
+#[allow(deprecated)]
+async fn s3_builder_for_profile_with_env(
+    profile: &str,
+    profile_files: Option<aws_config::profile::profile_file::ProfileFiles>,
+    base_env: aws_types::os_shim_internal::Env,
+) -> object_store::aws::AmazonS3Builder {
+    let sdk_config = load_profile_sdk_config(profile, profile_files, base_env).await;
     let endpoint_key = aws_types::service_config::ServiceConfigKey::builder()
         .service_id("s3")
         .profile("endpoint_url")
-        .env("=")
+        .env("AWS_ENDPOINT_URL")
         .build()
         .expect("ServiceConfigKey fields are all set");
     let endpoint = sdk_config
@@ -1189,15 +1266,18 @@ async fn s3_builder_for_profile(
         }
         builder = builder.with_endpoint(endpoint);
     }
-    if let Some(region) = region {
+    if let Some(region) = sdk_config.region() {
         info!(profile, region = region.as_ref());
         builder = builder.with_region(region.to_string());
     }
-    info!(profile, "using profile credentials provider");
-    builder.with_credentials(Arc::new(S3CredentialProvider {
-        aws: credentials_provider,
-        cache: tokio::sync::Mutex::new(None),
-    }))
+    if let Some(credentials_provider) = sdk_config.credentials_provider() {
+        info!(profile, "using profile credentials provider");
+        builder = builder.with_credentials(Arc::new(S3CredentialProvider {
+            aws: credentials_provider,
+            cache: tokio::sync::Mutex::new(None),
+        }));
+    }
+    builder
 }
 
 fn apply_aws_config(
@@ -1930,7 +2010,50 @@ mod tests {
     #[tokio::test]
     #[allow(deprecated)]
     async fn profile_s3_builder_uses_named_profile_config_and_credentials() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
         use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
+        use aws_credential_types::provider::ProvideCredentials as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Trap listener set in ambient `AWS_ENDPOINT_URL` / `AWS_ENDPOINT_URL_STS` /
+        // `AWS_ENDPOINT_URL_S3`: no request from the isolated profile builder (including
+        // `AssumeRole` STS calls) may ever reach it.
+        let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_url = format!("http://{}", trap_listener.local_addr().unwrap());
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_hits_bg = trap_hits.clone();
+        let trap_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = trap_listener.accept().await {
+                trap_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        // Profile-configured STS mock for `[profile assumed]`.
+        let sts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sts_url = format!("http://{}", sts_listener.local_addr().unwrap());
+        let sts_hits = Arc::new(AtomicUsize::new(0));
+        let sts_hits_bg = sts_hits.clone();
+        let sts_task = tokio::spawn(async move {
+            let body = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIAASSUMEDKEY</AccessKeyId><SecretAccessKey>assumedsecret</SecretAccessKey><SessionToken>assumedtoken</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut sock, _)) = sts_listener.accept().await {
+                sts_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
 
         let dir = std::env::temp_dir().join(format!("s2-lite-aws-prof-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1938,11 +2061,15 @@ mod tests {
         let creds_path = dir.join("credentials");
         std::fs::write(
             &config_path,
-            "[default]\nregion = us-east-1\nendpoint_url = http://127.0.0.1:9000\n\n\
-             [profile export-ro] # trailing comment\nregion = eu-west-1\nservices = export-s3\n\n\
-             [profile writer] # main\nregion = us-west-2\nendpoint_url = http://127.0.0.1:9001\n\n\
-             [profile reader]\nregion = ap-northeast-1\n\n\
-             [services export-s3]\ns3 =\n  endpoint_url = http://127.0.0.1:9999\n",
+            format!(
+                "[default]\nregion = us-east-1\nendpoint_url = http://127.0.0.1:9000\n\n\
+                 [profile export-ro] # trailing comment\nregion = eu-west-1\nretry_mode = legacy\nservices = export-s3\n\n\
+                 [profile writer] # main\nregion = us-west-2\nendpoint_url = http://127.0.0.1:9001\n\n\
+                 [profile reader]\nregion = ap-northeast-1\n\n\
+                 [profile assumed]\nregion = us-east-1\nretry_mode = legacy\nrole_arn = arn:aws:iam::123456789012:role/demo\nsource_profile = writer\nservices = assumed-sts\n\n\
+                 [services export-s3]\ns3 =\n  endpoint_url = http://127.0.0.1:9999\n\n\
+                 [services assumed-sts]\nsts =\n  endpoint_url = {sts_url}\n"
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -1954,11 +2081,28 @@ mod tests {
         )
         .unwrap();
 
+        let polluted_env = aws_types::os_shim_internal::Env::from_slice(&[
+            ("AWS_ENDPOINT_URL", &trap_url),
+            ("AWS_ENDPOINT_URL_S3", &trap_url),
+            ("AWS_ENDPOINT_URL_STS", &trap_url),
+            ("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true"),
+            ("AWS_ACCESS_KEY_ID", "AMBIENTWRONG"),
+            ("AWS_SECRET_ACCESS_KEY", "AMBIENTSECRET"),
+            ("AWS_REGION", "us-gov-west-1"),
+            ("AWS_DEFAULT_REGION", "us-gov-west-1"),
+            ("AWS_RETRY_MODE", "legacy"),
+        ]);
+
         let files = ProfileFiles::builder()
             .with_file(ProfileFileKind::Config, &config_path)
             .with_file(ProfileFileKind::Credentials, &creds_path)
             .build();
-        let builder = super::s3_builder_for_profile("export-ro", Some(files.clone())).await;
+        let builder = super::s3_builder_for_profile_with_env(
+            "export-ro",
+            Some(files.clone()),
+            polluted_env.clone(),
+        )
+        .await;
         assert_eq!(
             builder
                 .get_config_value(&AmazonS3ConfigKey::Region)
@@ -1979,15 +2123,25 @@ mod tests {
         );
 
         // Trailing comments on a preceding section header must not leak its endpoint into another
-        // profile.
-        let writer = super::s3_builder_for_profile("writer", Some(files.clone())).await;
+        // profile, and ambient `AWS_*` vars must not override the named profile.
+        let writer = super::s3_builder_for_profile_with_env(
+            "writer",
+            Some(files.clone()),
+            polluted_env.clone(),
+        )
+        .await;
         assert_eq!(
             writer
                 .get_config_value(&AmazonS3ConfigKey::Endpoint)
                 .as_deref(),
             Some("http://127.0.0.1:9001")
         );
-        let reader = super::s3_builder_for_profile("reader", Some(files)).await;
+        let reader = super::s3_builder_for_profile_with_env(
+            "reader",
+            Some(files.clone()),
+            polluted_env.clone(),
+        )
+        .await;
         assert_eq!(
             reader
                 .get_config_value(&AmazonS3ConfigKey::Region)
@@ -1996,6 +2150,22 @@ mod tests {
         );
         assert_eq!(reader.get_config_value(&AmazonS3ConfigKey::Endpoint), None);
 
+        // `AssumeRole` in a named profile must not inherit ambient `AWS_ENDPOINT_URL` /
+        // `AWS_ENDPOINT_URL_STS`, nor panic when `retry_mode = legacy` is set in env or config.
+        let assumed_cfg =
+            super::load_profile_sdk_config("assumed", Some(files), polluted_env).await;
+        let creds = assumed_cfg
+            .credentials_provider()
+            .expect("profile credentials provider")
+            .provide_credentials()
+            .await
+            .expect("assume_role via profile STS endpoint");
+        assert_eq!(creds.access_key_id(), "ASIAASSUMEDKEY");
+        assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sts_hits.load(Ordering::SeqCst), 1);
+
+        trap_task.abort();
+        sts_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

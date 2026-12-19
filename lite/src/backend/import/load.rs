@@ -2554,6 +2554,53 @@ mod tests {
             "{:?}",
             contradicted.inconsistencies
         );
+
+        // A `basin_deleted` seal lower than a recorded `stop_target` is an inconsistency rather
+        // than silently overriding the higher stop target.
+        let mut index = ArchiveIndex::default();
+        index
+            .config_keys
+            .insert("config/gen=1/00000001.json".into());
+        let sid = SourceStreamId::from(id_b);
+        index.catalog.insert(
+            "catalog/gen=1/lane=r0/00000001_00000000.parquet".into(),
+            vec![
+                format::CatalogRow {
+                    stream_id: sid.clone(),
+                    stream_name: "beta".into(),
+                    name_incarnation: 0,
+                    event: format::CatalogEvent::Stop { stop_target: ..5 },
+                    cipher: None,
+                    created_at: 0,
+                    config_version: 1,
+                    config_json: "{}".into(),
+                    has_data: true,
+                },
+                format::CatalogRow {
+                    stream_id: sid,
+                    stream_name: "beta".into(),
+                    name_incarnation: 0,
+                    event: format::CatalogEvent::Deleted {
+                        seal_point: 1,
+                        reason: Some(format::DeletionReason::BasinDeleted),
+                    },
+                    cipher: None,
+                    created_at: 0,
+                    config_version: 1,
+                    config_json: "{}".into(),
+                    has_data: true,
+                },
+            ],
+        );
+        let plan = plan::plan(CatalogMode::Finished, &index, false);
+        assert!(
+            plan.inconsistencies
+                .iter()
+                .any(|msg| msg.contains(id_b) && msg.contains("stop target 5 exceeds seal at 1")),
+            "{:?}",
+            plan.inconsistencies
+        );
+        assert!(matches!(plan.streams[0].state, StreamState::Pending(_)));
     }
 
     #[tokio::test]
