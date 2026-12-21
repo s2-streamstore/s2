@@ -101,7 +101,7 @@ fn main() -> eyre::Result<()> {
             let (history_tx, mut history_rx) = tokio::sync::mpsc::unbounded_channel();
             sim.client(
                 "workload",
-                scenarios::linearizable::workload(config, history_tx),
+                scenarios::linearizable::workload(config, history_tx, args.seed),
             );
             run(sim)?;
             let path = history::save(&mut history_rx, args.seed)?;
