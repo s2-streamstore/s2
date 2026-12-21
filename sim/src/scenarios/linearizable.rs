@@ -17,6 +17,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use s2_verification::history::{
     LabeledEvent, client, fencing_token_client, final_read, match_seq_num_client,
 };
@@ -37,12 +38,14 @@ pub struct Config {
 pub async fn workload(
     config: Config,
     history_tx: UnboundedSender<LabeledEvent>,
+    seed: u64,
 ) -> turmoil::Result {
     let stream = super::provision_stream().await.map_err(|e| e.to_string())?;
     info!(basin = super::BASIN, stream = super::STREAM, "provisioned");
 
     let client_ids = Arc::new(AtomicU64::new(0));
     let op_ids = Arc::new(AtomicU64::new(0));
+    let mut rng = StdRng::seed_from_u64(seed);
 
     let mut tasks = Vec::new();
     for i in 0..config.clients {
@@ -51,11 +54,22 @@ pub async fn workload(
         let op_ids = op_ids.clone();
         let history_tx = history_tx.clone();
         let num_ops = config.ops_per_client;
+        let client_rng = StdRng::seed_from_u64(rng.next_u64());
         tasks.push(tokio::spawn(async move {
             let deferred = match i % 3 {
-                0 => client(num_ops, stream, client_ids, op_ids, history_tx).await,
-                1 => match_seq_num_client(num_ops, stream, client_ids, op_ids, history_tx).await,
-                _ => fencing_token_client(num_ops, stream, client_ids, op_ids, history_tx).await,
+                0 => client(num_ops, stream, client_ids, op_ids, history_tx, client_rng).await,
+                1 => {
+                    match_seq_num_client(
+                        num_ops, stream, client_ids, op_ids, history_tx, client_rng,
+                    )
+                    .await
+                }
+                _ => {
+                    fencing_token_client(
+                        num_ops, stream, client_ids, op_ids, history_tx, client_rng,
+                    )
+                    .await
+                }
             }
             .map_err(|e| e.to_string())?;
             info!(task = i, deferred = deferred.len(), "client workflow done");

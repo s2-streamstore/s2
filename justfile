@@ -72,8 +72,8 @@ lite *args:
 
 # Run the s2-lite deterministic simulation (e.g. `just sim smoke --seed 42`,
 # `just sim linearizable --seed 42 --clients 3 --ops-per-client 100`)
-# The simulator lives in its own workspace (sim/) to isolate its patched
-# dependencies (getrandom fork, etc.) from the main workspace.
+# The simulator lives in its own workspace (sim/) to isolate its simulation
+# dependencies (turmoil, mad-turmoil, s2-verification, etc.) from the main workspace.
 # tokio_unstable is required so turmoil can seed tokio's internal RNG.
 sim *args:
     RUSTFLAGS="--cfg tokio_unstable" cargo run --locked --manifest-path sim/Cargo.toml --profile sim -- {{args}}
