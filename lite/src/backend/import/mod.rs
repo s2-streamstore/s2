@@ -7,7 +7,7 @@ pub mod format;
 mod load;
 pub mod plan;
 
-pub use format::FormatError;
+pub use format::{DeliveredObjectCounts, FormatError, GenerationDeliveredProof};
 pub use load::{
     DEFAULT_DATA_CONCURRENCY, ImportError, ImportOptions, ImportProgress, ImportReport,
     ImportStats, InspectOptions, InspectReport, InspectStats, InspectStreamReport,

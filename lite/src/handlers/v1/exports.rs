@@ -1,7 +1,7 @@
 use axum::extract::{FromRequest, Path, State};
 use http::StatusCode;
 use s2_api::{data::Json, v1 as v1t};
-use s2_common::basin::BasinName;
+use s2_common::{basin::BasinName, export::ExportName};
 
 use crate::{backend::Backend, handlers::v1::error::ServiceError};
 
@@ -9,6 +9,7 @@ pub fn router() -> axum::Router<Backend> {
     use axum::routing::{delete, get, put};
     axum::Router::new()
         .route(super::paths::exports::SETUP, get(get_export_setup))
+        .route(super::paths::exports::LIST, get(list_exports))
         .route(super::paths::exports::GET, get(get_export))
         .route(super::paths::exports::CONFIGURE, put(configure_export))
         .route(super::paths::exports::DISABLE, delete(disable_export))
@@ -19,6 +20,13 @@ pub fn router() -> axum::Router<Backend> {
 pub struct BasinArgs {
     #[from_request(via(Path))]
     _basin: BasinName,
+}
+
+#[derive(FromRequest)]
+#[from_request(rejection(ServiceError))]
+pub struct BasinExportArgs {
+    #[from_request(via(Path))]
+    _path: (BasinName, ExportName),
 }
 
 /// Get what is needed to set up an export of the basin.
@@ -48,7 +56,34 @@ pub async fn get_export_setup(
     Err(ServiceError::NotImplemented)
 }
 
-/// Get the basin's export.
+/// List the basin's named exports and their generations.
+#[cfg_attr(feature = "utoipa", utoipa::path(
+    get,
+    path = super::paths::exports::LIST,
+    tag = super::paths::exports::TAG,
+    responses(
+        (status = StatusCode::OK, body = v1t::export::ListExportsResponse),
+        (status = StatusCode::BAD_REQUEST, body = v1t::error::ErrorInfo),
+        (status = StatusCode::FORBIDDEN, body = v1t::error::ErrorInfo),
+        (status = StatusCode::NOT_FOUND, body = v1t::error::ErrorInfo),
+        (status = StatusCode::REQUEST_TIMEOUT, body = v1t::error::ErrorInfo),
+        (
+            status = StatusCode::TOO_MANY_REQUESTS,
+            description = "Rate limit exceeded (`rate_limited`).",
+            body = v1t::error::ErrorInfo,
+            headers(("retry-after-ms" = u64, description = "Milliseconds to wait before retrying.")),
+        ),
+    ),
+    params(v1t::BasinNamePathSegment),
+))]
+pub async fn list_exports(
+    State(_backend): State<Backend>,
+    BasinArgs { .. }: BasinArgs,
+) -> Result<Json<v1t::export::ListExportsResponse>, ServiceError> {
+    Err(ServiceError::NotImplemented)
+}
+
+/// Get a named export on the basin.
 #[cfg_attr(feature = "utoipa", utoipa::path(
     get,
     path = super::paths::exports::GET,
@@ -66,11 +101,11 @@ pub async fn get_export_setup(
             headers(("retry-after-ms" = u64, description = "Milliseconds to wait before retrying.")),
         ),
     ),
-    params(v1t::BasinNamePathSegment),
+    params(v1t::BasinNamePathSegment, v1t::export::ExportNamePathSegment),
 ))]
 pub async fn get_export(
     State(_backend): State<Backend>,
-    BasinArgs { .. }: BasinArgs,
+    BasinExportArgs { .. }: BasinExportArgs,
 ) -> Result<Json<v1t::export::ExportInfo>, ServiceError> {
     Err(ServiceError::NotImplemented)
 }
@@ -79,7 +114,7 @@ pub async fn get_export(
 #[from_request(rejection(ServiceError))]
 pub struct ConfigureArgs {
     #[from_request(via(Path))]
-    _basin: BasinName,
+    _path: (BasinName, ExportName),
     #[from_request(via(Json))]
     _request: v1t::export::ConfigureExportRequest,
 }
@@ -125,7 +160,7 @@ pub struct ConfigureArgs {
             body = v1t::error::ErrorInfo,
         ),
     ),
-    params(v1t::BasinNamePathSegment),
+    params(v1t::BasinNamePathSegment, v1t::export::ExportNamePathSegment),
 ))]
 pub async fn configure_export(
     State(_backend): State<Backend>,
@@ -157,11 +192,11 @@ pub async fn configure_export(
             body = v1t::error::ErrorInfo,
         ),
     ),
-    params(v1t::BasinNamePathSegment),
+    params(v1t::BasinNamePathSegment, v1t::export::ExportNamePathSegment),
 ))]
 pub async fn disable_export(
     State(_backend): State<Backend>,
-    BasinArgs { .. }: BasinArgs,
+    BasinExportArgs { .. }: BasinExportArgs,
 ) -> Result<StatusCode, ServiceError> {
     Err(ServiceError::NotImplemented)
 }

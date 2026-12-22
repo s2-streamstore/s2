@@ -33,6 +33,9 @@ pub use s2_common::access::AccessTokenId;
 /// **Note:** It must be globally unique and between 8 and 48 bytes in length. It can only
 /// comprise lowercase letters, numbers, and hyphens. It cannot begin or end with a hyphen.
 pub use s2_common::basin::BasinName;
+#[doc(hidden)]
+#[cfg(feature = "_hidden")]
+pub use s2_common::export::ExportName;
 /// Location name.
 ///
 /// **Note:** It must be between 1 and 64 characters in length and can only comprise ASCII

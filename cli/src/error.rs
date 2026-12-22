@@ -170,6 +170,7 @@ pub enum OpKind {
     GetBasinConfig,
     ReconfigureBasin,
     GetBasinExportSetup,
+    ListBasinExports,
     GetBasinExport,
     ConfigureBasinExport,
     DisableBasinExport,

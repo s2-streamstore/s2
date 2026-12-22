@@ -463,53 +463,77 @@ impl S2 {
             .await
     }
 
-    /// Get a basin's export generations.
+    /// List a basin's named exports and their generations.
     #[doc(hidden)]
     #[cfg(feature = "_hidden")]
-    pub async fn get_basin_export(
+    pub async fn list_basin_exports(
         &self,
-        name: BasinName,
-    ) -> Result<api::export::ExportInfo, RequestError> {
+        basin: BasinName,
+    ) -> Result<api::export::ListExportsResponse, RequestError> {
         self.base
             .unary(
-                self.get(crate::api::basin_export_path(&name)).build(),
-                OpScope::basin("get_basin_export", &name, true),
+                self.get(crate::api::basin_exports_path(&basin)).build(),
+                OpScope::basin("list_basin_exports", &basin, true),
             )
             .send_json()
             .await
     }
 
-    /// Configure or switch a basin's export destination.
+    /// Get a named export's generations on a basin.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn get_basin_export(
+        &self,
+        basin: BasinName,
+        name: api::export::ExportName,
+    ) -> Result<api::export::ExportInfo, RequestError> {
+        self.base
+            .unary(
+                self.get(crate::api::basin_export_path(&basin, &name))
+                    .build(),
+                OpScope::basin("get_basin_export", &basin, true),
+            )
+            .send_json()
+            .await
+    }
+
+    /// Configure or switch a named export's destination on a basin.
     #[doc(hidden)]
     #[cfg(feature = "_hidden")]
     pub async fn configure_basin_export(
         &self,
-        name: BasinName,
+        basin: BasinName,
+        name: api::export::ExportName,
         request: api::export::ConfigureExportRequest,
     ) -> Result<api::export::ExportGenerationInfo, RequestError> {
         // Cloud waits up to 15s for the destination validation probe before returning 202.
         const VALIDATION_WAIT: Duration = Duration::from_secs(15);
         self.base
             .unary(
-                self.put(crate::api::basin_export_path(&name))
+                self.put(crate::api::basin_export_path(&basin, &name))
                     .timeout(self.base.request_timeout().saturating_add(VALIDATION_WAIT))
                     .json(&request)
                     .build(),
-                OpScope::basin("configure_basin_export", &name, false),
+                OpScope::basin("configure_basin_export", &basin, false),
             )
             .definite_retries_only()
             .send_json()
             .await
     }
 
-    /// Stop exporting a basin and drain pending files.
+    /// Stop a named export on a basin and drain pending files.
     #[doc(hidden)]
     #[cfg(feature = "_hidden")]
-    pub async fn disable_basin_export(&self, name: BasinName) -> Result<(), RequestError> {
+    pub async fn disable_basin_export(
+        &self,
+        basin: BasinName,
+        name: api::export::ExportName,
+    ) -> Result<(), RequestError> {
         self.base
             .unary(
-                self.delete(crate::api::basin_export_path(&name)).build(),
-                OpScope::basin("disable_basin_export", &name, false),
+                self.delete(crate::api::basin_export_path(&basin, &name))
+                    .build(),
+                OpScope::basin("disable_basin_export", &basin, false),
             )
             .send_empty()
             .await

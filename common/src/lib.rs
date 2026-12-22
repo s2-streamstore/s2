@@ -7,6 +7,8 @@ pub mod caps;
 pub mod config;
 pub mod deep_size;
 pub mod encryption;
+#[doc(hidden)]
+pub mod export;
 pub mod http;
 pub mod location;
 pub mod maybe;

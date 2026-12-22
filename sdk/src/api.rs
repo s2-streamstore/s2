@@ -113,13 +113,22 @@ pub(crate) fn basin_path(name: &BasinName) -> String {
 }
 
 #[cfg(feature = "_hidden")]
-pub(crate) fn basin_export_path(name: &BasinName) -> String {
-    format!("{}/export", basin_path(name))
+pub(crate) fn basin_export_setup_path(name: &BasinName) -> String {
+    format!("{}/export/setup", basin_path(name))
 }
 
 #[cfg(feature = "_hidden")]
-pub(crate) fn basin_export_setup_path(name: &BasinName) -> String {
-    format!("{}/export/setup", basin_path(name))
+pub(crate) fn basin_exports_path(name: &BasinName) -> String {
+    format!("{}/exports", basin_path(name))
+}
+
+#[cfg(feature = "_hidden")]
+pub(crate) fn basin_export_path(basin: &BasinName, name: &s2_common::export::ExportName) -> String {
+    format!(
+        "{}/exports/{}",
+        basin_path(basin),
+        urlencoding::encode(name)
+    )
 }
 
 pub(crate) fn stream_path(name: &StreamName) -> String {

@@ -27,7 +27,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    format::{self, FormatError, RecordBody, RecordRow, SourceStreamId},
+    format::{
+        self, BasinConfigSnapshot, FormatError, GenerationDeliveredProof, RecordBody, RecordRow,
+        SourceStreamId,
+    },
     plan::{
         self, ArchiveIndex, CatalogMode, DeletedStreams, RestorePoint, StreamPlan, StreamState,
     },
@@ -75,8 +78,14 @@ impl StreamFilter {
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
-    /// Whether the exporting service reported the generation as delivered.
-    pub mode: CatalogMode,
+    /// Whether to validate the generation as delivered (`Some(CatalogMode::Finished)`), treat
+    /// it as possibly incomplete (`Some(CatalogMode::Unconfirmed)`), or auto-detect from
+    /// `status/gen=<gen>/delivered.json` (`None`, default).
+    ///
+    /// When `None` or `Some(CatalogMode::Finished)`, `status/gen=<gen>/delivered.json` is
+    /// checked before listing the generation; if present, its metadata and per-lane object
+    /// counts are verified against the listing and finished-mode checks apply.
+    pub mode: Option<CatalogMode>,
     /// Name of the basin to create. Defaults to the exported basin's name.
     pub basin: Option<BasinName>,
     /// Restricts which streams are restored (and which data objects are fetched).
@@ -106,7 +115,7 @@ pub struct ImportOptions {
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
-            mode: CatalogMode::Unconfirmed,
+            mode: None,
             basin: None,
             stream_filter: StreamFilter::default(),
             apply_basin_deletion: false,
@@ -215,7 +224,11 @@ impl From<kv::DeserializationError> for ImportError {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ImportReport {
     pub basin: BasinName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_name: Option<String>,
     pub mode: CatalogMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_proof: Option<GenerationDeliveredProof>,
     /// The basin configuration object that was restored.
     pub config_key: String,
     /// The retention age given to every restored stream. Without one their records never
@@ -281,8 +294,8 @@ pub enum StreamOutcome {
 
 #[derive(Debug, Clone)]
 pub struct InspectOptions {
-    /// Whether the exporting service reported the generation as delivered.
-    pub mode: CatalogMode,
+    /// See [`ImportOptions::mode`].
+    pub mode: Option<CatalogMode>,
     /// Restricts which streams are included in the report and byte totals.
     pub stream_filter: StreamFilter,
     /// See [`ImportOptions::apply_basin_deletion`].
@@ -296,13 +309,22 @@ pub struct InspectOptions {
     pub progress: Arc<ImportProgress>,
 }
 
-/// Summary of an export generation built from `config/`, `catalog/`, `checkpoints/`, and a
-/// listing of `data/` keys, without reading any `data/` object bytes.
+/// Summary of an export generation built from `config/`, `catalog/`, `checkpoints/`, optional
+/// `status/gen=<gen>/delivered.json`, and a listing of `data/` keys, without reading any `data/`
+/// object bytes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct InspectReport {
     pub basin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basin_created_at: Option<jiff::Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_name: Option<String>,
     pub generation: u64,
     pub mode: CatalogMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_proof: Option<GenerationDeliveredProof>,
     pub config_key: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub available_generations: Vec<u64>,
@@ -551,14 +573,15 @@ pub async fn list_generations(
         let prefix = base.clone().join(kind);
         async move { source.list_with_delimiter(Some(&prefix)).await }
     };
-    let (config, catalog, checkpoints, data) = tokio::try_join!(
+    let (config, catalog, checkpoints, data, status) = tokio::try_join!(
         list_one("config"),
         list_one("catalog"),
         list_one("checkpoints"),
         list_one("data"),
+        list_one("status"),
     )?;
     let mut generations = BTreeSet::new();
-    for result in [config, catalog, checkpoints, data] {
+    for result in [config, catalog, checkpoints, data, status] {
         for prefix in result.common_prefixes {
             if let Some(generation) = prefix.parts().next_back().and_then(|part| {
                 part.as_ref()
@@ -584,17 +607,27 @@ pub async fn inspect(
     let concurrency = options.concurrency.max(1);
     let base = parse_basin_prefix(basin_prefix)?;
     let no_cancel = CancellationToken::new();
-    let (index, config_objects, data_objects) = read_index(
+    let (effective_mode, index, config_objects, data_objects, delivered_proof) = read_index(
         source,
         &base,
         generation,
+        options.mode,
         concurrency,
         &options.progress,
         &no_cancel,
     )
     .await?;
-    let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
-    let config_key = plan.config_key.clone().ok_or(ImportError::NoBasinConfig)?;
+    let mut plan = plan::plan(effective_mode, &index, options.apply_basin_deletion);
+    if let Some(proof) = &delivered_proof {
+        verify_delivered_proof_counts(proof, generation, &index, &mut plan.inconsistencies);
+    }
+    let config_key = match plan.config_key.clone() {
+        Some(key) => key,
+        None if !plan.inconsistencies.is_empty() => {
+            return Err(ImportError::Inconsistent(plan.inconsistencies));
+        }
+        None => return Err(ImportError::NoBasinConfig),
+    };
     let config_path = &config_objects[&config_key];
     let snapshot =
         format::decode_basin_config(&get(source, config_path).await?).map_err(|source| {
@@ -603,6 +636,13 @@ pub async fn inspect(
                 source,
             }
         })?;
+    verify_config_and_proof(
+        &snapshot,
+        &config_key,
+        generation,
+        delivered_proof.as_ref(),
+        &mut plan.inconsistencies,
+    );
     let selected_streams = select_streams(&plan.streams, &options.stream_filter)?;
 
     let mut referenced_data_files = BTreeSet::new();
@@ -690,10 +730,21 @@ pub async fn inspect(
         .sum();
     let bucket_data_bytes: u64 = data_objects.values().map(|(_, size)| *size).sum();
 
+    let export_name = snapshot
+        .export_name
+        .or_else(|| delivered_proof.as_ref().map(|p| p.export_name.clone()));
+    let basin_created_at = snapshot
+        .basin_created_at
+        .or_else(|| delivered_proof.as_ref().map(|p| p.basin_created_at));
+
     Ok(InspectReport {
         basin: snapshot.basin,
+        basin_created_at,
+        location: snapshot.location,
+        export_name,
         generation,
-        mode: options.mode,
+        mode: effective_mode,
+        delivered_proof,
         config_key,
         available_generations: Vec::new(),
         inconsistencies: plan.inconsistencies,
@@ -742,10 +793,11 @@ pub async fn import(
     let progress = options.progress.clone();
     let concurrency = options.data_concurrency.max(1);
     let base = parse_basin_prefix(basin_prefix)?;
-    let (index, config_objects, data_objects) = read_index(
+    let (effective_mode, index, config_objects, data_objects, delivered_proof) = read_index(
         source,
         &base,
         generation,
+        options.mode,
         concurrency,
         &progress,
         &options.cancel,
@@ -754,7 +806,10 @@ pub async fn import(
     if options.cancel.is_cancelled() {
         return Err(ImportError::Interrupted);
     }
-    let plan = plan::plan(options.mode, &index, options.apply_basin_deletion);
+    let mut plan = plan::plan(effective_mode, &index, options.apply_basin_deletion);
+    if let Some(proof) = &delivered_proof {
+        verify_delivered_proof_counts(proof, generation, &index, &mut plan.inconsistencies);
+    }
     if !plan.inconsistencies.is_empty() {
         return Err(ImportError::Inconsistent(plan.inconsistencies));
     }
@@ -770,6 +825,19 @@ pub async fn import(
             key: config_key.clone(),
             source,
         })?;
+    verify_config_and_proof(
+        &snapshot,
+        &config_key,
+        generation,
+        delivered_proof.as_ref(),
+        &mut plan.inconsistencies,
+    );
+    if !plan.inconsistencies.is_empty() {
+        return Err(ImportError::Inconsistent(plan.inconsistencies));
+    }
+    let export_name = snapshot
+        .export_name
+        .or_else(|| delivered_proof.as_ref().map(|p| p.export_name.clone()));
     let basin = match options.basin {
         Some(basin) => basin,
         None => BasinName::from_str(&snapshot.basin)
@@ -1009,7 +1077,9 @@ pub async fn import(
         .collect();
     Ok(ImportReport {
         basin,
-        mode: options.mode,
+        export_name,
+        mode: effective_mode,
+        delivered_proof,
         config_key,
         retention_secs: options.retention.map(|age| age.as_secs()),
         streams,
@@ -1056,24 +1126,206 @@ async fn list_kind(
     Ok(source.list(Some(&prefix)).try_collect().await?)
 }
 
-/// Lists the generation and reads its catalog and checkpoint objects concurrently. Also returns
-/// the parsed `Path` of each config object and the parsed `Path` and size of each data object
-/// keyed by its basin-relative path, so listed keys are never re-encoded through `Path::from`.
+/// Extracts `<writer>` from `[...]<kind>/gen=<generation>/lane=<writer>/<filename>`.
+fn lane_of_key<'a>(key: &'a str, kind: &str, generation: u64) -> Option<&'a str> {
+    let marker = format!("{kind}/gen={generation}/");
+    let rest = key
+        .rsplit_once(&marker)
+        .and_then(|(prefix, rest)| (prefix.is_empty() || prefix.ends_with('/')).then_some(rest))?;
+    let (lane_seg, file_seg) = rest.split_once('/')?;
+    if file_seg.is_empty() || file_seg.contains('/') {
+        return None;
+    }
+    lane_seg
+        .strip_prefix("lane=")
+        .filter(|lane| !lane.is_empty())
+}
+
+fn verify_lane_counts<'a>(
+    kind: &str,
+    generation: u64,
+    keys: impl IntoIterator<Item = &'a str>,
+    expected: &BTreeMap<String, u64>,
+    inconsistencies: &mut Vec<String>,
+) {
+    let mut actual: BTreeMap<&str, u64> = BTreeMap::new();
+    for key in keys {
+        match lane_of_key(key, kind, generation) {
+            Some(lane) => *actual.entry(lane).or_default() += 1,
+            None => inconsistencies.push(format!(
+                "completion proof: unexpected {kind} object key {key}"
+            )),
+        }
+    }
+    let lanes: BTreeSet<&str> = expected
+        .keys()
+        .map(String::as_str)
+        .chain(actual.keys().copied())
+        .collect();
+    for lane in lanes {
+        let exp = expected.get(lane).copied().unwrap_or(0);
+        let got = actual.get(lane).copied().unwrap_or(0);
+        if exp != got {
+            inconsistencies.push(format!(
+                "completion proof expects {exp} {kind} objects for lane {lane}, found {got}"
+            ));
+        }
+    }
+}
+
+fn verify_delivered_proof_counts(
+    proof: &GenerationDeliveredProof,
+    generation: u64,
+    index: &ArchiveIndex,
+    inconsistencies: &mut Vec<String>,
+) {
+    if proof.generation != generation {
+        inconsistencies.push(format!(
+            "completion proof is for generation {}, expected {generation}",
+            proof.generation
+        ));
+    }
+    let got_config = index.config_keys.len() as u64;
+    if proof.objects.config != got_config {
+        inconsistencies.push(format!(
+            "completion proof expects {} config objects, found {got_config}",
+            proof.objects.config
+        ));
+    }
+    verify_lane_counts(
+        "catalog",
+        generation,
+        index.catalog.keys().map(String::as_str),
+        &proof.objects.catalog,
+        inconsistencies,
+    );
+    verify_lane_counts(
+        "checkpoints",
+        generation,
+        index.checkpoints.keys().map(String::as_str),
+        &proof.objects.checkpoints,
+        inconsistencies,
+    );
+    verify_lane_counts(
+        "data",
+        generation,
+        index.data_keys.iter().map(String::as_str),
+        &proof.objects.data,
+        inconsistencies,
+    );
+}
+
+fn verify_config_and_proof(
+    snapshot: &BasinConfigSnapshot,
+    config_key: &str,
+    generation: u64,
+    delivered_proof: Option<&GenerationDeliveredProof>,
+    inconsistencies: &mut Vec<String>,
+) {
+    if snapshot.generation != generation {
+        inconsistencies.push(format!(
+            "basin config {config_key} is for generation {}, expected {generation}",
+            snapshot.generation
+        ));
+    }
+    let Some(proof) = delivered_proof else {
+        return;
+    };
+    if proof.basin != snapshot.basin {
+        inconsistencies.push(format!(
+            "completion proof is for basin {:?}, but basin config is for {:?}",
+            proof.basin, snapshot.basin
+        ));
+    }
+    if let Some(created_at) = snapshot.basin_created_at
+        && created_at != proof.basin_created_at
+    {
+        inconsistencies.push(format!(
+            "completion proof basin_created_at {} disagrees with basin config {}",
+            proof.basin_created_at, created_at
+        ));
+    }
+    if let Some(export_name) = snapshot.export_name.as_deref()
+        && export_name != proof.export_name
+    {
+        inconsistencies.push(format!(
+            "completion proof export_name {:?} disagrees with basin config {:?}",
+            proof.export_name, export_name
+        ));
+    }
+}
+
+async fn read_delivered_proof(
+    source: &dyn ObjectStore,
+    basin_prefix: &Path,
+    generation: u64,
+    cancel: &CancellationToken,
+) -> Result<Option<GenerationDeliveredProof>, ImportError> {
+    let path = basin_prefix
+        .clone()
+        .join("status")
+        .join(format!("gen={generation}"))
+        .join("delivered.json");
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ImportError::Interrupted),
+        res = source.get(&path) => res,
+    };
+    let bytes = match result {
+        Ok(res) => tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ImportError::Interrupted),
+            res = res.bytes() => res?,
+        },
+        Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(ImportError::Source(err)),
+    };
+    let proof = format::decode_delivered_proof(&bytes).map_err(|source| ImportError::Object {
+        key: path.to_string(),
+        source,
+    })?;
+    Ok(Some(proof))
+}
+
+/// Checks `status/gen=<generation>/delivered.json` (unless explicitly unconfirmed), lists the
+/// generation, and reads its catalog and checkpoint objects concurrently. Also returns the parsed
+/// `Path` of each config object and the parsed `Path` and size of each data object keyed by its
+/// basin-relative path, so listed keys are never re-encoded through `Path::from`.
+#[allow(clippy::type_complexity)]
 async fn read_index(
     source: &dyn ObjectStore,
     basin_prefix: &Path,
     generation: u64,
+    requested_mode: Option<CatalogMode>,
     concurrency: usize,
     progress: &ImportProgress,
     cancel: &CancellationToken,
 ) -> Result<
     (
+        CatalogMode,
         ArchiveIndex,
         HashMap<String, Path>,
         HashMap<String, (Path, u64)>,
+        Option<GenerationDeliveredProof>,
     ),
     ImportError,
 > {
+    // Check `status/gen=<gen>/delivered.json` strictly BEFORE listing `config/`, `catalog/`,
+    // `checkpoints/`, and `data/`. The exporting service writes `delivered.json` only after every
+    // other object of the generation is durable, so observing it first guarantees the subsequent
+    // listings cannot miss an object counted in the proof.
+    let delivered_proof = match requested_mode {
+        Some(CatalogMode::Unconfirmed) => None,
+        None | Some(CatalogMode::Finished) => {
+            read_delivered_proof(source, basin_prefix, generation, cancel).await?
+        }
+    };
+    let effective_mode = match requested_mode {
+        Some(mode) => mode,
+        None if delivered_proof.is_some() => CatalogMode::Finished,
+        None => CatalogMode::Unconfirmed,
+    };
+
     let mut index = ArchiveIndex::default();
     let mut config_objects = HashMap::new();
     let mut data_objects = HashMap::new();
@@ -1165,7 +1417,13 @@ async fn read_index(
             }
         }
     }
-    Ok((index, config_objects, data_objects))
+    Ok((
+        effective_mode,
+        index,
+        config_objects,
+        data_objects,
+        delivered_proof,
+    ))
 }
 
 async fn prefix_non_empty(db: &slatedb::Db, prefix: Bytes) -> Result<bool, ImportError> {
@@ -2217,7 +2475,7 @@ mod tests {
             prefix,
             1,
             InspectOptions {
-                mode: CatalogMode::Finished,
+                mode: Some(CatalogMode::Finished),
                 stream_filter: StreamFilter::default(),
                 apply_basin_deletion: false,
                 include_streams: false,
@@ -2234,7 +2492,7 @@ mod tests {
             prefix,
             1,
             ImportOptions {
-                mode: CatalogMode::Finished,
+                mode: Some(CatalogMode::Finished),
                 data_concurrency: 4,
                 retention: Some(Duration::from_secs(60)),
                 ..Default::default()
@@ -2262,7 +2520,7 @@ mod tests {
             prefix,
             1,
             InspectOptions {
-                mode: CatalogMode::Unconfirmed,
+                mode: Some(CatalogMode::Unconfirmed),
                 stream_filter: StreamFilter::default(),
                 apply_basin_deletion: false,
                 include_streams: false,
@@ -2279,7 +2537,7 @@ mod tests {
             prefix,
             1,
             InspectOptions {
-                mode: CatalogMode::Finished,
+                mode: Some(CatalogMode::Finished),
                 stream_filter: StreamFilter::default(),
                 apply_basin_deletion: false,
                 include_streams: false,
@@ -2307,13 +2565,14 @@ mod tests {
             format!("{prefix}/config/gen=100/fffffffe_rev=1.json"),
             format!("{prefix}/data/gen=50/lane=r0/00000001_00000000.parquet"),
             format!("{prefix}/checkpoints/gen=250/lane=r0/00000001_00000000.parquet"),
+            format!("{prefix}/status/gen=300/delivered.json"),
             format!("{prefix}/config/gen=not-a-number/ignore.json"),
         ] {
             put_obj(&source, &key, Bytes::from_static(b"{}")).await;
         }
         assert_eq!(
             list_generations(&source, prefix).await.unwrap(),
-            vec![50, 100, 250]
+            vec![50, 100, 250, 300]
         );
     }
 
@@ -2329,7 +2588,7 @@ mod tests {
             prefix,
             1,
             InspectOptions {
-                mode: CatalogMode::Unconfirmed,
+                mode: Some(CatalogMode::Unconfirmed),
                 stream_filter: StreamFilter::default(),
                 apply_basin_deletion: false,
                 include_streams: false,
@@ -2356,7 +2615,7 @@ mod tests {
             prefix,
             1,
             InspectOptions {
-                mode: CatalogMode::Unconfirmed,
+                mode: Some(CatalogMode::Unconfirmed),
                 stream_filter: StreamFilter {
                     names: BTreeSet::from(["alpha".to_owned()]),
                     prefixes: vec![],
@@ -2392,7 +2651,7 @@ mod tests {
             prefix,
             1,
             InspectOptions {
-                mode: CatalogMode::Finished,
+                mode: Some(CatalogMode::Finished),
                 stream_filter: StreamFilter::default(),
                 apply_basin_deletion: false,
                 include_streams: false,
@@ -2450,7 +2709,7 @@ mod tests {
                     prefix,
                     1,
                     InspectOptions {
-                        mode,
+                        mode: Some(mode),
                         stream_filter: StreamFilter::default(),
                         apply_basin_deletion,
                         include_streams: true,
@@ -2771,5 +3030,277 @@ mod tests {
             assert_eq!(tail, StreamPosition::MIN);
             backend.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn delivered_proof_auto_detects_finished_verifies_counts_and_metadata() {
+        let source = InMemory::new();
+        let prefix = "p/basin=test-basin";
+        seed_two_stream_export_at(&source, prefix, false).await;
+
+        // Replace config snapshot with the richer v1 shape including basin_created_at, location,
+        // and export_name.
+        let rich_config = Bytes::from_static(
+            br#"{
+                "format_version": 1,
+                "generation": 1,
+                "basin": "test-basin",
+                "basin_created_at": "2026-12-01T00:00:00Z",
+                "location": "aws:us-east-1",
+                "export_name": "analytics",
+                "revision": 1,
+                "observed_at": "2026-12-18T00:00:00Z",
+                "config": {}
+            }"#,
+        );
+        put_obj(
+            &source,
+            &format!("{prefix}/config/gen=1/fffffffe_rev=1.json"),
+            rich_config,
+        )
+        .await;
+
+        // 1. Without `status/gen=1/delivered.json`, auto mode stays `Unconfirmed` and surfaces
+        // the richer config metadata.
+        let unconfirmed = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unconfirmed.mode, CatalogMode::Unconfirmed);
+        assert!(unconfirmed.delivered_proof.is_none());
+        assert_eq!(unconfirmed.location.as_deref(), Some("aws:us-east-1"));
+        assert_eq!(unconfirmed.export_name.as_deref(), Some("analytics"));
+        assert_eq!(
+            unconfirmed.basin_created_at,
+            Some("2026-12-01T00:00:00Z".parse().unwrap())
+        );
+
+        // 2. Adding a valid `status/gen=1/delivered.json` matching exact per-lane object counts
+        // auto-promotes both `inspect` and `import` to `Finished`.
+        let valid_proof = Bytes::from_static(
+            br#"{
+                "format_version": 1,
+                "generation": 1,
+                "basin": "test-basin",
+                "basin_created_at": "2026-12-01T00:00:00Z",
+                "export_name": "analytics",
+                "outcome": "delivered",
+                "finished_at": "2026-12-18T00:05:00Z",
+                "objects": {
+                    "config": 1,
+                    "catalog": { "r0": 1 },
+                    "checkpoints": { "r0": 2 },
+                    "data": { "r0": 2 }
+                }
+            }"#,
+        );
+        let proof_key = format!("{prefix}/status/gen=1/delivered.json");
+        put_obj(&source, &proof_key, valid_proof.clone()).await;
+
+        let auto_inspected = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_inspected.mode, CatalogMode::Finished);
+        assert!(
+            auto_inspected.inconsistencies.is_empty(),
+            "{:?}",
+            auto_inspected.inconsistencies
+        );
+        assert_eq!(
+            auto_inspected
+                .delivered_proof
+                .as_ref()
+                .map(|p| p.objects.data.get("r0").copied()),
+            Some(Some(2))
+        );
+
+        let db = slatedb::Db::builder("", Arc::new(InMemory::new()))
+            .build()
+            .await
+            .unwrap();
+        let imported = import(&db, &source, prefix, 1, ImportOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(imported.mode, CatalogMode::Finished);
+        assert_eq!(imported.export_name.as_deref(), Some("analytics"));
+        assert!(imported.delivered_proof.is_some());
+        assert_eq!(imported.stats.records, 2);
+        db.close().await.unwrap();
+
+        // 3. A metadata contradiction between `delivered.json` and `config/` is flagged, and a
+        // non-"delivered" outcome fails decoding.
+        put_obj(
+            &source,
+            &proof_key,
+            Bytes::from_static(
+                br#"{
+                    "format_version": 1,
+                    "generation": 1,
+                    "basin": "test-basin",
+                    "basin_created_at": "2026-12-01T00:00:00Z",
+                    "export_name": "other-export",
+                    "outcome": "delivered",
+                    "finished_at": "2026-12-18T00:05:00Z",
+                    "objects": {
+                        "config": 1,
+                        "catalog": { "r0": 1 },
+                        "checkpoints": { "r0": 2 },
+                        "data": { "r0": 2 }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+        let mismatched = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            mismatched
+                .inconsistencies
+                .iter()
+                .any(|msg| msg.contains("export_name")),
+            "{:?}",
+            mismatched.inconsistencies
+        );
+
+        put_obj(
+            &source,
+            &proof_key,
+            Bytes::from_static(
+                br#"{
+                    "format_version": 1,
+                    "generation": 1,
+                    "basin": "test-basin",
+                    "basin_created_at": "2026-12-01T00:00:00Z",
+                    "export_name": "analytics",
+                    "outcome": "abandoned",
+                    "finished_at": "2026-12-18T00:05:00Z",
+                    "objects": { "config": 1 }
+                }"#,
+            ),
+        )
+        .await;
+        let bad_outcome = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(bad_outcome, ImportError::Object { .. }),
+            "{bad_outcome:?}"
+        );
+
+        // 4. Restore valid proof, then delete one data file: auto mode catches the count mismatch
+        // and refuses import, while explicit `Some(CatalogMode::Unconfirmed)` salvages `alpha`.
+        put_obj(&source, &proof_key, valid_proof).await;
+        source
+            .delete(
+                &Path::parse(format!(
+                    "{prefix}/data/gen=1/lane=r0/00000001_00000001.parquet"
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let broken = inspect(
+            &source,
+            prefix,
+            1,
+            InspectOptions {
+                mode: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(broken.mode, CatalogMode::Finished);
+        assert!(
+            broken
+                .inconsistencies
+                .iter()
+                .any(|msg| msg
+                    .contains("completion proof expects 2 data objects for lane r0, found 1")),
+            "{:?}",
+            broken.inconsistencies
+        );
+
+        let db2 = slatedb::Db::builder("", Arc::new(InMemory::new()))
+            .build()
+            .await
+            .unwrap();
+        let refused = import(&db2, &source, prefix, 1, ImportOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, ImportError::Inconsistent(_)),
+            "{refused:?}"
+        );
+
+        let salvaged = import(
+            &db2,
+            &source,
+            prefix,
+            1,
+            ImportOptions {
+                mode: Some(CatalogMode::Unconfirmed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(salvaged.mode, CatalogMode::Unconfirmed);
+        assert!(salvaged.delivered_proof.is_none());
+        assert_eq!(salvaged.stats.records, 1);
+        db2.close().await.unwrap();
     }
 }

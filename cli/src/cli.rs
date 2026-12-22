@@ -8,7 +8,7 @@ use s2_common::{
     stream::{StreamNamePrefix, StreamNameStartAfter},
 };
 use s2_sdk::types::{
-    AccessTokenId, BasinName, Cidr, EncryptionKey, FencingToken, NetworkPolicySelector,
+    AccessTokenId, BasinName, Cidr, EncryptionKey, ExportName, FencingToken, NetworkPolicySelector,
     NetworkPolicySlug, StreamName, VpcEndpointId,
 };
 use sha2::{Digest as _, Sha256};
@@ -497,9 +497,9 @@ pub enum BasinExportCommand {
         output: ExportOutput,
     },
 
-    /// Get export generations and status for a basin.
-    Get {
-        /// Basin name to get export status for.
+    /// List named exports and their generations for a basin.
+    List {
+        /// Basin name to list exports for.
         basin: S2BasinUri,
 
         /// Output format.
@@ -507,13 +507,29 @@ pub enum BasinExportCommand {
         output: ExportOutput,
     },
 
-    /// Configure or switch a basin's export destination.
+    /// Get export generations and status for a named export on a basin.
+    Get {
+        /// Basin name to get export status for.
+        basin: S2BasinUri,
+
+        /// Export name.
+        name: ExportName,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t)]
+        output: ExportOutput,
+    },
+
+    /// Configure or switch a named export's destination on a basin.
     Configure(ConfigureBasinExportArgs),
 
-    /// Stop exporting a basin and drain pending files.
+    /// Stop a named export on a basin and drain pending files.
     Disable {
         /// Basin name to disable export for.
         basin: S2BasinUri,
+
+        /// Export name.
+        name: ExportName,
     },
 
     /// Inspect and validate an export archive in S3 or locally (offline, without importing).
@@ -524,6 +540,9 @@ pub enum BasinExportCommand {
 pub struct ConfigureBasinExportArgs {
     /// Basin name to configure export for.
     pub basin: S2BasinUri,
+
+    /// Export name.
+    pub name: ExportName,
 
     /// Output format.
     #[arg(short, long, value_enum, default_value_t, global = true)]
@@ -1970,17 +1989,31 @@ mod tests {
             }))
         ));
 
-        let get =
-            Cli::try_parse_from(["s2", "basin", "export", "get", "my-basin"]).expect("get parses");
+        let list = Cli::try_parse_from([
+            "s2", "basin", "export", "list", "my-basin", "--output", "json",
+        ])
+        .expect("list parses");
         assert!(matches!(
-            get.command,
+            list.command,
             Some(Command::Basin(BasinCommand::Export {
-                command: BasinExportCommand::Get {
-                    output: ExportOutput::Pretty,
+                command: BasinExportCommand::List {
+                    output: ExportOutput::Json,
                     ..
                 }
             }))
         ));
+
+        let get = Cli::try_parse_from(["s2", "basin", "export", "get", "my-basin", "analytics"])
+            .expect("get parses");
+        match get.command {
+            Some(Command::Basin(BasinCommand::Export {
+                command: BasinExportCommand::Get { name, output, .. },
+            })) => {
+                assert_eq!(name.as_str(), "analytics");
+                assert_eq!(output, ExportOutput::Pretty);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let configure = Cli::try_parse_from([
             "s2",
@@ -1988,6 +2021,7 @@ mod tests {
             "export",
             "configure",
             "my-basin",
+            "analytics",
             "aws-s3",
             "--bucket",
             "my-bucket",
@@ -2005,6 +2039,7 @@ mod tests {
             Some(Command::Basin(BasinCommand::Export {
                 command: BasinExportCommand::Configure(args),
             })) => {
+                assert_eq!(args.name.as_str(), "analytics");
                 assert_eq!(args.output, ExportOutput::Json);
                 let ExportDestinationCommand::AwsS3(s3) = args.destination;
                 assert_eq!(s3.bucket, "my-bucket");
@@ -2014,14 +2049,17 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let disable = Cli::try_parse_from(["s2", "basin", "export", "disable", "my-basin"])
-            .expect("disable parses");
-        assert!(matches!(
-            disable.command,
+        let disable =
+            Cli::try_parse_from(["s2", "basin", "export", "disable", "my-basin", "analytics"])
+                .expect("disable parses");
+        match disable.command {
             Some(Command::Basin(BasinCommand::Export {
-                command: BasinExportCommand::Disable { .. }
-            }))
-        ));
+                command: BasinExportCommand::Disable { name, .. },
+            })) => {
+                assert_eq!(name.as_str(), "analytics");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let inspect = Cli::try_parse_from([
             "s2",
@@ -2045,11 +2083,29 @@ mod tests {
                 assert_eq!(args.from_bucket.as_deref(), Some("my-bucket"));
                 assert_eq!(args.generation, None);
                 assert!(args.finished);
+                assert!(!args.unconfirmed);
                 assert!(args.include_streams);
                 assert_eq!(args.streams, vec!["events"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // `--finished` and `--unconfirmed` conflict on both `inspect` and `lite import`.
+        assert!(
+            Cli::try_parse_from([
+                "s2",
+                "basin",
+                "export",
+                "inspect",
+                "--from-bucket",
+                "my-bucket",
+                "--prefix",
+                "basin=my-basin",
+                "--finished",
+                "--unconfirmed",
+            ])
+            .is_err()
+        );
 
         let dry_run = Cli::try_parse_from([
             "s2",
@@ -2061,6 +2117,7 @@ mod tests {
             "basin=my-basin",
             "--generation",
             "42",
+            "--unconfirmed",
             "--dry-run",
         ])
         .expect("dry-run import parses");
@@ -2068,6 +2125,8 @@ mod tests {
             Some(Command::Lite(lite)) => match lite.command {
                 Some(s2_lite::server::LiteCommand::Import(import)) => {
                     assert!(import.dry_run);
+                    assert!(import.unconfirmed);
+                    assert!(!import.finished);
                     assert_eq!(import.generation, Some(42));
                 }
                 other => panic!("unexpected lite subcommand: {other:?}"),

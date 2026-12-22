@@ -20,8 +20,9 @@ use super::format::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogMode {
-    /// The exporting service reported the generation as delivered before the bucket was first
-    /// read: every file the generation committed is in the bucket.
+    /// Every file the generation committed is in the bucket, confirmed either by
+    /// `status/gen=<gen>/delivered.json` or out of band by the caller before the first bucket
+    /// read.
     Finished,
     /// A running or abandoned generation, or one whose outcome is unknown. Any suffix of the
     /// generation's files can be missing.

@@ -1,10 +1,11 @@
-//! The Cloud bucket export format, version 1: basin config snapshots and the `catalog/`,
-//! `checkpoints/` and `data/` Parquet files of one generation.
+//! The Cloud bucket export format, version 1: basin config snapshots, `status/` completion
+//! proofs, and the `catalog/`, `checkpoints/` and `data/` Parquet files of one generation.
 //!
 //! A basin's objects are under `…/basin=<basin>/<kind>/gen=<generation>/`, with `<kind>` one
-//! of `config`, `catalog`, `checkpoints` and `data`.
+//! of `config`, `catalog`, `checkpoints`, `data`, and `status`.
 
 use std::{
+    collections::BTreeMap,
     ops::{Range, RangeTo},
     sync::Arc,
 };
@@ -23,9 +24,11 @@ use s2_common::{
 /// The version of the format this importer reads.
 ///
 /// The exporter bumps it only for a change that a reader of the previous version would get
-/// wrong, such as a column changing meaning. Additions do not bump it: columns are read by
-/// name and unknown columns, JSON fields and footer entries are ignored, so a reader of
-/// version N reads every export of version N, however much newer.
+/// wrong, such as a column changing meaning, or adding a new `kind` value in `data/` or a new
+/// `event_kind` value in `catalog/` (strictly matched here). Additive changes do not bump it:
+/// columns are read by name, unknown columns, JSON fields and footer entries are ignored, and
+/// unknown `deletion_reason` values fall back to `None`, so a reader of version N reads every
+/// export of version N, however much newer.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Why an object of the export could not be read.
@@ -99,6 +102,15 @@ pub struct BasinConfigSnapshot {
     pub format_version: u32,
     pub generation: u64,
     pub basin: String,
+    /// RFC 3339 UTC timestamp identifying the exact basin incarnation.
+    #[serde(default)]
+    pub basin_created_at: Option<jiff::Timestamp>,
+    /// Public S2 location name (e.g. `aws:us-east-1`) where the basin lived.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Customer-chosen export label (`/v1/basins/{basin}/exports/{name}`).
+    #[serde(default)]
+    pub export_name: Option<String>,
     pub revision: u64,
     #[serde(default)]
     pub observed_at: Option<jiff::Timestamp>,
@@ -113,6 +125,57 @@ pub fn decode_basin_config(bytes: &[u8]) -> Result<BasinConfigSnapshot> {
         ));
     }
     Ok(snapshot)
+}
+
+/// Exact per-kind, per-lane counts of objects committed for a delivered generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeliveredObjectCounts {
+    /// Number of `config/gen=<gen>/*` JSON snapshots delivered.
+    pub config: u64,
+    /// Number of `catalog/gen=<gen>/lane=<writer>/*` Parquet objects per writer.
+    #[serde(default)]
+    pub catalog: BTreeMap<String, u64>,
+    /// Number of `checkpoints/gen=<gen>/lane=<writer>/*` Parquet objects per writer.
+    #[serde(default)]
+    pub checkpoints: BTreeMap<String, u64>,
+    /// Number of `data/gen=<gen>/lane=<writer>/*` Parquet objects per writer (omits zero-count
+    /// lanes).
+    #[serde(default)]
+    pub data: BTreeMap<String, u64>,
+}
+
+/// Completion proof written to `status/gen=<gen>/delivered.json` strictly after every `config/`,
+/// `catalog/`, `checkpoints/`, and `data/` object of a delivered generation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationDeliveredProof {
+    pub format_version: u32,
+    pub generation: u64,
+    pub basin: String,
+    /// RFC 3339 UTC timestamp identifying the exact basin incarnation.
+    pub basin_created_at: jiff::Timestamp,
+    /// Customer-chosen export label (`/v1/basins/{basin}/exports/{name}`).
+    pub export_name: String,
+    /// Terminal outcome (`"delivered"`).
+    pub outcome: String,
+    /// When the exporting service staged the completion proof after all owed files drained.
+    pub finished_at: jiff::Timestamp,
+    pub objects: DeliveredObjectCounts,
+}
+
+pub fn decode_delivered_proof(bytes: &[u8]) -> Result<GenerationDeliveredProof> {
+    let proof: GenerationDeliveredProof = serde_json::from_slice(bytes)?;
+    if proof.format_version != FORMAT_VERSION {
+        return Err(FormatError::UnsupportedVersion(
+            proof.format_version.to_string(),
+        ));
+    }
+    if proof.outcome != "delivered" {
+        bail!(
+            "unexpected completion proof outcome {:?}, expected \"delivered\"",
+            proof.outcome
+        );
+    }
+    Ok(proof)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

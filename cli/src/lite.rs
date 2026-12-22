@@ -104,6 +104,14 @@ fn inspect_summary(report: &InspectReport) -> String {
             report.generation
         ));
     }
+    let mode = match report.mode {
+        s2_lite::backend::import::CatalogMode::Finished => "finished",
+        s2_lite::backend::import::CatalogMode::Unconfirmed => "unconfirmed",
+    };
+    let export_label = match report.export_name.as_deref() {
+        Some(name) => format!(" export {name}"),
+        None => String::new(),
+    };
     let status = if report.inconsistencies.is_empty() {
         "valid"
     } else {
@@ -115,9 +123,9 @@ fn inspect_summary(report: &InspectReport) -> String {
         String::new()
     };
     lines.push(format!(
-        "Inspected basin {basin} gen {} ({status}) in {elapsed:.1}s: {} ready, {} pending, {} not \
-         covered{encrypted} ({} records); {} catalog + {} checkpoint files; {} referenced data \
-         files ({:.2} MiB) of {} total in bucket ({:.2} MiB)",
+        "Inspected basin {basin}{export_label} gen {} ({mode}, {status}) in {elapsed:.1}s: {} \
+         ready, {} pending, {} not covered{encrypted} ({} records); {} catalog + {} checkpoint \
+         files; {} referenced data files ({:.2} MiB) of {} total in bucket ({:.2} MiB)",
         report.generation,
         summary.streams.ready,
         summary.streams.pending,

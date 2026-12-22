@@ -15,9 +15,10 @@ pub mod exports {
     pub const DESCRIPTION: &str = "Export basins to object storage";
 
     pub const SETUP: &str = "/basins/{basin}/export/setup";
-    pub const GET: &str = "/basins/{basin}/export";
-    pub const CONFIGURE: &str = "/basins/{basin}/export";
-    pub const DISABLE: &str = "/basins/{basin}/export";
+    pub const LIST: &str = "/basins/{basin}/exports";
+    pub const GET: &str = "/basins/{basin}/exports/{name}";
+    pub const CONFIGURE: &str = "/basins/{basin}/exports/{name}";
+    pub const DISABLE: &str = "/basins/{basin}/exports/{name}";
 }
 
 pub mod metrics {

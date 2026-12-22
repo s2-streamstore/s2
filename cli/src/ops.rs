@@ -13,7 +13,7 @@ use s2_sdk::{
         AccessTokenId, AccessTokenInfo, AccessTokenScope, AccountMetricSet, AppendAck, AppendInput,
         AppendRecord, AwsPrivateNetPolicy, BasinInfo, BasinMetricSet, BasinName,
         BasinReconfiguration, CommandRecord, CreateBasinInput, CreateNetworkPolicyInput,
-        CreateStreamInput, EncryptionKey, FencingToken, IssueAccessTokenInput,
+        CreateStreamInput, EncryptionKey, ExportName, FencingToken, IssueAccessTokenInput,
         ListAccessTokensInput, ListAllAccessTokensInput, ListAllBasinsInput,
         ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput,
         ListNetworkPoliciesInput, ListStreamsInput, LocationInfo, LocationName, Metric,
@@ -165,11 +165,21 @@ pub async fn get_basin_export_setup(
         .map_err(|e| CliError::op(OpKind::GetBasinExportSetup, e))
 }
 
+pub async fn list_basin_exports(
+    s2: &S2,
+    basin: &BasinName,
+) -> Result<sdk::types::export_api::ListExportsResponse, CliError> {
+    s2.list_basin_exports(basin.clone())
+        .await
+        .map_err(|e| CliError::op(OpKind::ListBasinExports, e))
+}
+
 pub async fn get_basin_export(
     s2: &S2,
     basin: &BasinName,
+    name: ExportName,
 ) -> Result<sdk::types::export_api::ExportInfo, CliError> {
-    s2.get_basin_export(basin.clone())
+    s2.get_basin_export(basin.clone(), name)
         .await
         .map_err(|e| CliError::op(OpKind::GetBasinExport, e))
 }
@@ -193,13 +203,17 @@ pub async fn configure_basin_export(
             bucket_owner: s3.bucket_owner,
         }),
     };
-    s2.configure_basin_export(basin, ConfigureExportRequest { destination })
+    s2.configure_basin_export(basin, args.name, ConfigureExportRequest { destination })
         .await
         .map_err(|e| CliError::op(OpKind::ConfigureBasinExport, e))
 }
 
-pub async fn disable_basin_export(s2: &S2, basin: &BasinName) -> Result<(), CliError> {
-    s2.disable_basin_export(basin.clone())
+pub async fn disable_basin_export(
+    s2: &S2,
+    basin: &BasinName,
+    name: ExportName,
+) -> Result<(), CliError> {
+    s2.disable_basin_export(basin.clone(), name)
         .await
         .map_err(|e| CliError::op(OpKind::DisableBasinExport, e))
 }

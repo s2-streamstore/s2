@@ -591,13 +591,30 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                     }
                 }
             }
-            BasinExportCommand::Get { basin, output } => {
+            BasinExportCommand::List { basin, output } => {
                 let basin_name: s2_sdk::types::BasinName = basin.into();
-                let info = ops::get_basin_export(&s2, &basin_name).await?;
+                let info = ops::list_basin_exports(&s2, &basin_name).await?;
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty if info.exports.is_empty() => {
+                        eprintln!("No exports configured for basin '{basin_name}'");
+                    }
+                    ExportOutput::Pretty => {
+                        println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                    }
+                }
+            }
+            BasinExportCommand::Get {
+                basin,
+                name,
+                output,
+            } => {
+                let basin_name: s2_sdk::types::BasinName = basin.into();
+                let info = ops::get_basin_export(&s2, &basin_name, name.clone()).await?;
                 match output {
                     ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
                     ExportOutput::Pretty if info.generations.is_empty() => {
-                        eprintln!("No export configured for basin '{basin_name}'");
+                        eprintln!("No export generations for '{name}' on basin '{basin_name}'");
                     }
                     ExportOutput::Pretty => {
                         println!("{}", json_to_table(&serde_json::to_value(&info)?));
@@ -635,8 +652,8 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                     }
                 }
             }
-            BasinExportCommand::Disable { basin } => {
-                ops::disable_basin_export(&s2, &basin.into()).await?;
+            BasinExportCommand::Disable { basin, name } => {
+                ops::disable_basin_export(&s2, &basin.into(), name).await?;
                 eprintln!("{}", "✓ Basin export disable requested".green().bold());
             }
             BasinExportCommand::Inspect(_) => unreachable!(),

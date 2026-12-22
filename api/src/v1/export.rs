@@ -1,8 +1,18 @@
 //! Export of a basin's records to object storage owned by the customer.
 
+pub use s2_common::export::ExportName;
 use serde::{Deserialize, Serialize};
 
 pub use super::MaybeKnown;
+
+#[rustfmt::skip]
+#[derive(Debug)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "utoipa", into_params(parameter_in = Path))]
+pub struct ExportNamePathSegment {
+    /// Export name.
+    pub name: ExportName,
+}
 
 /// An S3 bucket, written to through an IAM role that S2 assumes.
 #[rustfmt::skip]
@@ -124,11 +134,21 @@ pub struct ExportGenerationInfo {
     pub rejection: Option<String>,
 }
 
-/// The basin's export generations, oldest first. Empty if export was never configured.
+/// A named export on a basin and its generations, oldest first.
 /// Generations that ended are kept for 90 days.
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExportInfo {
+    /// Customer-chosen name for this export.
+    pub name: ExportName,
     pub generations: Vec<ExportGenerationInfo>,
+}
+
+/// All named exports on a basin, ordered by name.
+#[rustfmt::skip]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ListExportsResponse {
+    pub exports: Vec<ExportInfo>,
 }

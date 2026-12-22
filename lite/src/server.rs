@@ -379,12 +379,20 @@ pub struct InspectArgs {
     #[arg(long)]
     pub generation: Option<u64>,
 
-    /// The export was reported as delivered before it was copied or read.
+    /// Require finished-export validation even if `status/gen=<gen>/delivered.json` is absent.
     ///
-    /// Every file of a delivered export is present, so missing files, missing tombstones, or
-    /// stop-target shortfalls are reported as inconsistencies.
-    #[arg(long)]
+    /// When `status/gen=<gen>/delivered.json` is present, finished-export validation is enabled
+    /// automatically and its per-lane object counts are verified against the bucket listing. Pass
+    /// `--finished` for exports confirmed delivered out of band (or older v1 exports without
+    /// `delivered.json`).
+    #[arg(long, conflicts_with = "unconfirmed")]
     pub finished: bool,
+
+    /// Treat the export as unconfirmed even if `status/gen=<gen>/delivered.json` is present.
+    ///
+    /// Useful for inspecting a partial copy of a delivered export.
+    #[arg(long, conflicts_with = "finished")]
+    pub unconfirmed: bool,
 
     /// Leave out the streams that were deleted along with their basin.
     ///
@@ -447,13 +455,21 @@ pub struct ImportArgs {
     #[arg(long)]
     pub generation: Option<u64>,
 
-    /// The export was reported as delivered before it was copied or read.
+    /// Require finished-export validation even if `status/gen=<gen>/delivered.json` is absent.
     ///
-    /// Every file of a delivered export is present, so anything missing is an error. Without
-    /// this flag the export is treated as possibly incomplete: each stream is restored to the
-    /// last position the files certify, and streams without one are skipped.
-    #[arg(long)]
+    /// When `status/gen=<gen>/delivered.json` is present, finished-export validation is enabled
+    /// automatically and its per-lane object counts are verified against the bucket listing. Pass
+    /// `--finished` for exports confirmed delivered out of band (or older v1 exports without
+    /// `delivered.json`).
+    #[arg(long, conflicts_with = "unconfirmed")]
     pub finished: bool,
+
+    /// Treat the export as unconfirmed even if `status/gen=<gen>/delivered.json` is present.
+    ///
+    /// Each stream is restored to the last position the files certify, and streams without one
+    /// are skipped. Useful for salvaging a partial copy of a delivered export.
+    #[arg(long, conflicts_with = "finished")]
+    pub unconfirmed: bool,
 
     /// Leave out the streams that were deleted along with their basin.
     ///
@@ -691,9 +707,11 @@ pub async fn inspect(
     let include_streams = args.include_streams || !args.streams.is_empty();
     let options = InspectOptions {
         mode: if args.finished {
-            CatalogMode::Finished
+            Some(CatalogMode::Finished)
+        } else if args.unconfirmed {
+            Some(CatalogMode::Unconfirmed)
         } else {
-            CatalogMode::Unconfirmed
+            None
         },
         stream_filter: StreamFilter {
             names: args.streams.into_iter().collect(),
@@ -827,6 +845,7 @@ pub async fn import(
                 prefix: import.prefix,
                 generation: Some(generation),
                 finished: import.finished,
+                unconfirmed: import.unconfirmed,
                 apply_basin_deletion: import.apply_basin_deletion,
                 streams: import.streams,
                 stream_prefixes: import.stream_prefixes,
@@ -867,9 +886,11 @@ pub async fn import(
     let signal_task = tokio::spawn(import_interrupt_signal(cancel.clone()));
     let options = ImportOptions {
         mode: if import.finished {
-            CatalogMode::Finished
+            Some(CatalogMode::Finished)
+        } else if import.unconfirmed {
+            Some(CatalogMode::Unconfirmed)
         } else {
-            CatalogMode::Unconfirmed
+            None
         },
         basin: import.basin,
         stream_filter: StreamFilter {
