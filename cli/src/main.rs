@@ -10,6 +10,7 @@ mod credential_store;
 mod diff;
 mod environment;
 mod error;
+mod export;
 mod lite;
 mod login;
 mod metrics;
@@ -583,12 +584,16 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
 
         Command::Basin(BasinCommand::Export { command }) => match command {
             BasinExportCommand::Setup { basin, output } => {
-                let info = ops::get_basin_export_setup(&s2, &basin.into()).await?;
+                let basin_name: s2_sdk::types::BasinName = basin.into();
+                let info = ops::get_basin_export_setup(&s2, &basin_name).await?;
                 match output {
                     ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
-                    ExportOutput::Pretty => {
-                        println!("{}", json_to_table(&serde_json::to_value(&info)?))
-                    }
+                    ExportOutput::Pretty => match export::render_setup(&info) {
+                        Some(rendered) => println!("{rendered}"),
+                        None => {
+                            eprintln!("No export destinations available for basin '{basin_name}'");
+                        }
+                    },
                 }
             }
             BasinExportCommand::List { basin, output } => {
@@ -600,7 +605,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                         eprintln!("No exports configured for basin '{basin_name}'");
                     }
                     ExportOutput::Pretty => {
-                        println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                        println!("{}", export::render_list(&info));
                     }
                 }
             }
@@ -617,7 +622,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                         eprintln!("No export generations for '{name}' on basin '{basin_name}'");
                     }
                     ExportOutput::Pretty => {
-                        println!("{}", json_to_table(&serde_json::to_value(&info)?));
+                        println!("{}", export::render_export(&info));
                     }
                 }
             }
@@ -648,7 +653,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 match output {
                     ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
                     ExportOutput::Pretty => {
-                        println!("{}", json_to_table(&serde_json::to_value(&info)?))
+                        println!("{}", export::render_generation(&info));
                     }
                 }
             }
