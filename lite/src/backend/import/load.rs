@@ -1832,6 +1832,7 @@ mod tests {
         arrow::ArrowWriter,
         file::{metadata::KeyValue, properties::WriterProperties},
     };
+    use s2_api::v1::error::{ErrorCode, ErrorResponse};
     use s2_common::record::MeteredSize as _;
     use slatedb::object_store::{PutPayload, memory::InMemory};
 
@@ -2353,9 +2354,9 @@ mod tests {
             assert!(matches!(err, ProvisionBasinError::BasinImportPending(_)));
             let resp = crate::handlers::v1::error::ServiceError::from(err).to_response();
             match resp {
-                s2_api::v1::error::ErrorResponse::Standard(std_err) => {
+                ErrorResponse::Standard(std_err) => {
                     assert_eq!(std_err.status, http::StatusCode::CONFLICT);
-                    assert_eq!(std_err.info.code, "basin_import_pending");
+                    assert_eq!(std_err.info.code, ErrorCode::BasinImportPending);
                 }
                 other => panic!("expected Standard 409 error, got {other:?}"),
             }
