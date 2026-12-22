@@ -12,7 +12,7 @@ s2 access-token issue --expires-at action=Set conflicts=expires_in
 s2 access-token issue --expires-in action=Set conflicts=expires_at
 s2 access-token issue --network-policy action=Set
 s2 access-token issue --op-group-perms action=Set
-s2 access-token issue --ops action=Append delimiter=',' values=list_basins|create_basin|delete_basin|get_basin_config|reconfigure_basin|list_access_tokens|issue_access_token|revoke_access_token|get_account_metrics|get_basin_metrics|get_stream_metrics|list_streams|create_stream|delete_stream|get_stream_config|reconfigure_stream|check_tail|trim|fence|append|read|list_locations|get_default_location|set_default_location|list_network_policies|create_network_policy|get_network_policy|delete_network_policy
+s2 access-token issue --ops action=Append delimiter=',' values=list_basins|create_basin|delete_basin|get_basin_config|reconfigure_basin|list_access_tokens|issue_access_token|revoke_access_token|get_account_metrics|get_basin_metrics|get_stream_metrics|list_streams|create_stream|delete_stream|get_stream_config|reconfigure_stream|check_tail|trim|fence|append|read|list_locations|get_default_location|set_default_location|list_network_policies|create_network_policy|get_network_policy|delete_network_policy|get_basin_export|configure_basin_export
 s2 access-token issue --preset action=Set values=full-access|read-only conflicts=op_group_perms,ops
 s2 access-token issue --streams-exact action=Set
 s2 access-token issue --streams-prefix action=Set conflicts=streams_exact
@@ -75,6 +75,43 @@ s2 basin create --timestamping-mode action=Set values=client-prefer|client-requi
 s2 basin create --timestamping-uncapped action=Set values=true|false
 s2 basin delete
 s2 basin delete <basin> index=1 action=Set required
+s2 basin export hidden subcommand-required
+s2 basin export configure subcommand-required
+s2 basin export configure <basin> index=1 action=Set required
+s2 basin export configure <name> index=2 action=Set required
+s2 basin export configure --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 basin export configure aws-s3
+s2 basin export configure aws-s3 --bucket action=Set required
+s2 basin export configure aws-s3 --bucket-owner action=Set required
+s2 basin export configure aws-s3 --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 basin export configure aws-s3 --prefix action=Set default=[""]
+s2 basin export configure aws-s3 --role-arn action=Set required
+s2 basin export disable
+s2 basin export disable <basin> index=1 action=Set required
+s2 basin export disable <name> index=2 action=Set required
+s2 basin export get
+s2 basin export get <basin> index=1 action=Set required
+s2 basin export get <name> index=2 action=Set required
+s2 basin export get --output,-o action=Set values=pretty|json default=["pretty"]
+s2 basin export inspect
+s2 basin export inspect --apply-basin-deletion action=SetTrue
+s2 basin export inspect --concurrency action=Set default=["8"]
+s2 basin export inspect --finished action=SetTrue conflicts=unconfirmed
+s2 basin export inspect --from-bucket action=Set required-unless=["from_local_root"]
+s2 basin export inspect --from-local-root action=Set
+s2 basin export inspect --generation action=Set
+s2 basin export inspect --include-streams action=SetTrue
+s2 basin export inspect --prefix action=Set
+s2 basin export inspect --stream action=Append
+s2 basin export inspect --stream-prefix action=Append
+s2 basin export inspect --unconfirmed action=SetTrue conflicts=finished
+s2 basin export inspect group:inspect_source args=from_bucket,from_local_root
+s2 basin export list
+s2 basin export list <basin> index=1 action=Set required
+s2 basin export list --output,-o action=Set values=pretty|json default=["pretty"]
+s2 basin export setup
+s2 basin export setup <basin> index=1 action=Set required
+s2 basin export setup --output,-o action=Set values=pretty|json default=["pretty"]
 s2 basin get
 s2 basin get <basin> index=1 action=Set required
 s2 basin list
@@ -261,7 +298,7 @@ s2 issue-access-token --expires-at action=Set conflicts=expires_in
 s2 issue-access-token --expires-in action=Set conflicts=expires_at
 s2 issue-access-token --network-policy action=Set
 s2 issue-access-token --op-group-perms action=Set
-s2 issue-access-token --ops action=Append delimiter=',' values=list_basins|create_basin|delete_basin|get_basin_config|reconfigure_basin|list_access_tokens|issue_access_token|revoke_access_token|get_account_metrics|get_basin_metrics|get_stream_metrics|list_streams|create_stream|delete_stream|get_stream_config|reconfigure_stream|check_tail|trim|fence|append|read|list_locations|get_default_location|set_default_location|list_network_policies|create_network_policy|get_network_policy|delete_network_policy
+s2 issue-access-token --ops action=Append delimiter=',' values=list_basins|create_basin|delete_basin|get_basin_config|reconfigure_basin|list_access_tokens|issue_access_token|revoke_access_token|get_account_metrics|get_basin_metrics|get_stream_metrics|list_streams|create_stream|delete_stream|get_stream_config|reconfigure_stream|check_tail|trim|fence|append|read|list_locations|get_default_location|set_default_location|list_network_policies|create_network_policy|get_network_policy|delete_network_policy|get_basin_export|configure_basin_export
 s2 issue-access-token --preset action=Set values=full-access|read-only conflicts=op_group_perms,ops
 s2 issue-access-token --streams-exact action=Set
 s2 issue-access-token --streams-prefix action=Set conflicts=streams_exact
@@ -285,19 +322,41 @@ s2 list-streams --start-after,-s action=Set
 s2 lite
 s2 lite --append-inflight-bytes action=Set default=["128MiB"]
 s2 lite --bind-address action=Set
-s2 lite --bucket action=Set
+s2 lite --bucket action=Set conflicts=local_root global
 s2 lite --init-file action=Set env=S2LITE_INIT_FILE
-s2 lite --local-root action=Set conflicts=bucket
+s2 lite --local-root action=Set conflicts=bucket global
 s2 lite --no-cors action=SetTrue
 s2 lite --no-dashboard action=SetTrue env=S2LITE_NO_DASHBOARD
-s2 lite --path action=Set default=[""]
+s2 lite --path action=Set default=[""] global
 s2 lite --port action=Set
 s2 lite --tls-cert action=Set requires=[(IsPresent,"tls_key")]
 s2 lite --tls-key action=Set requires=[(IsPresent,"tls_cert")]
 s2 lite --tls-self action=SetTrue conflicts=tls_cert,tls_key
-s2 lite --wal-bucket action=Set env=S2LITE_WAL_BUCKET conflicts=wal_local_root requires=[(IsPresent,"main_store")]
-s2 lite --wal-local-root action=Set env=S2LITE_WAL_LOCAL_ROOT requires=[(IsPresent,"main_store")]
+s2 lite --wal-bucket action=Set env=S2LITE_WAL_BUCKET conflicts=wal_local_root requires=[(IsPresent,"main_store")] global
+s2 lite --wal-local-root action=Set env=S2LITE_WAL_LOCAL_ROOT conflicts=wal_bucket requires=[(IsPresent,"main_store")] global
 s2 lite group:main_store args=bucket,local_root
+s2 lite import hidden
+s2 lite import --abort action=SetTrue conflicts=dry_run,from_bucket,from_local_root requires=[(IsPresent,"basin")]
+s2 lite import --apply-basin-deletion action=SetTrue
+s2 lite import --basin action=Set
+s2 lite import --bucket action=Set conflicts=local_root global
+s2 lite import --concurrency action=Set default=["8"]
+s2 lite import --dry-run action=SetTrue
+s2 lite import --finished action=SetTrue conflicts=unconfirmed
+s2 lite import --from-bucket action=Set required-unless=["from_local_root","abort"]
+s2 lite import --from-local-root action=Set
+s2 lite import --generation action=Set
+s2 lite import --local-root action=Set conflicts=bucket global
+s2 lite import --path action=Set default=[""] global
+s2 lite import --prefix action=Set
+s2 lite import --retention action=Set
+s2 lite import --stream action=Append
+s2 lite import --stream-prefix action=Append
+s2 lite import --unconfirmed action=SetTrue conflicts=finished
+s2 lite import --wal-bucket action=Set env=S2LITE_WAL_BUCKET conflicts=wal_local_root requires=[(IsPresent,"main_store")] global
+s2 lite import --wal-local-root action=Set env=S2LITE_WAL_LOCAL_ROOT conflicts=wal_bucket requires=[(IsPresent,"main_store")] global
+s2 lite import group:import_source args=from_bucket,from_local_root
+s2 lite import group:main_store args=bucket,local_root
 s2 location subcommand-required
 s2 location get-default
 s2 location list
