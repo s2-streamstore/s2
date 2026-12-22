@@ -242,7 +242,8 @@ impl From<ErrorCode> for String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ErrorInfo {
-    pub code: &'static str,
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub code: ErrorCode,
     pub message: String,
 }
 
@@ -311,7 +312,7 @@ impl From<ErrorResponse> for super::stream::s2s::TerminalMessage {
             body = serde_json::to_string(&ErrorInfo {
                 code: match &resp {
                     ErrorResponse::Standard(s) => s.info.code,
-                    _ => ErrorCode::Other.into(),
+                    _ => ErrorCode::Other,
                 },
                 message: "error message exceeded frame limit".to_owned(),
             })

@@ -253,13 +253,13 @@ mod tests {
         let standard = ErrorResponse::Standard(StandardError {
             status: ErrorCode::RateLimited.status(),
             info: ErrorInfo {
-                code: ErrorCode::RateLimited.into(),
+                code: ErrorCode::RateLimited,
                 message: "slow down".to_owned(),
             },
         });
         let data = ErrorEventData::try_from(standard).expect("standard error converts");
         assert_eq!(data.status, 429);
-        assert_eq!(data.info.code, "rate_limited");
+        assert_eq!(data.info.code, ErrorCode::RateLimited);
         assert_eq!(data.info.message, "slow down");
 
         let unwritten = ErrorResponse::Unwritten(TailResponse {

@@ -336,7 +336,7 @@ fn standard(code: ErrorCode, message: impl Into<String>) -> ErrorResponse {
     ErrorResponse::Standard(StandardError {
         status: code.status(),
         info: ErrorInfo {
-            code: code.into(),
+            code,
             message: message.into(),
         },
     })
