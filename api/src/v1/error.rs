@@ -39,12 +39,18 @@ pub enum ErrorCode {
     BadQuery = 7,
     /// The basin is currently being deleted (HTTP 409).
     BasinDeletionPending = 8,
+    /// The basin export's current state does not allow the request (HTTP 409).
+    BasinExportConflict = 32,
+    /// The basin has an incomplete import that must be finished or cleaned up first (HTTP 409).
+    BasinImportPending = 33,
     /// The referenced basin does not exist or is not accessible to the caller's account (HTTP 404).
     BasinNotFound = 9,
     /// The client disconnected or aborted the request before handling completed (HTTP 499).
     ClientHangup = 10,
     /// The server could not decrypt records with the supplied encryption key (HTTP 400).
     DecryptionFailed = 11,
+    /// The referenced basin export does not exist (HTTP 404).
+    ExportNotFound = 34,
     /// The server instance is overloaded and shedding load; retry on a new connection (HTTP 502).
     HotServer = 12,
     /// The request had invalid arguments, configuration, or violated a constraint (HTTP 422).
@@ -115,10 +121,13 @@ impl ErrorCode {
             }
             Self::AccessTokenNotFound
             | Self::BasinNotFound
+            | Self::ExportNotFound
             | Self::NetworkPolicyNotFound
             | Self::StreamNotFound => http::StatusCode::NOT_FOUND,
             Self::RequestTimeout => http::StatusCode::REQUEST_TIMEOUT,
             Self::BasinDeletionPending
+            | Self::BasinExportConflict
+            | Self::BasinImportPending
             | Self::NetworkPolicyInUse
             | Self::ResourceAlreadyExists
             | Self::StreamDeletionPending
@@ -159,9 +168,12 @@ impl ErrorCode {
             | Self::BadProto
             | Self::BadQuery
             | Self::BasinDeletionPending
+            | Self::BasinExportConflict
+            | Self::BasinImportPending
             | Self::BasinNotFound
             | Self::ClientHangup
             | Self::DecryptionFailed
+            | Self::ExportNotFound
             | Self::Invalid
             | Self::NetworkPolicyDenied
             | Self::NetworkPolicyInUse
@@ -188,8 +200,11 @@ impl ErrorCode {
             | Self::BadProto
             | Self::BadQuery
             | Self::BasinDeletionPending
+            | Self::BasinExportConflict
+            | Self::BasinImportPending
             | Self::BasinNotFound
             | Self::DecryptionFailed
+            | Self::ExportNotFound
             | Self::HotServer
             | Self::Invalid
             | Self::NetworkPolicyDenied

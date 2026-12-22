@@ -109,15 +109,7 @@ impl ServiceError {
                     standard(ErrorCode::BasinDeletionPending, e.to_string())
                 }
                 ProvisionBasinError::BasinImportPending(e) => {
-                    // Non-retryable 409 Conflict; not added to `ErrorCode` while export/import
-                    // remains pre-GA so `ErrorCode::ALL` stays 1:1 with `s2-specs`.
-                    ErrorResponse::Standard(StandardError {
-                        status: http::StatusCode::CONFLICT,
-                        info: ErrorInfo {
-                            code: "basin_import_pending",
-                            message: e.to_string(),
-                        },
-                    })
+                    standard(ErrorCode::BasinImportPending, e.to_string())
                 }
             },
             ServiceError::GetBasinConfig(e) => match e {
