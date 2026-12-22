@@ -1,5 +1,6 @@
 //! Export of a basin's records to object storage owned by the customer.
 
+use jiff::Timestamp;
 pub use s2_common::export::ExportName;
 use serde::{Deserialize, Serialize};
 
@@ -132,6 +133,13 @@ pub struct ExportGenerationInfo {
     /// One rejected after a role change keeps delivering with the role it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<String>,
+    /// Creation time in RFC 3339 format.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub created_at: Timestamp,
+    /// Completion time in RFC 3339 format, once the generation has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+    pub finished_at: Option<Timestamp>,
 }
 
 /// A named export on a basin and its generations, oldest first.
