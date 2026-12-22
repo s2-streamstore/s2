@@ -1567,6 +1567,174 @@ mod tests {
         assert_eq!(grouped, visible);
     }
 
+    /// One line per command, argument and argument group, each prefixed by its command path.
+    /// Help text is left out; hidden commands, flags and aliases are kept, since scripts written
+    /// against released CLIs still use them.
+    fn render_shape(command: &clap::Command, path: &str, lines: &mut Vec<String>) {
+        let mut line = path.to_owned();
+        let mut aliases: Vec<&str> = command.get_all_aliases().collect();
+        aliases.sort_unstable();
+        if !aliases.is_empty() {
+            line.push_str(&format!(" aliases={}", aliases.join(",")));
+        }
+        if command.is_hide_set() {
+            line.push_str(" hidden");
+        }
+        if command.is_subcommand_required_set() {
+            line.push_str(" subcommand-required");
+        }
+        lines.push(line);
+
+        // clap adds `--help` to every command.
+        let mut arguments: Vec<&clap::Arg> = command
+            .get_arguments()
+            .filter(|arg| arg.get_id() != "help")
+            .collect();
+        arguments.sort_by_key(|arg| (arg.get_index().is_none(), arg.get_index(), arg.get_long()));
+        for arg in arguments {
+            let mut names: Vec<String> = Vec::new();
+            names.extend(arg.get_long().map(|long| format!("--{long}")));
+            names.extend(arg.get_short().map(|short| format!("-{short}")));
+            let mut line = match arg.get_index() {
+                Some(index) => format!("{path} <{}> index={index}", arg.get_id()),
+                None => format!("{path} {}", names.join(",")),
+            };
+            let mut aliases: Vec<String> = Vec::new();
+            aliases.extend(
+                arg.get_all_aliases()
+                    .into_iter()
+                    .flatten()
+                    .map(|alias| format!("--{alias}")),
+            );
+            aliases.extend(
+                arg.get_all_short_aliases()
+                    .into_iter()
+                    .flatten()
+                    .map(|alias| format!("-{alias}")),
+            );
+            aliases.sort_unstable();
+            if !aliases.is_empty() {
+                line.push_str(&format!(" aliases={}", aliases.join(",")));
+            }
+            line.push_str(&format!(" action={:?}", arg.get_action()));
+            let takes_values = arg.get_action().takes_values();
+            if let Some(num_args) = arg
+                .get_num_args()
+                .filter(|num_args| takes_values && *num_args != 1.into())
+            {
+                line.push_str(&format!(" num-args={num_args}"));
+            }
+            if let Some(delimiter) = arg.get_value_delimiter() {
+                line.push_str(&format!(" delimiter={delimiter:?}"));
+            }
+            let values: Vec<String> = arg
+                .get_possible_values()
+                .iter()
+                .map(|value| value.get_name_and_aliases().collect::<Vec<_>>().join("/"))
+                .collect();
+            if !values.is_empty() {
+                line.push_str(&format!(" values={}", values.join("|")));
+            }
+            if takes_values && !arg.get_default_values().is_empty() {
+                line.push_str(&format!(" default={:?}", arg.get_default_values()));
+            }
+            if let Some(env) = arg.get_env() {
+                line.push_str(&format!(" env={}", env.to_string_lossy()));
+            }
+            let mut conflicts: Vec<&str> = command
+                .get_arg_conflicts_with(arg)
+                .into_iter()
+                .map(|other| other.get_id().as_str())
+                .collect();
+            conflicts.sort_unstable();
+            if !conflicts.is_empty() {
+                line.push_str(&format!(" conflicts={}", conflicts.join(",")));
+            }
+            for (set, flag) in [
+                (arg.is_required_set(), " required"),
+                (arg.is_global_set(), " global"),
+                (arg.is_hide_set(), " hidden"),
+            ] {
+                if set {
+                    line.push_str(flag);
+                }
+            }
+            lines.push(line);
+        }
+
+        // The derive adds a group per args struct, which allows any combination.
+        let mut groups: Vec<clap::ArgGroup> = command
+            .get_groups()
+            .filter(|group| group.is_required_set() || !(*group).clone().is_multiple())
+            .cloned()
+            .collect();
+        groups.sort_by(|a, b| a.get_id().cmp(b.get_id()));
+        for mut group in groups {
+            let mut args: Vec<&str> = group.get_args().map(|arg| arg.as_str()).collect();
+            args.sort_unstable();
+            let mut line = format!("{path} group:{} args={}", group.get_id(), args.join(","));
+            if group.is_required_set() {
+                line.push_str(" required");
+            }
+            if group.is_multiple() {
+                line.push_str(" multiple");
+            }
+            lines.push(line);
+        }
+
+        // clap adds a `help` subcommand to every command with subcommands.
+        let mut subcommands: Vec<&clap::Command> = command
+            .get_subcommands()
+            .filter(|subcommand| subcommand.get_name() != "help")
+            .collect();
+        subcommands.sort_by_key(|subcommand| subcommand.get_name());
+        for subcommand in subcommands {
+            let path = format!("{path} {}", subcommand.get_name());
+            render_shape(subcommand, &path, lines);
+        }
+    }
+
+    /// The CLI is a public interface: any change to its commands or flags must show up as a diff
+    /// to `shape.txt`, so that removals and renames are deliberate.
+    #[test]
+    fn cli_shape_matches_golden() {
+        const UPDATE: &str = "S2_UPDATE_CLI_SHAPE";
+        let golden_path = concat!(env!("CARGO_MANIFEST_DIR"), "/shape.txt");
+
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.build();
+        let mut lines = Vec::new();
+        render_shape(&command, "s2", &mut lines);
+        let actual = lines.join("\n") + "\n";
+
+        if std::env::var_os(UPDATE).is_some() {
+            std::fs::write(golden_path, actual).expect("golden is writable");
+            return;
+        }
+
+        let golden = std::fs::read_to_string(golden_path).expect("golden is readable");
+        let golden: Vec<&str> = golden.lines().collect();
+        let mut diff: Vec<String> = Vec::new();
+        diff.extend(
+            golden
+                .iter()
+                .filter(|line| !lines.iter().any(|actual| actual == *line))
+                .map(|line| format!("-{line}")),
+        );
+        diff.extend(
+            lines
+                .iter()
+                .filter(|line| !golden.contains(&line.as_str()))
+                .map(|line| format!("+{line}")),
+        );
+        assert!(
+            diff.is_empty(),
+            "the CLI shape changed:\n{}\n\nIf intended, regenerate cli/shape.txt with \
+             `{UPDATE}=1 cargo test --locked -p s2-cli cli_shape_matches_golden` and commit it.",
+            diff.join("\n")
+        );
+    }
+
     #[test]
     fn released_flat_command_names_still_parse() {
         const URI: &str = "s2://my-basin/stream";
