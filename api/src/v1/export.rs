@@ -25,7 +25,7 @@ pub struct AwsS3ExportDestination {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
     /// ARN of the role S2 assumes to write to the bucket.
-    /// Its trust policy must allow the principal and require the external ID reported by export setup.
+    /// Its trust policy must allow the AWS account and require the external ID reported by export setup.
     pub role_arn: String,
     /// ID of the AWS account that owns the bucket. Writes to a bucket owned by another account fail.
     pub bucket_owner: String,
@@ -48,11 +48,11 @@ pub enum ExportDestination {
 pub struct AwsS3ExportRequirements {
     /// Region the bucket must be in.
     pub region: String,
-    /// ARN of the principal that assumes the role. The role's trust policy must allow it.
-    pub principal_arn: String,
+    /// ID of the AWS account S2 assumes the role from. The role's trust policy must allow it.
+    pub aws_account_id: String,
     /// External ID S2 presents when assuming the role.
     /// The role's trust policy must require it in an `sts:ExternalId` condition.
-    /// It is the same for every basin of the account, and is not a secret.
+    /// It is the same for every basin of the S2 account, and is not a secret.
     pub external_id: String,
 }
 
@@ -145,10 +145,13 @@ pub struct ExportInfo {
     pub generations: Vec<ExportGenerationInfo>,
 }
 
-/// All named exports on a basin, ordered by name.
+/// Named exports on a basin, ordered by name.
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ListExportsResponse {
+    /// Matching exports.
     pub exports: Vec<ExportInfo>,
+    /// Indicates that there are more exports that match the criteria.
+    pub has_more: bool,
 }
