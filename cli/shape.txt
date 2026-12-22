@@ -40,7 +40,7 @@ s2 append --timestamping-uncapped action=Set values=true|false
 s2 append group:encryption_key_source args=key,key_file
 s2 apply
 s2 apply --dry-run action=SetTrue
-s2 apply --file,-f action=Set
+s2 apply --file,-f action=Set required-unless=["schema"]
 s2 apply --schema action=SetTrue conflicts=dry_run,file
 s2 auth subcommand-required
 s2 auth access-token subcommand-required
@@ -292,11 +292,11 @@ s2 lite --no-cors action=SetTrue
 s2 lite --no-dashboard action=SetTrue env=S2LITE_NO_DASHBOARD
 s2 lite --path action=Set default=[""]
 s2 lite --port action=Set
-s2 lite --tls-cert action=Set
-s2 lite --tls-key action=Set
+s2 lite --tls-cert action=Set requires=[(IsPresent,"tls_key")]
+s2 lite --tls-key action=Set requires=[(IsPresent,"tls_cert")]
 s2 lite --tls-self action=SetTrue conflicts=tls_cert,tls_key
-s2 lite --wal-bucket action=Set env=S2LITE_WAL_BUCKET conflicts=wal_local_root
-s2 lite --wal-local-root action=Set env=S2LITE_WAL_LOCAL_ROOT
+s2 lite --wal-bucket action=Set env=S2LITE_WAL_BUCKET conflicts=wal_local_root requires=[(IsPresent,"main_store")]
+s2 lite --wal-local-root action=Set env=S2LITE_WAL_LOCAL_ROOT requires=[(IsPresent,"main_store")]
 s2 lite group:main_store args=bucket,local_root
 s2 location subcommand-required
 s2 location get-default

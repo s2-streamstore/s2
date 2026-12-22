@@ -1650,6 +1650,21 @@ mod tests {
             if !conflicts.is_empty() {
                 line.push_str(&format!(" conflicts={}", conflicts.join(",")));
             }
+            // clap has no getters for these rules, so they are read from the `Debug` output of
+            // `Arg`, which prints the fields in this order (clap_builder 4.6). If a clap upgrade
+            // changes that, this panics rather than silently dropping the rules.
+            let debug = format!("{:?}", arg.clone().help(None).long_help(None));
+            for (name, start, end) in [
+                ("requires", ", requires: ", ", r_ifs: "),
+                ("required-if", ", r_ifs: ", ", r_unless: "),
+                ("required-unless", ", r_unless: ", ", short: "),
+            ] {
+                let (_, rest) = debug.split_once(start).expect("field is printed");
+                let (rules, _) = rest.split_once(end).expect("field is printed");
+                if rules != "[]" {
+                    line.push_str(&format!(" {name}={}", rules.replace(' ', "")));
+                }
+            }
             for (set, flag) in [
                 (arg.is_required_set(), " required"),
                 (arg.is_global_set(), " global"),
