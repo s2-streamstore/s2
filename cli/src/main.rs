@@ -10,6 +10,7 @@ mod credential_store;
 mod diff;
 mod environment;
 mod error;
+mod export;
 mod lite;
 mod login;
 mod metrics;
@@ -26,9 +27,9 @@ use std::{pin::Pin, process::ExitCode};
 
 use clap::Parser;
 use cli::{
-    AccessTokenCommand, ApplyArgs, AuthAccessTokenCommand, AuthCommand, BasinCommand, Cli, Command,
-    ConfigCommand, ListBasinsArgs, ListStreamsArgs, LocationCommand, MetricsCommand,
-    NetworkPolicyCommand, StreamCommand,
+    AccessTokenCommand, ApplyArgs, AuthAccessTokenCommand, AuthCommand, BasinCommand,
+    BasinExportCommand, Cli, Command, ConfigCommand, ExportOutput, ListBasinsArgs, ListStreamsArgs,
+    LocationCommand, MetricsCommand, NetworkPolicyCommand, StreamCommand,
 };
 use colored::{Color, Colorize};
 use config::{
@@ -154,6 +155,9 @@ fn allows_passive_update_check(command: Option<&Command>) -> bool {
         command,
         Some(
             Command::Lite(_)
+                | Command::Basin(BasinCommand::Export {
+                    command: BasinExportCommand::Inspect(_),
+                })
                 | Command::Login(_)
                 | Command::Logout(_)
                 | Command::Auth(
@@ -270,14 +274,43 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
     };
 
     if let Command::Lite(args) = command {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
-            )
-            .with(tracing_subscriber::fmt::layer())
-            .init();
+        let is_import = matches!(args.command, Some(s2_lite::server::LiteCommand::Import(_)));
+        // Silence SlateDB's per-batch backpressure WARN spam during bulk imports while letting
+        // periodic progress lines through; callers can still override via RUST_LOG.
+        let default_filter = if is_import {
+            "warn,s2::lite=info,slatedb::db=error"
+        } else {
+            "info"
+        };
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| default_filter.into());
+        if is_import {
+            // Keep stdout strictly JSON for `s2 lite import` so callers can pipe directly into jq.
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer())
+                .init();
+        }
         return lite::run(args).await.map(|()| RunOutcome::SUCCESS);
+    }
+
+    if let Command::Basin(BasinCommand::Export {
+        command: BasinExportCommand::Inspect(args),
+    }) = command
+    {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "warn,s2::lite=info".into());
+        // Keep stdout strictly JSON for `s2 basin export inspect` so callers can pipe into jq.
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .init();
+        return lite::run_inspect(args).await.map(|()| RunOutcome::SUCCESS);
     }
 
     tracing_subscriber::registry()
@@ -548,6 +581,88 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
             eprintln!("{}", "✓ Basin reconfigured".green().bold());
             println!("{}", json_to_table(&serde_json::to_value(&config)?));
         }
+
+        Command::Basin(BasinCommand::Export { command }) => match command {
+            BasinExportCommand::Setup { basin, output } => {
+                let basin_name: s2_sdk::types::BasinName = basin.into();
+                let info = ops::get_basin_export_setup(&s2, &basin_name).await?;
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty => match export::render_setup(&info) {
+                        Some(rendered) => println!("{rendered}"),
+                        None => {
+                            eprintln!("No export destinations available for basin '{basin_name}'");
+                        }
+                    },
+                }
+            }
+            BasinExportCommand::List { basin, output } => {
+                let basin_name: s2_sdk::types::BasinName = basin.into();
+                let info = ops::list_basin_exports(&s2, &basin_name).await?;
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty if info.exports.is_empty() => {
+                        eprintln!("No exports configured for basin '{basin_name}'");
+                    }
+                    ExportOutput::Pretty => {
+                        println!("{}", export::render_list(&info));
+                    }
+                }
+            }
+            BasinExportCommand::Get {
+                basin,
+                name,
+                output,
+            } => {
+                let basin_name: s2_sdk::types::BasinName = basin.into();
+                let info = ops::get_basin_export(&s2, &basin_name, name.clone()).await?;
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty if info.generations.is_empty() => {
+                        eprintln!("No export generations for '{name}' on basin '{basin_name}'");
+                    }
+                    ExportOutput::Pretty => {
+                        println!("{}", export::render_export(&info));
+                    }
+                }
+            }
+            BasinExportCommand::Configure(args) => {
+                use s2_sdk::types::export_api::{ExportDestinationState, MaybeKnown};
+
+                let output = args.output;
+                let info = ops::configure_basin_export(&s2, args).await?;
+                match info.destination_state {
+                    MaybeKnown::Known(ExportDestinationState::Validated) => {
+                        eprintln!("{}", "✓ Basin export configured".green().bold());
+                    }
+                    MaybeKnown::Known(ExportDestinationState::Unchecked) => {
+                        eprintln!(
+                            "{}",
+                            "✓ Basin export accepted (destination validation still in progress)"
+                                .green()
+                                .bold()
+                        );
+                    }
+                    MaybeKnown::Known(ExportDestinationState::Rejected) => {
+                        eprintln!("{}", "! Basin export destination rejected".yellow().bold());
+                    }
+                    MaybeKnown::Unknown(_) => {
+                        eprintln!("{}", "✓ Basin export configured".green().bold());
+                    }
+                }
+                match output {
+                    ExportOutput::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                    ExportOutput::Pretty => {
+                        println!("{}", export::render_generation(&info));
+                    }
+                }
+            }
+            BasinExportCommand::Disable { basin, name } => {
+                ops::disable_basin_export(&s2, &basin.into(), name).await?;
+                eprintln!("{}", "✓ Basin export disable requested".green().bold());
+            }
+            BasinExportCommand::Inspect(_) => unreachable!(),
+        },
 
         Command::ListAccessTokens(args) | Command::AccessToken(AccessTokenCommand::List(args)) => {
             let (tokens, _) = ops::list_access_tokens(&s2, args).await?;

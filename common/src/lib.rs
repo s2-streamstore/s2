@@ -1,11 +1,14 @@
 //! Common types and utilities shared across S2 crates.
 
 pub mod access;
+pub mod base32;
 pub mod basin;
 pub mod caps;
 pub mod config;
 pub mod deep_size;
 pub mod encryption;
+#[doc(hidden)]
+pub mod export;
 pub mod http;
 pub mod location;
 pub mod maybe;

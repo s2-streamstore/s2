@@ -20,6 +20,9 @@ pub use rustls::RootCertStore;
 pub use rustls::crypto::CryptoProvider;
 /// Rustls DER-encoded X.509 certificate for populating a [`RootCertStore`].
 pub use rustls::pki_types::CertificateDer;
+#[doc(hidden)]
+#[cfg(feature = "_hidden")]
+pub use s2_api::v1::export as export_api;
 /// Access token ID.
 ///
 /// **Note:** It must be unique to the account, between 1 and 96 bytes in length, must not be
@@ -30,6 +33,9 @@ pub use s2_common::access::AccessTokenId;
 /// **Note:** It must be globally unique and between 8 and 48 bytes in length. It can only
 /// comprise lowercase letters, numbers, and hyphens. It cannot begin or end with a hyphen.
 pub use s2_common::basin::BasinName;
+#[doc(hidden)]
+#[cfg(feature = "_hidden")]
+pub use s2_common::export::ExportName;
 /// Location name.
 ///
 /// **Note:** It must be between 1 and 64 characters in length and can only comprise ASCII

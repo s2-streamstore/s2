@@ -13,7 +13,7 @@ use s2_sdk::{
         AccessTokenId, AccessTokenInfo, AccessTokenScope, AccountMetricSet, AppendAck, AppendInput,
         AppendRecord, AwsPrivateNetPolicy, BasinInfo, BasinMetricSet, BasinName,
         BasinReconfiguration, CommandRecord, CreateBasinInput, CreateNetworkPolicyInput,
-        CreateStreamInput, EncryptionKey, FencingToken, IssueAccessTokenInput,
+        CreateStreamInput, EncryptionKey, ExportName, FencingToken, IssueAccessTokenInput,
         ListAccessTokensInput, ListAllAccessTokensInput, ListAllBasinsInput,
         ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput,
         ListNetworkPoliciesInput, ListStreamsInput, LocationInfo, LocationName, Metric,
@@ -154,6 +154,68 @@ pub async fn reconfigure_basin_with(
         .map_err(|e| CliError::op(OpKind::ReconfigureBasin, e))?;
 
     Ok(config.into())
+}
+
+pub async fn get_basin_export_setup(
+    s2: &S2,
+    basin: &BasinName,
+) -> Result<sdk::types::export_api::ExportSetupInfo, CliError> {
+    s2.get_basin_export_setup(basin.clone())
+        .await
+        .map_err(|e| CliError::op(OpKind::GetBasinExportSetup, e))
+}
+
+pub async fn list_basin_exports(
+    s2: &S2,
+    basin: &BasinName,
+) -> Result<sdk::types::export_api::ListExportsResponse, CliError> {
+    s2.list_basin_exports(basin.clone())
+        .await
+        .map_err(|e| CliError::op(OpKind::ListBasinExports, e))
+}
+
+pub async fn get_basin_export(
+    s2: &S2,
+    basin: &BasinName,
+    name: ExportName,
+) -> Result<sdk::types::export_api::ExportInfo, CliError> {
+    s2.get_basin_export(basin.clone(), name)
+        .await
+        .map_err(|e| CliError::op(OpKind::GetBasinExport, e))
+}
+
+pub async fn configure_basin_export(
+    s2: &S2,
+    args: crate::cli::ConfigureBasinExportArgs,
+) -> Result<sdk::types::export_api::ExportGenerationInfo, CliError> {
+    use sdk::types::export_api::{
+        AwsS3ExportDestination, ConfigureExportRequest, ExportDestination,
+    };
+
+    use crate::cli::ExportDestinationCommand;
+
+    let basin: BasinName = args.basin.into();
+    let destination = match args.destination {
+        ExportDestinationCommand::AwsS3(s3) => ExportDestination::AwsS3(AwsS3ExportDestination {
+            bucket: s3.bucket,
+            prefix: s3.prefix,
+            role_arn: s3.role_arn,
+            bucket_owner: s3.bucket_owner,
+        }),
+    };
+    s2.configure_basin_export(basin, args.name, ConfigureExportRequest { destination })
+        .await
+        .map_err(|e| CliError::op(OpKind::ConfigureBasinExport, e))
+}
+
+pub async fn disable_basin_export(
+    s2: &S2,
+    basin: &BasinName,
+    name: ExportName,
+) -> Result<(), CliError> {
+    s2.disable_basin_export(basin.clone(), name)
+        .await
+        .map_err(|e| CliError::op(OpKind::DisableBasinExport, e))
 }
 
 /// List access tokens, returning items and whether there are more.

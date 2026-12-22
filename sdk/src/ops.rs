@@ -447,6 +447,98 @@ impl S2 {
         Ok(BasinConfig::from_api(config))
     }
 
+    /// Get what is needed to set up an export for a basin.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn get_basin_export_setup(
+        &self,
+        name: BasinName,
+    ) -> Result<api::export::ExportSetupInfo, RequestError> {
+        self.base
+            .unary(
+                self.get(crate::api::basin_export_setup_path(&name)).build(),
+                OpScope::basin("get_basin_export_setup", &name, true),
+            )
+            .send_json()
+            .await
+    }
+
+    /// List a basin's named exports and their generations.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn list_basin_exports(
+        &self,
+        basin: BasinName,
+    ) -> Result<api::export::ListExportsResponse, RequestError> {
+        self.base
+            .unary(
+                self.get(crate::api::basin_exports_path(&basin)).build(),
+                OpScope::basin("list_basin_exports", &basin, true),
+            )
+            .send_json()
+            .await
+    }
+
+    /// Get a named export's generations on a basin.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn get_basin_export(
+        &self,
+        basin: BasinName,
+        name: api::export::ExportName,
+    ) -> Result<api::export::ExportInfo, RequestError> {
+        self.base
+            .unary(
+                self.get(crate::api::basin_export_path(&basin, &name))
+                    .build(),
+                OpScope::basin("get_basin_export", &basin, true),
+            )
+            .send_json()
+            .await
+    }
+
+    /// Configure or switch a named export's destination on a basin.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn configure_basin_export(
+        &self,
+        basin: BasinName,
+        name: api::export::ExportName,
+        request: api::export::ConfigureExportRequest,
+    ) -> Result<api::export::ExportGenerationInfo, RequestError> {
+        // Cloud waits up to 15s for the destination validation probe before returning 202.
+        const VALIDATION_WAIT: Duration = Duration::from_secs(15);
+        self.base
+            .unary(
+                self.put(crate::api::basin_export_path(&basin, &name))
+                    .timeout(self.base.request_timeout().saturating_add(VALIDATION_WAIT))
+                    .json(&request)
+                    .build(),
+                OpScope::basin("configure_basin_export", &basin, false),
+            )
+            .definite_retries_only()
+            .send_json()
+            .await
+    }
+
+    /// Stop a named export on a basin and drain pending files.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn disable_basin_export(
+        &self,
+        basin: BasinName,
+        name: api::export::ExportName,
+    ) -> Result<(), RequestError> {
+        self.base
+            .unary(
+                self.delete(crate::api::basin_export_path(&basin, &name))
+                    .build(),
+                OpScope::basin("disable_basin_export", &basin, false),
+            )
+            .send_empty()
+            .await
+    }
+
     /// List a page of access tokens.
     ///
     /// See [`list_all_access_tokens`](Self::list_all_access_tokens) for automatic pagination.

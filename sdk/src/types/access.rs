@@ -577,6 +577,12 @@ pub enum Operation {
     GetNetworkPolicy,
     /// Delete a network policy.
     DeleteNetworkPolicy,
+    /// Get a basin's export and what is needed to set one up.
+    #[doc(hidden)]
+    GetBasinExport,
+    /// Configure or disable a basin's export.
+    #[doc(hidden)]
+    ConfigureBasinExport,
     /// An operation this version of the SDK does not recognize, by its wire name.
     Unknown(String),
 }
@@ -648,6 +654,8 @@ map_operations! {
     CreateNetworkPolicy => (CreateNetworkPolicy, "create-network-policy"),
     GetNetworkPolicy => (GetNetworkPolicy, "get-network-policy"),
     DeleteNetworkPolicy => (DeleteNetworkPolicy, "delete-network-policy"),
+    GetBasinExport => (GetBasinExport, "get-basin-export"),
+    ConfigureBasinExport => (ConfigureBasinExport, "configure-basin-export"),
 }
 
 impl_open_string_enum_traits!(Operation);

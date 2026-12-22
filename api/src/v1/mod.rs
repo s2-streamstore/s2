@@ -2,6 +2,8 @@ pub mod access;
 pub mod basin;
 pub mod config;
 pub mod error;
+#[doc(hidden)]
+pub mod export;
 pub mod location;
 mod maybe_known;
 pub mod metrics;

@@ -21,13 +21,37 @@ struct Args {
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     install_rustls_crypto_provider();
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    let mut args = Args::parse().lite;
+    let is_import = matches!(args.command, Some(s2_lite::server::LiteCommand::Import(_)));
+    let default_filter = if is_import { "warn" } else { "info" };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default_filter.into());
+    if is_import {
+        // Keep stdout strictly JSON for `import` so callers can pipe directly into jq.
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .init();
+    }
 
-    let args = Args::parse();
-    s2_lite::server::run(args.lite).await
+    match args.command.take() {
+        Some(s2_lite::server::LiteCommand::Import(import)) => {
+            let report = s2_lite::server::import(args, import, Default::default()).await?;
+            if let s2_lite::server::ImportCommandReport::DryRun(inspect) = report
+                && !inspect.inconsistencies.is_empty()
+            {
+                eyre::bail!(
+                    "export has {} inconsistencies",
+                    inspect.inconsistencies.len()
+                );
+            }
+            Ok(())
+        }
+        None => s2_lite::server::run(args).await,
+    }
 }

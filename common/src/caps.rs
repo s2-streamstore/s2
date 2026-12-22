@@ -1,5 +1,6 @@
 pub const MIN_BASIN_NAME_LEN: usize = 8;
 pub const MAX_BASIN_NAME_LEN: usize = 48;
+pub const MAX_EXPORT_NAME_LEN: usize = 64;
 pub const MAX_LOCATION_NAME_LEN: usize = 64;
 
 pub const MIN_STREAM_NAME_LEN: usize = 1;

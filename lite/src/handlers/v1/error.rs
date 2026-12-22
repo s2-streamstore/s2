@@ -108,6 +108,9 @@ impl ServiceError {
                 ProvisionBasinError::BasinDeletionPending(e) => {
                     standard(ErrorCode::BasinDeletionPending, e.to_string())
                 }
+                ProvisionBasinError::BasinImportPending(e) => {
+                    standard(ErrorCode::BasinImportPending, e.to_string())
+                }
             },
             ServiceError::GetBasinConfig(e) => match e {
                 GetBasinConfigError::Storage(e) => standard(ErrorCode::Storage, e.to_string()),
