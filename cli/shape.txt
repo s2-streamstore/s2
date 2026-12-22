@@ -1,0 +1,521 @@
+s2
+s2 --version,-V action=Version
+s2 access-token subcommand-required
+s2 access-token issue
+s2 access-token issue <id> index=1 action=Set required
+s2 access-token issue --access-tokens-exact action=Set
+s2 access-token issue --access-tokens-prefix action=Set conflicts=access_tokens_exact
+s2 access-token issue --auto-prefix-streams action=SetTrue
+s2 access-token issue --basins-exact action=Set
+s2 access-token issue --basins-prefix action=Set conflicts=basins_exact
+s2 access-token issue --expires-at action=Set conflicts=expires_in
+s2 access-token issue --expires-in action=Set conflicts=expires_at
+s2 access-token issue --network-policy action=Set
+s2 access-token issue --op-group-perms action=Set
+s2 access-token issue --ops action=Append delimiter=',' values=list_basins|create_basin|delete_basin|get_basin_config|reconfigure_basin|list_access_tokens|issue_access_token|revoke_access_token|get_account_metrics|get_basin_metrics|get_stream_metrics|list_streams|create_stream|delete_stream|get_stream_config|reconfigure_stream|check_tail|trim|fence|append|read|list_locations|get_default_location|set_default_location|list_network_policies|create_network_policy|get_network_policy|delete_network_policy
+s2 access-token issue --preset action=Set values=full-access|read-only conflicts=op_group_perms,ops
+s2 access-token issue --streams-exact action=Set
+s2 access-token issue --streams-prefix action=Set conflicts=streams_exact
+s2 access-token list
+s2 access-token list --limit,-n action=Set
+s2 access-token list --no-auto-paginate action=SetTrue
+s2 access-token list --prefix,-p action=Set
+s2 access-token list --start-after,-s action=Set
+s2 access-token revoke
+s2 access-token revoke <id> index=1 action=Set required
+s2 append
+s2 append <uri> index=1 action=Set required
+s2 append --delete-on-empty-min-age action=Set
+s2 append --encryption-key,-k action=Set env=S2_ENCRYPTION_KEY
+s2 append --encryption-key-file action=Set conflicts=key
+s2 append --fencing-token,-f action=Set
+s2 append --format action=Set values=text/|json/raw|json-base64/base64/json-binsafe default=["text"]
+s2 append --input,-i action=Set default=["-"]
+s2 append --linger action=Set default=["5ms"]
+s2 append --match-seq-num,-m action=Set
+s2 append --retention-policy action=Set
+s2 append --storage-class action=Set
+s2 append --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 append --timestamping-uncapped action=Set values=true|false
+s2 append group:encryption_key_source args=key,key_file
+s2 apply
+s2 apply --dry-run action=SetTrue
+s2 apply --file,-f action=Set required-unless=["schema"]
+s2 apply --schema action=SetTrue conflicts=dry_run,file
+s2 auth subcommand-required
+s2 auth access-token subcommand-required
+s2 auth access-token migrate
+s2 auth access-token migrate --insecure-storage action=SetTrue
+s2 auth access-token remove
+s2 auth access-token set
+s2 auth access-token set --insecure-storage action=SetTrue
+s2 auth access-token set --stdin action=SetTrue
+s2 auth login
+s2 auth login --client-id action=Set hidden
+s2 auth login --insecure-storage action=SetTrue
+s2 auth login --issuer action=Set hidden
+s2 auth login --no-open action=SetTrue
+s2 auth login --timeout action=Set default=["20m"] hidden
+s2 auth logout
+s2 auth logout --local-only action=SetTrue
+s2 auth status
+s2 auth use
+s2 auth use <method> index=1 action=Set values=access-token|browser-login required
+s2 basin subcommand-required
+s2 basin create
+s2 basin create <basin> index=1 action=Set required
+s2 basin create --create-stream-on-append action=SetTrue
+s2 basin create --create-stream-on-read action=SetTrue
+s2 basin create --delete-on-empty-min-age action=Set
+s2 basin create --location action=Set
+s2 basin create --retention-policy action=Set
+s2 basin create --storage-class action=Set
+s2 basin create --stream-cipher action=Set values=aegis-256|aes-256-gcm
+s2 basin create --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 basin create --timestamping-uncapped action=Set values=true|false
+s2 basin delete
+s2 basin delete <basin> index=1 action=Set required
+s2 basin get
+s2 basin get <basin> index=1 action=Set required
+s2 basin list
+s2 basin list --limit,-n action=Set
+s2 basin list --no-auto-paginate action=SetTrue
+s2 basin list --prefix,-p action=Set
+s2 basin list --start-after,-s action=Set
+s2 basin reconfigure
+s2 basin reconfigure <basin> index=1 action=Set required
+s2 basin reconfigure --create-stream-on-append action=Set values=true|false
+s2 basin reconfigure --create-stream-on-read action=Set values=true|false
+s2 basin reconfigure --delete-on-empty-min-age action=Set
+s2 basin reconfigure --retention-policy action=Set
+s2 basin reconfigure --storage-class action=Set
+s2 basin reconfigure --stream-cipher action=Set values=aegis-256|aes-256-gcm
+s2 basin reconfigure --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 basin reconfigure --timestamping-uncapped action=Set values=true|false
+s2 bench
+s2 bench <basin> index=1 action=Set required
+s2 bench --catchup-delay,-w action=Set default=["20s"]
+s2 bench --duration,-d action=Set default=["60s"]
+s2 bench --linger action=Set
+s2 bench --record-size,-b action=Set default=["8192"]
+s2 bench --storage-class,-c action=Set
+s2 bench --target-mibps,-t action=Set default=["1"]
+s2 check-tail
+s2 check-tail <uri> index=1 action=Set required
+s2 config subcommand-required
+s2 config get
+s2 config get <key> index=1 action=Set values=access_token|account_endpoint|basin_endpoint|compression|ssl_no_verify required
+s2 config list
+s2 config set
+s2 config set <key> index=1 action=Set values=access_token|account_endpoint|basin_endpoint|compression|ssl_no_verify required
+s2 config set <value> index=2 action=Set required
+s2 config unset
+s2 config unset <key> index=1 action=Set values=access_token|account_endpoint|basin_endpoint|compression|ssl_no_verify required
+s2 create-basin hidden
+s2 create-basin <basin> index=1 action=Set required
+s2 create-basin --create-stream-on-append action=SetTrue
+s2 create-basin --create-stream-on-read action=SetTrue
+s2 create-basin --delete-on-empty-min-age action=Set
+s2 create-basin --location action=Set
+s2 create-basin --retention-policy action=Set
+s2 create-basin --storage-class action=Set
+s2 create-basin --stream-cipher action=Set values=aegis-256|aes-256-gcm
+s2 create-basin --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 create-basin --timestamping-uncapped action=Set values=true|false
+s2 create-stream hidden
+s2 create-stream <uri> index=1 action=Set required
+s2 create-stream --delete-on-empty-min-age action=Set
+s2 create-stream --retention-policy action=Set
+s2 create-stream --storage-class action=Set
+s2 create-stream --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 create-stream --timestamping-uncapped action=Set values=true|false
+s2 delete-basin hidden
+s2 delete-basin <basin> index=1 action=Set required
+s2 delete-stream hidden
+s2 delete-stream <uri> index=1 action=Set required
+s2 diff
+s2 diff <left> index=1 action=Set required
+s2 diff <right> index=2 action=Set required
+s2 diff --exit-code action=SetTrue
+s2 diff --output,-o action=Set values=text|json default=["text"]
+s2 diff --resource,-r action=Set values=basin|stream|access-token
+s2 fence
+s2 fence <uri> index=1 action=Set required
+s2 fence <new_fencing_token> index=2 action=Set required
+s2 fence --encryption-key,-k action=Set env=S2_ENCRYPTION_KEY
+s2 fence --encryption-key-file action=Set conflicts=key
+s2 fence --fencing-token,-f action=Set
+s2 fence --match-seq-num,-m action=Set
+s2 fence group:encryption_key_source args=key,key_file
+s2 get-account-metrics hidden subcommand-required
+s2 get-account-metrics --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-account-metrics account-ops
+s2 get-account-metrics account-ops --end-ago action=Set
+s2 get-account-metrics account-ops --end-timestamp action=Set
+s2 get-account-metrics account-ops --interval action=Set values=minute|hour|day
+s2 get-account-metrics account-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-account-metrics account-ops --start-ago action=Set
+s2 get-account-metrics account-ops --start-timestamp action=Set
+s2 get-account-metrics account-ops group:end_time args=end_ago,end_timestamp
+s2 get-account-metrics account-ops group:start_time args=start_ago,start_timestamp
+s2 get-account-metrics active-basins
+s2 get-account-metrics active-basins --end-ago action=Set
+s2 get-account-metrics active-basins --end-timestamp action=Set
+s2 get-account-metrics active-basins --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-account-metrics active-basins --start-ago action=Set
+s2 get-account-metrics active-basins --start-timestamp action=Set
+s2 get-account-metrics active-basins group:end_time args=end_ago,end_timestamp
+s2 get-account-metrics active-basins group:start_time args=start_ago,start_timestamp
+s2 get-account-metrics estimated-billable-usage
+s2 get-account-metrics estimated-billable-usage --end-ago action=Set
+s2 get-account-metrics estimated-billable-usage --end-timestamp action=Set
+s2 get-account-metrics estimated-billable-usage --interval action=Set values=hour|day
+s2 get-account-metrics estimated-billable-usage --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-account-metrics estimated-billable-usage --start-ago action=Set
+s2 get-account-metrics estimated-billable-usage --start-timestamp action=Set
+s2 get-account-metrics estimated-billable-usage group:end_time args=end_ago,end_timestamp
+s2 get-account-metrics estimated-billable-usage group:start_time args=start_ago,start_timestamp
+s2 get-account-metrics token-activity
+s2 get-account-metrics token-activity <token_ids> index=1 action=Append num-args=1..=50 required
+s2 get-account-metrics token-activity --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-config hidden
+s2 get-basin-config <basin> index=1 action=Set required
+s2 get-basin-metrics hidden subcommand-required
+s2 get-basin-metrics <basin> index=1 action=Set required
+s2 get-basin-metrics --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics append-ops
+s2 get-basin-metrics append-ops --end-ago action=Set
+s2 get-basin-metrics append-ops --end-timestamp action=Set
+s2 get-basin-metrics append-ops --interval action=Set values=minute|hour|day
+s2 get-basin-metrics append-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics append-ops --start-ago action=Set
+s2 get-basin-metrics append-ops --start-timestamp action=Set
+s2 get-basin-metrics append-ops group:end_time args=end_ago,end_timestamp
+s2 get-basin-metrics append-ops group:start_time args=start_ago,start_timestamp
+s2 get-basin-metrics append-throughput
+s2 get-basin-metrics append-throughput --end-ago action=Set
+s2 get-basin-metrics append-throughput --end-timestamp action=Set
+s2 get-basin-metrics append-throughput --interval action=Set values=minute|hour|day
+s2 get-basin-metrics append-throughput --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics append-throughput --start-ago action=Set
+s2 get-basin-metrics append-throughput --start-timestamp action=Set
+s2 get-basin-metrics append-throughput group:end_time args=end_ago,end_timestamp
+s2 get-basin-metrics append-throughput group:start_time args=start_ago,start_timestamp
+s2 get-basin-metrics basin-ops
+s2 get-basin-metrics basin-ops --end-ago action=Set
+s2 get-basin-metrics basin-ops --end-timestamp action=Set
+s2 get-basin-metrics basin-ops --interval action=Set values=minute|hour|day
+s2 get-basin-metrics basin-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics basin-ops --start-ago action=Set
+s2 get-basin-metrics basin-ops --start-timestamp action=Set
+s2 get-basin-metrics basin-ops group:end_time args=end_ago,end_timestamp
+s2 get-basin-metrics basin-ops group:start_time args=start_ago,start_timestamp
+s2 get-basin-metrics read-ops
+s2 get-basin-metrics read-ops --end-ago action=Set
+s2 get-basin-metrics read-ops --end-timestamp action=Set
+s2 get-basin-metrics read-ops --interval action=Set values=minute|hour|day
+s2 get-basin-metrics read-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics read-ops --start-ago action=Set
+s2 get-basin-metrics read-ops --start-timestamp action=Set
+s2 get-basin-metrics read-ops group:end_time args=end_ago,end_timestamp
+s2 get-basin-metrics read-ops group:start_time args=start_ago,start_timestamp
+s2 get-basin-metrics read-throughput
+s2 get-basin-metrics read-throughput --end-ago action=Set
+s2 get-basin-metrics read-throughput --end-timestamp action=Set
+s2 get-basin-metrics read-throughput --interval action=Set values=minute|hour|day
+s2 get-basin-metrics read-throughput --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics read-throughput --start-ago action=Set
+s2 get-basin-metrics read-throughput --start-timestamp action=Set
+s2 get-basin-metrics read-throughput group:end_time args=end_ago,end_timestamp
+s2 get-basin-metrics read-throughput group:start_time args=start_ago,start_timestamp
+s2 get-basin-metrics storage
+s2 get-basin-metrics storage --end-ago action=Set
+s2 get-basin-metrics storage --end-timestamp action=Set
+s2 get-basin-metrics storage --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-basin-metrics storage --start-ago action=Set
+s2 get-basin-metrics storage --start-timestamp action=Set
+s2 get-basin-metrics storage group:end_time args=end_ago,end_timestamp
+s2 get-basin-metrics storage group:start_time args=start_ago,start_timestamp
+s2 get-default-location hidden
+s2 get-stream-config hidden
+s2 get-stream-config <uri> index=1 action=Set required
+s2 get-stream-metrics hidden subcommand-required
+s2 get-stream-metrics <uri> index=1 action=Set required
+s2 get-stream-metrics --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-stream-metrics storage
+s2 get-stream-metrics storage --end-ago action=Set
+s2 get-stream-metrics storage --end-timestamp action=Set
+s2 get-stream-metrics storage --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 get-stream-metrics storage --start-ago action=Set
+s2 get-stream-metrics storage --start-timestamp action=Set
+s2 get-stream-metrics storage group:end_time args=end_ago,end_timestamp
+s2 get-stream-metrics storage group:start_time args=start_ago,start_timestamp
+s2 issue-access-token hidden
+s2 issue-access-token <id> index=1 action=Set required
+s2 issue-access-token --access-tokens-exact action=Set
+s2 issue-access-token --access-tokens-prefix action=Set conflicts=access_tokens_exact
+s2 issue-access-token --auto-prefix-streams action=SetTrue
+s2 issue-access-token --basins-exact action=Set
+s2 issue-access-token --basins-prefix action=Set conflicts=basins_exact
+s2 issue-access-token --expires-at action=Set conflicts=expires_in
+s2 issue-access-token --expires-in action=Set conflicts=expires_at
+s2 issue-access-token --network-policy action=Set
+s2 issue-access-token --op-group-perms action=Set
+s2 issue-access-token --ops action=Append delimiter=',' values=list_basins|create_basin|delete_basin|get_basin_config|reconfigure_basin|list_access_tokens|issue_access_token|revoke_access_token|get_account_metrics|get_basin_metrics|get_stream_metrics|list_streams|create_stream|delete_stream|get_stream_config|reconfigure_stream|check_tail|trim|fence|append|read|list_locations|get_default_location|set_default_location|list_network_policies|create_network_policy|get_network_policy|delete_network_policy
+s2 issue-access-token --preset action=Set values=full-access|read-only conflicts=op_group_perms,ops
+s2 issue-access-token --streams-exact action=Set
+s2 issue-access-token --streams-prefix action=Set conflicts=streams_exact
+s2 list-access-tokens hidden
+s2 list-access-tokens --limit,-n action=Set
+s2 list-access-tokens --no-auto-paginate action=SetTrue
+s2 list-access-tokens --prefix,-p action=Set
+s2 list-access-tokens --start-after,-s action=Set
+s2 list-basins hidden
+s2 list-basins --limit,-n action=Set
+s2 list-basins --no-auto-paginate action=SetTrue
+s2 list-basins --prefix,-p action=Set
+s2 list-basins --start-after,-s action=Set
+s2 list-locations hidden
+s2 list-streams hidden
+s2 list-streams <uri> index=1 action=Set required
+s2 list-streams --limit,-n action=Set
+s2 list-streams --no-auto-paginate action=SetTrue
+s2 list-streams --prefix,-p action=Set
+s2 list-streams --start-after,-s action=Set
+s2 lite
+s2 lite --append-inflight-bytes action=Set default=["128MiB"]
+s2 lite --bind-address action=Set
+s2 lite --bucket action=Set
+s2 lite --init-file action=Set env=S2LITE_INIT_FILE
+s2 lite --local-root action=Set conflicts=bucket
+s2 lite --no-cors action=SetTrue
+s2 lite --no-dashboard action=SetTrue env=S2LITE_NO_DASHBOARD
+s2 lite --path action=Set default=[""]
+s2 lite --port action=Set
+s2 lite --tls-cert action=Set requires=[(IsPresent,"tls_key")]
+s2 lite --tls-key action=Set requires=[(IsPresent,"tls_cert")]
+s2 lite --tls-self action=SetTrue conflicts=tls_cert,tls_key
+s2 lite --wal-bucket action=Set env=S2LITE_WAL_BUCKET conflicts=wal_local_root requires=[(IsPresent,"main_store")]
+s2 lite --wal-local-root action=Set env=S2LITE_WAL_LOCAL_ROOT requires=[(IsPresent,"main_store")]
+s2 lite group:main_store args=bucket,local_root
+s2 location subcommand-required
+s2 location get-default
+s2 location list
+s2 location set-default
+s2 location set-default <location> index=1 action=Set required
+s2 login
+s2 login --client-id action=Set hidden
+s2 login --insecure-storage action=SetTrue
+s2 login --issuer action=Set hidden
+s2 login --no-open action=SetTrue
+s2 login --timeout action=Set default=["20m"] hidden
+s2 logout
+s2 logout --local-only action=SetTrue
+s2 ls
+s2 ls <uri> index=1 action=Set
+s2 ls --limit,-n action=Set
+s2 ls --no-auto-paginate action=SetTrue
+s2 ls --prefix,-p action=Set
+s2 ls --start-after,-s action=Set
+s2 metrics subcommand-required
+s2 metrics account subcommand-required
+s2 metrics account --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics account account-ops
+s2 metrics account account-ops --end-ago action=Set
+s2 metrics account account-ops --end-timestamp action=Set
+s2 metrics account account-ops --interval action=Set values=minute|hour|day
+s2 metrics account account-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics account account-ops --start-ago action=Set
+s2 metrics account account-ops --start-timestamp action=Set
+s2 metrics account account-ops group:end_time args=end_ago,end_timestamp
+s2 metrics account account-ops group:start_time args=start_ago,start_timestamp
+s2 metrics account active-basins
+s2 metrics account active-basins --end-ago action=Set
+s2 metrics account active-basins --end-timestamp action=Set
+s2 metrics account active-basins --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics account active-basins --start-ago action=Set
+s2 metrics account active-basins --start-timestamp action=Set
+s2 metrics account active-basins group:end_time args=end_ago,end_timestamp
+s2 metrics account active-basins group:start_time args=start_ago,start_timestamp
+s2 metrics account estimated-billable-usage
+s2 metrics account estimated-billable-usage --end-ago action=Set
+s2 metrics account estimated-billable-usage --end-timestamp action=Set
+s2 metrics account estimated-billable-usage --interval action=Set values=hour|day
+s2 metrics account estimated-billable-usage --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics account estimated-billable-usage --start-ago action=Set
+s2 metrics account estimated-billable-usage --start-timestamp action=Set
+s2 metrics account estimated-billable-usage group:end_time args=end_ago,end_timestamp
+s2 metrics account estimated-billable-usage group:start_time args=start_ago,start_timestamp
+s2 metrics account token-activity
+s2 metrics account token-activity <token_ids> index=1 action=Append num-args=1..=50 required
+s2 metrics account token-activity --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin subcommand-required
+s2 metrics basin <basin> index=1 action=Set required
+s2 metrics basin --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin append-ops
+s2 metrics basin append-ops --end-ago action=Set
+s2 metrics basin append-ops --end-timestamp action=Set
+s2 metrics basin append-ops --interval action=Set values=minute|hour|day
+s2 metrics basin append-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin append-ops --start-ago action=Set
+s2 metrics basin append-ops --start-timestamp action=Set
+s2 metrics basin append-ops group:end_time args=end_ago,end_timestamp
+s2 metrics basin append-ops group:start_time args=start_ago,start_timestamp
+s2 metrics basin append-throughput
+s2 metrics basin append-throughput --end-ago action=Set
+s2 metrics basin append-throughput --end-timestamp action=Set
+s2 metrics basin append-throughput --interval action=Set values=minute|hour|day
+s2 metrics basin append-throughput --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin append-throughput --start-ago action=Set
+s2 metrics basin append-throughput --start-timestamp action=Set
+s2 metrics basin append-throughput group:end_time args=end_ago,end_timestamp
+s2 metrics basin append-throughput group:start_time args=start_ago,start_timestamp
+s2 metrics basin basin-ops
+s2 metrics basin basin-ops --end-ago action=Set
+s2 metrics basin basin-ops --end-timestamp action=Set
+s2 metrics basin basin-ops --interval action=Set values=minute|hour|day
+s2 metrics basin basin-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin basin-ops --start-ago action=Set
+s2 metrics basin basin-ops --start-timestamp action=Set
+s2 metrics basin basin-ops group:end_time args=end_ago,end_timestamp
+s2 metrics basin basin-ops group:start_time args=start_ago,start_timestamp
+s2 metrics basin read-ops
+s2 metrics basin read-ops --end-ago action=Set
+s2 metrics basin read-ops --end-timestamp action=Set
+s2 metrics basin read-ops --interval action=Set values=minute|hour|day
+s2 metrics basin read-ops --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin read-ops --start-ago action=Set
+s2 metrics basin read-ops --start-timestamp action=Set
+s2 metrics basin read-ops group:end_time args=end_ago,end_timestamp
+s2 metrics basin read-ops group:start_time args=start_ago,start_timestamp
+s2 metrics basin read-throughput
+s2 metrics basin read-throughput --end-ago action=Set
+s2 metrics basin read-throughput --end-timestamp action=Set
+s2 metrics basin read-throughput --interval action=Set values=minute|hour|day
+s2 metrics basin read-throughput --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin read-throughput --start-ago action=Set
+s2 metrics basin read-throughput --start-timestamp action=Set
+s2 metrics basin read-throughput group:end_time args=end_ago,end_timestamp
+s2 metrics basin read-throughput group:start_time args=start_ago,start_timestamp
+s2 metrics basin storage
+s2 metrics basin storage --end-ago action=Set
+s2 metrics basin storage --end-timestamp action=Set
+s2 metrics basin storage --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics basin storage --start-ago action=Set
+s2 metrics basin storage --start-timestamp action=Set
+s2 metrics basin storage group:end_time args=end_ago,end_timestamp
+s2 metrics basin storage group:start_time args=start_ago,start_timestamp
+s2 metrics stream subcommand-required
+s2 metrics stream <uri> index=1 action=Set required
+s2 metrics stream --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics stream storage
+s2 metrics stream storage --end-ago action=Set
+s2 metrics stream storage --end-timestamp action=Set
+s2 metrics stream storage --output,-o action=Set values=pretty|json default=["pretty"] global
+s2 metrics stream storage --start-ago action=Set
+s2 metrics stream storage --start-timestamp action=Set
+s2 metrics stream storage group:end_time args=end_ago,end_timestamp
+s2 metrics stream storage group:start_time args=start_ago,start_timestamp
+s2 network-policy subcommand-required
+s2 network-policy create
+s2 network-policy create <slug> index=1 action=Set required
+s2 network-policy create --aws-vpce action=Append delimiter=','
+s2 network-policy create --cidr aliases=--allow-cidr action=Append delimiter=','
+s2 network-policy create group:policy args=aws_vpce,cidr required multiple
+s2 network-policy delete
+s2 network-policy delete <id> index=1 action=Set required
+s2 network-policy get
+s2 network-policy get <id> index=1 action=Set required
+s2 network-policy list
+s2 network-policy list --limit,-n action=Set
+s2 network-policy list --no-auto-paginate action=SetTrue
+s2 network-policy list --prefix,-p action=Set
+s2 network-policy list --start-after,-s action=Set
+s2 read
+s2 read <uri> index=1 action=Set required
+s2 read --ago action=Set
+s2 read --bytes,-b action=Set
+s2 read --clamp action=SetTrue
+s2 read --count,-n action=Set
+s2 read --delete-on-empty-min-age action=Set
+s2 read --encryption-key,-k action=Set env=S2_ENCRYPTION_KEY
+s2 read --encryption-key-file action=Set conflicts=key
+s2 read --format action=Set values=text/|json/raw|json-base64/base64/json-binsafe default=["text"]
+s2 read --output,-o action=Set default=["-"]
+s2 read --retention-policy action=Set
+s2 read --seq-num,-s action=Set
+s2 read --storage-class action=Set
+s2 read --tail-offset action=Set
+s2 read --timestamp action=Set
+s2 read --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 read --timestamping-uncapped action=Set values=true|false
+s2 read --until action=Set
+s2 read group:encryption_key_source args=key,key_file
+s2 read group:start args=ago,seq_num,tail_offset,timestamp
+s2 reconfigure-basin hidden
+s2 reconfigure-basin <basin> index=1 action=Set required
+s2 reconfigure-basin --create-stream-on-append action=Set values=true|false
+s2 reconfigure-basin --create-stream-on-read action=Set values=true|false
+s2 reconfigure-basin --delete-on-empty-min-age action=Set
+s2 reconfigure-basin --retention-policy action=Set
+s2 reconfigure-basin --storage-class action=Set
+s2 reconfigure-basin --stream-cipher action=Set values=aegis-256|aes-256-gcm
+s2 reconfigure-basin --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 reconfigure-basin --timestamping-uncapped action=Set values=true|false
+s2 reconfigure-stream hidden
+s2 reconfigure-stream <uri> index=1 action=Set required
+s2 reconfigure-stream --delete-on-empty-min-age action=Set
+s2 reconfigure-stream --retention-policy action=Set
+s2 reconfigure-stream --storage-class action=Set
+s2 reconfigure-stream --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 reconfigure-stream --timestamping-uncapped action=Set values=true|false
+s2 revoke-access-token hidden
+s2 revoke-access-token <id> index=1 action=Set required
+s2 set-default-location hidden
+s2 set-default-location <location> index=1 action=Set required
+s2 stream subcommand-required
+s2 stream create
+s2 stream create <uri> index=1 action=Set required
+s2 stream create --delete-on-empty-min-age action=Set
+s2 stream create --retention-policy action=Set
+s2 stream create --storage-class action=Set
+s2 stream create --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 stream create --timestamping-uncapped action=Set values=true|false
+s2 stream delete
+s2 stream delete <uri> index=1 action=Set required
+s2 stream get
+s2 stream get <uri> index=1 action=Set required
+s2 stream list
+s2 stream list <uri> index=1 action=Set required
+s2 stream list --limit,-n action=Set
+s2 stream list --no-auto-paginate action=SetTrue
+s2 stream list --prefix,-p action=Set
+s2 stream list --start-after,-s action=Set
+s2 stream reconfigure
+s2 stream reconfigure <uri> index=1 action=Set required
+s2 stream reconfigure --delete-on-empty-min-age action=Set
+s2 stream reconfigure --retention-policy action=Set
+s2 stream reconfigure --storage-class action=Set
+s2 stream reconfigure --timestamping-mode action=Set values=client-prefer|client-require|arrival
+s2 stream reconfigure --timestamping-uncapped action=Set values=true|false
+s2 tail
+s2 tail <uri> index=1 action=Set required
+s2 tail --encryption-key,-k action=Set env=S2_ENCRYPTION_KEY
+s2 tail --encryption-key-file action=Set conflicts=key
+s2 tail --follow,-f action=SetTrue
+s2 tail --format action=Set values=text/|json/raw|json-base64/base64/json-binsafe default=["text"]
+s2 tail --lines,-n action=Set default=["10"]
+s2 tail --output,-o action=Set default=["-"]
+s2 tail group:encryption_key_source args=key,key_file
+s2 trim
+s2 trim <uri> index=1 action=Set required
+s2 trim <trim_point> index=2 action=Set required
+s2 trim --encryption-key,-k action=Set env=S2_ENCRYPTION_KEY
+s2 trim --encryption-key-file action=Set conflicts=key
+s2 trim --fencing-token,-f action=Set
+s2 trim --match-seq-num,-m action=Set
+s2 trim group:encryption_key_source args=key,key_file
+s2 update
+s2 update --check action=SetTrue conflicts=skip,yes
+s2 update --skip action=SetTrue conflicts=yes
+s2 update --yes,-y action=SetTrue
