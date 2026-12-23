@@ -1,5 +1,8 @@
 # Crates that bypass only the minimum publish age.
 # Use exact crate names. Only add crates that S2 publishes and controls.
+cachey
+cachey-client
+cachey-common
 mad-turmoil
 s2-api
 s2-cli
