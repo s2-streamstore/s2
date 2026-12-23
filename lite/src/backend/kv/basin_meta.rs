@@ -82,12 +82,10 @@ pub fn ser_key_start_after(start_after: &BasinNameStartAfter) -> Bytes {
 }
 
 pub fn ser_key_range(prefix: &BasinNamePrefix, start_after: &BasinNameStartAfter) -> Range<Bytes> {
-    let prefix_start = ser_key_prefix(prefix);
-    let start = if !start_after.is_empty() {
-        let start_after_key = ser_key_start_after(start_after);
-        std::cmp::max(prefix_start, start_after_key)
+    let start = if !start_after.is_empty() && start_after.as_bytes() >= prefix.as_bytes() {
+        ser_key_start_after(start_after)
     } else {
-        prefix_start
+        ser_key_prefix(prefix)
     };
     let end = ser_key_prefix_end(prefix);
     start..end

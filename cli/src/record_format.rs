@@ -259,37 +259,27 @@ mod json {
 
     pub struct Formatter<const BIN_SAFE: bool>;
 
-    struct SerializableHeaders<'a, const BIN_SAFE: bool>(&'a [Header]);
-
-    impl<const BIN_SAFE: bool> SerializableHeaders<'_, BIN_SAFE> {
-        fn is_empty(&self) -> bool {
-            self.0.is_empty()
-        }
-    }
-
-    impl<const BIN_SAFE: bool> Serialize for SerializableHeaders<'_, BIN_SAFE> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            use serde::ser::SerializeSeq as _;
-
-            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-            for h in self.0 {
-                let name: CowStr<'_, BIN_SAFE> = h.name.as_ref().into();
-                let value: CowStr<'_, BIN_SAFE> = h.value.as_ref().into();
-                seq.serialize_element(&(name, value))?;
-            }
-            seq.end()
-        }
+    fn serialize_headers<const BIN_SAFE: bool, S: serde::Serializer>(
+        headers: &[Header],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(headers.iter().map(|h| {
+            (
+                CowStr::<BIN_SAFE>::from(h.name.as_ref()),
+                CowStr::<BIN_SAFE>::from(h.value.as_ref()),
+            )
+        }))
     }
 
     #[derive(Serialize)]
     struct SerializableSequencedRecord<'a, const BIN_SAFE: bool> {
         seq_num: u64,
         timestamp: u64,
-        #[serde(skip_serializing_if = "SerializableHeaders::is_empty")]
-        headers: SerializableHeaders<'a, BIN_SAFE>,
+        #[serde(
+            skip_serializing_if = "<[_]>::is_empty",
+            serialize_with = "serialize_headers::<BIN_SAFE, _>"
+        )]
+        headers: &'a [Header],
         #[serde(skip_serializing_if = "CowStr::is_empty")]
         body: CowStr<'a, BIN_SAFE>,
     }
@@ -309,7 +299,7 @@ mod json {
             SerializableSequencedRecord {
                 timestamp: *timestamp,
                 seq_num: *seq_num,
-                headers: SerializableHeaders(headers),
+                headers,
                 body: body.as_ref().into(),
             }
         }

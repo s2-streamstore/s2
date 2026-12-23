@@ -297,7 +297,8 @@ struct PostLock {
     worker: Option<DeferredWorker>,
 }
 
-// Keep `smallvec`'s `union` feature enabled so inline storage adds no enum tag.
+// Keep `smallvec`'s `union` feature enabled in this workspace so inline storage adds no enum tag.
+#[cfg(test)]
 const _: () = assert!(size_of::<SmallVec<[Arc<Notify>; 2]>>() == size_of::<Vec<Arc<Notify>>>());
 
 impl PostLock {

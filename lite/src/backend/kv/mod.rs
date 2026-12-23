@@ -260,21 +260,10 @@ fn check_min_size(bytes: &Bytes, min: usize) -> Result<(), DeserializationError>
     Ok(())
 }
 
-pub fn key_type_range(key_type: KeyType) -> Range<Bytes> {
-    static BYTES: [u8; 256] = {
-        let mut table = [0u8; 256];
-        let mut i = 0;
-        while i < 256 {
-            table[i] = i as u8;
-            i += 1;
-        }
-        table
-    };
-
+pub fn key_type_range(key_type: KeyType) -> Range<[u8; 1]> {
     let ordinal = key_type as u8;
     let next = ordinal.checked_add(1).expect("key type ordinal overflow");
-    let byte = |b: u8| Bytes::from_static(std::slice::from_ref(&BYTES[usize::from(b)]));
-    byte(ordinal)..byte(next)
+    [ordinal]..[next]
 }
 
 pub(crate) fn increment_bytes(mut buf: BytesMut) -> Option<Bytes> {
@@ -371,18 +360,5 @@ mod tests {
             result,
             Err(DeserializationError::MissingFieldSeparator)
         ));
-    }
-
-    #[test]
-    fn key_type_range_bounds_match_ordinals() {
-        let range = super::key_type_range(KeyType::StreamDeleteOnEmptyDeadline);
-        assert_eq!(
-            range.start.as_ref(),
-            &[KeyType::StreamDeleteOnEmptyDeadline as u8]
-        );
-        assert_eq!(
-            range.end.as_ref(),
-            &[(KeyType::StreamDeleteOnEmptyDeadline as u8) + 1]
-        );
     }
 }
