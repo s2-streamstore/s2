@@ -93,7 +93,7 @@ pub enum ExportGenerationState {
     Delivered,
     /// Ended without having captured anything.
     Cancelled,
-    /// Ended by S2 without delivering everything captured.
+    /// Ended by S2; may not have delivered everything captured.
     Abandoned,
 }
 
@@ -143,7 +143,7 @@ pub struct ExportGenerationInfo {
 }
 
 /// A named export on a basin and its generations, oldest first.
-/// Generations that ended are kept for 90 days.
+/// Recent ended generations are kept for up to 90 days.
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
