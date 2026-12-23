@@ -11,7 +11,7 @@ keywords = ["s2", "durable", "streams", "log", "api"]
 [features]
 axum = ["dep:axum"]
 clap = ["dep:clap"]
-rkyv = ["dep:rkyv", "compact_str/rkyv"]
+rkyv = ["dep:rkyv"]
 utoipa = ["dep:utoipa"]
 
 [dependencies]
@@ -19,14 +19,14 @@ axum = { workspace = true, optional = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 clap = { workspace = true, optional = true, features = ["derive"] }
-compact_str = { workspace = true, features = ["serde"] }
 enumset = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true }
 rand = { workspace = true }
-rkyv = { workspace = true, optional = true }
+rkyv = { workspace = true, optional = true, features = ["smol_str-0_3"] }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+smol_str = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 utoipa = { workspace = true, optional = true }

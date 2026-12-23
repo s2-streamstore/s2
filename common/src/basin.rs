@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
-use compact_str::CompactString;
 use jiff::Timestamp;
+use smol_str::SmolStr;
 
 use super::{
     ValidationError,
@@ -17,7 +17,7 @@ pub static BASIN_HEADER: http::HeaderName = http::HeaderName::from_static("s2-ba
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct BasinNameStr<T: StrProps>(CompactString, PhantomData<T>);
+pub struct BasinNameStr<T: StrProps>(SmolStr, PhantomData<T>);
 
 impl<T: StrProps> BasinNameStr<T> {
     /// What `validate_str` accepts, apart from length.
@@ -122,7 +122,7 @@ pub type BasinNamePrefix = BasinNameStr<PrefixProps>;
 
 impl Default for BasinNamePrefix {
     fn default() -> Self {
-        BasinNameStr(CompactString::default(), PhantomData)
+        BasinNameStr(SmolStr::default(), PhantomData)
     }
 }
 
@@ -136,7 +136,7 @@ pub type BasinNameStartAfter = BasinNameStr<StartAfterProps>;
 
 impl Default for BasinNameStartAfter {
     fn default() -> Self {
-        BasinNameStr(CompactString::default(), PhantomData)
+        BasinNameStr(SmolStr::default(), PhantomData)
     }
 }
 

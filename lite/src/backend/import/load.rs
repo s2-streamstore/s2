@@ -495,7 +495,7 @@ impl PreparedStreamMeta {
 /// What decoding needs to know of a stream being restored.
 struct Route {
     stream_id: StreamId,
-    stream_name: String,
+    stream_name: StreamName,
     start: SeqNum,
     end: SeqNum,
 }
@@ -859,11 +859,12 @@ pub async fn import(
             .map_err(|e| ImportError::invalid(stream_subject(&stream.stream_id), "name", e))?;
         let meta = PreparedStreamMeta::prepare(stream, point, &basin_config, retention_policy)?;
         data_files.extend(&point.data_files);
+        let stream_id = StreamId::new(&basin, &name);
         routes.insert(
             stream.stream_id.clone(),
             Route {
-                stream_id: StreamId::new(&basin, &name),
-                stream_name: stream.stream_name.clone(),
+                stream_id,
+                stream_name: name.clone(),
                 start: point.start,
                 end: point.end,
             },
@@ -873,7 +874,7 @@ pub async fn import(
             Target {
                 plan: stream,
                 point,
-                stream_id: StreamId::new(&basin, &name),
+                stream_id,
                 name,
                 meta,
                 loaded: BTreeMap::new(),

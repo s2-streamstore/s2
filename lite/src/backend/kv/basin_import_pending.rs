@@ -1,42 +1,14 @@
-use std::str::FromStr;
-
 use bytes::Bytes;
 use s2_common::{basin::BasinName, stream::StreamName};
 use serde::{Deserialize, Serialize};
 
-use super::{DeserializationError, KeyType, deser_json_value, ser_json_value};
+use super::{DeserializationError, KeyType};
 
 /// Tracks an in-flight export import so a crash or kill leaves enough metadata to clean up
 /// every partially written stream (including record keys written before `StreamMeta`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BasinImportPending {
     pub streams: Vec<StreamName>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct BasinImportPendingSerde {
-    streams: Vec<String>,
-}
-
-impl From<BasinImportPending> for BasinImportPendingSerde {
-    fn from(pending: BasinImportPending) -> Self {
-        Self {
-            streams: pending.streams.into_iter().map(|s| s.to_string()).collect(),
-        }
-    }
-}
-
-impl TryFrom<BasinImportPendingSerde> for BasinImportPending {
-    type Error = s2_common::ValidationError;
-
-    fn try_from(serde: BasinImportPendingSerde) -> Result<Self, Self::Error> {
-        let streams = serde
-            .streams
-            .into_iter()
-            .map(|s| StreamName::from_str(&s))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { streams })
-    }
 }
 
 pub fn ser_key(basin: &BasinName) -> Bytes {
@@ -48,11 +20,14 @@ pub fn deser_key(bytes: Bytes) -> Result<BasinName, DeserializationError> {
 }
 
 pub fn ser_value(pending: &BasinImportPending) -> Bytes {
-    ser_json_value::<BasinImportPending, BasinImportPendingSerde>(pending, "BasinImportPending")
+    serde_json::to_vec(pending)
+        .expect("failed to serialize BasinImportPending")
+        .into()
 }
 
 pub fn deser_value(bytes: Bytes) -> Result<BasinImportPending, DeserializationError> {
-    deser_json_value::<BasinImportPending, BasinImportPendingSerde>(bytes, "basin_import_pending")
+    serde_json::from_slice(&bytes)
+        .map_err(|e| DeserializationError::JsonDeserialization(e.to_string()))
 }
 
 #[cfg(test)]
