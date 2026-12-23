@@ -5292,6 +5292,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
+ "smallvec",
  "test-context",
  "thiserror 2.0.21",
  "tokio",

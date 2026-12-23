@@ -260,13 +260,10 @@ fn check_min_size(bytes: &Bytes, min: usize) -> Result<(), DeserializationError>
     Ok(())
 }
 
-pub fn key_type_range(key_type: KeyType) -> Range<Bytes> {
+pub fn key_type_range(key_type: KeyType) -> Range<[u8; 1]> {
     let ordinal = key_type as u8;
-    let start = Bytes::from(vec![ordinal]);
-    let end = Bytes::from(vec![
-        ordinal.checked_add(1).expect("key type ordinal overflow"),
-    ]);
-    start..end
+    let next = ordinal.checked_add(1).expect("key type ordinal overflow");
+    [ordinal]..[next]
 }
 
 pub(crate) fn increment_bytes(mut buf: BytesMut) -> Option<Bytes> {

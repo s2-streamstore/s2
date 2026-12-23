@@ -12,6 +12,7 @@ use bytes::Bytes;
 use futures_core::FusedFuture;
 use futures_util::{StreamExt, task::AtomicWaker};
 use s2_api::v1::stream::{proto, s2s};
+use smallvec::SmallVec;
 use tokio::{
     sync::{Notify, watch},
     time::Instant,
@@ -288,13 +289,17 @@ enum DeferredWorker {
 #[must_use]
 #[derive(Default)]
 struct PostLock {
-    wakers: Vec<Waker>,
-    permit_waiters: Vec<Arc<Notify>>,
+    wakers: SmallVec<[Waker; 4]>,
+    permit_waiters: SmallVec<[Arc<Notify>; 2]>,
     publish_acked: Option<u64>,
     notify_task: bool,
     cancel_abort: bool,
     worker: Option<DeferredWorker>,
 }
+
+// Keep `smallvec`'s `union` feature enabled in this workspace so inline storage adds no enum tag.
+#[cfg(test)]
+const _: () = assert!(size_of::<SmallVec<[Arc<Notify>; 2]>>() == size_of::<Vec<Arc<Notify>>>());
 
 impl PostLock {
     fn discard_worker(&mut self, worker: Option<Box<PendingWorker>>) {

@@ -21,14 +21,9 @@ name = "server"
 [features]
 utoipa = ["dep:utoipa", "s2-api/utoipa", "s2-common/utoipa"]
 
-# tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
-# Rust falls back to the system allocator (HeapAlloc).
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { workspace = true }
-
 [dependencies]
-arrow-array = "60.2.0"
-arrow-schema = "60.2.0"
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 aws-config = { workspace = true }
@@ -43,13 +38,13 @@ dashmap = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-humantime.workspace = true
-include_dir = "0.7.4"
+humantime = { workspace = true }
+include_dir = { workspace = true }
 indexmap = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
 parking_lot = { workspace = true, features = ["arc_lock"] }
-parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
+parquet = { workspace = true, features = ["arrow", "zstd"] }
 prometheus = { workspace = true, features = ["process"] }
 prost = { workspace = true }
 rand = { workspace = true }
@@ -62,7 +57,7 @@ s2-storage = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 slatedb = { workspace = true, features = ["lz4", "zstd"] }
-socket2 = "0.6.5"
+socket2 = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
@@ -72,9 +67,14 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 utoipa = { workspace = true, optional = true }
 
+# tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
+# Rust falls back to the system allocator (HeapAlloc).
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 [dev-dependencies]
 proptest = { workspace = true }
 rstest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
-tower = "0.5"
+tower = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

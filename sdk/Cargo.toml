@@ -38,13 +38,13 @@ base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 futures-core = { workspace = true }
 futures-util = { workspace = true }
-h2 = "0.4.21"
+h2 = { workspace = true }
 http = { workspace = true }
-hyper = { version = "1", features = ["client", "http2"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "tls12"] }
-hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-rustls = { workspace = true, features = ["http2", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 jiff = { workspace = true }
-pin-project-lite = "0.2"
+pin-project-lite = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
@@ -53,25 +53,26 @@ s2-common = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serde_urlencoded = "0.7"
+serde_urlencoded = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time", "macros", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
-tower-service = "0.3.3"
+tower-service = { workspace = true }
 tracing = { workspace = true }
-urlencoding = "2"
+urlencoding = { workspace = true }
 uuid = { workspace = true, features = ["v4", "fast-rng"] }
 
 [dev-dependencies]
-assert_matches = "1.5"
-flate2.workspace = true
+assert_matches = { workspace = true }
+flate2 = { workspace = true }
 rstest = { workspace = true }
-sha2 = "0.11"
-test-context = { version = "0.5" }
+sha2 = { workspace = true }
+test-context = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
-tokio-shared-rt = "0.1"
+tokio-shared-rt = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
-zstd.workspace = true
+zstd = { workspace = true }
 
 [[example]]
 # `doc-scrape-examples` requires *any* one example to specify the option.
