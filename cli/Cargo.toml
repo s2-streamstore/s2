@@ -29,7 +29,7 @@ humantime = { workspace = true }
 indicatif = { workspace = true }
 json_to_table = { workspace = true }
 keyring = { workspace = true }
-machine-uid = "0.6.0"
+machine-uid = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["form"] }
@@ -43,11 +43,11 @@ secrecy = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
-sha2 = "0.11"
+sha2 = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 tabled = { workspace = true }
 tempfile = { workspace = true }
-terminal_size = "0.4"
+terminal_size = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true, features = ["io-util"] }
@@ -56,7 +56,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { workspace = true, features = ["deflate"] }
 
 # tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
 # Rust falls back to the system allocator (HeapAlloc).
@@ -64,17 +64,17 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 tikv-jemallocator = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
-self-replace = "1.5"
+self-replace = { workspace = true }
 
 [build-dependencies]
 serde_json = { workspace = true }
 
 [dev-dependencies]
-assert_cmd = "2.2"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http2", "server"] }
-hyper-util = { version = "0.1", features = ["http2", "server", "tokio"] }
-predicates = "3.1"
+assert_cmd = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http2", "server"] }
+hyper-util = { workspace = true, features = ["http2", "server", "tokio"] }
+predicates = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
-serial_test = "4.0"
+serial_test = { workspace = true }
