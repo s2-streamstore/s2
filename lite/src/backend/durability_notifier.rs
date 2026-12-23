@@ -82,14 +82,17 @@ impl DurabilityNotifier {
     }
 }
 
+const MIN_READY_WAITERS_CAPACITY: usize = 16;
+
 async fn run_notifier(mut status_rx: watch::Receiver<DbStatus>, state: Arc<Mutex<State>>) {
+    let mut ready = Vec::new();
     loop {
         if status_rx.changed().await.is_err() {
             close_with_reason(state.as_ref(), CloseReason::Clean);
             return;
         }
         let status = status_rx.borrow().clone();
-        notify_waiters(state.as_ref(), status.durable_seq);
+        notify_waiters(state.as_ref(), status.durable_seq, &mut ready);
         if let Some(close_reason) = status.close_reason {
             close_with_reason(state.as_ref(), close_reason);
             return;
@@ -97,8 +100,10 @@ async fn run_notifier(mut status_rx: watch::Receiver<DbStatus>, state: Arc<Mutex
     }
 }
 
-fn notify_waiters(state: &Mutex<State>, durable_seq: u64) {
-    let ready = {
+fn notify_waiters(state: &Mutex<State>, durable_seq: u64, ready: &mut Vec<Waiter>) {
+    debug_assert!(ready.is_empty());
+    ready.clear();
+    {
         let mut state = state.lock();
         if durable_seq <= state.last_durable_seq {
             return;
@@ -108,10 +113,14 @@ fn notify_waiters(state: &Mutex<State>, durable_seq: u64) {
         let split = state
             .waiters
             .partition_point(|w| w.durable_seq <= durable_seq);
-        state.waiters.drain(..split).collect::<Vec<_>>()
-    };
-    for waiter in ready {
+        ready.extend(state.waiters.drain(..split));
+    }
+    let drained = ready.len();
+    for waiter in ready.drain(..) {
         (waiter.callback)(Ok(durable_seq));
+    }
+    if ready.capacity() > MIN_READY_WAITERS_CAPACITY && ready.capacity() >= 4 * drained {
+        ready.shrink_to((drained * 2).max(MIN_READY_WAITERS_CAPACITY));
     }
 }
 
@@ -189,7 +198,8 @@ mod tests {
             }),
         });
 
-        notify_waiters(state.as_ref(), 5);
+        let mut ready = Vec::new();
+        notify_waiters(state.as_ref(), 5, &mut ready);
 
         let res5 = rx5
             .recv_timeout(Duration::from_millis(100))
@@ -205,6 +215,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![8]
         );
+    }
+
+    #[test]
+    fn notify_waiters_reuses_and_trims_ready_buffer() {
+        let state = Arc::new(Mutex::new(State {
+            closed_reason: None,
+            last_durable_seq: 0,
+            waiters: VecDeque::new(),
+        }));
+        let mut ready = Vec::new();
+
+        // Spike above MIN_READY_WAITERS_CAPACITY, then drain all.
+        {
+            let mut guard = state.lock();
+            for _ in 0..128 {
+                guard.waiters.push_back(Waiter {
+                    durable_seq: 1,
+                    callback: Box::new(|_| {}),
+                });
+            }
+        }
+        notify_waiters(state.as_ref(), 1, &mut ready);
+        assert!(ready.is_empty());
+        assert!(ready.capacity() >= 128);
+
+        // Subsequent small flush trims excess capacity back down while keeping the floor.
+        state.lock().waiters.push_back(Waiter {
+            durable_seq: 2,
+            callback: Box::new(|_| {}),
+        });
+        notify_waiters(state.as_ref(), 2, &mut ready);
+        assert!(ready.is_empty());
+        assert!(ready.capacity() <= MIN_READY_WAITERS_CAPACITY * 2);
+        assert!(ready.capacity() >= MIN_READY_WAITERS_CAPACITY);
     }
 
     #[test]

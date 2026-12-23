@@ -54,6 +54,7 @@ secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_urlencoded = "0.7"
+smallvec = { version = "1.16.6", features = ["union"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time", "macros", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }

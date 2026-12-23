@@ -259,12 +259,37 @@ mod json {
 
     pub struct Formatter<const BIN_SAFE: bool>;
 
-    #[derive(Debug, Clone, Serialize)]
+    struct SerializableHeaders<'a, const BIN_SAFE: bool>(&'a [Header]);
+
+    impl<const BIN_SAFE: bool> SerializableHeaders<'_, BIN_SAFE> {
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    impl<const BIN_SAFE: bool> Serialize for SerializableHeaders<'_, BIN_SAFE> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            use serde::ser::SerializeSeq as _;
+
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for h in self.0 {
+                let name: CowStr<'_, BIN_SAFE> = h.name.as_ref().into();
+                let value: CowStr<'_, BIN_SAFE> = h.value.as_ref().into();
+                seq.serialize_element(&(name, value))?;
+            }
+            seq.end()
+        }
+    }
+
+    #[derive(Serialize)]
     struct SerializableSequencedRecord<'a, const BIN_SAFE: bool> {
         seq_num: u64,
         timestamp: u64,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        headers: Vec<(CowStr<'a, BIN_SAFE>, CowStr<'a, BIN_SAFE>)>,
+        #[serde(skip_serializing_if = "SerializableHeaders::is_empty")]
+        headers: SerializableHeaders<'a, BIN_SAFE>,
         #[serde(skip_serializing_if = "CowStr::is_empty")]
         body: CowStr<'a, BIN_SAFE>,
     }
@@ -281,18 +306,11 @@ mod json {
                 ..
             } = value;
 
-            let headers: Vec<(CowStr<BIN_SAFE>, CowStr<BIN_SAFE>)> = headers
-                .iter()
-                .map(|h| (h.name.as_ref().into(), h.value.as_ref().into()))
-                .collect();
-
-            let body: CowStr<BIN_SAFE> = body.as_ref().into();
-
             SerializableSequencedRecord {
                 timestamp: *timestamp,
                 seq_num: *seq_num,
-                headers,
-                body,
+                headers: SerializableHeaders(headers),
+                body: body.as_ref().into(),
             }
         }
     }
@@ -482,6 +500,34 @@ mod tests {
         assert_eq!(r.body().as_ref(), b"");
         assert!(r.headers().is_empty());
         assert_eq!(r.timestamp(), None);
+    }
+
+    #[tokio::test]
+    async fn json_write_record_omits_empty_headers_and_streams_non_empty() {
+        let without_headers = sequenced_record(1, 100, vec![], Bytes::from_static(b"hi"));
+        let mut out = Vec::new();
+        JsonFormatter::write_record(&without_headers, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"seq_num":1,"timestamp":100,"body":"hi"}"#
+        );
+
+        let with_headers = sequenced_record(
+            2,
+            200,
+            vec![Header::new("k1", "v1"), Header::new("k2", "v2")],
+            Bytes::new(),
+        );
+        let mut out = Vec::new();
+        JsonFormatter::write_record(&with_headers, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"seq_num":2,"timestamp":200,"headers":[["k1","v1"],["k2","v2"]]}"#
+        );
     }
 
     // -- JsonBase64Formatter: parse_records --

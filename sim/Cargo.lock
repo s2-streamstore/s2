@@ -3812,6 +3812,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "smallvec",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

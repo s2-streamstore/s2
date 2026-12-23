@@ -76,10 +76,13 @@ pub fn ser_key_prefix_end(prefix: &BasinNamePrefix) -> Bytes {
 
 pub fn ser_key_start_after(start_after: &BasinNameStartAfter) -> Bytes {
     let start_after_bytes = start_after.as_bytes();
-    let mut bytes = Vec::with_capacity(start_after_bytes.len() + 1);
-    bytes.extend_from_slice(start_after_bytes);
-    bytes.push(b'\0');
-    ser_key_internal(&bytes).freeze()
+    let capacity = 1 + start_after_bytes.len() + 1;
+    let mut buf = BytesMut::with_capacity(capacity);
+    buf.put_u8(KeyType::BasinMeta as u8);
+    buf.put_slice(start_after_bytes);
+    buf.put_u8(b'\0');
+    debug_assert_eq!(buf.len(), capacity, "serialized length mismatch");
+    buf.freeze()
 }
 
 pub fn ser_key_range(prefix: &BasinNamePrefix, start_after: &BasinNameStartAfter) -> Range<Bytes> {

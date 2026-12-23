@@ -86,11 +86,17 @@ pub fn ser_key_prefix_end(basin: &BasinName, prefix: &StreamNamePrefix) -> Bytes
 }
 
 pub fn ser_key_start_after(basin: &BasinName, start_after: &StreamNameStartAfter) -> Bytes {
+    let basin_bytes = basin.as_bytes();
     let start_after_bytes = start_after.as_bytes();
-    let mut bytes = Vec::with_capacity(start_after_bytes.len() + 1);
-    bytes.extend_from_slice(start_after_bytes);
-    bytes.push(FIELD_SEPARATOR);
-    ser_key_internal(basin.as_bytes(), &bytes).freeze()
+    let capacity = 1 + basin_bytes.len() + 1 + start_after_bytes.len() + 1;
+    let mut buf = BytesMut::with_capacity(capacity);
+    buf.put_u8(KeyType::StreamMeta as u8);
+    buf.put_slice(basin_bytes);
+    buf.put_u8(FIELD_SEPARATOR);
+    buf.put_slice(start_after_bytes);
+    buf.put_u8(FIELD_SEPARATOR);
+    debug_assert_eq!(buf.len(), capacity, "serialized length mismatch");
+    buf.freeze()
 }
 
 pub fn ser_key_range(
