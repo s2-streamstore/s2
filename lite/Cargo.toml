@@ -21,11 +21,6 @@ name = "server"
 [features]
 utoipa = ["dep:utoipa", "s2-api/utoipa", "s2-common/utoipa"]
 
-# tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
-# Rust falls back to the system allocator (HeapAlloc).
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { workspace = true }
-
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
@@ -71,6 +66,11 @@ tower-http = { workspace = true, features = ["cors", "trace", "sensitive-headers
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 utoipa = { workspace = true, optional = true }
+
+# tikv-jemallocator does not build on the MSVC toolchain; on Windows-MSVC
+# Rust falls back to the system allocator (HeapAlloc).
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
