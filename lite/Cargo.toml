@@ -43,7 +43,7 @@ dashmap = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-humantime.workspace = true
+humantime = { workspace = true }
 include_dir = { workspace = true }
 indexmap = { workspace = true }
 itertools = { workspace = true }

@@ -102,7 +102,6 @@ async fn run_notifier(mut status_rx: watch::Receiver<DbStatus>, state: Arc<Mutex
 
 fn notify_waiters(state: &Mutex<State>, durable_seq: u64, ready: &mut Vec<Waiter>) {
     debug_assert!(ready.is_empty());
-    ready.clear();
     {
         let mut state = state.lock();
         if durable_seq <= state.last_durable_seq {
@@ -226,29 +225,39 @@ mod tests {
         }));
         let mut ready = Vec::new();
 
-        // Spike above MIN_READY_WAITERS_CAPACITY, then drain all.
-        {
+        // Empty flush leaves the scratch buffer unallocated.
+        notify_waiters(state.as_ref(), 1, &mut ready);
+        assert_eq!(ready.capacity(), 0);
+
+        let enqueue = |seq, count| {
             let mut guard = state.lock();
-            for _ in 0..128 {
+            for _ in 0..count {
                 guard.waiters.push_back(Waiter {
-                    durable_seq: 1,
+                    durable_seq: seq,
                     callback: Box::new(|_| {}),
                 });
             }
-        }
-        notify_waiters(state.as_ref(), 1, &mut ready);
-        assert!(ready.is_empty());
-        assert!(ready.capacity() >= 128);
+        };
 
-        // Subsequent small flush trims excess capacity back down while keeping the floor.
-        state.lock().waiters.push_back(Waiter {
-            durable_seq: 2,
-            callback: Box::new(|_| {}),
-        });
+        // Spike above MIN_READY_WAITERS_CAPACITY, then drain all.
+        enqueue(2, 128);
         notify_waiters(state.as_ref(), 2, &mut ready);
         assert!(ready.is_empty());
-        assert!(ready.capacity() <= MIN_READY_WAITERS_CAPACITY * 2);
-        assert!(ready.capacity() >= MIN_READY_WAITERS_CAPACITY);
+        let peak_capacity = ready.capacity();
+        assert!(peak_capacity >= 128);
+
+        // Steady-state burst within 4x of capacity reuses the buffer without shrinking.
+        enqueue(3, 64);
+        notify_waiters(state.as_ref(), 3, &mut ready);
+        assert!(ready.is_empty());
+        assert_eq!(ready.capacity(), peak_capacity);
+
+        // Quiet flush trims excess capacity back to the floor.
+        enqueue(4, 1);
+        notify_waiters(state.as_ref(), 4, &mut ready);
+        assert!(ready.is_empty());
+        assert!(ready.capacity() < peak_capacity);
+        assert_eq!(ready.capacity(), MIN_READY_WAITERS_CAPACITY);
     }
 
     #[test]

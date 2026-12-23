@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_write_record_omits_empty_headers_and_streams_non_empty() {
+    async fn json_write_record_wire_shape() {
         let without_headers = sequenced_record(1, 100, vec![], Bytes::from_static(b"hi"));
         let mut out = Vec::new();
         JsonFormatter::write_record(&without_headers, &mut out)
@@ -527,6 +527,15 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             r#"{"seq_num":2,"timestamp":200,"headers":[["k1","v1"],["k2","v2"]]}"#
+        );
+
+        let mut out = Vec::new();
+        JsonBase64Formatter::write_record(&with_headers, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"seq_num":2,"timestamp":200,"headers":[["azE=","djE="],["azI=","djI="]]}"#
         );
     }
 

@@ -57,32 +57,28 @@ impl TryFrom<BasinMetaSerde> for BasinMeta {
     }
 }
 
-fn ser_key_internal(basin: &[u8]) -> BytesMut {
-    let capacity = 1 + basin.len();
+fn ser_key_internal(basin: &[u8], trailing: Option<u8>) -> BytesMut {
+    let capacity = 1 + basin.len() + usize::from(trailing.is_some());
     let mut buf = BytesMut::with_capacity(capacity);
     buf.put_u8(KeyType::BasinMeta as u8);
     buf.put_slice(basin);
+    if let Some(byte) = trailing {
+        buf.put_u8(byte);
+    }
     debug_assert_eq!(buf.len(), capacity, "serialized length mismatch");
     buf
 }
 
 pub fn ser_key_prefix(prefix: &BasinNamePrefix) -> Bytes {
-    ser_key_internal(prefix.as_bytes()).freeze()
+    ser_key_internal(prefix.as_bytes(), None).freeze()
 }
 
 pub fn ser_key_prefix_end(prefix: &BasinNamePrefix) -> Bytes {
-    increment_bytes(ser_key_internal(prefix.as_bytes())).expect("non-empty")
+    increment_bytes(ser_key_internal(prefix.as_bytes(), None)).expect("non-empty")
 }
 
 pub fn ser_key_start_after(start_after: &BasinNameStartAfter) -> Bytes {
-    let start_after_bytes = start_after.as_bytes();
-    let capacity = 1 + start_after_bytes.len() + 1;
-    let mut buf = BytesMut::with_capacity(capacity);
-    buf.put_u8(KeyType::BasinMeta as u8);
-    buf.put_slice(start_after_bytes);
-    buf.put_u8(b'\0');
-    debug_assert_eq!(buf.len(), capacity, "serialized length mismatch");
-    buf.freeze()
+    ser_key_internal(start_after.as_bytes(), Some(b'\0')).freeze()
 }
 
 pub fn ser_key_range(prefix: &BasinNamePrefix, start_after: &BasinNameStartAfter) -> Range<Bytes> {

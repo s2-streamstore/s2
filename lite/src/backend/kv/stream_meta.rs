@@ -78,25 +78,20 @@ impl TryFrom<StreamMetaSerde> for StreamMeta {
 }
 
 pub fn ser_key_prefix(basin: &BasinName, prefix: &StreamNamePrefix) -> Bytes {
-    ser_key_internal(basin.as_bytes(), prefix.as_bytes()).freeze()
+    ser_key_internal(basin.as_bytes(), prefix.as_bytes(), None).freeze()
 }
 
 pub fn ser_key_prefix_end(basin: &BasinName, prefix: &StreamNamePrefix) -> Bytes {
-    increment_bytes(ser_key_internal(basin.as_bytes(), prefix.as_bytes())).expect("non-empty")
+    increment_bytes(ser_key_internal(basin.as_bytes(), prefix.as_bytes(), None)).expect("non-empty")
 }
 
 pub fn ser_key_start_after(basin: &BasinName, start_after: &StreamNameStartAfter) -> Bytes {
-    let basin_bytes = basin.as_bytes();
-    let start_after_bytes = start_after.as_bytes();
-    let capacity = 1 + basin_bytes.len() + 1 + start_after_bytes.len() + 1;
-    let mut buf = BytesMut::with_capacity(capacity);
-    buf.put_u8(KeyType::StreamMeta as u8);
-    buf.put_slice(basin_bytes);
-    buf.put_u8(FIELD_SEPARATOR);
-    buf.put_slice(start_after_bytes);
-    buf.put_u8(FIELD_SEPARATOR);
-    debug_assert_eq!(buf.len(), capacity, "serialized length mismatch");
-    buf.freeze()
+    ser_key_internal(
+        basin.as_bytes(),
+        start_after.as_bytes(),
+        Some(FIELD_SEPARATOR),
+    )
+    .freeze()
 }
 
 pub fn ser_key_range(
@@ -116,16 +111,19 @@ pub fn ser_key_range(
 }
 
 pub fn ser_key(basin: &BasinName, stream: &StreamName) -> Bytes {
-    ser_key_internal(basin.as_bytes(), stream.as_bytes()).freeze()
+    ser_key_internal(basin.as_bytes(), stream.as_bytes(), None).freeze()
 }
 
-fn ser_key_internal(basin_bytes: &[u8], stream_bytes: &[u8]) -> BytesMut {
-    let capacity = 1 + basin_bytes.len() + 1 + stream_bytes.len();
+fn ser_key_internal(basin_bytes: &[u8], stream_bytes: &[u8], trailing: Option<u8>) -> BytesMut {
+    let capacity = 1 + basin_bytes.len() + 1 + stream_bytes.len() + usize::from(trailing.is_some());
     let mut buf = BytesMut::with_capacity(capacity);
     buf.put_u8(KeyType::StreamMeta as u8);
     buf.put_slice(basin_bytes);
     buf.put_u8(FIELD_SEPARATOR);
     buf.put_slice(stream_bytes);
+    if let Some(byte) = trailing {
+        buf.put_u8(byte);
+    }
     debug_assert_eq!(buf.len(), capacity, "serialized length mismatch");
     buf
 }

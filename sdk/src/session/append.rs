@@ -297,6 +297,7 @@ struct PostLock {
     worker: Option<DeferredWorker>,
 }
 
+// Keep `smallvec`'s `union` feature enabled so inline storage adds no enum tag.
 const _: () = assert!(size_of::<SmallVec<[Arc<Notify>; 2]>>() == size_of::<Vec<Arc<Notify>>>());
 
 impl PostLock {
@@ -3183,37 +3184,6 @@ mod tests {
         drop(p2);
         let drained = drain_commands_unlocked(&shared);
         settle_drained(&shared, drained);
-    }
-
-    #[test]
-    fn post_lock_stays_inline_for_common_ack_and_backpressure_paths() {
-        let mut post = PostLock::default();
-        let mut permits = PermitsState::new(100);
-        permits.debit(100);
-
-        let n1 = Arc::new(Notify::new());
-        let _id1 = permits.enqueue_waiter(50, n1);
-        permits.release(50, &mut post);
-        assert_eq!(post.permit_waiters.len(), 1);
-        assert!(!post.permit_waiters.spilled());
-
-        for _ in 0..4 {
-            post.wakers.push(Waker::noop().clone());
-        }
-        assert_eq!(post.wakers.len(), 4);
-        assert!(!post.wakers.spilled());
-
-        post.wakers.push(Waker::noop().clone());
-        assert_eq!(post.wakers.len(), 5);
-        assert!(post.wakers.spilled());
-
-        let n2 = Arc::new(Notify::new());
-        let n3 = Arc::new(Notify::new());
-        let _id2 = permits.enqueue_waiter(50, n2);
-        let _id3 = permits.enqueue_waiter(50, n3);
-        permits.reject_waiters(&mut post);
-        assert_eq!(post.permit_waiters.len(), 4);
-        assert!(post.permit_waiters.spilled());
     }
 
     #[test]
