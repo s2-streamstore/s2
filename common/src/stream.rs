@@ -1,6 +1,6 @@
 use std::{marker::PhantomData, time::Duration};
 
-use compact_str::CompactString;
+use smol_str::SmolStr;
 
 use super::{
     ValidationError,
@@ -21,7 +21,7 @@ use crate::{
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct StreamNameStr<T: StrProps>(CompactString, PhantomData<T>);
+pub struct StreamNameStr<T: StrProps>(SmolStr, PhantomData<T>);
 
 impl<T: StrProps> StreamNameStr<T> {
     fn validate_str(name: &str) -> Result<(), ValidationError> {
@@ -80,7 +80,7 @@ pub type StreamNamePrefix = StreamNameStr<PrefixProps>;
 
 impl Default for StreamNamePrefix {
     fn default() -> Self {
-        StreamNameStr(CompactString::default(), PhantomData)
+        StreamNameStr(SmolStr::default(), PhantomData)
     }
 }
 
@@ -94,7 +94,7 @@ pub type StreamNameStartAfter = StreamNameStr<StartAfterProps>;
 
 impl Default for StreamNameStartAfter {
     fn default() -> Self {
-        StreamNameStr(CompactString::default(), PhantomData)
+        StreamNameStr(SmolStr::default(), PhantomData)
     }
 }
 

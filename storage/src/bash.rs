@@ -79,9 +79,27 @@ impl<'de> serde::Deserialize<'de> for Bash {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        let hash = blake3::Hash::from_hex(s.as_bytes()).map_err(serde::de::Error::custom)?;
-        Ok(Self(hash))
+        struct BashVisitor;
+
+        impl serde::de::Visitor<'_> for BashVisitor {
+            type Value = Bash;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-character hex BLAKE3 hash")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let hash = blake3::Hash::from_hex(v.as_bytes()).map_err(E::custom)?;
+                Ok(Bash(hash))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                let hash = blake3::Hash::from_hex(v).map_err(E::custom)?;
+                Ok(Bash(hash))
+            }
+        }
+
+        deserializer.deserialize_str(BashVisitor)
     }
 }
 
@@ -95,5 +113,21 @@ mod tests {
         let bash2 = Bash::length_prefixed(&[b"a", b"\0b"]);
 
         assert_ne!(bash1, bash2);
+    }
+
+    #[test]
+    fn bash_serde_roundtrip() {
+        use serde::{
+            Deserialize as _,
+            de::value::{BorrowedStrDeserializer, Error, StringDeserializer},
+        };
+
+        let bash = Bash::length_prefixed(&[b"test-basin", b"test-stream"]);
+        let hex = bash.to_string();
+        let from_borrowed = Bash::deserialize(BorrowedStrDeserializer::<Error>::new(&hex)).unwrap();
+        let from_owned = Bash::deserialize(StringDeserializer::<Error>::new(hex)).unwrap();
+        assert_eq!(from_borrowed, bash);
+        assert_eq!(from_owned, bash);
+        assert!(Bash::deserialize(BorrowedStrDeserializer::<Error>::new("not-hex")).is_err());
     }
 }

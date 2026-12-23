@@ -1,4 +1,4 @@
-use compact_str::CompactString;
+use smol_str::SmolStr;
 
 use super::{ValidationError, strings::impl_validated_str};
 use crate::caps;
@@ -30,7 +30,7 @@ fn validate_location_str(field_name: &str, location: &str) -> Result<(), Validat
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct LocationName(CompactString);
+pub struct LocationName(SmolStr);
 
 impl LocationName {
     fn validate_str(location: &str) -> Result<(), ValidationError> {

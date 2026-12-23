@@ -1,6 +1,6 @@
 use std::{ops::Deref, str::FromStr};
 
-use compact_str::{CompactString, ToCompactString};
+use smol_str::SmolStr;
 
 use crate::deep_size::DeepSize;
 
@@ -11,7 +11,7 @@ pub const MAX_FENCING_TOKEN_LENGTH: usize = 36;
 pub struct FencingTokenTooLongError(pub usize);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
-pub struct FencingToken(CompactString);
+pub struct FencingToken(SmolStr);
 
 impl FencingToken {
     fn validate_str(input: &str) -> Result<(), FencingTokenTooLongError> {
@@ -19,11 +19,6 @@ impl FencingToken {
             return Err(FencingTokenTooLongError(input.len()));
         }
         Ok(())
-    }
-
-    fn try_from_compact(input: CompactString) -> Result<Self, FencingTokenTooLongError> {
-        Self::validate_str(&input)?;
-        Ok(Self(input))
     }
 }
 
@@ -54,8 +49,7 @@ impl<'de> serde::Deserialize<'de> for FencingToken {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        Self::try_from_compact(s).map_err(serde::de::Error::custom)
+        crate::strings::deserialize_from_str(deserializer)
     }
 }
 
@@ -70,7 +64,7 @@ impl TryFrom<String> for FencingToken {
 
     fn try_from(input: String) -> Result<Self, Self::Error> {
         Self::validate_str(&input)?;
-        Ok(Self(CompactString::from(input)))
+        Ok(Self(SmolStr::from(input)))
     }
 }
 
@@ -87,13 +81,13 @@ impl FromStr for FencingToken {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::validate_str(s)?;
-        Ok(Self(s.to_compact_string()))
+        Ok(Self(SmolStr::new(s)))
     }
 }
 
 impl From<FencingToken> for String {
     fn from(token: FencingToken) -> Self {
-        token.0.into_string()
+        token.0.into()
     }
 }
 

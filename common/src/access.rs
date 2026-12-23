@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
-use compact_str::CompactString;
 use enumset::{EnumSet, EnumSetType};
+use smol_str::SmolStr;
 
 use super::{
     ValidationError,
@@ -20,7 +20,7 @@ use crate::{
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct AccessTokenIdStr<T: StrProps>(CompactString, PhantomData<T>);
+pub struct AccessTokenIdStr<T: StrProps>(SmolStr, PhantomData<T>);
 
 impl<T: StrProps> AccessTokenIdStr<T> {
     fn validate_str(id: &str) -> Result<(), ValidationError> {
@@ -78,7 +78,7 @@ pub type AccessTokenIdPrefix = AccessTokenIdStr<PrefixProps>;
 
 impl Default for AccessTokenIdPrefix {
     fn default() -> Self {
-        AccessTokenIdStr(CompactString::default(), PhantomData)
+        AccessTokenIdStr(SmolStr::default(), PhantomData)
     }
 }
 
@@ -92,7 +92,7 @@ pub type AccessTokenIdStartAfter = AccessTokenIdStr<StartAfterProps>;
 
 impl Default for AccessTokenIdStartAfter {
     fn default() -> Self {
-        AccessTokenIdStr(CompactString::default(), PhantomData)
+        AccessTokenIdStr(SmolStr::default(), PhantomData)
     }
 }
 

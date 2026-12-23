@@ -1,4 +1,4 @@
-use compact_str::CompactString;
+use smol_str::SmolStr;
 
 use super::{ValidationError, strings::impl_validated_str};
 use crate::caps;
@@ -12,7 +12,7 @@ use crate::caps;
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct ExportName(CompactString);
+pub struct ExportName(SmolStr);
 
 impl ExportName {
     pub fn as_str(&self) -> &str {

@@ -11,12 +11,14 @@ use std::{
     str::FromStr,
 };
 
-use compact_str::{CompactString, ToCompactString};
+use smol_str::SmolStr;
 
 use crate::{
     ValidationError, caps,
     resources::ListItemsRequest,
-    strings::{PrefixProps, SlugProps, StartAfterProps, StrProps, impl_validated_str},
+    strings::{
+        PrefixProps, SlugProps, StartAfterProps, StrProps, deserialize_from_str, impl_validated_str,
+    },
 };
 
 const NONCE_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -30,7 +32,7 @@ fn is_slug_char(c: char) -> bool {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct NetworkPolicySlugStr<T: StrProps>(CompactString, PhantomData<T>);
+pub struct NetworkPolicySlugStr<T: StrProps>(SmolStr, PhantomData<T>);
 
 impl<T: StrProps> NetworkPolicySlugStr<T> {
     fn validate_str(slug: &str) -> Result<(), ValidationError> {
@@ -81,7 +83,7 @@ pub type NetworkPolicySlugPrefix = NetworkPolicySlugStr<PrefixProps>;
 
 impl Default for NetworkPolicySlugPrefix {
     fn default() -> Self {
-        Self(CompactString::default(), PhantomData)
+        Self(SmolStr::default(), PhantomData)
     }
 }
 
@@ -95,7 +97,7 @@ pub type NetworkPolicySlugStartAfter = NetworkPolicySlugStr<StartAfterProps>;
 
 impl Default for NetworkPolicySlugStartAfter {
     fn default() -> Self {
-        Self(CompactString::default(), PhantomData)
+        Self(SmolStr::default(), PhantomData)
     }
 }
 
@@ -105,6 +107,8 @@ impl From<NetworkPolicySlug> for NetworkPolicySlugStartAfter {
     }
 }
 
+const _: () = assert!(caps::NETWORK_POLICY_NONCE_LEN <= SmolStr::INLINE_CAP);
+
 /// Random suffix that distinguishes successive policies created under the same slug.
 /// It is not a secret.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -112,17 +116,14 @@ impl From<NetworkPolicySlug> for NetworkPolicySlugStartAfter {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct NetworkPolicyNonce(CompactString);
+pub struct NetworkPolicyNonce(SmolStr);
 
 impl NetworkPolicyNonce {
     /// The modulo bias is irrelevant: the nonce only has to differ between versions of a slug.
     pub fn from_random_bytes(bytes: [u8; caps::NETWORK_POLICY_NONCE_LEN]) -> Self {
-        Self(
-            bytes
-                .iter()
-                .map(|b| NONCE_ALPHABET[*b as usize % NONCE_ALPHABET.len()] as char)
-                .collect(),
-        )
+        let buf = bytes.map(|b| NONCE_ALPHABET[b as usize % NONCE_ALPHABET.len()]);
+        let s = std::str::from_utf8(&buf).expect("nonce alphabet is ASCII");
+        Self(SmolStr::new_inline(s))
     }
 }
 
@@ -139,7 +140,7 @@ impl FromStr for NetworkPolicyNonce {
             )
             .into());
         }
-        Ok(Self(s.to_compact_string()))
+        Ok(Self(SmolStr::new_inline(s)))
     }
 }
 
@@ -185,8 +186,7 @@ impl<'de> serde::Deserialize<'de> for NetworkPolicyNonce {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        deserialize_from_str(deserializer)
     }
 }
 
@@ -296,8 +296,7 @@ impl<'de> serde::Deserialize<'de> for NetworkPolicyRef {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        deserialize_from_str(deserializer)
     }
 }
 
@@ -434,8 +433,7 @@ impl<'de> serde::Deserialize<'de> for NetworkPolicySelector {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        deserialize_from_str(deserializer)
     }
 }
 
@@ -581,8 +579,7 @@ impl<'de> serde::Deserialize<'de> for Cidr {
     where
         D: serde::Deserializer<'de>,
     {
-        let s = CompactString::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        deserialize_from_str(deserializer)
     }
 }
 
@@ -604,7 +601,7 @@ impl fmt::Display for Cidr {
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
-pub struct VpcEndpointId(CompactString);
+pub struct VpcEndpointId(SmolStr);
 
 impl VpcEndpointId {
     fn validate_str(s: &str) -> Result<(), ValidationError> {

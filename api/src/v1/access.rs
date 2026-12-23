@@ -37,12 +37,45 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        if s.is_empty() {
-            Ok(MaybeEmpty::Empty)
-        } else {
-            T::deserialize(serde::de::value::StringDeserializer::new(s)).map(MaybeEmpty::NonEmpty)
+        struct MaybeEmptyVisitor<T>(std::marker::PhantomData<fn() -> T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MaybeEmptyVisitor<T> {
+            type Value = MaybeEmpty<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.is_empty() {
+                    Ok(MaybeEmpty::Empty)
+                } else {
+                    T::deserialize(serde::de::value::StrDeserializer::new(v))
+                        .map(MaybeEmpty::NonEmpty)
+                }
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                if v.is_empty() {
+                    Ok(MaybeEmpty::Empty)
+                } else {
+                    T::deserialize(serde::de::value::BorrowedStrDeserializer::new(v))
+                        .map(MaybeEmpty::NonEmpty)
+                }
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                match std::str::from_utf8(v) {
+                    Ok(s) => self.visit_str(s),
+                    Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(v), &self)),
+                }
+            }
         }
+
+        deserializer.deserialize_str(MaybeEmptyVisitor(std::marker::PhantomData))
     }
 }
 
@@ -616,6 +649,21 @@ mod tests {
             internal.scope.access_tokens,
             s2_common::access::ResourceSet::None
         ));
+
+        let borrowed: IssueAccessTokenRequest = serde_json::from_str(
+            r#"{"id":"test-token","scope":{"basins":{"exact":"my-basin"},"streams":{"exact":""}}}"#,
+        )
+        .unwrap();
+        let borrowed_internal: s2_common::access::IssueAccessTokenRequest =
+            borrowed.try_into().unwrap();
+        assert_eq!(
+            borrowed_internal.scope.basins,
+            s2_common::access::ResourceSet::Exact("my-basin".parse().unwrap())
+        );
+        assert_eq!(
+            borrowed_internal.scope.streams,
+            s2_common::access::ResourceSet::None
+        );
     }
 
     #[test]
