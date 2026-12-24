@@ -809,7 +809,7 @@ async fn spec_a7_append_session_flush_cancel_safe_and_excludes_held_permits() {
         .unwrap();
     let rec_ticket = prod.submit(AppendRecord::new("cut")).await.unwrap();
     {
-        let mut canceled_flush = Box::pin(prod.flush());
+        let mut canceled_flush = std::pin::pin!(prod.flush());
         assert!(futures_util::poll!(canceled_flush.as_mut()).is_pending());
     }
     let mut prod_attempt = srv.accept().await;

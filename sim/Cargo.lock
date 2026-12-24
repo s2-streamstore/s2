@@ -3717,7 +3717,6 @@ dependencies = [
  "enumset",
  "http",
  "jiff 1.1.0",
- "rand 0.10.4",
  "secrecy",
  "serde",
  "smol_str",

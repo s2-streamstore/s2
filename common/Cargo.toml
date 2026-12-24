@@ -22,7 +22,6 @@ clap = { workspace = true, optional = true, features = ["derive"] }
 enumset = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true }
-rand = { workspace = true }
 rkyv = { workspace = true, optional = true, features = ["smol_str-0_3"] }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

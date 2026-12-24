@@ -546,7 +546,7 @@ fn new_heartbeat_sleep() -> tokio::time::Sleep {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, sync::Arc, task::Poll};
+    use std::{collections::VecDeque, pin::pin, sync::Arc, task::Poll};
 
     use bytesize::ByteSize;
     use futures::{StreamExt, TryStreamExt as _};
@@ -884,7 +884,7 @@ mod tests {
             .read(start, end)
             .await
             .unwrap();
-        let mut session = Box::pin(session);
+        let mut session = pin!(session);
 
         let first = session
             .as_mut()
@@ -1003,7 +1003,7 @@ mod tests {
             .read(start, end)
             .await
             .unwrap();
-        let mut session = Box::pin(session);
+        let mut session = pin!(session);
 
         let first = session
             .as_mut()
@@ -1131,7 +1131,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut session = Box::pin(session);
+        let mut session = pin!(session);
 
         // First pull delivers the non-tailing DB catch-up batch and arms the wait deadline.
         let first = session
@@ -1260,7 +1260,7 @@ mod tests {
             .read(start, end)
             .await
             .unwrap();
-        let mut session = Box::pin(session);
+        let mut session = pin!(session);
 
         let first = session
             .as_mut()
