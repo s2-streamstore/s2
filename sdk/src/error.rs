@@ -1,7 +1,7 @@
 //! Errors returned by the SDK.
 //!
 //! Client construction, retry/token overrides, standalone batchers, and validated value types
-//! (`S2::new`, `S2::from_env`, `with_retry`, `S2::with_access_token`,
+//! (`S2::new`, `S2::from_env`, `with_retry`, `with_access_token`,
 //! `BatchAccumulator::from_config`, `BatchIter::new`, `TryBatchIter::new`, `Batcher::new`,
 //! `TryBatcher::new`)
 //! return [`ValidationError`]. Every client, basin, stream, and session operation (including

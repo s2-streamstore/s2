@@ -1012,6 +1012,23 @@ impl BasinClient {
         })
     }
 
+    pub(crate) fn with_access_token(
+        &self,
+        access_token: &str,
+        op: &'static str,
+        stream: Option<&StreamName>,
+    ) -> Result<Self, ValidationError> {
+        let scope = match stream {
+            Some(stream) => OpScope::stream(op, &self.name, stream, true),
+            None => OpScope::basin(op, &self.name, true),
+        };
+        let base = self.base.with_access_token(access_token, scope)?;
+        Ok(Self {
+            base,
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.base.is_closed()
     }
@@ -1648,6 +1665,42 @@ mod tests {
         let second = request.headers_mut().get(AUTHORIZATION).unwrap();
         assert_eq!(second, "Bearer token-2");
         assert!(second.is_sensitive());
+
+        // Deriving with a static token switches auth to static without calling the provider.
+        let derived = client
+            .with_access_token(
+                "static-override",
+                OpScope::account("with_access_token", true),
+            )
+            .unwrap();
+        assert!(!derived.refreshes_tokens());
+        let mut derived_req = derived
+            .get("http://example.test/v1/basins".parse().unwrap())
+            .build()
+            .unwrap();
+        let used = derived
+            .authorize::<RequestError>(&mut derived_req, ErrorContext::default)
+            .await
+            .unwrap();
+        assert!(used.is_none());
+        let hdr = derived_req.headers_mut().get(AUTHORIZATION).unwrap();
+        assert_eq!(hdr, "Bearer static-override");
+        assert!(hdr.is_sensitive());
+
+        // Parent still uses its provider (generation advances to 3, proving derived didn't call
+        // it).
+        let mut parent_req = client
+            .get("http://example.test/v1/basins".parse().unwrap())
+            .build()
+            .unwrap();
+        client
+            .authorize::<RequestError>(&mut parent_req, ErrorContext::default)
+            .await
+            .unwrap();
+        assert_eq!(
+            parent_req.headers_mut().get(AUTHORIZATION).unwrap(),
+            "Bearer token-3"
+        );
     }
 
     #[cfg(feature = "_hidden")]

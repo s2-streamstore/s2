@@ -2952,33 +2952,85 @@ async fn with_retry_overrides_pool_sharing_and_validation() {
     hold_read_gate.notify_waiters();
 }
 
-// spec: r1 C12, C13
+// spec: r1 C12, C13, C14, L3
 #[tokio::test]
-async fn spec_c13_with_access_token_shares_pool_lifecycle_and_isolates_tokens() {
+async fn spec_c14_with_access_token_shares_pool_lifecycle_and_isolates_tokens() {
+    use s2_sdk::types::{
+        BasinMetricSet, ListStreamsInput, RetentionPolicy, StreamConfig, StreamMetricSet,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SeenRequest {
+        method: String,
+        path: String,
+        auth: String,
+        encryption_key: Option<String>,
+        stream_config: Option<String>,
+    }
+
     let (basin_name, stream_name) = test_basin_and_stream();
-    let seen_auth: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_auth_srv = seen_auth.clone();
+    let seen: Arc<Mutex<Vec<SeenRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen.clone();
+    let hold_read_gate = Arc::new(tokio::sync::Notify::new());
+    let hold_read_gate_srv = hold_read_gate.clone();
 
     let server = MockH2Server::start(move |_conn_id, req, respond| {
-        let seen_auth = seen_auth_srv.clone();
+        let seen = seen_srv.clone();
+        let hold_read_gate = hold_read_gate_srv.clone();
         async move {
+            let method = req.method().as_str().to_string();
             let path = req.uri().path().to_string();
-            let auth = req
-                .headers()
-                .get(http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            seen_auth.lock().unwrap().push((path.clone(), auth));
+            let auth = header_str(&req, "authorization").unwrap_or("").to_string();
+            let encryption_key = header_str(&req, "s2-encryption-key").map(str::to_owned);
+            let stream_config = header_str(&req, "s2-stream-config").map(str::to_owned);
+            let is_s2s = header_str(&req, "content-type") == Some("s2s/proto");
+            seen.lock().unwrap().push(SeenRequest {
+                method: method.clone(),
+                path: path.clone(),
+                auth: auth.clone(),
+                encryption_key,
+                stream_config,
+            });
 
             if path == "/v1/basins" {
                 send_json(respond, 200, r#"{"basins":[],"has_more":false}"#);
+            } else if path == "/v1/streams" {
+                send_json(respond, 200, r#"{"streams":[],"has_more":false}"#);
+            } else if path.starts_with("/v1/metrics/") {
+                send_json(respond, 200, r#"{"values":[]}"#);
             } else if path.ends_with("/records/tail") {
                 send_json(respond, 200, r#"{"tail":{"seq_num":42,"timestamp":1000}}"#);
-            } else if path.ends_with("/records") {
+            } else if path.ends_with("/records") && is_s2s && method == "GET" {
                 if let Some(mut s2s) = S2sResponder::open(respond) {
-                    s2s.send_regular(&proto_read_batch(0, 1), false, true);
+                    if auth == "Bearer test-token" {
+                        s2s.send_regular(&proto_read_batch(0, 1), false, false);
+                        hold_read_gate.notified().await;
+                        s2s.send_regular(&proto_read_batch(1, 2), false, true);
+                    } else {
+                        s2s.send_regular(&proto_read_batch(0, 1), false, true);
+                    }
                 }
+            } else if path.ends_with("/records") && is_s2s && method == "POST" {
+                if let Some(mut s2s) = S2sResponder::open(respond) {
+                    let mut body = req.into_body();
+                    while let Some(chunk) = body.data().await {
+                        if let Ok(bytes) = chunk {
+                            let _ = body.flow_control().release_capacity(bytes.len());
+                            if !bytes.is_empty() {
+                                s2s.send_regular(&proto_append_ack(0, 1), false, true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if path.ends_with("/records") && method == "POST" {
+                let mut body = req.into_body();
+                while let Some(chunk) = body.data().await {
+                    if let Ok(bytes) = chunk {
+                        let _ = body.flow_control().release_capacity(bytes.len());
+                    }
+                }
+                send_proto(respond, proto_append_ack(0, 1));
             } else {
                 send_json(respond, 404, r#"{"code":"not_found","message":"nope"}"#);
             }
@@ -2987,46 +3039,240 @@ async fn spec_c13_with_access_token_shares_pool_lifecycle_and_isolates_tokens() 
     .await;
 
     let base_s2 = server.client(RetryConfig::new().with_max_attempts(1));
-    let sibling_stream = base_s2
-        .basin(basin_name.clone())
-        .stream(stream_name.clone());
-    let derived_s2 = base_s2.with_access_token("derived-token").unwrap();
+    let base_basin = base_s2.basin(basin_name.clone());
+    let enc_key_1 = EncryptionKey::from_bytes(&[1u8; 32]).unwrap();
+    let enc_key_2 = EncryptionKey::from_bytes(&[2u8; 32]).unwrap();
+    let enc_hdr_1 = base64ct::Base64::encode_string(&[1u8; 32]);
+    let enc_hdr_2 = base64ct::Base64::encode_string(&[2u8; 32]);
+    let stream_cfg = StreamConfig::new().with_retention_policy(RetentionPolicy::Infinite);
+    let expected_cfg = Some(
+        r#"{"storage_class":null,"retention_policy":{"infinite":{}},"timestamping":null,"delete_on_empty":null}"#
+            .to_string(),
+    );
+    let metric_start = Timestamp::from_second(1_700_000_000).unwrap();
+    let metric_end = Timestamp::from_second(1_700_003_600).unwrap();
+
+    let configured_stream = base_basin
+        .stream(stream_name.clone())
+        .with_encryption_key(enc_key_1)
+        .with_stream_config(stream_cfg)
+        .unwrap();
+
+    // Invalid tokens fail immediately on all three handle levels with operation context and L3
+    // redaction (never echoing the rejected token).
+    let secret = "SECRET-BAD-TOKEN";
+    for bad in [
+        "",
+        &format!("{secret}\n"),
+        &format!("{secret}\r"),
+        &format!("{secret}\0"),
+    ] {
+        let s2_err = base_s2.with_access_token(bad).unwrap_err();
+        let basin_err = base_basin.with_access_token(bad).unwrap_err();
+        let stream_err = configured_stream.with_access_token(bad).unwrap_err();
+        assert!(s2_err.to_string().contains("S2::with_access_token"));
+        assert!(basin_err.to_string().contains("S2Basin::with_access_token"));
+        assert!(
+            stream_err
+                .to_string()
+                .contains("S2Stream::with_access_token")
+        );
+        for err in [&s2_err, &basin_err, &stream_err] {
+            assert!(!err.to_string().contains(secret));
+        }
+    }
+
+    // Open a read session BEFORE deriving token-overridden handles to verify it keeps its token.
+    let mut held_rs = configured_stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(2))
+        .unwrap();
+    assert_eq!(held_rs.next().await.unwrap().unwrap().seq_num, 0);
+
+    let derived_s2 = base_s2.with_access_token("derived-client-token").unwrap();
+    let derived_basin = base_basin.with_access_token("derived-basin-token").unwrap();
+    let derived_stream = configured_stream
+        .with_access_token("derived-stream-token")
+        .unwrap();
+    let chained_stream = derived_stream.with_encryption_key(enc_key_2);
+
+    // L3: Debug formatting must not leak overridden tokens.
+    assert!(!format!("{derived_s2:?}").contains("derived-client-token"));
+    assert!(!format!("{derived_basin:?}").contains("derived-basin-token"));
+    assert!(!format!("{derived_stream:?}").contains("derived-stream-token"));
 
     base_s2.list_basins(ListBasinsInput::new()).await.unwrap();
     derived_s2
         .list_basins(ListBasinsInput::new())
         .await
         .unwrap();
-    let mut rs = derived_s2
-        .basin(basin_name)
-        .stream(stream_name.clone())
+    derived_basin
+        .list_streams(ListStreamsInput::new())
+        .await
+        .unwrap();
+    derived_basin
+        .get_metrics(BasinMetricSet::Storage(metric_start..metric_end))
+        .await
+        .unwrap();
+    assert_eq!(
+        derived_basin
+            .stream(stream_name.clone())
+            .check_tail()
+            .await
+            .unwrap()
+            .seq_num,
+        42
+    );
+    assert_eq!(derived_stream.check_tail().await.unwrap().seq_num, 42);
+    derived_stream
+        .get_metrics(StreamMetricSet::Storage(metric_start..metric_end))
+        .await
+        .unwrap();
+    derived_stream.append(sample_append_input()).await.unwrap();
+    chained_stream.append(sample_append_input()).await.unwrap();
+
+    let mut derived_rs = derived_stream
         .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
         .unwrap();
-    assert_eq!(rs.next().await.unwrap().unwrap().seq_num, 0);
-    assert!(rs.next().await.is_none());
-    assert_eq!(sibling_stream.check_tail().await.unwrap().seq_num, 42);
+    assert_eq!(derived_rs.next().await.unwrap().unwrap().seq_num, 0);
+    assert!(derived_rs.next().await.is_none());
+
+    let derived_as = derived_stream
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    derived_as
+        .submit(sample_append_input())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    derived_as.close().await.unwrap();
+
+    // Parent handle still uses its original token; already-opened session finishes cleanly.
+    assert_eq!(configured_stream.check_tail().await.unwrap().seq_num, 42);
+    hold_read_gate.notify_one();
+    assert_eq!(held_rs.next().await.unwrap().unwrap().seq_num, 1);
+    assert!(held_rs.next().await.is_none());
+
+    let records_path = format!("/v1/streams/{stream_name}/records");
+    let tail_path = format!("/v1/streams/{stream_name}/records/tail");
+    let basin_metrics_path = format!("/v1/metrics/{basin_name}");
+    let stream_metrics_path = format!("/v1/metrics/{basin_name}/{stream_name}");
 
     assert_eq!(
-        *seen_auth.lock().unwrap(),
+        *seen.lock().unwrap(),
         vec![
-            ("/v1/basins".to_string(), "Bearer test-token".to_string()),
-            ("/v1/basins".to_string(), "Bearer derived-token".to_string()),
-            (
-                format!("/v1/streams/{stream_name}/records"),
-                "Bearer derived-token".to_string(),
-            ),
-            (
-                format!("/v1/streams/{stream_name}/records/tail"),
-                "Bearer test-token".to_string(),
-            ),
+            SeenRequest {
+                method: "GET".to_string(),
+                path: records_path.clone(),
+                auth: "Bearer test-token".to_string(),
+                encryption_key: Some(enc_hdr_1.clone()),
+                stream_config: expected_cfg.clone(),
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: "/v1/basins".to_string(),
+                auth: "Bearer test-token".to_string(),
+                encryption_key: None,
+                stream_config: None,
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: "/v1/basins".to_string(),
+                auth: "Bearer derived-client-token".to_string(),
+                encryption_key: None,
+                stream_config: None,
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: "/v1/streams".to_string(),
+                auth: "Bearer derived-basin-token".to_string(),
+                encryption_key: None,
+                stream_config: None,
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: basin_metrics_path,
+                auth: "Bearer derived-basin-token".to_string(),
+                encryption_key: None,
+                stream_config: None,
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: tail_path.clone(),
+                auth: "Bearer derived-basin-token".to_string(),
+                encryption_key: None,
+                stream_config: None,
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: tail_path.clone(),
+                auth: "Bearer derived-stream-token".to_string(),
+                encryption_key: None,
+                stream_config: expected_cfg.clone(),
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: stream_metrics_path,
+                auth: "Bearer derived-stream-token".to_string(),
+                encryption_key: None,
+                stream_config: None,
+            },
+            SeenRequest {
+                method: "POST".to_string(),
+                path: records_path.clone(),
+                auth: "Bearer derived-stream-token".to_string(),
+                encryption_key: Some(enc_hdr_1.clone()),
+                stream_config: expected_cfg.clone(),
+            },
+            SeenRequest {
+                method: "POST".to_string(),
+                path: records_path.clone(),
+                auth: "Bearer derived-stream-token".to_string(),
+                encryption_key: Some(enc_hdr_2),
+                stream_config: expected_cfg.clone(),
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: records_path.clone(),
+                auth: "Bearer derived-stream-token".to_string(),
+                encryption_key: Some(enc_hdr_1.clone()),
+                stream_config: expected_cfg.clone(),
+            },
+            SeenRequest {
+                method: "POST".to_string(),
+                path: records_path,
+                auth: "Bearer derived-stream-token".to_string(),
+                encryption_key: Some(enc_hdr_1),
+                stream_config: expected_cfg.clone(),
+            },
+            SeenRequest {
+                method: "GET".to_string(),
+                path: tail_path,
+                auth: "Bearer test-token".to_string(),
+                encryption_key: None,
+                stream_config: expected_cfg,
+            },
         ]
     );
     assert_eq!(server.connection_count(), 1);
 
+    // Shared close lifecycle: closing a derived client closes parent and all derived handles.
     derived_s2.close();
     assert!(matches!(
         base_s2.list_basins(ListBasinsInput::new()).await,
         Err(RequestError::ClientClosed(_))
+    ));
+    assert!(matches!(
+        derived_basin.list_streams(ListStreamsInput::new()).await,
+        Err(RequestError::ClientClosed(_))
+    ));
+    assert!(matches!(
+        derived_stream.check_tail().await,
+        Err(ReadError::ClientClosed(_))
+    ));
+    assert!(matches!(
+        derived_stream.append_session(AppendSessionConfig::new()),
+        Err(AppendError::ClientClosed(_))
     ));
 }
 
