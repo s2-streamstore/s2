@@ -2557,6 +2557,7 @@ mod tests {
     use std::{
         collections::VecDeque,
         future::Future,
+        pin::pin,
         sync::{
             Arc, Mutex as StdMutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2917,8 +2918,8 @@ mod tests {
         let shared = test_shared(100);
         let held = shared.reserve(100).await.unwrap();
 
-        let mut w1 = Box::pin(shared.reserve(50));
-        let mut w2 = Box::pin(shared.reserve(50));
+        let mut w1 = pin!(shared.reserve(50));
+        let mut w2 = pin!(shared.reserve(50));
         assert!(poll!(w1.as_mut()).is_pending());
         assert!(poll!(w2.as_mut()).is_pending());
 
@@ -3100,7 +3101,7 @@ mod tests {
         // 3. Polling a ticket to `Ready` after an earlier `Pending` poll clears its stored waker.
         let ready_waker_dropped = Arc::new(AtomicBool::new(false));
         let (tx, slot) = ticket_channel::<RecordAck>();
-        let mut ticket = Box::pin(SubmitTicket::new(slot.clone()));
+        let mut ticket = pin!(SubmitTicket::new(slot.clone()));
         let waker = Waker::from(Arc::new(ReentrantDropWake {
             shared: shared.clone(),
             dropped: ready_waker_dropped.clone(),
@@ -3145,7 +3146,7 @@ mod tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        let mut task_notified = Box::pin(shared.task_notify.notified());
+        let mut task_notified = pin!(shared.task_notify.notified());
         let worker_waker = Waker::from(Arc::new(FlagWake(worker_woken.clone())));
         let mut worker_cx = Context::from_waker(&worker_waker);
         assert!(task_notified.as_mut().poll(&mut worker_cx).is_pending());
@@ -3510,7 +3511,7 @@ mod tests {
         let (rec_b, bytes_b, dropped_b) = probe_record(&shared, b"second-waiter");
         assert!(bytes_a > 10 && bytes_a + bytes_b <= 50);
 
-        let mut fut_a = Box::pin(shared.submit_record(rec_a, bytes_a));
+        let mut fut_a = pin!(shared.submit_record(rec_a, bytes_a));
         assert!(fut_a.as_mut().now_or_never().is_none(), "A must queue");
 
         // Free capacity before A resumes; newcomer B must still queue behind A and register its
@@ -3524,7 +3525,7 @@ mod tests {
         });
         let waker_b = std::task::Waker::from(probe_waker.clone());
         let mut cx_b = std::task::Context::from_waker(&waker_b);
-        let mut fut_b = Box::pin(shared.submit_record(rec_b, bytes_b));
+        let mut fut_b = pin!(shared.submit_record(rec_b, bytes_b));
         assert!(
             fut_b.as_mut().poll(&mut cx_b).is_pending(),
             "newcomer B must not overtake queued head waiter A"
@@ -3682,7 +3683,7 @@ mod tests {
         let bytes_ba = batch_a.metered_bytes();
         let bytes_bb = batch_b.metered_bytes();
 
-        let mut fut_ba = Box::pin(shared.submit_batch(batch_a));
+        let mut fut_ba = pin!(shared.submit_batch(batch_a));
         assert!(fut_ba.as_mut().now_or_never().is_none());
         // Caller-owned buffer is still live while queued — proving encoding was deferred.
         assert!(!dropped_a.load(Ordering::SeqCst));
@@ -3696,7 +3697,7 @@ mod tests {
         });
         let waker_b = std::task::Waker::from(probe_waker.clone());
         let mut cx_b = std::task::Context::from_waker(&waker_b);
-        let mut fut_bb = Box::pin(shared.submit_batch(batch_b));
+        let mut fut_bb = pin!(shared.submit_batch(batch_b));
         assert!(fut_bb.as_mut().poll(&mut cx_b).is_pending());
         assert!(!dropped_b.load(Ordering::SeqCst));
 
@@ -3884,7 +3885,7 @@ mod tests {
         );
 
         // Park a capacity waiter behind the full budget.
-        let mut waiter = Box::pin(shared.reserve(1));
+        let mut waiter = pin!(shared.reserve(1));
         assert!(
             waiter
                 .as_mut()

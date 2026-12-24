@@ -536,7 +536,7 @@ async fn test_follow_mode_survives_streamer_dormancy_after_catchup_batch() {
         },
     )
     .await;
-    let mut session = Box::pin(session);
+    let mut session = std::pin::pin!(session);
 
     let initial = session
         .as_mut()
