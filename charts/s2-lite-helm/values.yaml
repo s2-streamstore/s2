@@ -13,7 +13,7 @@ image:
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
   # Digest of the appVersion image, set on release. Ignored when tag is set.
-  digest: "sha256:4ff9fc29d08bb0417445d9502ee4dc0088b163f9403b10dff2ca5c4f85404e68"
+  digest: "sha256:bca7a6d139adf7d04a6eb89de3b85e56a340e4fc176b3ec66d3b5959bf29ad57"
 
 imagePullSecrets: []
 nameOverride: "s2-lite"
