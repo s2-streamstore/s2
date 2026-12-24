@@ -880,6 +880,30 @@ impl S2Basin {
         Ok(Self { client })
     }
 
+    /// Return a clone of this basin handle authenticating with a different access token while
+    /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
+    ///
+    /// All other settings (such as endpoints, timeouts, compression, and retry settings) keep
+    /// this handle's values. Operations, stream handles, and sessions subsequently opened from
+    /// the returned handle use the new access token; sibling handles and already-opened sessions
+    /// keep their own access tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `access_token` is empty or contains characters invalid in
+    /// an HTTP header value.
+    pub fn with_access_token(
+        &self,
+        access_token: impl AsRef<str>,
+    ) -> Result<Self, ValidationError> {
+        let client = self.client.with_access_token(
+            access_token.as_ref(),
+            "S2Basin::with_access_token",
+            None,
+        )?;
+        Ok(Self { client })
+    }
+
     /// Get an [`S2Stream`].
     #[must_use]
     pub fn stream(&self, name: StreamName) -> S2Stream {
@@ -1154,6 +1178,33 @@ impl S2Stream {
         let client = self
             .client
             .with_retry(retry, "S2Stream::with_retry", Some(&self.name))?;
+        Ok(Self {
+            client,
+            ..self.clone()
+        })
+    }
+
+    /// Return a clone of this stream handle authenticating with a different access token while
+    /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
+    ///
+    /// All other settings (including endpoints, timeouts, compression, retry settings, encryption
+    /// key, and stream config) keep this handle's values. Operations and sessions subsequently
+    /// opened from the returned handle use the new access token; sibling handles and
+    /// already-opened sessions keep their own access tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if `access_token` is empty or contains characters invalid in
+    /// an HTTP header value.
+    pub fn with_access_token(
+        &self,
+        access_token: impl AsRef<str>,
+    ) -> Result<Self, ValidationError> {
+        let client = self.client.with_access_token(
+            access_token.as_ref(),
+            "S2Stream::with_access_token",
+            Some(&self.name),
+        )?;
         Ok(Self {
             client,
             ..self.clone()
