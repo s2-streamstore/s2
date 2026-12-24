@@ -24,8 +24,8 @@ pub enum CatalogMode {
     /// `status/gen=<gen>/delivered.json` or out of band by the caller before the first bucket
     /// read.
     Finished,
-    /// A running or abandoned generation, or one whose outcome is unknown. Any suffix of the
-    /// generation's files can be missing.
+    /// A running generation, an abandoned generation without a verified `delivered.json`, or one
+    /// whose outcome is unknown. Any suffix of the generation's files can be missing.
     Unconfirmed,
 }
 
@@ -131,6 +131,12 @@ struct Holder<'a> {
     tombstone: Option<Tombstone>,
     stop_target: Option<RangeTo<SeqNum>>,
     has_data: bool,
+    /// Range of observed `name_incarnation` values across all catalog rows for this stream ID.
+    /// Under `export_name:` floor compaction a single stream ID's reported incarnation can
+    /// increase across catalog files, so distinct holders of one name are ordered by strictly
+    /// disjoint ranges (`prev.max_incarnation < next.min_incarnation`).
+    min_incarnation: u64,
+    max_incarnation: u64,
     /// The row with the highest config version.
     descriptor: &'a CatalogRow,
 }
@@ -150,20 +156,20 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex, apply_basin_deletion: bool)
             tombstone: None,
             stop_target: None,
             has_data: false,
+            min_incarnation: row.name_incarnation,
+            max_incarnation: row.name_incarnation,
             descriptor: row,
         });
         let first = holder.descriptor;
-        if first.stream_name != row.stream_name || first.name_incarnation != row.name_incarnation {
+        if first.stream_name != row.stream_name {
             inconsistencies.push(format!(
-                "stream {} appears as {:?} incarnation {} and as {:?} incarnation {}",
-                row.stream_id,
-                first.stream_name,
-                first.name_incarnation,
-                row.stream_name,
-                row.name_incarnation
+                "stream {} appears as {:?} and as {:?}",
+                row.stream_id, first.stream_name, row.stream_name
             ));
             continue;
         }
+        holder.min_incarnation = holder.min_incarnation.min(row.name_incarnation);
+        holder.max_incarnation = holder.max_incarnation.max(row.name_incarnation);
         holder.has_data |= row.has_data;
         match row.event {
             CatalogEvent::Snapshot => {}
@@ -225,14 +231,34 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex, apply_basin_deletion: bool)
     let mut streams = Vec::new();
     let mut deleted = DeletedStreams::default();
     for (name, mut candidates) in by_name {
-        candidates.sort_by_key(|(_, holder)| holder.descriptor.name_incarnation);
-        for pair in candidates.windows(2) {
-            let incarnation = pair[0].1.descriptor.name_incarnation;
-            if incarnation == pair[1].1.descriptor.name_incarnation {
-                inconsistencies.push(format!(
-                    "name {name:?} incarnation {incarnation} is claimed by {} and {}",
-                    pair[0].0, pair[1].0
-                ));
+        candidates.sort_by_key(|(_, holder)| (holder.min_incarnation, holder.max_incarnation));
+        let mut running_max: Option<(&SourceStreamId, &Holder<'_>)> = None;
+        for &(stream_id, holder) in &candidates {
+            if let Some((prev_id, prev)) = running_max {
+                if prev.max_incarnation >= holder.min_incarnation {
+                    if prev.min_incarnation == prev.max_incarnation
+                        && holder.min_incarnation == holder.max_incarnation
+                    {
+                        inconsistencies.push(format!(
+                            "name {name:?} incarnation {} is claimed by {prev_id} and {stream_id}",
+                            prev.max_incarnation
+                        ));
+                    } else {
+                        inconsistencies.push(format!(
+                            "name {name:?} incarnation ranges {}..={} ({prev_id}) and \
+                             {}..={} ({stream_id}) overlap",
+                            prev.min_incarnation,
+                            prev.max_incarnation,
+                            holder.min_incarnation,
+                            holder.max_incarnation
+                        ));
+                    }
+                }
+                if holder.max_incarnation > prev.max_incarnation {
+                    running_max = Some((stream_id, holder));
+                }
+            } else {
+                running_max = Some((stream_id, holder));
             }
         }
         let (stream_id, holder) = candidates.pop().expect("a name has a holder");
@@ -271,7 +297,7 @@ pub fn plan(mode: CatalogMode, index: &ArchiveIndex, apply_basin_deletion: bool)
         };
         streams.push(StreamPlan {
             stream_name: name.to_owned(),
-            name_incarnation: holder.descriptor.name_incarnation,
+            name_incarnation: holder.max_incarnation,
             stream_id: (*stream_id).clone(),
             cipher: holder.descriptor.cipher.clone(),
             created_at: holder.descriptor.created_at,
@@ -322,6 +348,8 @@ fn sealed_position(
         tombstone: None,
         stop_target: Some(..seal_point),
         has_data: holder.has_data,
+        min_incarnation: holder.min_incarnation,
+        max_incarnation: holder.max_incarnation,
         descriptor: holder.descriptor,
     };
     let end = match position(mode, index, stream_id, &holder, rows, inconsistencies) {
@@ -479,5 +507,123 @@ fn empty_prefix() -> RestorePoint {
         command_state: CommandState::default(),
         data_files: BTreeSet::new(),
         stop_shortfall: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog_row(
+        stream_id: &str,
+        stream_name: &str,
+        name_incarnation: u64,
+        event: CatalogEvent,
+    ) -> CatalogRow {
+        CatalogRow {
+            stream_id: SourceStreamId::from(stream_id),
+            stream_name: stream_name.to_owned(),
+            name_incarnation,
+            event,
+            cipher: None,
+            created_at: 0,
+            config_version: 1,
+            config_json: "{}".to_owned(),
+            has_data: false,
+        }
+    }
+
+    #[test]
+    fn holder_incarnation_ranges_allow_growth_and_reject_overlap() {
+        // 1. Disjoint increasing incarnations across catalog files for the same stream ID are
+        //    accepted and report the holder's highest incarnation.
+        let mut index = ArchiveIndex::default();
+        index
+            .config_keys
+            .insert("config/gen=1/00000001.json".into());
+        index.catalog.insert(
+            "catalog/gen=1/lane=r0/00000001_00000000.parquet".into(),
+            vec![
+                catalog_row("id-old", "events", 0, CatalogEvent::Snapshot),
+                catalog_row(
+                    "id-old",
+                    "events",
+                    1,
+                    CatalogEvent::Deleted {
+                        seal_point: 0,
+                        reason: Some(DeletionReason::StreamDeleted),
+                    },
+                ),
+                catalog_row("id-new", "events", 2, CatalogEvent::Snapshot),
+            ],
+        );
+        index.catalog.insert(
+            "catalog/gen=1/lane=lifecycle/00000001_00000000.parquet".into(),
+            vec![catalog_row(
+                "id-new",
+                "events",
+                5,
+                CatalogEvent::Stop { stop_target: ..0 },
+            )],
+        );
+        let ok = plan(CatalogMode::Finished, &index, false);
+        assert!(ok.inconsistencies.is_empty(), "{:?}", ok.inconsistencies);
+        assert_eq!(ok.streams.len(), 1);
+        assert_eq!(ok.streams[0].stream_id, SourceStreamId::from("id-new"));
+        assert_eq!(ok.streams[0].name_incarnation, 5);
+
+        // 2. Overlapping incarnation ranges between distinct stream IDs (including nested ranges)
+        //    are rejected as inconsistent.
+        let mut overlap = ArchiveIndex::default();
+        overlap
+            .config_keys
+            .insert("config/gen=1/00000001.json".into());
+        overlap.catalog.insert(
+            "catalog/gen=1/lane=r0/00000001_00000000.parquet".into(),
+            vec![
+                catalog_row("id-a", "events", 0, CatalogEvent::Snapshot),
+                catalog_row(
+                    "id-a",
+                    "events",
+                    6,
+                    CatalogEvent::Deleted {
+                        seal_point: 0,
+                        reason: Some(DeletionReason::StreamDeleted),
+                    },
+                ),
+                catalog_row("id-b", "events", 2, CatalogEvent::Snapshot),
+                catalog_row("id-b", "events", 4, CatalogEvent::Stop { stop_target: ..0 }),
+            ],
+        );
+        let bad = plan(CatalogMode::Finished, &overlap, false);
+        assert!(
+            bad.inconsistencies
+                .iter()
+                .any(|m| m.contains("overlap") && m.contains("id-a") && m.contains("id-b")),
+            "{:?}",
+            bad.inconsistencies
+        );
+
+        // 3. One stream ID claiming two different names stays inconsistent.
+        let mut renamed = ArchiveIndex::default();
+        renamed
+            .config_keys
+            .insert("config/gen=1/00000001.json".into());
+        renamed.catalog.insert(
+            "catalog/gen=1/lane=r0/00000001_00000000.parquet".into(),
+            vec![
+                catalog_row("id-a", "events", 0, CatalogEvent::Snapshot),
+                catalog_row("id-a", "other", 1, CatalogEvent::Snapshot),
+            ],
+        );
+        let bad_name = plan(CatalogMode::Finished, &renamed, false);
+        assert!(
+            bad_name
+                .inconsistencies
+                .iter()
+                .any(|m| m.contains("id-a") && m.contains("events") && m.contains("other")),
+            "{:?}",
+            bad_name.inconsistencies
+        );
     }
 }

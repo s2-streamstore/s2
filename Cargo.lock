@@ -5184,7 +5184,6 @@ dependencies = [
  "http",
  "jiff 1.1.0",
  "proptest",
- "rand 0.10.4",
  "rkyv",
  "rstest",
  "secrecy",

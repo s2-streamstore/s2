@@ -16,7 +16,7 @@ use s2_sdk::{
     },
 };
 use serde::{Deserialize, Deserializer};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::sync::mpsc;
 
 use crate::support::*;
 
@@ -605,10 +605,10 @@ impl AppendStateRunner {
         );
         let (req_tx, req_rx) = mpsc::unbounded_channel::<IncomingRequest>();
         let (mock_server, endpoint_url) = if case.connect_error {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-            (None, format!("http://{addr}"))
+            // Use privileged loopback port 1 rather than bind-then-drop on an ephemeral port:
+            // parallel `MockH2Server` tests bind `127.0.0.1:0` and can immediately recycle a
+            // dropped ephemeral port, causing a connection to a sibling mock server.
+            (None, "http://127.0.0.1:1".to_owned())
         } else {
             let server = MockH2Server::start(move |conn_id, req, respond| {
                 let req_tx = req_tx.clone();

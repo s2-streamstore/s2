@@ -145,7 +145,10 @@ pub struct DeliveredObjectCounts {
 }
 
 /// Completion proof written to `status/gen=<gen>/delivered.json` strictly after every `config/`,
-/// `catalog/`, `checkpoints/`, and `data/` object of a delivered generation.
+/// `catalog/`, `checkpoints/`, and `data/` object of a delivered generation. Never staged for an
+/// abandoned or cancelled generation; if present in the bucket, it is authoritative even if a
+/// racing abandon recorded `abandoned` in the control plane before the proof row's
+/// acknowledgement committed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenerationDeliveredProof {
     pub format_version: u32,

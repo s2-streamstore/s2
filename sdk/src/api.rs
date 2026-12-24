@@ -587,7 +587,7 @@ impl BaseClient {
                 }
                 stream_chunks.fetch_add(1, Ordering::Relaxed);
 
-                while let Some(msg) = decoder.decode_next(&mut chunk).map_err(&frame_decode_err)? {
+                while let Some(msg) = decoder.decode_next(&mut chunk).map_err(frame_decode_err)? {
                     yield client.handle_s2s_message::<T, E>(
                         msg,
                         &stream_retire,
