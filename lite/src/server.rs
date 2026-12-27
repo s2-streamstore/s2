@@ -548,16 +548,56 @@ pub enum ImportCommandReport {
     },
 }
 
+fn dir_has_direct_file_with_ext(dir: &std::path::Path, ext: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.ok().is_some_and(|e| {
+                let path = e.path();
+                path.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext)
+            })
+        })
+    })
+}
+
+fn gen_dirs(parent: &std::path::Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let is_gen = entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("gen=")
+                    .is_some_and(|rest| rest.parse::<u64>().is_ok())
+            });
+            let path = entry.path();
+            (is_gen && path.is_dir()).then_some(path)
+        })
+}
+
+/// Returns true only when `root` directly holds export objects at their expected depth
+/// (`config/gen=<g>/*.json`, `status/gen=<g>/delivered.json`, or
+/// `{catalog,checkpoints,data}/gen=<g>/lane=<lane>/*.parquet`), so an archive nested under an
+/// export-shaped custom prefix (e.g. `config/gen=1/<basin>/...`) is not mistaken for a basin root.
 fn local_root_is_basin_dir(root: &std::path::Path) -> bool {
-    const EXPORT_KINDS: [&str; 5] = ["config", "catalog", "checkpoints", "data", "status"];
-    EXPORT_KINDS.iter().any(|kind| {
-        std::fs::read_dir(root.join(kind)).is_ok_and(|mut entries| {
-            entries.any(|entry| {
-                entry.ok().is_some_and(|e| {
-                    e.file_name().to_str().is_some_and(|name| {
-                        name.strip_prefix("gen=")
-                            .is_some_and(|rest| rest.parse::<u64>().is_ok())
-                    }) && e.path().is_dir()
+    if gen_dirs(&root.join("config")).any(|gen_dir| dir_has_direct_file_with_ext(&gen_dir, "json"))
+    {
+        return true;
+    }
+    if gen_dirs(&root.join("status")).any(|gen_dir| gen_dir.join("delivered.json").is_file()) {
+        return true;
+    }
+    ["catalog", "checkpoints", "data"].iter().any(|kind| {
+        gen_dirs(&root.join(kind)).any(|gen_dir| {
+            std::fs::read_dir(&gen_dir).is_ok_and(|mut lanes| {
+                lanes.any(|lane| {
+                    lane.ok().is_some_and(|entry| {
+                        let is_lane = entry.file_name().to_str().is_some_and(|name| {
+                            name.strip_prefix("lane=")
+                                .is_some_and(|rest| !rest.is_empty())
+                        });
+                        let path = entry.path();
+                        is_lane && path.is_dir() && dir_has_direct_file_with_ext(&path, "parquet")
+                    })
                 })
             })
         })
@@ -2108,18 +2148,58 @@ mod tests {
         assert!(parse_s3_bucket_only("s3://my-bucket/sub", "--bucket").is_err());
 
         // Local root pointing directly at an exported basin directory works without `--prefix`,
-        // while a parent directory (even one holding a basin literally named `checkpoints`) still
-        // requires `--prefix`.
+        // while a parent directory (even one holding a basin literally named `checkpoints`, or
+        // an export nested below an export-shaped custom prefix like `config/gen=1` or
+        // `data/gen=1/lane=r0`) still requires `--prefix`.
         let dir = std::env::temp_dir().join(format!("s2-lite-export-src-{}", uuid::Uuid::new_v4()));
         let basin_dir = dir.join("checkpoints");
         std::fs::create_dir_all(basin_dir.join("config/gen=1")).unwrap();
+        std::fs::write(basin_dir.join("config/gen=1/fffffffe_rev=1.json"), b"{}").unwrap();
         let (_, prefix) = resolve_export_source(None, Some(basin_dir), None).unwrap();
         assert_eq!(prefix, "");
         assert!(resolve_export_source(None, Some(dir.clone()), None).is_err());
         let (_, prefix) =
             resolve_export_source(None, Some(dir.clone()), Some("checkpoints".to_owned())).unwrap();
         assert_eq!(prefix, "checkpoints");
+
+        let shadowed =
+            std::env::temp_dir().join(format!("s2-lite-export-shadow-{}", uuid::Uuid::new_v4()));
+        let nested_config_basin = shadowed.join("config/gen=1/orders");
+        std::fs::create_dir_all(nested_config_basin.join("config/gen=1")).unwrap();
+        std::fs::write(
+            nested_config_basin.join("config/gen=1/fffffffe_rev=1.json"),
+            b"{}",
+        )
+        .unwrap();
+        let nested_data_basin = shadowed.join("data/gen=1/lane=r0/orders");
+        std::fs::create_dir_all(nested_data_basin.join("data/gen=1/lane=r0")).unwrap();
+        std::fs::write(
+            nested_data_basin.join("data/gen=1/lane=r0/00000001_00000000.parquet"),
+            b"",
+        )
+        .unwrap();
+        let nested_status_basin = shadowed.join("status/gen=1/orders");
+        std::fs::create_dir_all(nested_status_basin.join("status/gen=1")).unwrap();
+        std::fs::write(
+            nested_status_basin.join("status/gen=1/delivered.json"),
+            b"{}",
+        )
+        .unwrap();
+        assert!(resolve_export_source(None, Some(shadowed.clone()), None).is_err());
+        let (_, prefix) = resolve_export_source(
+            None,
+            Some(shadowed.clone()),
+            Some("config/gen=1/orders".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(prefix, "config/gen=1/orders");
+        for basin_root in [nested_config_basin, nested_data_basin, nested_status_basin] {
+            let (_, prefix) = resolve_export_source(None, Some(basin_root), None).unwrap();
+            assert_eq!(prefix, "");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&shadowed);
     }
 
     #[test]

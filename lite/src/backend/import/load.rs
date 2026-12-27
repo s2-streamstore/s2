@@ -1346,7 +1346,14 @@ async fn read_index(
         } => res?,
     };
 
+    // Config snapshots live directly under `<basin_prefix>/config/gen=<gen>/<file>`. Ignore
+    // deeper objects so an export nested beneath an export-shaped custom prefix (e.g.
+    // `config/gen=1/<basin>/config/gen=1/...`) cannot be mistaken for this prefix's config.
+    let config_depth = basin_prefix.parts().count() + 3;
     for object in config_objs {
+        if object.location.parts().count() != config_depth {
+            continue;
+        }
         let key = object.location.to_string();
         config_objects.insert(key.clone(), object.location);
         index.config_keys.insert(key);
@@ -2506,7 +2513,28 @@ mod tests {
         assert_eq!(imported.retention_secs, Some(60));
         db.close().await.unwrap();
 
-        // 3. Removing a companion checkpoint file leaves an orphaned `data/` object: `Finished`
+        // 3. A nested export under an export-shaped custom prefix (`config/gen=1/test-basin`)
+        // must not be mistaken for a root export at `""`.
+        let nested_source = InMemory::new();
+        seed_two_stream_export_at(&nested_source, "config/gen=1/test-basin", false).await;
+        let err = inspect(
+            &nested_source,
+            "",
+            1,
+            InspectOptions {
+                mode: None,
+                stream_filter: StreamFilter::default(),
+                apply_basin_deletion: false,
+                include_streams: false,
+                concurrency: 4,
+                progress: Default::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ImportError::NoBasinConfig), "{err:?}");
+
+        // 4. Removing a companion checkpoint file leaves an orphaned `data/` object: `Finished`
         // flags an inconsistency while `Unconfirmed` remains tolerant.
         source
             .delete(
