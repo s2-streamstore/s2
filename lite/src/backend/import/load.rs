@@ -766,7 +766,7 @@ pub async fn inspect(
 /// Imports generation `generation` of the basin under `basin_prefix` of `source` into `db` as
 /// one basin.
 ///
-/// `basin_prefix` is the basin's `…/basin=<basin>` prefix. `db` must have no other writer and must
+/// `basin_prefix` is the basin's `…/<basin>` prefix. `db` must have no other writer and must
 /// not already hold the basin. The basin becomes visible only once every stream has been loaded and
 /// verified.
 pub async fn import(
@@ -2105,7 +2105,7 @@ mod tests {
     }
 
     async fn seed_two_stream_export(store: &InMemory, corrupt_beta_data: bool) {
-        seed_two_stream_export_at(store, "p/basin=test-basin", corrupt_beta_data).await;
+        seed_two_stream_export_at(store, "p/test-basin", corrupt_beta_data).await;
     }
 
     #[tokio::test]
@@ -2121,7 +2121,7 @@ mod tests {
         let missing = import(
             &db,
             &source,
-            "p/basin=test-basin",
+            "p/test-basin",
             1,
             ImportOptions {
                 stream_filter: StreamFilter {
@@ -2141,7 +2141,7 @@ mod tests {
         let report = import(
             &db,
             &source,
-            "p/basin=test-basin",
+            "p/test-basin",
             1,
             ImportOptions {
                 stream_filter: StreamFilter {
@@ -2197,7 +2197,7 @@ mod tests {
         let first = import(
             &db,
             &broken_source,
-            "p/basin=test-basin",
+            "p/test-basin",
             1,
             ImportOptions {
                 data_concurrency: 1,
@@ -2214,7 +2214,7 @@ mod tests {
         let interrupted = import(
             &db,
             &broken_source,
-            "p/basin=test-basin",
+            "p/test-basin",
             1,
             ImportOptions {
                 cancel: pre_cancelled,
@@ -2229,7 +2229,7 @@ mod tests {
         let retry = import(
             &db,
             &clean_source,
-            "p/basin=test-basin",
+            "p/test-basin",
             1,
             ImportOptions {
                 data_concurrency: 4,
@@ -2412,7 +2412,7 @@ mod tests {
         let recovered = import(
             &reopened2,
             &clean_source,
-            "p/basin=test-basin",
+            "p/test-basin",
             1,
             ImportOptions {
                 stream_filter: StreamFilter {
@@ -2438,7 +2438,7 @@ mod tests {
     async fn invalid_retention_and_special_prefix_and_orphaned_data_file() {
         // 1. Sub-second and zero retention values fail before touching the source or database.
         let source = InMemory::new();
-        let prefix = "archive#1/a%20b~c/basin=test-basin";
+        let prefix = "archive#1/a%20b~c/test-basin";
         seed_two_stream_export_at(&source, prefix, false).await;
 
         let db = slatedb::Db::builder("", Arc::new(InMemory::new()))
@@ -2562,7 +2562,7 @@ mod tests {
     #[tokio::test]
     async fn list_generations_discovers_sorted_generations_across_subprefixes() {
         let source = InMemory::new();
-        let prefix = "p/basin=test-basin";
+        let prefix = "p/test-basin";
         for key in [
             format!("{prefix}/config/gen=100/fffffffe_rev=1.json"),
             format!("{prefix}/data/gen=50/lane=r0/00000001_00000000.parquet"),
@@ -2583,7 +2583,7 @@ mod tests {
         // `beta`'s data object is corrupt: `inspect` must never fetch `data/` bytes.
         let source = InMemory::new();
         seed_two_stream_export(&source, true).await;
-        let prefix = "p/basin=test-basin";
+        let prefix = "p/test-basin";
 
         let full = inspect(
             &source,
@@ -2674,7 +2674,7 @@ mod tests {
     async fn basin_deleted_streams_are_restored_through_their_seal_unless_applied() {
         let source = InMemory::new();
         seed_two_stream_export(&source, false).await;
-        let prefix = "p/basin=test-basin";
+        let prefix = "p/test-basin";
         let id_a = "00000000000000000000000000000001";
         let id_b = "00000000000000000000000000000002";
         let id_c = "00000000000000000000000000000003";
@@ -2875,7 +2875,7 @@ mod tests {
         // `WRITE_BATCH_BYTES` (triggering an async `db.write(batch)` in `load_entries`),
         // immediately followed by a malformed row in the next decode batch.
         let id = "00000000000000000000000000000001";
-        let prefix = "p/basin=test-basin";
+        let prefix = "p/test-basin";
         let rel = "data/gen=1/lane=r0/00000001_00000000.parquet";
         let valid_rows = DECODE_BATCH_ROWS;
         let total_rows = valid_rows + 1;
@@ -3037,7 +3037,7 @@ mod tests {
     #[tokio::test]
     async fn delivered_proof_auto_detects_finished_verifies_counts_and_metadata() {
         let source = InMemory::new();
-        let prefix = "p/basin=test-basin";
+        let prefix = "p/test-basin";
         seed_two_stream_export_at(&source, prefix, false).await;
 
         // Replace config snapshot with the richer v1 shape including basin_created_at, location,

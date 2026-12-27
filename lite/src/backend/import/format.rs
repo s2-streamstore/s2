@@ -1,7 +1,7 @@
 //! The Cloud bucket export format, version 1: basin config snapshots, `status/` completion
 //! proofs, and the `catalog/`, `checkpoints/` and `data/` Parquet files of one generation.
 //!
-//! A basin's objects are under `…/basin=<basin>/<kind>/gen=<generation>/`, with `<kind>` one
+//! A basin's objects are under `…/<basin>/<kind>/gen=<generation>/`, with `<kind>` one
 //! of `config`, `catalog`, `checkpoints`, `data`, and `status`.
 
 use std::{
@@ -25,7 +25,8 @@ use s2_common::{
 ///
 /// The exporter bumps it only for a change that a reader of the previous version would get
 /// wrong, such as a column changing meaning, or adding a new `kind` value in `data/` or a new
-/// `event_kind` value in `catalog/` (strictly matched here). Additive changes do not bump it:
+/// `event_kind` value in `catalog/` (strictly matched here), and writes breaking versions under
+/// a new family prefix rather than in place. Additive changes do not bump it:
 /// columns are read by name, unknown columns, JSON fields and footer entries are ignored, and
 /// unknown `deletion_reason` values fall back to `None`, so a reader of version N reads every
 /// export of version N, however much newer.
