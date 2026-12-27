@@ -313,7 +313,89 @@ async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
         pre_ev.first_sent_at().duration_since(pre_ev.accepted_at()) >= Duration::from_millis(25)
     );
 
-    // 3. Panicking on_append is caught and ignored; append() still succeeds.
+    // 3. Flow-controlled 503 before any DATA chunk is handed to h2 must NOT count as a transport
+    //    send or fix `first_sent_at` on unary `append()`.
+    let zero_win_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zero_win_addr = zero_win_listener.local_addr().unwrap();
+    let zero_win_posts = Arc::new(AtomicUsize::new(0));
+    let zero_win_task = tokio::spawn({
+        let zero_win_posts = zero_win_posts.clone();
+        async move {
+            for conn_idx in 0usize..2 {
+                let Ok((socket, _)) = zero_win_listener.accept().await else {
+                    break;
+                };
+                let _ = socket.set_nodelay(true);
+                let zero_win_posts = zero_win_posts.clone();
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    if conn_idx == 0 {
+                        // Zero initial stream window on conn 0 so POST DATA stays blocked until
+                        // the early 503 server_draining response retires conn 0.
+                        builder.initial_window_size(0);
+                    }
+                    let Ok(mut conn) = builder.handshake(socket).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, respond))) = conn.accept().await {
+                        let zero_win_posts = zero_win_posts.clone();
+                        tokio::spawn(async move {
+                            if req.method() == Method::GET {
+                                send_tail_json(respond, 200, 0, 1000);
+                                return;
+                            }
+                            let n = zero_win_posts.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                send_json(
+                                    respond,
+                                    503,
+                                    r#"{"code":"server_draining","message":"draining"}"#,
+                                );
+                            } else {
+                                let mut body = req.into_body();
+                                let _ = drain_body(&mut body).await;
+                                send_proto(respond, proto_append_ack(0, 1));
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    let zero_win_events = Arc::new(Mutex::new(Vec::<AppendTimingEvent>::new()));
+    let zero_win_endpoints =
+        S2Endpoints::single(format!("http://{zero_win_addr}")).expect("valid endpoint");
+    let zero_win_client = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(zero_win_endpoints)
+            .with_retry(fast_retry_config(2))
+            .with_timing(TimingConfig::new().with_on_append({
+                let events = zero_win_events.clone();
+                move |ev| events.lock().unwrap().push(ev.clone())
+            })),
+    )
+    .unwrap();
+    let zero_win_stream = zero_win_client
+        .basin(basin_name.clone())
+        .stream(stream_name.clone());
+    // Complete H2 handshake + SETTINGS(INITIAL_WINDOW_SIZE=0) on conn 0 first.
+    zero_win_stream.check_tail().await.unwrap();
+    let zw_ack = zero_win_stream.append(sample_append_input()).await.unwrap();
+    assert_eq!(zw_ack.start.seq_num, 0);
+    assert_eq!(zero_win_posts.load(Ordering::SeqCst), 2);
+    let zw_ev = zero_win_events.lock().unwrap()[0].clone();
+    assert_eq!(
+        zw_ev.send_attempts(),
+        1,
+        "A10: flow-controlled 503 before any DATA send_data must not count as a send attempt"
+    );
+    assert_eq!(zw_ev.first_sent_at(), zw_ev.sent_at());
+    assert!(zw_ev.first_sent_at().duration_since(zw_ev.accepted_at()) >= Duration::from_millis(20));
+    zero_win_task.abort();
+
+    // 4. Panicking on_append is caught and ignored; append() still succeeds.
     let panic_hits = Arc::new(AtomicUsize::new(0));
     let panic_stream = ok_server.stream_with(|cfg| {
         cfg.with_retry(no_retry_config())
@@ -1086,7 +1168,7 @@ impl Drop for PanicOnDrop {
     }
 }
 
-// spec: r1 A10, R11, T7c
+// spec: r1 A10, R11, T7c, T11
 #[tokio::test]
 async fn spec_a10_r11_slow_callback_watchdog_and_panic_on_drop_isolation() {
     // 1. A slow `on_append` exceeding `request_timeout` must NOT trigger a false `T7c` ack timeout

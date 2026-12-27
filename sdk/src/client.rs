@@ -1999,7 +1999,6 @@ impl Pool {
         http_request: http::Request<()>,
         end_of_stream: bool,
         request_timeout: Option<Duration>,
-        mut on_send: Option<&mut AppendTimer>,
     ) -> Result<SentStream, HttpError> {
         let uri = http_request.uri().clone();
         'checkout: loop {
@@ -2056,7 +2055,6 @@ impl Pool {
                 drop(permit);
                 continue 'checkout;
             }
-            let sent_at = on_send.as_ref().map(|_| Instant::now());
             let (resp_fut, send_stream) = match sender.send_request(http_request, end_of_stream) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -2066,9 +2064,6 @@ impl Pool {
                     return Err(HttpError::Unsent(err));
                 }
             };
-            if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
-                timer.record_send_at(at);
-            }
             let retire_handle = RetireHandle::new(Arc::downgrade(&self.inner), origin, id);
             return Ok(SentStream {
                 resp_fut,
@@ -2113,6 +2108,10 @@ impl Pool {
     ) -> Result<UnaryResponse, HttpError> {
         let remaining = request.body;
         let end_of_stream = remaining.is_empty();
+        debug_assert!(
+            !end_of_stream || on_send.is_none(),
+            "unary append always carries a non-empty request body"
+        );
         let content_length = (!end_of_stream).then_some(remaining.len());
         let http_request = build_http_request(
             request.method,
@@ -2123,9 +2122,9 @@ impl Pool {
         let compression = self.inner.compression;
         self.run_guarded(async {
             let sent_stream = self
-                .checkout_and_send(http_request, end_of_stream, request.timeout, on_send)
+                .checkout_and_send(http_request, end_of_stream, request.timeout)
                 .await?;
-            execute_unary_on_stream(sent_stream, remaining, compression).await
+            execute_unary_on_stream(sent_stream, remaining, compression, on_send).await
         })
         .await
     }
@@ -2143,7 +2142,7 @@ impl Pool {
         let compression = self.inner.compression;
         self.run_guarded(async {
             let sent_stream = self
-                .checkout_and_send(http_request, !bidi, request.timeout, None)
+                .checkout_and_send(http_request, !bidi, request.timeout)
                 .await?;
             init_streaming_on_stream(sent_stream, compression).await
         })
@@ -2169,7 +2168,11 @@ impl Pool {
     }
 }
 
-async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mut Bytes) {
+async fn drive_full_body(
+    send_stream: &mut h2::SendStream<Bytes>,
+    remaining: &mut Bytes,
+    on_send: &mut Option<&mut AppendTimer>,
+) {
     while !remaining.is_empty() {
         let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
         let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
@@ -2178,8 +2181,12 @@ async fn drive_full_body(send_stream: &mut h2::SendStream<Bytes>, remaining: &mu
         let take = remaining.len().min(cap);
         let chunk = remaining.split_to(take);
         let eos = remaining.is_empty();
+        let sent_at = on_send.as_ref().map(|_| Instant::now());
         if send_stream.send_data(chunk, eos).is_err() {
             return;
+        }
+        if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
+            timer.record_send_at(at);
         }
     }
 }
@@ -2189,6 +2196,7 @@ async fn drive_with_upload<F: Future>(
     send_stream: &mut Option<ResetOnDrop>,
     remaining: &mut Bytes,
     body_done: &mut bool,
+    on_send: &mut Option<&mut AppendTimer>,
 ) -> F::Output {
     let mut fut = pin!(fut);
     loop {
@@ -2202,6 +2210,7 @@ async fn drive_with_upload<F: Future>(
                         .expect("non-empty unary body has open send_stream")
                         .stream_mut(),
                     remaining,
+                    on_send,
                 )
                 .await
             }, if !*body_done => {
@@ -2237,6 +2246,7 @@ async fn execute_unary_on_stream(
     sent_stream: SentStream,
     mut remaining: Bytes,
     compression: Compression,
+    mut on_send: Option<&mut AppendTimer>,
 ) -> Result<UnaryResponse, HttpError> {
     // Declare `_permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
     // before the pool slot is released on early return or cancellation (`T10`, `C13a`).
@@ -2252,7 +2262,13 @@ async fn execute_unary_on_stream(
     let response = await_h2_response(
         deadline,
         &retire_handle,
-        drive_with_upload(resp_fut, &mut send_stream, &mut remaining, &mut body_done),
+        drive_with_upload(
+            resp_fut,
+            &mut send_stream,
+            &mut remaining,
+            &mut body_done,
+            &mut on_send,
+        ),
     )
     .await?;
 
@@ -2266,6 +2282,7 @@ async fn execute_unary_on_stream(
                 &mut send_stream,
                 &mut remaining,
                 &mut body_done,
+                &mut on_send,
             ),
         )
         .await

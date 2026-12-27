@@ -796,10 +796,6 @@ impl AppendTimer {
         acked_at: Instant,
         records: Option<Arc<[RecordTiming]>>,
     ) -> AppendTimingEvent {
-        debug_assert!(
-            self.send_attempts > 0,
-            "append settled without recording a transport send"
-        );
         let first_sent_at = self.first_sent_at.unwrap_or(self.accepted_at);
         let sent_at = self.sent_at.unwrap_or(first_sent_at);
         AppendTimingEvent::from_parts(
@@ -835,6 +831,7 @@ mod tests {
         assert_clone_send_sync_static::<TimingConfig>();
     }
 
+    // spec: r1 R11
     #[test]
     fn seq_num_ranges_coalesce_contiguous_preserve_gaps_and_handle_u64_max() {
         let make = |seqs: &[u64]| -> Vec<SequencedRecord> {
@@ -952,6 +949,7 @@ mod tests {
         assert!(run_callback_isolated(|| std::panic::panic_any(PanicOnDrop)));
     }
 
+    // spec: r1 C13, A10, R11
     #[test]
     fn timing_config_inheritance_replacement_and_suppression() {
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroU64,
-    time::Duration,
-};
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
 use bytes::Bytes;
 use colored::Colorize;
@@ -39,6 +35,9 @@ const LATENCY_TABLE_SIDE_BY_SIDE_WIDTH: usize =
     LATENCY_TABLE_COLUMN_WIDTH * 2 + LATENCY_TABLE_GAP.len();
 /// Past this, S2 throttles a stream's appends from one connection.
 const MAX_BATCHES_PER_SEC: u32 = 200;
+/// Cap unmatched per-record correlation entries so writer/reader lag (for example while the live
+/// reader is reconnecting) cannot grow memory without bound during long, high-rate benchmarks.
+const MAX_PENDING_CORRELATION: usize = 262_144;
 
 /// No linger while each record can be a batch of its own, and otherwise the shortest one that
 /// stays within S2's batch rate.
@@ -197,21 +196,29 @@ impl StreamingLatencyStats {
 /// Correlates same-process [`AppendTimingEvent`] and [`ReadTimingEvent`] callbacks by sequence
 /// number without modifying record payloads or timestamps. Handles either arrival order (a live
 /// reader may receive a record before the writer receives its `AppendAck`).
-#[derive(Debug, Default)]
+///
+/// Warmup records are never retained in `pending_appends` (`max_append_seq` lets later reads skip
+/// them in O(1)), and both pending maps are bounded by `max_pending` so writer/reader lag cannot
+/// grow memory without bound.
+#[derive(Debug)]
 struct LatencyCorrelator {
     warmup_until: Option<Instant>,
+    max_pending: usize,
+    max_append_seq: Option<u64>,
+    max_read_seq: Option<u64>,
+    dropped_e2e: u64,
     ack_total: StreamingLatencyStats,
     ack_wire: StreamingLatencyStats,
     e2e_total: StreamingLatencyStats,
     e2e_wire: StreamingLatencyStats,
-    pending_appends: HashMap<u64, PendingAppend>,
-    pending_reads: HashMap<u64, Instant>,
+    pending_appends: BTreeMap<u64, AppendRecordInstants>,
+    pending_reads: BTreeMap<u64, Instant>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum PendingAppend {
-    Warmup,
-    Measured(AppendRecordInstants),
+impl Default for LatencyCorrelator {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -228,9 +235,22 @@ struct LatencyPairSnapshot {
 
 impl LatencyCorrelator {
     fn new(warmup_until: Option<Instant>) -> Self {
+        Self::with_capacity(warmup_until, MAX_PENDING_CORRELATION)
+    }
+
+    fn with_capacity(warmup_until: Option<Instant>, max_pending: usize) -> Self {
         Self {
             warmup_until,
-            ..Self::default()
+            max_pending,
+            max_append_seq: None,
+            max_read_seq: None,
+            dropped_e2e: 0,
+            ack_total: StreamingLatencyStats::default(),
+            ack_wire: StreamingLatencyStats::default(),
+            e2e_total: StreamingLatencyStats::default(),
+            e2e_wire: StreamingLatencyStats::default(),
+            pending_appends: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
         }
     }
 
@@ -242,6 +262,10 @@ impl LatencyCorrelator {
         };
         let mut measured_records: u64 = 0;
         for rec in records {
+            self.max_append_seq = Some(
+                self.max_append_seq
+                    .map_or(rec.seq_num, |max| max.max(rec.seq_num)),
+            );
             let measured = self
                 .warmup_until
                 .is_none_or(|cutoff| rec.submitted_at >= cutoff);
@@ -254,18 +278,29 @@ impl LatencyCorrelator {
                         .record(received_at.saturating_duration_since(rec.submitted_at));
                     self.e2e_wire
                         .record(received_at.saturating_duration_since(sent_at));
+                } else if self.max_read_seq.is_some_and(|max| rec.seq_num <= max) {
+                    // Reader already passed this sequence number (for example, its early read
+                    // entry was evicted when `pending_reads` filled).
+                } else if self.max_pending == 0 {
+                    self.dropped_e2e += 1;
                 } else {
+                    if self.pending_appends.len() >= self.max_pending
+                        && self.pending_appends.pop_first().is_some()
+                    {
+                        self.dropped_e2e += 1;
+                    }
                     self.pending_appends.insert(
                         rec.seq_num,
-                        PendingAppend::Measured(AppendRecordInstants {
+                        AppendRecordInstants {
                             submitted_at: rec.submitted_at,
                             sent_at,
-                        }),
+                        },
                     );
                 }
-            } else if self.pending_reads.remove(&rec.seq_num).is_none() {
-                self.pending_appends
-                    .insert(rec.seq_num, PendingAppend::Warmup);
+            } else {
+                // Warmup record: clean up any early read entry; `max_append_seq` ensures any
+                // subsequent read skips it without storing per-record warmup state.
+                self.pending_reads.remove(&rec.seq_num);
             }
         }
         self.ack_wire.record_n(
@@ -277,19 +312,30 @@ impl LatencyCorrelator {
     fn on_read(&mut self, ev: &ReadTimingEvent) {
         let received_at = ev.received_at();
         for seq_num in ev.seq_nums() {
-            match self.pending_appends.remove(&seq_num) {
-                Some(PendingAppend::Measured(append)) => {
-                    self.e2e_total
-                        .record(received_at.saturating_duration_since(append.submitted_at));
-                    self.e2e_wire
-                        .record(received_at.saturating_duration_since(append.sent_at));
+            self.max_read_seq = Some(self.max_read_seq.map_or(seq_num, |max| max.max(seq_num)));
+            if let Some(append) = self.pending_appends.remove(&seq_num) {
+                self.e2e_total
+                    .record(received_at.saturating_duration_since(append.submitted_at));
+                self.e2e_wire
+                    .record(received_at.saturating_duration_since(append.sent_at));
+            } else if self.max_append_seq.is_some_and(|max| seq_num <= max) {
+                // Already processed by `on_append` (either warmup or evicted from
+                // `pending_appends`).
+            } else if self.max_pending == 0 {
+                self.dropped_e2e += 1;
+            } else {
+                if self.pending_reads.len() >= self.max_pending
+                    && self.pending_reads.pop_first().is_some()
+                {
+                    self.dropped_e2e += 1;
                 }
-                Some(PendingAppend::Warmup) => {}
-                None => {
-                    self.pending_reads.insert(seq_num, received_at);
-                }
+                self.pending_reads.insert(seq_num, received_at);
             }
         }
+    }
+
+    fn dropped_e2e_samples(&self) -> u64 {
+        self.dropped_e2e
     }
 
     fn ack_snapshot(&self) -> Option<LatencyPairSnapshot> {
@@ -1204,6 +1250,16 @@ pub async fn run(
             latency_tables.layout,
         );
     }
+    let dropped_e2e = correlator.dropped_e2e_samples();
+    if dropped_e2e > 0 {
+        eprintln!(
+            "{}",
+            format!(
+                "Note: dropped {dropped_e2e} end-to-end latency samples because writer/reader lag exceeded the correlation window ({MAX_PENDING_CORRELATION} records)."
+            )
+            .yellow()
+        );
+    }
 
     if interrupted {
         return Ok(());
@@ -1637,6 +1693,85 @@ mod tests {
         assert_eq!(e2e.wire.count, 1);
         assert_eq!(e2e.total.stats.min, Duration::from_millis(15));
         assert_eq!(e2e.wire.stats.min, Duration::from_millis(13));
+    }
+
+    #[test]
+    fn latency_correlator_bounds_pending_memory_and_reports_drops() {
+        let t0 = Instant::now();
+        let warmup_until = t0 + Duration::from_secs(1);
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream: StreamName = "bench/test".parse().unwrap();
+
+        let mut corr = LatencyCorrelator::with_capacity(Some(warmup_until), 2);
+
+        // Warmup records never occupy `pending_appends`.
+        corr.on_append(
+            &AppendTimingEvent::new(
+                "producer",
+                basin.clone(),
+                stream.clone(),
+                AppendAck::new(
+                    StreamPosition::new(0, 1),
+                    StreamPosition::new(3, 1),
+                    StreamPosition::new(3, 1),
+                ),
+                384,
+                3,
+                t0 + Duration::from_millis(5),
+            )
+            .with_acked_at(t0 + Duration::from_millis(10))
+            .with_records([
+                RecordTiming::new(0, t0, t0),
+                RecordTiming::new(1, t0, t0),
+                RecordTiming::new(2, t0, t0),
+            ]),
+        );
+        assert!(corr.pending_appends.is_empty());
+        assert_eq!(corr.dropped_e2e_samples(), 0);
+
+        // Writer gets 4 measured records ahead of reader while `max_pending == 2` -> oldest 2
+        // (seqs 3, 4) are evicted and counted, keeping only seqs 5, 6.
+        corr.on_append(
+            &AppendTimingEvent::new(
+                "producer",
+                basin.clone(),
+                stream.clone(),
+                AppendAck::new(
+                    StreamPosition::new(3, 2),
+                    StreamPosition::new(7, 2),
+                    StreamPosition::new(7, 2),
+                ),
+                512,
+                4,
+                warmup_until + Duration::from_millis(5),
+            )
+            .with_acked_at(warmup_until + Duration::from_millis(15))
+            .with_records([
+                RecordTiming::new(3, warmup_until, warmup_until),
+                RecordTiming::new(4, warmup_until, warmup_until),
+                RecordTiming::new(5, warmup_until, warmup_until),
+                RecordTiming::new(6, warmup_until, warmup_until),
+            ]),
+        );
+        assert_eq!(corr.pending_appends.len(), 2);
+        assert_eq!(corr.dropped_e2e_samples(), 2);
+
+        // Reader catches up over all 7 records: warmup (0..3) and evicted (3..5) are skipped
+        // without re-buffering into `pending_reads`, while 5..7 correlate cleanly.
+        corr.on_read(&ReadTimingEvent::new(
+            "read_batch_session",
+            basin,
+            stream,
+            0,
+            7,
+            896,
+            warmup_until + Duration::from_millis(20),
+        ));
+        assert!(corr.pending_appends.is_empty());
+        assert!(corr.pending_reads.is_empty());
+        assert_eq!(corr.ack_snapshot().expect("ack").total.count, 4);
+        assert_eq!(corr.e2e_snapshot().expect("e2e").total.count, 2);
+        assert_eq!(corr.dropped_e2e_samples(), 2);
     }
 
     #[test]
