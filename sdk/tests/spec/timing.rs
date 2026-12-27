@@ -667,8 +667,16 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
     })
     .await;
 
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
+    let release_guard = ReleaseOnDrop(release.clone());
     let stream = server.stream_with(|cfg| {
         cfg.with_retry(no_retry_config())
             .with_timing(TimingConfig::new().with_on_append({
@@ -676,7 +684,10 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
                 let release = release.clone();
                 move |_| {
                     entered.store(true, Ordering::Release);
-                    while !release.load(Ordering::Acquire) {
+                    let cb_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !release.load(Ordering::Acquire)
+                        && std::time::Instant::now() < cb_deadline
+                    {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -684,8 +695,7 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
     });
 
     let session = Arc::new(stream.append_session(AppendSessionConfig::new()).unwrap());
-    let ticket = session.submit(sample_append_input()).await.unwrap();
-    let ticket_task = tokio::spawn(ticket);
+    let mut ticket = session.submit(sample_append_input()).await.unwrap();
     let flush_before = tokio::spawn({
         let session = session.clone();
         async move { session.flush().await }
@@ -722,21 +732,44 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
     assert_eq!(st.unacked_batches, 0);
     assert!(matches!(st.status, AppendSessionStatus::Closed));
 
-    // Start a NEW `flush()` and NEW `close()` AFTER callback entry while state is already Closed.
+    // Start a NEW `flush()` and NEW `close()` AFTER callback entry while state is already Closed,
+    // and wait until both tasks have actually started polling before checking `!is_finished()`.
+    let flush_during_started = Arc::new(AtomicBool::new(false));
+    let close_during_started = Arc::new(AtomicBool::new(false));
     let flush_during = tokio::spawn({
         let session = session.clone();
-        async move { session.flush().await }
+        let started = flush_during_started.clone();
+        async move {
+            started.store(true, Ordering::Release);
+            session.flush().await
+        }
     });
     let close_during = tokio::spawn({
         let session = session.clone();
-        async move { session.close().await }
+        let started = close_during_started.clone();
+        async move {
+            started.store(true, Ordering::Release);
+            session.close().await
+        }
     });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(flush_during_started.load(Ordering::Acquire)
+        && close_during_started.load(Ordering::Acquire))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "concurrent flush/close tasks did not start"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     // Use OS sleep (the blocked worker thread may own Tokio's timer driver).
     std::thread::sleep(Duration::from_millis(30));
 
+    // Poll `ticket` directly on the test thread so LIFO-slot scheduling cannot mask an early
+    // settlement.
     assert!(
-        !ticket_task.is_finished(),
+        (&mut ticket).now_or_never().is_none(),
         "A10: ticket must not settle while on_append is running"
     );
     assert!(
@@ -756,9 +789,9 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
         "A10: concurrent close() started during on_append must not finish early"
     );
 
-    release.store(true, Ordering::Release);
+    drop(release_guard);
 
-    assert_eq!(ticket_task.await.unwrap().unwrap().start.seq_num, 0);
+    assert_eq!(ticket.await.unwrap().start.seq_num, 0);
     flush_before.await.unwrap().unwrap();
     close_before.await.unwrap().unwrap();
     flush_during.await.unwrap().unwrap();
@@ -872,12 +905,14 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
     let sc_sess_slot: Arc<Mutex<Option<Arc<AppendSession>>>> = Arc::new(Mutex::new(None));
     let sc_ticket1: Arc<Mutex<Option<BatchTicket>>> = Arc::new(Mutex::new(None));
     let sc_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let sc_close_polled_pending = Arc::new(AtomicBool::new(false));
     let sc_stream = echo_server.stream_with(|cfg| {
         cfg.with_retry(no_retry_config())
             .with_timing(TimingConfig::new().with_on_append({
                 let slot = sc_sess_slot.clone();
                 let ticket1 = sc_ticket1.clone();
                 let seqs = sc_seqs.clone();
+                let pending = sc_close_polled_pending.clone();
                 move |ev| {
                     seqs.lock().unwrap().push(ev.ack().start.seq_num);
                     if ev.ack().start.seq_num == 0
@@ -889,7 +924,7 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
                             .expect("capacity free for reentrant submit")
                             .expect("reentrant submit succeeds");
                         *ticket1.lock().unwrap() = Some(t1);
-                        assert!(s.close().now_or_never().is_none());
+                        pending.store(s.close().now_or_never().is_none(), Ordering::SeqCst);
                     }
                 }
             }))
@@ -903,9 +938,140 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
     let ts0 = sc_sess.submit(sample_append_input()).await.unwrap();
     assert_eq!(ts0.await.unwrap().start.seq_num, 0);
     sc_sess.close().await.unwrap();
+    assert!(
+        sc_close_polled_pending.load(Ordering::SeqCst),
+        "A10: reentrant close().now_or_never() must remain pending until drained"
+    );
     let ts1 = sc_ticket1.lock().unwrap().take().expect("reentrant ticket");
     assert_eq!(ts1.await.unwrap().start.seq_num, 1);
     assert_eq!(*sc_seqs.lock().unwrap(), vec![0, 1]);
+
+    // 3. Delayed `Into` conversions verify public entry capture for `submitted_at`, post-debit
+    //    capture for uncontended `accepted_at` (on `AppendSession` and `Producer`), and entry
+    //    capture with `submitted_at == accepted_at` on `BatchPermit::submit` and
+    //    `RecordPermit::submit`.
+    struct SlowAppendInput {
+        delay: Duration,
+        converted_at: Arc<Mutex<Option<Instant>>>,
+    }
+    impl From<SlowAppendInput> for AppendInput {
+        fn from(value: SlowAppendInput) -> Self {
+            std::thread::sleep(value.delay);
+            *value.converted_at.lock().unwrap() = Some(Instant::now());
+            sample_append_input()
+        }
+    }
+
+    struct SlowAppendRecord {
+        delay: Duration,
+        converted_at: Arc<Mutex<Option<Instant>>>,
+    }
+    impl From<SlowAppendRecord> for AppendRecord {
+        fn from(value: SlowAppendRecord) -> Self {
+            std::thread::sleep(value.delay);
+            *value.converted_at.lock().unwrap() = Some(Instant::now());
+            AppendRecord::new("slow-rec")
+        }
+    }
+
+    let delay = Duration::from_millis(20);
+    let entry_events = Arc::new(Mutex::new(Vec::<AppendTimingEvent>::new()));
+    let entry_stream = echo_server.stream_with(|cfg| {
+        cfg.with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append({
+                let events = entry_events.clone();
+                move |ev| events.lock().unwrap().push(ev.clone())
+            }))
+    });
+
+    // 3a. AppendSession::submit() and BatchPermit::submit().
+    let asess = entry_stream
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let batch_conv_done = Arc::new(Mutex::new(None));
+    let t_slow_batch = asess
+        .submit(SlowAppendInput {
+            delay,
+            converted_at: batch_conv_done.clone(),
+        })
+        .await
+        .unwrap();
+    t_slow_batch.await.unwrap();
+
+    let bpermit = asess.reserve(64).await.unwrap();
+    let permit_batch_conv_done = Arc::new(Mutex::new(None));
+    let t_slow_bpermit = bpermit
+        .submit(SlowAppendInput {
+            delay,
+            converted_at: permit_batch_conv_done.clone(),
+        })
+        .unwrap();
+    t_slow_bpermit.await.unwrap();
+    asess.close().await.unwrap();
+
+    // 3b. Producer::submit() and RecordPermit::submit().
+    let prod = entry_stream
+        .producer(ProducerConfig::new().with_linger(Duration::ZERO))
+        .unwrap();
+    let rec_conv_done = Arc::new(Mutex::new(None));
+    let t_slow_rec = prod
+        .submit(SlowAppendRecord {
+            delay,
+            converted_at: rec_conv_done.clone(),
+        })
+        .await
+        .unwrap();
+    t_slow_rec.await.unwrap();
+
+    let rpermit = prod.reserve(64).await.unwrap();
+    let permit_rec_conv_done = Arc::new(Mutex::new(None));
+    let t_slow_rpermit = rpermit
+        .submit(SlowAppendRecord {
+            delay,
+            converted_at: permit_rec_conv_done.clone(),
+        })
+        .unwrap();
+    t_slow_rpermit.await.unwrap();
+    prod.close().await.unwrap();
+
+    let entry_evs = entry_events.lock().unwrap().clone();
+    assert_eq!(entry_evs.len(), 4);
+
+    // AppendSession::submit (uncontended): submitted_at before Into, accepted_at after debit.
+    let batch_done = batch_conv_done.lock().unwrap().unwrap();
+    assert!(entry_evs[0].submitted_at() < batch_done);
+    assert!(entry_evs[0].accepted_at() >= batch_done);
+    assert!(
+        entry_evs[0]
+            .accepted_at()
+            .duration_since(entry_evs[0].submitted_at())
+            >= Duration::from_millis(15)
+    );
+
+    // BatchPermit::submit: submitted_at == accepted_at captured at submit() entry (before Into).
+    let bpermit_done = permit_batch_conv_done.lock().unwrap().unwrap();
+    assert_eq!(entry_evs[1].submitted_at(), entry_evs[1].accepted_at());
+    assert!(
+        bpermit_done.duration_since(entry_evs[1].submitted_at()) >= Duration::from_millis(15),
+        "A10: BatchPermit::submit must capture timestamp before Into conversion"
+    );
+
+    // Producer::submit (uncontended): record.submitted_at before Into, record.accepted_at after
+    // debit.
+    let rec_done = rec_conv_done.lock().unwrap().unwrap();
+    let p_rec = entry_evs[2].records().unwrap()[0];
+    assert!(p_rec.submitted_at < rec_done);
+    assert!(p_rec.accepted_at >= rec_done);
+    assert!(p_rec.accepted_at.duration_since(p_rec.submitted_at) >= Duration::from_millis(15));
+
+    // RecordPermit::submit: record.submitted_at == record.accepted_at captured before Into.
+    let rpermit_done = permit_rec_conv_done.lock().unwrap().unwrap();
+    let rp_rec = entry_evs[3].records().unwrap()[0];
+    assert_eq!(rp_rec.submitted_at, rp_rec.accepted_at);
+    assert!(
+        rpermit_done.duration_since(rp_rec.submitted_at) >= Duration::from_millis(15),
+        "A10: RecordPermit::submit must capture timestamp before Into conversion"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +1175,28 @@ async fn spec_a10_r11_slow_callback_watchdog_and_panic_on_drop_isolation() {
         .unwrap();
     assert_eq!(pd_read.next().await.unwrap().unwrap().seq_num, 0);
     assert!(pd_read.next().await.is_none());
+
+    // 3. `panic_any(PanicOnDrop)` inside `RetryConfig::with_on_retry` is also isolated (T11).
+    let retry_pd_server = MockH2Server::from_responses([
+        CannedResponse::new(503, r#"{"code":"unavailable","message":"busy"}"#),
+        CannedResponse::new(200, proto_append_ack(0, 1))
+            .with_header("content-type", "application/protobuf"),
+    ])
+    .await;
+    let retry_pd_stream = retry_pd_server.stream_with(|cfg| {
+        cfg.with_retry(fast_retry_config(2).with_on_retry(|_| {
+            std::panic::panic_any(PanicOnDrop);
+        }))
+    });
+    assert_eq!(
+        retry_pd_stream
+            .append(sample_append_input())
+            .await
+            .unwrap()
+            .start
+            .seq_num,
+        0
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -483,15 +483,13 @@ impl AppendPermit {
         mut self,
         metered: usize,
         input: AppendInput,
+        submitted_at: Option<Instant>,
     ) -> Result<BatchTicket, AppendError> {
         self.check_fits(metered, "batch")?;
         // Keep `input` outside the lock closure so error-path drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
         // Wire encoding and compression run on the worker task outside the mutex once drained.
-        let timing = self.shared.has_on_append.then(|| {
-            let now = Instant::now();
-            (now, now)
-        });
+        let timing = submitted_at.map(|at| (at, at));
         let mut input = Some(input);
         let res = self.shared.with_state(|state, post| {
             let reserved = std::mem::take(&mut self.bytes);
@@ -513,14 +511,12 @@ impl AppendPermit {
         mut self,
         record: AppendRecord,
         metered: usize,
+        submitted_at: Option<Instant>,
     ) -> Result<SubmitTicket<RecordAck>, AppendError> {
         self.check_fits(metered, "record")?;
         // Keep `record` outside the lock closure so error-path drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
-        let timing = self.shared.has_on_append.then(|| {
-            let now = Instant::now();
-            (now, now)
-        });
+        let timing = submitted_at.map(|at| (at, at));
         let mut record = Some(record);
         let res = self.shared.with_state(|state, post| {
             let reserved = std::mem::take(&mut self.bytes);
@@ -1650,12 +1646,14 @@ impl BatchPermit {
     /// exceeds the reserved bytes. Fails with [`SessionClosedError`] if the session closed or
     /// began closing after the permit was reserved.
     pub fn submit(self, input: impl Into<AppendInput>) -> Result<BatchTicket, AppendError> {
+        let submitted_at = self.append_permit.shared().capture_submit_instant();
         let input = input.into();
         input
             .validate()
             .map_err(|e| self.append_permit.shared().context.format_validation(e))?;
         let metered = input.metered_bytes();
-        self.append_permit.accept_batch(metered, input)
+        self.append_permit
+            .accept_batch(metered, input, submitted_at)
     }
 }
 
@@ -3347,7 +3345,7 @@ mod tests {
         // command for the session worker.
         let rec = AppendRecord::new("small");
         let metered = rec.metered_bytes();
-        let _ticket = p1.accept_record(rec, metered).unwrap();
+        let _ticket = p1.accept_record(rec, metered, None).unwrap();
         assert!(worker_woken.load(Ordering::SeqCst));
         assert!(waiter_woken.load(Ordering::SeqCst));
 

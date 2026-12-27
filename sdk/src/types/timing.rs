@@ -229,8 +229,9 @@ impl AppendTimingEvent {
     ///   (before waiting for `max_unacked_bytes` capacity);
     /// - on [`BatchPermit::submit`](crate::session::BatchPermit::submit): when `submit()` was
     ///   called (excluding `reserve()` wait and permit hold time);
-    /// - on [`Producer`](crate::producer::Producer): when the batch completed and was handed to the
-    ///   underlying append session.
+    /// - on [`Producer`](crate::producer::Producer): when the completed batch was cut by the
+    ///   producer worker and queued for transport (if the worker is connecting or backing off,
+    ///   cutting waits until the worker resumes draining).
     #[must_use]
     pub fn submitted_at(&self) -> Instant {
         self.submitted_at
@@ -305,6 +306,9 @@ impl fmt::Debug for AppendTimingEvent {
     }
 }
 
+/// Exclusive upper bound of the valid `u64` sequence-number domain (`u64::MAX + 1`).
+const MAX_SEQ_NUM_END: u128 = (u64::MAX as u128) + 1;
+
 #[derive(Debug, Clone)]
 enum SeqNumRanges {
     Single(Range<u128>),
@@ -339,19 +343,27 @@ impl SeqNumRanges {
         }
     }
 
-    fn from_ranges(ranges: impl IntoIterator<Item = Range<u128>>) -> Self {
-        let mut iter = ranges.into_iter();
+    fn from_ranges(ranges: impl IntoIterator<Item = Range<u128>>) -> (Self, usize) {
+        let mut iter = ranges.into_iter().filter_map(|r| {
+            let end = r.end.min(MAX_SEQ_NUM_END);
+            (r.start < end).then_some(r.start..end)
+        });
         let Some(first) = iter.next() else {
-            return Self::Many(Arc::from([]));
+            return (Self::Many(Arc::from([])), 0);
         };
+        let mut total = (first.end - first.start).min(usize::MAX as u128) as usize;
         let Some(second) = iter.next() else {
-            return Self::Single(first);
+            return (Self::Single(first), total);
         };
+        total = total.saturating_add((second.end - second.start).min(usize::MAX as u128) as usize);
         let mut vec = Vec::with_capacity(2 + iter.size_hint().0);
         vec.push(first);
         vec.push(second);
-        vec.extend(iter);
-        Self::Many(Arc::from(vec))
+        for r in iter {
+            total = total.saturating_add((r.end - r.start).min(usize::MAX as u128) as usize);
+            vec.push(r);
+        }
+        (Self::Many(Arc::from(vec)), total)
     }
 
     fn as_slice(&self) -> &[Range<u128>] {
@@ -391,7 +403,8 @@ pub struct ReadTimingEvent {
 
 impl ReadTimingEvent {
     /// Construct a [`ReadTimingEvent`] covering the contiguous half-open range
-    /// `start_seq_num..(start_seq_num + num_records)` with `attempt == 1`.
+    /// `start_seq_num..(start_seq_num + num_records)` (clamped to `..=u64::MAX` so `num_records()`
+    /// always matches the covered sequence numbers) with `attempt == 1`.
     ///
     /// Chain [`with_seq_num_ranges`](Self::with_seq_num_ranges) and
     /// [`with_attempt`](Self::with_attempt) as needed.
@@ -407,11 +420,14 @@ impl ReadTimingEvent {
         metered_bytes: usize,
         received_at: Instant,
     ) -> Self {
-        let seq_num_ranges = if num_records == 0 {
-            SeqNumRanges::Many(Arc::from([]))
+        let start = u128::from(start_seq_num);
+        let end = start
+            .saturating_add(num_records as u128)
+            .min(MAX_SEQ_NUM_END);
+        let (seq_num_ranges, num_records) = if start < end {
+            (SeqNumRanges::Single(start..end), (end - start) as usize)
         } else {
-            let start = u128::from(start_seq_num);
-            SeqNumRanges::Single(start..(start + num_records as u128))
+            (SeqNumRanges::Many(Arc::from([])), 0)
         };
         Self {
             operation,
@@ -425,10 +441,14 @@ impl ReadTimingEvent {
         }
     }
 
-    /// Override `seq_num_ranges` (for sparse batches) on this timing event fixture.
+    /// Override `seq_num_ranges` (for sparse batches) on this timing event fixture, clamping
+    /// endpoints to the valid `u64` sequence-number domain, dropping empty ranges, and updating
+    /// `num_records()` to match the covered range lengths.
     #[must_use]
     pub fn with_seq_num_ranges(mut self, ranges: impl IntoIterator<Item = Range<u128>>) -> Self {
-        self.seq_num_ranges = SeqNumRanges::from_ranges(ranges);
+        let (seq_num_ranges, num_records) = SeqNumRanges::from_ranges(ranges);
+        self.seq_num_ranges = seq_num_ranges;
+        self.num_records = num_records;
         self
     }
 
@@ -494,8 +514,8 @@ impl ReadTimingEvent {
     pub fn seq_nums(&self) -> impl Iterator<Item = u64> + '_ {
         self.seq_num_ranges()
             .iter()
-            .flat_map(Clone::clone)
-            .filter_map(|seq| u64::try_from(seq).ok())
+            .flat_map(|r| r.start..r.end.min(MAX_SEQ_NUM_END))
+            .map(|seq| seq as u64)
     }
 
     /// Number of records in the batch (`>= 1`).
@@ -890,11 +910,38 @@ mod tests {
         assert_eq!(a_ev.send_attempts(), 2);
         assert_eq!(a_ev.records().unwrap().len(), 1);
 
-        let r_ev = ReadTimingEvent::new("read_session", basin, stream, 10, 3, 42, now)
-            .with_seq_num_ranges([10..11, 12..14])
-            .with_attempt(3);
+        let r_ev = ReadTimingEvent::new(
+            "read_session",
+            basin.clone(),
+            stream.clone(),
+            10,
+            1,
+            42,
+            now,
+        )
+        .with_seq_num_ranges([10..11, 12..14])
+        .with_attempt(3);
         assert_eq!(r_ev.attempt(), 3);
+        assert_eq!(r_ev.num_records(), 3);
         assert_eq!(r_ev.seq_nums().collect::<Vec<_>>(), vec![10, 12, 13]);
+
+        // Clamping preserves consistency between seq_num_ranges, num_records, and seq_nums.
+        let clamped_new =
+            ReadTimingEvent::new("read", basin.clone(), stream.clone(), u64::MAX, 3, 12, now);
+        assert_eq!(clamped_new.num_records(), 1);
+        assert_eq!(clamped_new.seq_nums().collect::<Vec<_>>(), vec![u64::MAX]);
+
+        let clamped_ranges = ReadTimingEvent::new("read", basin, stream, 0, 0, 12, now)
+            .with_seq_num_ranges([
+                5..5,
+                u128::from(u64::MAX)..(u128::from(u64::MAX) + 100),
+                (u128::from(u64::MAX) + 5)..(u128::from(u64::MAX) + 50),
+            ]);
+        assert_eq!(clamped_ranges.num_records(), 1);
+        assert_eq!(
+            clamped_ranges.seq_nums().collect::<Vec<_>>(),
+            vec![u64::MAX]
+        );
 
         struct PanicOnDrop;
         impl Drop for PanicOnDrop {
