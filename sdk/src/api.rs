@@ -37,8 +37,9 @@ use crate::{
     retry::{RetryBackoff, RetrySleep, apply_retry_after, parse_retry_after_ms_values},
     session::StreamHeaders,
     types::{
-        AccessToken, AccessTokenId, AppendRetryPolicy, BasinName, Compression, EnsureOutput,
-        NetworkPolicySelector, RetryConfig, RetryEvent, S2Config, S2Endpoints, StreamName,
+        AccessToken, AccessTokenId, AppendRetryPolicy, AppendTimer, BasinName, Compression,
+        EnsureOutput, NetworkPolicySelector, RetryConfig, RetryEvent, S2Config, S2Endpoints,
+        StreamName, TimingConfig,
     },
 };
 
@@ -188,11 +189,17 @@ impl Transport {
     async fn execute_unary(
         &self,
         request: client::Request,
+        on_send: Option<&mut AppendTimer>,
     ) -> Result<UnaryResponse, client::HttpError> {
         match self {
-            Self::Pool(pool) => pool.execute_unary(request).await,
+            Self::Pool(pool) => pool.execute_unary_with_timer(request, on_send).await,
             #[cfg(all(test, feature = "_hidden"))]
-            Self::Mock(mock) => mock.execute_unary(request),
+            Self::Mock(mock) => {
+                if let Some(timer) = on_send {
+                    timer.record_send_at(tokio::time::Instant::now());
+                }
+                mock.execute_unary(request)
+            }
         }
     }
 
@@ -237,6 +244,7 @@ pub(crate) struct BaseClient {
     inner: Arc<BaseClientInner>,
     auth: Auth,
     retry: RetryConfig,
+    timing: TimingConfig,
 }
 
 impl std::fmt::Debug for BaseClient {
@@ -341,6 +349,7 @@ impl BaseClient {
             }),
             auth,
             retry: config.retry.clone(),
+            timing: config.timing.clone(),
         }
     }
 
@@ -355,6 +364,13 @@ impl BaseClient {
             retry,
             ..self.clone()
         })
+    }
+
+    pub(crate) fn with_timing(&self, timing: TimingConfig) -> Self {
+        Self {
+            timing: timing.inherit(&self.timing),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn with_access_token(
@@ -405,6 +421,10 @@ impl BaseClient {
         &self.retry
     }
 
+    pub(crate) fn timing_config(&self) -> &TimingConfig {
+        &self.timing
+    }
+
     fn request_builder(&self, builder: client::RequestBuilder) -> client::RequestBuilder {
         let builder = builder
             .timeout(self.inner.request_timeout)
@@ -447,6 +467,7 @@ impl BaseClient {
             scope,
             retry_safety: RetrySafety::All,
             unbounded_retries: false,
+            append_timer: None,
         }
     }
 
@@ -501,6 +522,7 @@ impl BaseClient {
         mut request: client::Request,
         scope: OpScope<'_>,
         attempts: u32,
+        on_send: Option<&mut AppendTimer>,
     ) -> Result<(UnaryResponse, Option<String>), E> {
         let access_token = self
             .authorize_for_send::<E>(&mut request, || scope.context(attempts))
@@ -509,7 +531,7 @@ impl BaseClient {
         let response = self
             .inner
             .client
-            .execute_unary(request)
+            .execute_unary(request, on_send)
             .await
             .map_err(|e| {
                 self.http_err::<E>(e, scope.context(attempts))
@@ -688,6 +710,7 @@ pub(crate) struct UnaryCall<'a> {
     scope: OpScope<'a>,
     retry_safety: RetrySafety,
     unbounded_retries: bool,
+    append_timer: Option<&'a mut AppendTimer>,
 }
 
 impl<'a> UnaryCall<'a> {
@@ -706,6 +729,11 @@ impl<'a> UnaryCall<'a> {
         self
     }
 
+    pub(crate) fn with_append_timer(mut self, append_timer: Option<&'a mut AppendTimer>) -> Self {
+        self.append_timer = append_timer;
+        self
+    }
+
     async fn send_raw<E: TransportError>(self) -> Result<(UnaryResponse, u32), E> {
         let span = debug_span!(
             "unary",
@@ -716,7 +744,7 @@ impl<'a> UnaryCall<'a> {
         self.send_raw_inner::<E>().instrument(span).await
     }
 
-    async fn send_raw_inner<E: TransportError>(self) -> Result<(UnaryResponse, u32), E> {
+    async fn send_raw_inner<E: TransportError>(mut self) -> Result<(UnaryResponse, u32), E> {
         let request = self.request.map_err(|e| {
             E::from_http(e, self.scope.context(1)).with_read_only(self.scope.read_only)
         })?;
@@ -758,7 +786,12 @@ impl<'a> UnaryCall<'a> {
 
             let response = self
                 .client
-                .send_attempt::<E>(attempt_request, self.scope, attempts)
+                .send_attempt::<E>(
+                    attempt_request,
+                    self.scope,
+                    attempts,
+                    self.append_timer.as_deref_mut(),
+                )
                 .await;
 
             let (err, retry_after, access_token) = match response {
@@ -1010,6 +1043,13 @@ impl BasinClient {
             base,
             ..self.clone()
         })
+    }
+
+    pub(crate) fn with_timing(&self, timing: TimingConfig) -> Self {
+        Self {
+            base: self.base.with_timing(timing),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn with_access_token(
@@ -1349,6 +1389,7 @@ mod tests {
             }),
             auth,
             retry,
+            timing: TimingConfig::new(),
         }
     }
 
@@ -1725,6 +1766,7 @@ mod tests {
             }),
             auth: Auth::Provider(provider.clone()),
             retry,
+            timing: TimingConfig::new(),
         };
         let request = client
             .get("http://example.test/v1/basins".parse().unwrap())

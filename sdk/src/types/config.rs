@@ -17,7 +17,10 @@ use s2_api::v1::stream::s2s::CompressionAlgorithm;
 use s2_common::{basin::BasinName, stream::StreamName};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 
-use crate::error::{ErrorContext, S2Error, ValidationError};
+use crate::{
+    error::{ErrorContext, S2Error, ValidationError},
+    types::TimingConfig,
+};
 
 #[cfg(feature = "_hidden")]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -1434,6 +1437,7 @@ pub struct S2Config {
     pub(crate) connection_timeout: Duration,
     pub(crate) request_timeout: Duration,
     pub(crate) retry: RetryConfig,
+    pub(crate) timing: TimingConfig,
     pub(crate) compression: Compression,
     pub(crate) user_agent: Cow<'static, str>,
     pub(crate) default_headers: HeaderMap,
@@ -1449,6 +1453,7 @@ impl fmt::Debug for S2Config {
             .field("connection_timeout", &self.connection_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("retry", &self.retry)
+            .field("timing", &self.timing)
             .field("compression", &self.compression)
             .field("user_agent", &self.user_agent)
             .field("tls", &self.tls)
@@ -1466,6 +1471,7 @@ impl S2Config {
             connection_timeout: Duration::from_secs(3),
             request_timeout: Duration::from_secs(5),
             retry: RetryConfig::new(),
+            timing: TimingConfig::new(),
             compression: Compression::None,
             user_agent: Cow::Borrowed(DEFAULT_USER_AGENT),
             default_headers: HeaderMap::new(),
@@ -1539,6 +1545,12 @@ impl S2Config {
     #[must_use]
     pub fn retry(&self) -> &RetryConfig {
         &self.retry
+    }
+
+    /// Return the timing observer configuration.
+    #[must_use]
+    pub fn timing(&self) -> &TimingConfig {
+        &self.timing
     }
 
     /// Return the compression algorithm for requests and responses.
@@ -1710,6 +1722,13 @@ impl S2Config {
     /// See [`RetryConfig`] for defaults.
     pub fn with_retry(self, retry: RetryConfig) -> Self {
         Self { retry, ..self }
+    }
+
+    /// Set the opt-in timing observer configuration for append and read operations.
+    ///
+    /// See [`TimingConfig`] for defaults and handle-inheritance behavior.
+    pub fn with_timing(self, timing: TimingConfig) -> Self {
+        Self { timing, ..self }
     }
 
     /// Set the compression algorithm for requests and responses.

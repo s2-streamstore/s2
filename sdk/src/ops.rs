@@ -6,6 +6,7 @@ use http::{
 };
 use s2_api::v1 as api;
 use s2_common::resources::REQUEST_TOKEN_HEADER;
+use tokio::time::Instant;
 
 use crate::{
     api::{
@@ -21,15 +22,15 @@ use crate::{
     producer::{Producer, ProducerConfig},
     session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, StreamHeaders},
     types::{
-        AccessTokenId, AccessTokenInfo, AccountMetricSet, AppendAck, AppendInput, BasinConfig,
-        BasinInfo, BasinMetricSet, BasinName, BasinReconfiguration, CreateBasinInput,
+        AccessTokenId, AccessTokenInfo, AccountMetricSet, AppendAck, AppendInput, AppendTimer,
+        BasinConfig, BasinInfo, BasinMetricSet, BasinName, BasinReconfiguration, CreateBasinInput,
         CreateNetworkPolicyInput, CreateStreamInput, EncryptionKey, EnsureBasinInput, EnsureOutput,
         EnsureStreamInput, IssueAccessTokenInput, ListAccessTokensInput, ListAllAccessTokensInput,
         ListAllBasinsInput, ListAllNetworkPoliciesInput, ListAllStreamsInput, ListBasinsInput,
         ListNetworkPoliciesInput, ListStreamsInput, Listing, LocationInfo, LocationName, Metric,
-        NetworkPolicyInfo, NetworkPolicySelector, Page, ReadBatch, ReadInput, RetryConfig,
-        S2Config, S2Endpoints, StreamConfig, StreamInfo, StreamMetricSet, StreamName,
-        StreamPosition, StreamReconfiguration, request_token,
+        NetworkPolicyInfo, NetworkPolicySelector, Page, ReadBatch, ReadInput, ReadTimingEvent,
+        RetryConfig, S2Config, S2Endpoints, StreamConfig, StreamInfo, StreamMetricSet, StreamName,
+        StreamPosition, StreamReconfiguration, TimingConfig, request_token,
     },
 };
 
@@ -240,6 +241,23 @@ impl S2 {
             base,
             ..self.clone()
         })
+    }
+
+    /// Return a clone of this client configured with a different [`TimingConfig`] while sharing
+    /// the same underlying connection pool and [`close`](Self::close) lifecycle.
+    ///
+    /// Callbacks left unset in `timing` keep this client's values; setting a callback replaces
+    /// (never chains) any parent callback, and
+    /// [`TimingConfig::without_on_append`] / [`TimingConfig::without_on_read`] suppress inherited
+    /// callbacks without timing overhead. Handles and sessions subsequently opened from the
+    /// returned client inherit the resulting timing settings; sibling handles and already-opened
+    /// sessions keep their own settings.
+    #[must_use]
+    pub fn with_timing(&self, timing: TimingConfig) -> Self {
+        Self {
+            base: self.base.with_timing(timing),
+            ..self.clone()
+        }
     }
 
     /// Return a clone of this client authenticating with a different access token while sharing
@@ -880,6 +898,22 @@ impl S2Basin {
         Ok(Self { client })
     }
 
+    /// Return a clone of this basin handle configured with a different [`TimingConfig`] while
+    /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
+    ///
+    /// Callbacks left unset in `timing` keep this handle's values; setting a callback replaces
+    /// (never chains) any parent callback, and
+    /// [`TimingConfig::without_on_append`] / [`TimingConfig::without_on_read`] suppress inherited
+    /// callbacks without timing overhead. Stream handles and sessions subsequently opened from the
+    /// returned handle inherit the resulting timing settings; sibling handles and already-opened
+    /// sessions keep their own settings.
+    #[must_use]
+    pub fn with_timing(&self, timing: TimingConfig) -> Self {
+        Self {
+            client: self.client.with_timing(timing),
+        }
+    }
+
     /// Return a clone of this basin handle authenticating with a different access token while
     /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
     ///
@@ -1184,6 +1218,23 @@ impl S2Stream {
         })
     }
 
+    /// Return a clone of this stream handle configured with a different [`TimingConfig`] while
+    /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
+    ///
+    /// Callbacks left unset in `timing` keep this handle's values; setting a callback replaces
+    /// (never chains) any parent callback, and
+    /// [`TimingConfig::without_on_append`] / [`TimingConfig::without_on_read`] suppress inherited
+    /// callbacks without timing overhead. Operations and sessions subsequently opened from the
+    /// returned handle use the resulting timing settings; sibling handles and already-opened
+    /// sessions keep their own settings.
+    #[must_use]
+    pub fn with_timing(&self, timing: TimingConfig) -> Self {
+        Self {
+            client: self.client.with_timing(timing),
+            ..self.clone()
+        }
+    }
+
     /// Return a clone of this stream handle authenticating with a different access token while
     /// sharing the same underlying connection pool and [`S2::close`] lifecycle.
     ///
@@ -1279,7 +1330,14 @@ impl S2Stream {
         // Validate inputs before encoding or sending (`A2`, `C12`).
         input.validate().map_err(|e| scope.validation(e))?;
         self.ensure_open("append")?;
-        let expected_records = input.records().len() as u64;
+        let timing = self.client.base().timing_config();
+        let mut timer = timing.has_on_append().then(|| {
+            let now = Instant::now();
+            AppendTimer::new(now, now)
+        });
+        let metered_bytes = input.metered_bytes();
+        let num_records = input.records().len();
+        let expected_records = num_records as u64;
         let expected_match_seq = input.match_seq_num();
         let proto_input = input.into_proto();
         let req = self
@@ -1298,12 +1356,27 @@ impl S2Stream {
             .client
             .unary(req, scope)
             .append_retry_policy()
+            .with_append_timer(timer.as_mut())
             .send_proto::<_, AppendError>()
             .await?;
-        Ok(
-            AppendAck::try_from_proto(ack, expected_records, expected_match_seq)
-                .map_err(|e| e.with_context(&scope.context(attempts)))?,
-        )
+        let ack = AppendAck::try_from_proto(ack, expected_records, expected_match_seq)
+            .map_err(|e| e.with_context(&scope.context(attempts)))?;
+        if let Some(timer) = timer {
+            let acked_at = Instant::now();
+            timing.notify_append(|| {
+                timer.into_event(
+                    "append",
+                    self.client.name.clone(),
+                    self.name.clone(),
+                    ack.clone(),
+                    metered_bytes,
+                    num_records,
+                    acked_at,
+                    None,
+                )
+            });
+        }
+        Ok(ack)
     }
 
     /// Read records.
@@ -1339,9 +1412,27 @@ impl S2Stream {
         if matches!(retry_policy, crate::types::ReadRetryPolicy::Unbounded) {
             call = call.unbounded_retries();
         }
-        let (batch, _): (api::stream::proto::ReadBatch, u32) =
+        let (batch, attempts): (api::stream::proto::ReadBatch, u32) =
             call.send_proto::<_, ReadError>().await?;
-        Ok(ReadBatch::from_proto(batch))
+        let batch = ReadBatch::from_proto(batch);
+        if !batch.records.is_empty() {
+            let timing = self.client.base().timing_config();
+            if timing.has_on_read() {
+                let received_at = Instant::now();
+                timing.notify_read(|| {
+                    ReadTimingEvent::from_batch(
+                        "read",
+                        self.client.name.clone(),
+                        self.name.clone(),
+                        &batch,
+                        batch.metered_bytes(),
+                        attempts,
+                        received_at,
+                    )
+                });
+            }
+        }
+        Ok(batch)
     }
 
     /// Create an append session for submitting [`AppendInput`]s.

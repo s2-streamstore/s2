@@ -25,7 +25,8 @@ use crate::{
     session::StreamHeaders,
     timer::ReusableSleep,
     types::{
-        BasinName, ReadBatch, ReadInput, RetryEvent, SequencedRecord, StreamName, StreamPosition,
+        BasinName, OnReadCallback, ReadBatch, ReadInput, ReadTimingEvent, RetryEvent,
+        SequencedRecord, StreamName, StreamPosition, invoke_on_read,
     },
 };
 
@@ -148,6 +149,8 @@ struct DecodedBatch {
     /// Whether remaining `count` or `bytes` reached `0` (`R10c`), locking in clean close (`R9a`)
     /// once the batch's final record is delivered.
     close_clean: bool,
+    /// Present only when `on_read` timing is enabled on the session (`R11`).
+    timing_event: Option<ReadTimingEvent>,
 }
 
 enum DecodedMessage {
@@ -210,6 +213,7 @@ struct ReadSessionCore {
     /// non-decreasing timestamp validation across messages (distinct from
     /// `last_observed_tail.timestamp`, since behind-tail reads validly deliver earlier records).
     cursor_timestamp: Option<u64>,
+    on_read: Option<OnReadCallback>,
     lifecycle: StreamLifecycle,
 }
 
@@ -231,6 +235,7 @@ impl ReadSessionCore {
         let retry_backoff =
             RetryBackoff::for_read(client.base().retry_config(), input.retry_policy());
         let refreshes_tokens = client.base().refreshes_tokens();
+        let on_read = client.base().timing_config().on_read_callback();
         let (start, end) = input.into_api_parts();
         debug_assert!(!read_limits_exhausted(&end));
         let baseline_wait = end.wait;
@@ -259,6 +264,7 @@ impl ReadSessionCore {
             advised_reconnects: AdvisedReconnects::default(),
             idle_since: None,
             cursor_timestamp: None,
+            on_read,
             lifecycle: StreamLifecycle::Active(Box::new(ActiveLifecycle {
                 shutdown,
                 transport: SyncCell::new(ActiveTransport {
@@ -334,11 +340,21 @@ impl ReadSessionCore {
 
     /// Drop live client/transport resources and transition lifecycle according to `closed` (`C12`).
     fn release_with(&mut self, closed: TerminalClose) -> TerminalClose {
+        self.on_read = None;
         self.lifecycle = match &closed {
             TerminalClose::Clean => StreamLifecycle::Terminated,
             TerminalClose::Error(_) => StreamLifecycle::PendingEof,
         };
         closed
+    }
+
+    fn notify_read(&mut self, event: ReadTimingEvent, clear_after: bool) {
+        if let Some(callback) = self.on_read.as_ref() {
+            invoke_on_read(callback, &event);
+        }
+        if clear_after {
+            self.on_read = None;
+        }
     }
 
     /// Commit a terminal close, honoring any concurrent client shutdown (`R9d`), and release live
@@ -512,6 +528,12 @@ impl ReadSessionCore {
             }
         };
 
+        // Capture attempt number BEFORE `T5a` resets the retry budget (`R11`).
+        let delivery_attempt = self.retry_backoff.attempt_number();
+        let received_at = (matches!(validated, ValidatedMessage::Records { .. })
+            && self.on_read.is_some())
+        .then(Instant::now);
+
         // T5a: every valid message is a non-empty batch or a heartbeat carrying a tail, so it
         // counts as progress and resets the retry budget.
         let has_records = matches!(validated, ValidatedMessage::Records { .. });
@@ -545,9 +567,22 @@ impl ReadSessionCore {
                 if let Some(count) = self.end.count.as_mut() {
                     *count = count.saturating_sub(batch.records.len() as u64);
                 }
+                let metered_bytes = (self.end.bytes.is_some() || received_at.is_some())
+                    .then(|| batch.metered_bytes());
                 if let Some(bytes) = self.end.bytes.as_mut() {
-                    *bytes = bytes.saturating_sub(batch.metered_bytes() as u64);
+                    *bytes = bytes.saturating_sub(metered_bytes.expect("computed above") as u64);
                 }
+                let timing_event = received_at.map(|received_at| {
+                    ReadTimingEvent::from_batch(
+                        self.op_name,
+                        self.basin.clone(),
+                        self.stream.clone(),
+                        &batch,
+                        metered_bytes.expect("computed above"),
+                        delivery_attempt,
+                        received_at,
+                    )
+                });
                 let close_clean = read_limits_exhausted(&self.end);
                 if close_clean {
                     // R10c / T10: stop condition met; end the underlying request (dropping
@@ -562,6 +597,7 @@ impl ReadSessionCore {
                     batch,
                     last_seq_num,
                     close_clean,
+                    timing_event,
                 }))
             }
         }
@@ -1064,8 +1100,9 @@ impl ReadSession {
             return Poll::Ready(None);
         }
 
-        let (mut buffered, fresh_tail) = match self.buffered.take() {
-            Some(buffered) => (buffered, None),
+        let (mut buffered, fresh_tail, timing_event, batch_close_clean) = match self.buffered.take()
+        {
+            Some(buffered) => (buffered, None, None, false),
             None => match self.core.poll_next_batch(cx, heartbeats) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(BatchPoll::CaughtUp) => return Poll::Ready(None),
@@ -1081,6 +1118,8 @@ impl ReadSession {
                         close_clean: decoded.close_clean,
                     },
                     Some(decoded.batch.tail),
+                    decoded.timing_event,
+                    decoded.close_clean,
                 ),
             },
         };
@@ -1097,6 +1136,9 @@ impl ReadSession {
         }
         if !buffered.is_empty() {
             self.buffered = Some(buffered);
+        }
+        if let Some(event) = timing_event {
+            self.core.notify_read(event, batch_close_clean);
         }
         Poll::Ready(Some(Ok(ReadEvent::Record(record))))
     }
@@ -1302,6 +1344,9 @@ impl ReadBatchSession {
                     state.on_message(decoded.batch.tail, decoded.last_seq_num + 1);
                 }) {
                     return Poll::Ready(closed.into_stream_item());
+                }
+                if let Some(event) = decoded.timing_event {
+                    self.core.notify_read(event, decoded.close_clean);
                 }
                 Poll::Ready(Some(Ok(ReadBatchEvent::Batch(decoded.batch))))
             }

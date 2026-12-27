@@ -37,7 +37,7 @@ use tower_service::Service;
 
 use crate::{
     cancel::CancellationToken,
-    types::{Compression, Http2Config, RootCerts, TlsConfig},
+    types::{AppendTimer, Compression, Http2Config, RootCerts, TlsConfig},
 };
 
 const APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
@@ -1999,6 +1999,7 @@ impl Pool {
         http_request: http::Request<()>,
         end_of_stream: bool,
         request_timeout: Option<Duration>,
+        mut on_send: Option<&mut AppendTimer>,
     ) -> Result<SentStream, HttpError> {
         let uri = http_request.uri().clone();
         'checkout: loop {
@@ -2055,6 +2056,7 @@ impl Pool {
                 drop(permit);
                 continue 'checkout;
             }
+            let sent_at = on_send.as_ref().map(|_| Instant::now());
             let (resp_fut, send_stream) = match sender.send_request(http_request, end_of_stream) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -2064,6 +2066,9 @@ impl Pool {
                     return Err(HttpError::Unsent(err));
                 }
             };
+            if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
+                timer.record_send_at(at);
+            }
             let retire_handle = RetireHandle::new(Arc::downgrade(&self.inner), origin, id);
             return Ok(SentStream {
                 resp_fut,
@@ -2096,7 +2101,16 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError> {
+        self.execute_unary_with_timer(request, None).await
+    }
+
+    pub(crate) async fn execute_unary_with_timer(
+        &self,
+        request: Request,
+        on_send: Option<&mut AppendTimer>,
+    ) -> Result<UnaryResponse, HttpError> {
         let remaining = request.body;
         let end_of_stream = remaining.is_empty();
         let content_length = (!end_of_stream).then_some(remaining.len());
@@ -2109,7 +2123,7 @@ impl Pool {
         let compression = self.inner.compression;
         self.run_guarded(async {
             let sent_stream = self
-                .checkout_and_send(http_request, end_of_stream, request.timeout)
+                .checkout_and_send(http_request, end_of_stream, request.timeout, on_send)
                 .await?;
             execute_unary_on_stream(sent_stream, remaining, compression).await
         })
@@ -2129,7 +2143,7 @@ impl Pool {
         let compression = self.inner.compression;
         self.run_guarded(async {
             let sent_stream = self
-                .checkout_and_send(http_request, !bidi, request.timeout)
+                .checkout_and_send(http_request, !bidi, request.timeout, None)
                 .await?;
             init_streaming_on_stream(sent_stream, compression).await
         })

@@ -9,6 +9,7 @@ mod records;
 mod resources;
 #[cfg(test)]
 mod tests;
+mod timing;
 
 /// Contiguous byte buffer.
 pub use bytes::Bytes;
@@ -63,8 +64,13 @@ pub use s2_common::network_policy::VpcEndpointId;
 /// `"."` or `".."`, and must not contain NUL bytes.
 pub use s2_common::stream::StreamName;
 
-pub(crate) use self::config::AccessToken;
-pub use self::{access::*, config::*, metrics::*, network_policy::*, records::*, resources::*};
+pub use self::{
+    access::*, config::*, metrics::*, network_policy::*, records::*, resources::*, timing::*,
+};
+pub(crate) use self::{
+    config::AccessToken,
+    timing::{AppendTimer, OnReadCallback, invoke_on_read},
+};
 use crate::error::ValidationError;
 
 /// Record count and metered byte limits for a batch.
