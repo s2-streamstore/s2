@@ -1399,6 +1399,11 @@ pub struct BenchArgs {
     #[arg(short = 'd', long, default_value = "60s")]
     pub duration: humantime::Duration,
 
+    /// Initial warmup duration before recording latency statistics (runs in addition to
+    /// `--duration`).
+    #[arg(long, default_value = "0s")]
+    pub warmup: humantime::Duration,
+
     /// Delay before starting the catchup read.
     #[arg(short = 'w', long, default_value = "20s")]
     pub catchup_delay: humantime::Duration,

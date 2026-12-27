@@ -1112,13 +1112,24 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 || bench::default_linger(args.target_mibps, args.record_size),
                 Into::into,
             );
-            eprintln!(
-                "Running for {} targeting {} MiB/s with {} byte records and {} linger, Ctrl+C to end early",
-                args.duration,
-                args.target_mibps,
-                args.record_size,
-                humantime::format_duration(linger),
-            );
+            if args.warmup.is_zero() {
+                eprintln!(
+                    "Running for {} targeting {} MiB/s with {} byte records and {} linger, Ctrl+C to end early",
+                    args.duration,
+                    args.target_mibps,
+                    args.record_size,
+                    humantime::format_duration(linger),
+                );
+            } else {
+                eprintln!(
+                    "Running for {} (+ {} warmup) targeting {} MiB/s with {} byte records and {} linger, Ctrl+C to end early",
+                    args.duration,
+                    args.warmup,
+                    args.target_mibps,
+                    args.record_size,
+                    humantime::format_duration(linger),
+                );
+            }
 
             let bench_result = bench::run(
                 basin.stream(stream_name.clone()),
@@ -1126,6 +1137,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 args.target_mibps,
                 linger,
                 *args.duration,
+                *args.warmup,
                 *args.catchup_delay,
             )
             .await;

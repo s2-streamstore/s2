@@ -199,12 +199,19 @@ impl StreamingLatencyStats {
 /// reader may receive a record before the writer receives its `AppendAck`).
 #[derive(Debug, Default)]
 struct LatencyCorrelator {
+    warmup_until: Option<Instant>,
     ack_total: StreamingLatencyStats,
     ack_wire: StreamingLatencyStats,
     e2e_total: StreamingLatencyStats,
     e2e_wire: StreamingLatencyStats,
-    pending_appends: HashMap<u64, AppendRecordInstants>,
+    pending_appends: HashMap<u64, PendingAppend>,
     pending_reads: HashMap<u64, Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingAppend {
+    Warmup,
+    Measured(AppendRecordInstants),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -220,46 +227,67 @@ struct LatencyPairSnapshot {
 }
 
 impl LatencyCorrelator {
+    fn new(warmup_until: Option<Instant>) -> Self {
+        Self {
+            warmup_until,
+            ..Self::default()
+        }
+    }
+
     fn on_append(&mut self, ev: &AppendTimingEvent) {
         let acked_at = ev.acked_at();
         let sent_at = ev.sent_at();
         let Some(records) = ev.records() else {
             return;
         };
-        self.ack_wire.record_n(
-            acked_at.saturating_duration_since(sent_at),
-            records.len() as u64,
-        );
+        let mut measured_records: u64 = 0;
         for rec in records {
-            self.ack_total
-                .record(acked_at.saturating_duration_since(rec.submitted_at));
-            if let Some(received_at) = self.pending_reads.remove(&rec.seq_num) {
-                self.e2e_total
-                    .record(received_at.saturating_duration_since(rec.submitted_at));
-                self.e2e_wire
-                    .record(received_at.saturating_duration_since(sent_at));
-            } else {
-                self.pending_appends.insert(
-                    rec.seq_num,
-                    AppendRecordInstants {
-                        submitted_at: rec.submitted_at,
-                        sent_at,
-                    },
-                );
+            let measured = self
+                .warmup_until
+                .is_none_or(|cutoff| rec.submitted_at >= cutoff);
+            if measured {
+                measured_records += 1;
+                self.ack_total
+                    .record(acked_at.saturating_duration_since(rec.submitted_at));
+                if let Some(received_at) = self.pending_reads.remove(&rec.seq_num) {
+                    self.e2e_total
+                        .record(received_at.saturating_duration_since(rec.submitted_at));
+                    self.e2e_wire
+                        .record(received_at.saturating_duration_since(sent_at));
+                } else {
+                    self.pending_appends.insert(
+                        rec.seq_num,
+                        PendingAppend::Measured(AppendRecordInstants {
+                            submitted_at: rec.submitted_at,
+                            sent_at,
+                        }),
+                    );
+                }
+            } else if self.pending_reads.remove(&rec.seq_num).is_none() {
+                self.pending_appends
+                    .insert(rec.seq_num, PendingAppend::Warmup);
             }
         }
+        self.ack_wire.record_n(
+            acked_at.saturating_duration_since(sent_at),
+            measured_records,
+        );
     }
 
     fn on_read(&mut self, ev: &ReadTimingEvent) {
         let received_at = ev.received_at();
         for seq_num in ev.seq_nums() {
-            if let Some(append) = self.pending_appends.remove(&seq_num) {
-                self.e2e_total
-                    .record(received_at.saturating_duration_since(append.submitted_at));
-                self.e2e_wire
-                    .record(received_at.saturating_duration_since(append.sent_at));
-            } else {
-                self.pending_reads.insert(seq_num, received_at);
+            match self.pending_appends.remove(&seq_num) {
+                Some(PendingAppend::Measured(append)) => {
+                    self.e2e_total
+                        .record(received_at.saturating_duration_since(append.submitted_at));
+                    self.e2e_wire
+                        .record(received_at.saturating_duration_since(append.sent_at));
+                }
+                Some(PendingAppend::Warmup) => {}
+                None => {
+                    self.pending_reads.insert(seq_num, received_at);
+                }
             }
         }
     }
@@ -873,11 +901,13 @@ pub async fn run(
     target_mibps: NonZeroU64,
     linger: Duration,
     duration: Duration,
+    warmup: Duration,
     catchup_delay: Duration,
 ) -> Result<(), CliError> {
     assert!(record_size <= BatchLimits::MAX.bytes);
 
     let bench_start = Instant::now();
+    let warmup_until = (!warmup.is_zero()).then(|| bench_start + warmup);
 
     let multi =
         MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(LIVE_UI_REFRESH_HZ));
@@ -952,7 +982,7 @@ pub async fn run(
 
     let mut write_sample: Option<BenchWriteSample> = None;
     let mut read_sample: Option<BenchReadSample> = None;
-    let mut correlator = LatencyCorrelator::default();
+    let mut correlator = LatencyCorrelator::new(warmup_until);
     let mut write_chain_hash: Option<u64> = None;
     let mut read_chain_hash: Option<u64> = None;
 
@@ -1019,7 +1049,7 @@ pub async fn run(
     });
     drop(tx);
 
-    let deadline = bench_start + duration;
+    let deadline = bench_start + warmup + duration;
     let mut stop_sent = false;
     let mut write_done = false;
     let mut read_done = false;
@@ -1486,6 +1516,127 @@ mod tests {
         assert_eq!(e2e.wire.stats.min, Duration::from_millis(10));
         assert_eq!(e2e.wire.stats.p50, Duration::from_millis(12));
         assert_eq!(e2e.wire.stats.max, Duration::from_millis(13));
+    }
+
+    #[test]
+    fn latency_correlator_excludes_warmup_records_without_leaking() {
+        let t0 = Instant::now();
+        let warmup_until = t0 + Duration::from_secs(1);
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream: StreamName = "bench/test".parse().unwrap();
+
+        let mut corr = LatencyCorrelator::new(Some(warmup_until));
+
+        // Seq 0 (warmup): read arrives BEFORE append ack.
+        corr.on_read(&ReadTimingEvent::new(
+            "read_batch_session",
+            basin.clone(),
+            stream.clone(),
+            0,
+            1,
+            128,
+            t0 + Duration::from_millis(250),
+        ));
+        corr.on_append(
+            &AppendTimingEvent::new(
+                "producer",
+                basin.clone(),
+                stream.clone(),
+                AppendAck::new(
+                    StreamPosition::new(0, 1),
+                    StreamPosition::new(1, 1),
+                    StreamPosition::new(1, 1),
+                ),
+                128,
+                1,
+                t0 + Duration::from_millis(100),
+            )
+            .with_acked_at(t0 + Duration::from_millis(300))
+            .with_records([RecordTiming::new(0, t0, t0)]),
+        );
+
+        // Seq 1 (warmup): append ack arrives BEFORE read (even if acked after warmup_until,
+        // submitted_at < warmup_until excludes the straggler).
+        corr.on_append(
+            &AppendTimingEvent::new(
+                "producer",
+                basin.clone(),
+                stream.clone(),
+                AppendAck::new(
+                    StreamPosition::new(1, 2),
+                    StreamPosition::new(2, 2),
+                    StreamPosition::new(2, 2),
+                ),
+                128,
+                1,
+                t0 + Duration::from_millis(950),
+            )
+            .with_acked_at(warmup_until + Duration::from_millis(50))
+            .with_records([RecordTiming::new(
+                1,
+                t0 + Duration::from_millis(900),
+                t0 + Duration::from_millis(900),
+            )]),
+        );
+        corr.on_read(&ReadTimingEvent::new(
+            "read_batch_session",
+            basin.clone(),
+            stream.clone(),
+            1,
+            1,
+            128,
+            warmup_until + Duration::from_millis(60),
+        ));
+
+        // Batch straddling warmup_until: seq 2 before cutoff, seq 3 at cutoff.
+        corr.on_append(
+            &AppendTimingEvent::new(
+                "producer",
+                basin.clone(),
+                stream.clone(),
+                AppendAck::new(
+                    StreamPosition::new(2, 3),
+                    StreamPosition::new(4, 3),
+                    StreamPosition::new(4, 3),
+                ),
+                256,
+                2,
+                warmup_until + Duration::from_millis(2),
+            )
+            .with_acked_at(warmup_until + Duration::from_millis(12))
+            .with_records([
+                RecordTiming::new(
+                    2,
+                    warmup_until - Duration::from_millis(1),
+                    warmup_until - Duration::from_millis(1),
+                ),
+                RecordTiming::new(3, warmup_until, warmup_until),
+            ]),
+        );
+        corr.on_read(&ReadTimingEvent::new(
+            "read_batch_session",
+            basin,
+            stream,
+            2,
+            2,
+            256,
+            warmup_until + Duration::from_millis(15),
+        ));
+
+        assert!(corr.pending_appends.is_empty());
+        assert!(corr.pending_reads.is_empty());
+
+        let ack = corr.ack_snapshot().expect("ack stats");
+        assert_eq!(ack.total.count, 1);
+        assert_eq!(ack.wire.count, 1);
+        assert_eq!(ack.total.stats.min, Duration::from_millis(12));
+        assert_eq!(ack.wire.stats.min, Duration::from_millis(10));
+
+        let e2e = corr.e2e_snapshot().expect("e2e stats");
+        assert_eq!(e2e.total.count, 1);
+        assert_eq!(e2e.wire.count, 1);
+        assert_eq!(e2e.total.stats.min, Duration::from_millis(15));
+        assert_eq!(e2e.wire.stats.min, Duration::from_millis(13));
     }
 
     #[test]
