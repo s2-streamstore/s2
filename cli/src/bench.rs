@@ -1,32 +1,24 @@
 use std::{
-    collections::BTreeMap,
-    future::Future,
+    collections::{BTreeMap, HashMap},
     num::NonZeroU64,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
     time::Duration,
 };
 
 use bytes::Bytes;
 use colored::Colorize;
-use futures::{
-    FutureExt, Stream, StreamExt,
-    future::{Fuse, FusedFuture},
-    stream::FuturesUnordered,
-};
+use futures::{Stream, StreamExt};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rand::{Rng, SeedableRng};
 use s2_sdk::{
     S2Stream,
-    error::AppendError,
-    producer::{ProducerConfig, RecordAck},
-    types::{AppendRecord, BatchLimits, Header, ReadInput, ReadStart, SequencedRecord},
+    producer::ProducerConfig,
+    types::{
+        AppendRecord, AppendTimingEvent, BatchLimits, Header, ReadInput, ReadStart,
+        ReadTimingEvent, SequencedRecord, TimingConfig,
+    },
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{Instant, MissedTickBehavior},
 };
 use xxhash_rust::xxh3::Xxh3Default;
@@ -39,7 +31,6 @@ use crate::{
 const HASH_HEADER_NAME: &[u8] = b"hash";
 const HEADER_VALUE_LEN: usize = 8;
 const RECORD_OVERHEAD_BYTES: usize = 8 + 2 + HASH_HEADER_NAME.len() + HEADER_VALUE_LEN;
-const WRITE_DONE_SENTINEL: u64 = u64::MAX;
 const LIVE_UI_REFRESH_HZ: u8 = 20;
 const LIVE_UI_REFRESH_MS: u64 = 1000 / LIVE_UI_REFRESH_HZ as u64;
 const LATENCY_TABLE_COLUMN_WIDTH: usize = 44;
@@ -60,22 +51,18 @@ pub fn default_linger(target_mibps: NonZeroU64, record_size: u32) -> Duration {
     }
 }
 
-type PendingAck = Pin<Box<dyn Future<Output = (Instant, Result<RecordAck, AppendError>)> + Send>>;
-
-pub struct BenchWriteSample {
-    pub bytes: u64,
-    pub records: u64,
-    pub elapsed: Duration,
-    pub ack_latencies: Vec<Duration>,
-    pub chain_hash: Option<u64>,
+struct BenchWriteSample {
+    bytes: u64,
+    records: u64,
+    elapsed: Duration,
+    chain_hash: Option<u64>,
 }
 
-pub struct BenchReadSample {
-    pub bytes: u64,
-    pub records: u64,
-    pub elapsed: Duration,
-    pub e2e_latencies: Vec<Duration>,
-    pub chain_hash: Option<u64>,
+struct BenchReadSample {
+    bytes: u64,
+    records: u64,
+    elapsed: Duration,
+    chain_hash: Option<u64>,
 }
 
 trait BenchSample {
@@ -124,36 +111,49 @@ impl BenchSample for BenchReadSample {
 }
 
 #[derive(Debug, Default)]
-pub struct StreamingLatencyStats {
+struct StreamingLatencyStats {
     count: u64,
+    min_nanos: Option<u64>,
+    max_nanos: Option<u64>,
     samples: BTreeMap<u64, u64>,
 }
 
 #[derive(Debug, Clone)]
-pub struct LiveLatencySnapshot {
-    pub count: u64,
-    pub stats: LatencyStats,
+struct LiveLatencySnapshot {
+    count: u64,
+    stats: LatencyStats,
 }
 
 impl StreamingLatencyStats {
-    pub fn extend(&mut self, samples: impl IntoIterator<Item = Duration>) {
+    #[cfg(test)]
+    fn extend(&mut self, samples: impl IntoIterator<Item = Duration>) {
         for sample in samples {
             self.record(sample);
         }
     }
 
     fn record(&mut self, sample: Duration) {
-        self.count += 1;
-        *self.samples.entry(duration_nanos(sample)).or_default() += 1;
+        self.record_n(sample, 1);
     }
 
-    pub fn snapshot(&self) -> Option<LiveLatencySnapshot> {
+    fn record_n(&mut self, sample: Duration, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let nanos = duration_nanos(sample);
+        self.min_nanos = Some(self.min_nanos.map_or(nanos, |min| min.min(nanos)));
+        self.max_nanos = Some(self.max_nanos.map_or(nanos, |max| max.max(nanos)));
+        self.count += count;
+        *self.samples.entry(bucket_nanos(nanos)).or_default() += count;
+    }
+
+    fn snapshot(&self) -> Option<LiveLatencySnapshot> {
         if self.count == 0 {
             return None;
         }
 
-        let min = Duration::from_nanos(*self.samples.keys().next()?);
-        let max = Duration::from_nanos(*self.samples.keys().next_back()?);
+        let min = Duration::from_nanos(self.min_nanos?);
+        let max = Duration::from_nanos(self.max_nanos?);
         let p50_rank = Self::percentile_rank(self.count, 0.50);
         let p90_rank = Self::percentile_rank(self.count, 0.90);
         let p99_rank = Self::percentile_rank(self.count, 0.99);
@@ -166,13 +166,13 @@ impl StreamingLatencyStats {
         for (nanos, sample_count) in &self.samples {
             seen += *sample_count;
             if p50.is_none() && seen >= p50_rank {
-                p50 = Some(Duration::from_nanos(*nanos));
+                p50 = Some(Duration::from_nanos(*nanos).clamp(min, max));
             }
             if p90.is_none() && seen >= p90_rank {
-                p90 = Some(Duration::from_nanos(*nanos));
+                p90 = Some(Duration::from_nanos(*nanos).clamp(min, max));
             }
             if p99.is_none() && seen >= p99_rank {
-                p99 = Some(Duration::from_nanos(*nanos));
+                p99 = Some(Duration::from_nanos(*nanos).clamp(min, max));
                 break;
             }
         }
@@ -194,8 +194,107 @@ impl StreamingLatencyStats {
     }
 }
 
+/// Correlates same-process [`AppendTimingEvent`] and [`ReadTimingEvent`] callbacks by sequence
+/// number without modifying record payloads or timestamps. Handles either arrival order (a live
+/// reader may receive a record before the writer receives its `AppendAck`).
+#[derive(Debug, Default)]
+struct LatencyCorrelator {
+    ack_total: StreamingLatencyStats,
+    ack_wire: StreamingLatencyStats,
+    e2e_total: StreamingLatencyStats,
+    e2e_wire: StreamingLatencyStats,
+    pending_appends: HashMap<u64, AppendRecordInstants>,
+    pending_reads: HashMap<u64, Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AppendRecordInstants {
+    submitted_at: Instant,
+    sent_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct LatencyPairSnapshot {
+    total: LiveLatencySnapshot,
+    wire: LiveLatencySnapshot,
+}
+
+impl LatencyCorrelator {
+    fn on_append(&mut self, ev: &AppendTimingEvent) {
+        let acked_at = ev.acked_at();
+        let sent_at = ev.sent_at();
+        let Some(records) = ev.records() else {
+            return;
+        };
+        self.ack_wire.record_n(
+            acked_at.saturating_duration_since(sent_at),
+            records.len() as u64,
+        );
+        for rec in records {
+            self.ack_total
+                .record(acked_at.saturating_duration_since(rec.submitted_at));
+            if let Some(received_at) = self.pending_reads.remove(&rec.seq_num) {
+                self.e2e_total
+                    .record(received_at.saturating_duration_since(rec.submitted_at));
+                self.e2e_wire
+                    .record(received_at.saturating_duration_since(sent_at));
+            } else {
+                self.pending_appends.insert(
+                    rec.seq_num,
+                    AppendRecordInstants {
+                        submitted_at: rec.submitted_at,
+                        sent_at,
+                    },
+                );
+            }
+        }
+    }
+
+    fn on_read(&mut self, ev: &ReadTimingEvent) {
+        let received_at = ev.received_at();
+        for seq_num in ev.seq_nums() {
+            if let Some(append) = self.pending_appends.remove(&seq_num) {
+                self.e2e_total
+                    .record(received_at.saturating_duration_since(append.submitted_at));
+                self.e2e_wire
+                    .record(received_at.saturating_duration_since(append.sent_at));
+            } else {
+                self.pending_reads.insert(seq_num, received_at);
+            }
+        }
+    }
+
+    fn ack_snapshot(&self) -> Option<LatencyPairSnapshot> {
+        Some(LatencyPairSnapshot {
+            total: self.ack_total.snapshot()?,
+            wire: self.ack_wire.snapshot()?,
+        })
+    }
+
+    fn e2e_snapshot(&self) -> Option<LatencyPairSnapshot> {
+        Some(LatencyPairSnapshot {
+            total: self.e2e_total.snapshot()?,
+            wire: self.e2e_wire.snapshot()?,
+        })
+    }
+}
+
 fn duration_nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Quantize nanoseconds to the display precision of [`format_latency_duration`] so the percentile
+/// map stays compact across long, high-rate benchmarks while preserving every displayed digit.
+fn bucket_nanos(nanos: u64) -> u64 {
+    if nanos < 1_000 {
+        nanos
+    } else if nanos < 1_000_000 {
+        (nanos / 100) * 100
+    } else if nanos < 1_000_000_000 {
+        (nanos / 10_000) * 10_000
+    } else {
+        (nanos / 1_000_000) * 1_000_000
+    }
 }
 
 fn format_latency_duration(duration: Duration) -> String {
@@ -211,18 +310,36 @@ fn format_latency_duration(duration: Duration) -> String {
     }
 }
 
-fn format_latency_stat_row(key: &str, value: Option<Duration>, colored: bool) -> String {
+fn format_latency_cell(value: Option<Duration>, colored: bool) -> (String, usize) {
     match value {
         Some(value) => {
-            let formatted = format_latency_duration(value);
+            let plain = format!("{:>9}", format_latency_duration(value));
+            let width = plain.len();
             if colored {
-                format!("{key:7}: {:>9}", formatted.green().bold())
+                (plain.green().bold().to_string(), width)
             } else {
-                format!("{key:7}: {:>9}", formatted)
+                (plain, width)
             }
         }
-        None => format!("{key:7}: {:>9}", "-"),
+        None => {
+            let plain = format!("{:>9}", "-");
+            let width = plain.len();
+            (plain, width)
+        }
     }
+}
+
+fn format_latency_stat_row(
+    key: &str,
+    total: Option<Duration>,
+    wire: Option<Duration>,
+    colored: bool,
+) -> (String, usize) {
+    let (total_str, total_w) = format_latency_cell(total, colored);
+    let (wire_str, wire_w) = format_latency_cell(wire, colored);
+    let prefix = format!("{key:7}: ");
+    let width = prefix.len() + total_w + 2 + wire_w;
+    (format!("{prefix}{total_str}  {wire_str}"), width)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -243,22 +360,32 @@ fn latency_table_layout() -> LatencyTableLayout {
     }
 }
 
-fn latency_header(title: &str, snapshot: Option<&LiveLatencySnapshot>) -> String {
+fn latency_header(title: &str, snapshot: Option<&LatencyPairSnapshot>) -> String {
     format!(
         "{title} (n={})",
-        snapshot.map_or(0, |snapshot| snapshot.count)
+        snapshot.map_or(0, |snapshot| snapshot.total.count)
     )
 }
 
-fn latency_table_rows(snapshot: Option<&LiveLatencySnapshot>, colored: bool) -> Vec<String> {
-    let stats = snapshot.map(|snapshot| &snapshot.stats);
+fn latency_subheader() -> (String, usize) {
+    let line = format!("{:7}  {:>9}  {:>9}", "", "total", "wire");
+    let width = line.len();
+    (line, width)
+}
+
+fn latency_table_rows(
+    snapshot: Option<&LatencyPairSnapshot>,
+    colored: bool,
+) -> Vec<(String, usize)> {
+    let total = snapshot.map(|s| &s.total.stats);
+    let wire = snapshot.map(|s| &s.wire.stats);
 
     vec![
-        format_latency_stat_row("min", stats.map(|stats| stats.min), colored),
-        format_latency_stat_row("p50", stats.map(|stats| stats.p50), colored),
-        format_latency_stat_row("p90", stats.map(|stats| stats.p90), colored),
-        format_latency_stat_row("p99", stats.map(|stats| stats.p99), colored),
-        format_latency_stat_row("max", stats.map(|stats| stats.max), colored),
+        format_latency_stat_row("min", total.map(|s| s.min), wire.map(|s| s.min), colored),
+        format_latency_stat_row("p50", total.map(|s| s.p50), wire.map(|s| s.p50), colored),
+        format_latency_stat_row("p90", total.map(|s| s.p90), wire.map(|s| s.p90), colored),
+        format_latency_stat_row("p99", total.map(|s| s.p99), wire.map(|s| s.p99), colored),
+        format_latency_stat_row("max", total.map(|s| s.max), wire.map(|s| s.max), colored),
     ]
 }
 
@@ -273,36 +400,51 @@ fn format_latency_header_cell(line: String) -> String {
         .to_string()
 }
 
-fn format_latency_plain_cell(line: String) -> String {
-    format!("{line:<LATENCY_TABLE_COLUMN_WIDTH$}")
+fn pad_column(cell: String, visible_width: usize) -> String {
+    let pad = LATENCY_TABLE_COLUMN_WIDTH.saturating_sub(visible_width);
+    format!("{cell}{}", " ".repeat(pad))
 }
 
 fn format_latency_tables(
-    ack: Option<&LiveLatencySnapshot>,
-    e2e: Option<&LiveLatencySnapshot>,
+    ack: Option<&LatencyPairSnapshot>,
+    e2e: Option<&LatencyPairSnapshot>,
     layout: LatencyTableLayout,
     colored: bool,
 ) -> Vec<String> {
-    // Side-by-side layout uses fixed-width padding that ANSI codes would break.
-    let color_values = colored && matches!(layout, LatencyTableLayout::Stacked);
     let ack_header = latency_header("Ack Latency Statistics", ack);
     let e2e_header = latency_header("End-to-End Latency Statistics", e2e);
-    let ack_rows = latency_table_rows(ack, color_values);
-    let e2e_rows = latency_table_rows(e2e, color_values);
+    let (sub, sub_w) = latency_subheader();
+    let ack_rows = latency_table_rows(ack, colored);
+    let e2e_rows = latency_table_rows(e2e, colored);
 
     match layout {
         LatencyTableLayout::SideBySide => {
-            let mut lines = Vec::with_capacity(6);
+            let mut lines = Vec::with_capacity(7);
             lines.push(format!(
                 "{}{LATENCY_TABLE_GAP}{}",
                 format_latency_header_cell(ack_header),
                 format_latency_header(e2e_header)
             ));
+            let sub_left = if colored {
+                sub.dimmed().to_string()
+            } else {
+                sub.clone()
+            };
+            let sub_right = if colored {
+                sub.dimmed().to_string()
+            } else {
+                sub
+            };
+            lines.push(format!(
+                "{}{LATENCY_TABLE_GAP}{}",
+                pad_column(sub_left, sub_w),
+                sub_right
+            ));
 
-            for (ack_row, e2e_row) in ack_rows.into_iter().zip(e2e_rows) {
+            for ((ack_row, ack_w), (e2e_row, _)) in ack_rows.into_iter().zip(e2e_rows) {
                 lines.push(format!(
                     "{}{LATENCY_TABLE_GAP}{}",
-                    format_latency_plain_cell(ack_row),
+                    pad_column(ack_row, ack_w),
                     e2e_row
                 ));
             }
@@ -310,12 +452,19 @@ fn format_latency_tables(
             lines
         }
         LatencyTableLayout::Stacked => {
-            let mut lines = Vec::with_capacity(13);
+            let mut lines = Vec::with_capacity(15);
+            let sub_styled = if colored {
+                sub.dimmed().to_string()
+            } else {
+                sub
+            };
             lines.push(format_latency_header(ack_header));
-            lines.extend(ack_rows);
+            lines.push(sub_styled.clone());
+            lines.extend(ack_rows.into_iter().map(|(row, _)| row));
             lines.push(String::new());
             lines.push(format_latency_header(e2e_header));
-            lines.extend(e2e_rows);
+            lines.push(sub_styled);
+            lines.extend(e2e_rows.into_iter().map(|(row, _)| row));
             lines
         }
     }
@@ -329,8 +478,8 @@ struct LiveLatencyTables {
 impl LiveLatencyTables {
     fn new(multi: &MultiProgress, layout: LatencyTableLayout) -> Self {
         let line_count = match layout {
-            LatencyTableLayout::SideBySide => 6,
-            LatencyTableLayout::Stacked => 13,
+            LatencyTableLayout::SideBySide => 7,
+            LatencyTableLayout::Stacked => 15,
         };
         let lines = (0..line_count)
             .map(|_| {
@@ -349,7 +498,7 @@ impl LiveLatencyTables {
         tables
     }
 
-    fn update(&self, ack: Option<&LiveLatencySnapshot>, e2e: Option<&LiveLatencySnapshot>) {
+    fn update(&self, ack: Option<&LatencyPairSnapshot>, e2e: Option<&LatencyPairSnapshot>) {
         for (bar, line) in
             self.lines
                 .iter()
@@ -376,10 +525,9 @@ fn record_body(record_size: usize, rng: &mut rand::rngs::StdRng) -> Bytes {
     Bytes::from(body)
 }
 
-fn new_record(body: Bytes, timestamp: u64, hash: u64) -> AppendRecord {
+fn new_record(body: Bytes, hash: u64) -> AppendRecord {
     AppendRecord::new(body)
         .with_headers([Header::new(HASH_HEADER_NAME, hash.to_be_bytes().to_vec())])
-        .with_timestamp(timestamp)
 }
 
 fn record_hash(record: &SequencedRecord) -> Result<u64, String> {
@@ -404,17 +552,16 @@ fn chain_hash(prev_hash: u64, body: &[u8]) -> u64 {
     hasher.digest()
 }
 
-pub fn bench_write(
+fn bench_write(
     stream: S2Stream,
     record_size: usize,
     target_mibps: NonZeroU64,
     linger: Duration,
-    stop: Arc<AtomicBool>,
-    write_done_records: Arc<AtomicU64>,
-    bench_start: Instant,
+    mut stop_rx: watch::Receiver<bool>,
+    write_done_tx: watch::Sender<Option<u64>>,
 ) -> impl Stream<Item = Result<BenchWriteSample, CliError>> + Send {
     let metered_size =
-        new_record(Bytes::from(vec![0u8; body_size(record_size)]), 0, 0).metered_bytes();
+        new_record(Bytes::from(vec![0u8; body_size(record_size)]), 0).metered_bytes();
     assert_eq!(metered_size, record_size);
 
     let producer = stream.producer(ProducerConfig::default().with_linger(linger));
@@ -429,116 +576,79 @@ pub fn bench_write(
         };
         let target_bps = target_mibps.get() as f64 * 1024.0 * 1024.0;
 
-        let mut total_bytes: u64 = 0;
-        let mut total_records: u64 = 0;
         let throughput_start = Instant::now();
-        let mut last_yield = Instant::now();
+        let mut progress_tick = tokio::time::interval(Duration::from_millis(100));
+        progress_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_reported_records: u64 = 0;
+
         let mut rng = rand::rngs::StdRng::seed_from_u64(0);
         let mut prev_hash: u64 = 0;
-        let mut next_seq_num: u64 = 0;
+        let mut bytes_submitted: u64 = 0;
 
-        let mut pending_acks: FuturesUnordered<PendingAck> = FuturesUnordered::new();
-        let mut ack_latencies: Vec<Duration> = Vec::new();
-
-        // Rate limiting state (time-based)
-        let mut bytes_submitted: usize = 0;
-
-        let stopping = || stop.load(Ordering::Relaxed);
-        // Started once stopping, so that the last batch need not wait out the linger.
-        let flush = Fuse::terminated();
-        tokio::pin!(flush);
-        let mut flush_started = false;
-
+        // Submit until the benchmark duration elapses (or stop is signaled). Latencies are
+        // observed asynchronously via `TimingConfig::with_on_append`, so tickets need not be
+        // boxed or tracked per record.
         loop {
-            if stopping() && pending_acks.is_empty() {
+            if *stop_rx.borrow_and_update() {
                 break;
             }
-            if stopping() && !flush_started {
-                flush_started = true;
-                flush.set(producer.flush().fuse());
+            if let Some(err) = producer.state().status.failure() {
+                yield Err(CliError::op(OpKind::Bench, err.clone()));
+                return;
             }
 
-            // Rate limiting: calculate delay needed based on bytes submitted vs time elapsed
-            let throttle_delay = {
-                if bytes_submitted == 0 {
-                    None
-                } else {
-                    let expected_elapsed = Duration::from_secs_f64(bytes_submitted as f64 / target_bps);
-                    let actual_elapsed = throughput_start.elapsed();
-                    if expected_elapsed > actual_elapsed {
-                        Some(expected_elapsed - actual_elapsed)
-                    } else {
-                        None
-                    }
-                }
+            let throttle_delay = if bytes_submitted == 0 {
+                None
+            } else {
+                let expected_elapsed = Duration::from_secs_f64(bytes_submitted as f64 / target_bps);
+                expected_elapsed.checked_sub(throughput_start.elapsed())
             };
 
             tokio::select! {
                 biased;
 
-                Some((submit_time, res)) = pending_acks.next() => {
-                    match res {
-                        Ok(ack) => {
-                            let latency = submit_time.elapsed();
-                            ack_latencies.push(latency);
-                            total_bytes += record_size as u64;
-                            total_records += 1;
-                            next_seq_num = next_seq_num.max(ack.seq_num + 1);
-
-                            if last_yield.elapsed() >= Duration::from_millis(100) {
-                                last_yield = Instant::now();
-                                yield Ok(BenchWriteSample {
-                                    bytes: total_bytes,
-                                    records: total_records,
-                                    elapsed: throughput_start.elapsed(),
-                                    ack_latencies: std::mem::take(&mut ack_latencies),
-                                    chain_hash: None,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            yield Err(CliError::op(OpKind::Bench, e));
-                            return;
-                        }
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow_and_update() {
+                        break;
                     }
                 }
 
-                res = flush.as_mut(), if !flush.is_terminated() => {
-                    if let Err(e) = res {
-                        yield Err(CliError::op(OpKind::Bench, e));
+                _ = progress_tick.tick() => {
+                    let st = producer.state();
+                    if let Some(err) = st.status.failure() {
+                        yield Err(CliError::op(OpKind::Bench, err.clone()));
                         return;
                     }
+                    if st.acked_records > last_reported_records {
+                        last_reported_records = st.acked_records;
+                        yield Ok(BenchWriteSample {
+                            bytes: st.acked_records * record_size as u64,
+                            records: st.acked_records,
+                            elapsed: throughput_start.elapsed(),
+                            chain_hash: None,
+                        });
+                    }
                 }
 
-                _ = tokio::time::sleep(throttle_delay.unwrap_or(Duration::ZERO)), if throttle_delay.is_some() && !stopping() => {
-                    // Rate limit delay
-                }
+                _ = tokio::time::sleep(throttle_delay.unwrap_or(Duration::ZERO)), if throttle_delay.is_some() => {}
 
-                permit = producer.reserve(record_size), if !stopping() && throttle_delay.is_none() => {
+                permit = producer.reserve(record_size), if throttle_delay.is_none() => {
                     match permit {
                         Ok(permit) => {
-                            let submit_time = Instant::now();
-                            let timestamp = bench_start.elapsed().as_micros() as u64;
                             let body = record_body(record_size, &mut rng);
                             let hash = chain_hash(prev_hash, body.as_ref());
                             prev_hash = hash;
-                            let record = new_record(body, timestamp, hash);
-                            match permit.submit(record) {
-                                Ok(ticket) => {
-                                    pending_acks.push(Box::pin(async move {
-                                        let res = ticket.await;
-                                        (submit_time, res)
-                                    }));
-                                }
-                                Err(e) => {
-                                    yield Err(CliError::op(OpKind::Bench, e));
-                                    return;
-                                }
+                            let record = new_record(body, hash);
+                            if let Err(e) = permit.submit(record) {
+                                let err = producer.state().status.failure().cloned().unwrap_or(e);
+                                yield Err(CliError::op(OpKind::Bench, err));
+                                return;
                             }
-                            bytes_submitted += record_size;
+                            bytes_submitted += record_size as u64;
                         }
                         Err(e) => {
-                            yield Err(CliError::op(OpKind::Bench, e));
+                            let err = producer.state().status.failure().cloned().unwrap_or(e);
+                            yield Err(CliError::op(OpKind::Bench, err));
                             return;
                         }
                     }
@@ -546,43 +656,73 @@ pub fn bench_write(
             }
         }
 
-        write_done_records.store(next_seq_num, Ordering::Release);
+        // Gracefully close the producer: cuts any lingering partial batch immediately, drains all
+        // accepted records, and guarantees every `on_append` callback has returned before `close()`
+        // resolves.
+        let close_fut = producer.close();
+        tokio::pin!(close_fut);
+        loop {
+            tokio::select! {
+                biased;
+
+                res = &mut close_fut => {
+                    if let Err(e) = res {
+                        yield Err(CliError::op(OpKind::Bench, e));
+                        return;
+                    }
+                    break;
+                }
+
+                _ = progress_tick.tick() => {
+                    let st = producer.state();
+                    if st.acked_records > last_reported_records {
+                        last_reported_records = st.acked_records;
+                        yield Ok(BenchWriteSample {
+                            bytes: st.acked_records * record_size as u64,
+                            records: st.acked_records,
+                            elapsed: throughput_start.elapsed(),
+                            chain_hash: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let st = producer.state();
+        let total_records = st.acked_records;
+        let next_seq_num = st.last_ack.as_ref().map_or(0, |ack| ack.end.seq_num);
+        let _ = write_done_tx.send(Some(next_seq_num));
         yield Ok(BenchWriteSample {
-            bytes: total_bytes,
+            bytes: total_records * record_size as u64,
             records: total_records,
             elapsed: throughput_start.elapsed(),
-            ack_latencies,
             chain_hash: Some(prev_hash),
         });
     }
 }
 
-pub fn bench_read(
+fn bench_read(
     stream: S2Stream,
     record_size: usize,
-    write_done_records: Arc<AtomicU64>,
-    bench_start: Instant,
+    write_done_rx: watch::Receiver<Option<u64>>,
 ) -> impl Stream<Item = Result<BenchReadSample, CliError>> + Send {
     bench_read_inner(
         stream,
         record_size,
         ReadInput::new(ReadStart::SeqNum(0)),
-        Some(write_done_records),
-        bench_start,
+        Some(write_done_rx),
     )
 }
 
-pub fn bench_read_catchup(
+fn bench_read_catchup(
     stream: S2Stream,
     record_size: usize,
-    bench_start: Instant,
 ) -> impl Stream<Item = Result<BenchReadSample, CliError>> + Send {
     bench_read_inner(
         stream,
         record_size,
         ReadInput::new(ReadStart::SeqNum(0)).with_wait_secs(0),
         None,
-        bench_start,
     )
 }
 
@@ -590,58 +730,65 @@ fn bench_read_inner(
     stream: S2Stream,
     record_size: usize,
     read_input: ReadInput,
-    write_done_records: Option<Arc<AtomicU64>>,
-    bench_start: Instant,
+    mut write_done_rx: Option<watch::Receiver<Option<u64>>>,
 ) -> impl Stream<Item = Result<BenchReadSample, CliError>> + Send {
     async_stream::stream! {
         let mut read_session = stream
             .read_batch_session(read_input)
             .map_err(|e| CliError::op(OpKind::Bench, e))?;
 
-        let collect_latencies = write_done_records.is_some();
         let mut total_bytes: u64 = 0;
         let mut total_records: u64 = 0;
+        let mut expected_records: Option<u64> = None;
         let throughput_start = Instant::now();
         let mut last_yield = Instant::now();
-        let mut e2e_latencies: Vec<Duration> = Vec::new();
         let mut prev_hash: u64 = 0;
 
-        let mut poll_interval = collect_latencies
-            .then(|| tokio::time::interval(Duration::from_millis(250)));
-
-        let done_records = || {
-            let value = write_done_records.as_ref()?.load(Ordering::Acquire);
-            if value == WRITE_DONE_SENTINEL {
-                None
-            } else {
-                Some(value)
-            }
-        };
-
         loop {
-            let batch_result = match poll_interval.as_mut() {
-                Some(interval) => tokio::select! {
-                    _ = interval.tick() => {
-                        if let Some(expected) = done_records() && total_records >= expected {
-                            break;
-                        }
+            if let Some(expected) = write_done_rx.as_mut().and_then(|rx| *rx.borrow_and_update()) {
+                expected_records = Some(expected);
+                write_done_rx = None;
+            }
+            if expected_records.is_some_and(|expected| total_records >= expected) {
+                break;
+            }
+
+            enum NextStep {
+                Batch(Option<Result<s2_sdk::types::ReadBatch, s2_sdk::error::ReadError>>),
+                CheckDone,
+                SenderClosed,
+            }
+
+            let step = match write_done_rx.as_mut() {
+                Some(rx) => tokio::select! {
+                    changed = rx.changed() => match changed {
+                        Ok(()) => NextStep::CheckDone,
+                        Err(_) => NextStep::SenderClosed,
+                    },
+                    batch_result = read_session.next() => NextStep::Batch(batch_result),
+                },
+                None => NextStep::Batch(read_session.next().await),
+            };
+            let batch_result = match step {
+                NextStep::CheckDone => continue,
+                NextStep::SenderClosed => {
+                    if let Some(expected) =
+                        write_done_rx.as_mut().and_then(|rx| *rx.borrow_and_update())
+                    {
+                        expected_records = Some(expected);
+                        write_done_rx = None;
                         continue;
                     }
-                    batch_result = read_session.next() => batch_result,
-                },
-                None => read_session.next().await,
+                    break;
+                }
+                NextStep::Batch(batch_result) => batch_result,
             };
 
             match batch_result {
                 Some(Ok(batch)) => {
-                    let now_micros = collect_latencies
-                        .then(|| bench_start.elapsed().as_micros() as u64);
                     let batch_records = batch.records.len() as u64;
                     let mut batch_bytes: u64 = 0;
                     let expected_body_size = body_size(record_size);
-                    if collect_latencies {
-                        e2e_latencies.reserve(batch.records.len());
-                    }
                     for record in &batch.records {
                         if record.body.len() != expected_body_size {
                             yield Err(CliError::BenchVerification(format!(
@@ -681,11 +828,6 @@ fn bench_read_inner(
                             return;
                         }
                         prev_hash = computed_hash;
-                        if let Some(now_micros) = now_micros {
-                            e2e_latencies.push(Duration::from_micros(
-                                now_micros.saturating_sub(record.timestamp),
-                            ));
-                        }
                         batch_bytes += record_size as u64;
                     }
                     total_bytes += batch_bytes;
@@ -697,17 +839,8 @@ fn bench_read_inner(
                             bytes: total_bytes,
                             records: total_records,
                             elapsed: throughput_start.elapsed(),
-                            e2e_latencies: if collect_latencies {
-                                std::mem::take(&mut e2e_latencies)
-                            } else {
-                                Vec::new()
-                            },
                             chain_hash: None,
                         });
-                    }
-
-                    if let Some(expected) = done_records() && total_records >= expected {
-                        break;
                     }
                 }
                 // Compatibility with older servers that still return an initial 416 instead of
@@ -729,7 +862,6 @@ fn bench_read_inner(
             bytes: total_bytes,
             records: total_records,
             elapsed: throughput_start.elapsed(),
-            e2e_latencies,
             chain_hash: Some(prev_hash),
         });
     }
@@ -805,8 +937,7 @@ pub async fn run(
         latency_tables: &LiveLatencyTables,
         write_sample: Option<&BenchWriteSample>,
         read_sample: Option<&BenchReadSample>,
-        ack_latency_stats: &StreamingLatencyStats,
-        e2e_latency_stats: &StreamingLatencyStats,
+        correlator: &LatencyCorrelator,
     ) {
         if let Some(sample) = write_sample {
             update_bench_bar(write_bar, "Write".bold().blue(), sample);
@@ -814,44 +945,58 @@ pub async fn run(
         if let Some(sample) = read_sample {
             update_bench_bar(read_bar, "Read".bold().green(), sample);
         }
-        let ack_snapshot = ack_latency_stats.snapshot();
-        let e2e_snapshot = e2e_latency_stats.snapshot();
+        let ack_snapshot = correlator.ack_snapshot();
+        let e2e_snapshot = correlator.e2e_snapshot();
         latency_tables.update(ack_snapshot.as_ref(), e2e_snapshot.as_ref());
     }
 
     let mut write_sample: Option<BenchWriteSample> = None;
     let mut read_sample: Option<BenchReadSample> = None;
-    let mut ack_latency_stats = StreamingLatencyStats::default();
-    let mut e2e_latency_stats = StreamingLatencyStats::default();
+    let mut correlator = LatencyCorrelator::default();
     let mut write_chain_hash: Option<u64> = None;
     let mut read_chain_hash: Option<u64> = None;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let write_done_records = Arc::new(AtomicU64::new(WRITE_DONE_SENTINEL));
-    let write_stream = bench_write(
-        stream.clone(),
-        record_size,
-        target_mibps,
-        linger,
-        stop.clone(),
-        write_done_records.clone(),
-        bench_start,
-    );
-    let read_stream = bench_read(
-        stream.clone(),
-        record_size,
-        write_done_records.clone(),
-        bench_start,
-    );
 
     enum BenchEvent {
         Write(Result<BenchWriteSample, CliError>),
         Read(Result<BenchReadSample, CliError>),
+        AppendTiming(AppendTimingEvent),
+        ReadTiming(ReadTimingEvent),
         WriteDone,
         ReadDone,
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (write_done_tx, write_done_rx) = watch::channel(None);
+
+    let observed_write_stream = stream.with_timing(
+        TimingConfig::new()
+            .with_on_append({
+                let tx = tx.clone();
+                move |ev| {
+                    let _ = tx.send(BenchEvent::AppendTiming(ev.clone()));
+                }
+            })
+            .without_on_read(),
+    );
+    let observed_read_stream =
+        stream.with_timing(TimingConfig::new().without_on_append().with_on_read({
+            let tx = tx.clone();
+            move |ev| {
+                let _ = tx.send(BenchEvent::ReadTiming(ev.clone()));
+            }
+        }));
+
+    let write_stream = bench_write(
+        observed_write_stream,
+        record_size,
+        target_mibps,
+        linger,
+        stop_rx,
+        write_done_tx,
+    );
+    let read_stream = bench_read(observed_read_stream, record_size, write_done_rx);
+
     let write_tx = tx.clone();
     let write_handle = tokio::spawn(async move {
         let mut write_stream = std::pin::pin!(write_stream);
@@ -875,6 +1020,7 @@ pub async fn run(
     drop(tx);
 
     let deadline = bench_start + duration;
+    let mut stop_sent = false;
     let mut write_done = false;
     let mut read_done = false;
     let mut interrupted = false;
@@ -893,24 +1039,29 @@ pub async fn run(
                     &latency_tables,
                     write_sample.as_ref(),
                     read_sample.as_ref(),
-                    &ack_latency_stats,
-                    &e2e_latency_stats,
+                    &correlator,
                 );
             }
-            _ = tokio::time::sleep_until(deadline), if !stop.load(Ordering::Relaxed) => {
-                stop.store(true, Ordering::Relaxed);
+            _ = tokio::time::sleep_until(deadline), if !stop_sent => {
+                stop_sent = true;
+                let _ = stop_tx.send(true);
             }
             _ = tokio::signal::ctrl_c() => {
                 interrupted = true;
-                stop.store(true, Ordering::Relaxed);
+                let _ = stop_tx.send(true);
                 write_handle.abort();
                 read_handle.abort();
                 break;
             }
             event = rx.recv() => {
                 match event {
+                    Some(BenchEvent::AppendTiming(ev)) => {
+                        correlator.on_append(&ev);
+                    }
+                    Some(BenchEvent::ReadTiming(ev)) => {
+                        correlator.on_read(&ev);
+                    }
                     Some(BenchEvent::Write(Ok(sample))) => {
-                        ack_latency_stats.extend(sample.ack_latencies.iter().copied());
                         if let Some(hash) = sample.chain_hash {
                             write_chain_hash = Some(hash);
                         }
@@ -921,7 +1072,7 @@ pub async fn run(
                             &[&write_bar, &read_bar, &latency_gap],
                             &latency_tables,
                         );
-                        stop.store(true, Ordering::Relaxed);
+                        let _ = stop_tx.send(true);
                         write_handle.abort();
                         read_handle.abort();
                         return Err(e);
@@ -930,7 +1081,6 @@ pub async fn run(
                         write_done = true;
                     }
                     Some(BenchEvent::Read(Ok(sample))) => {
-                        e2e_latency_stats.extend(sample.e2e_latencies.iter().copied());
                         if let Some(hash) = sample.chain_hash {
                             read_chain_hash = Some(hash);
                         }
@@ -941,7 +1091,7 @@ pub async fn run(
                             &[&write_bar, &read_bar, &latency_gap],
                             &latency_tables,
                         );
-                        stop.store(true, Ordering::Relaxed);
+                        let _ = stop_tx.send(true);
                         write_handle.abort();
                         read_handle.abort();
                         return Err(e);
@@ -958,6 +1108,27 @@ pub async fn run(
 
     let _ = write_handle.await;
     let _ = read_handle.await;
+
+    // Drain any buffered events emitted right before Ctrl+C cancellation.
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            BenchEvent::AppendTiming(ev) => correlator.on_append(&ev),
+            BenchEvent::ReadTiming(ev) => correlator.on_read(&ev),
+            BenchEvent::Write(Ok(sample)) => {
+                if let Some(hash) = sample.chain_hash {
+                    write_chain_hash = Some(hash);
+                }
+                write_sample = Some(sample);
+            }
+            BenchEvent::Read(Ok(sample)) => {
+                if let Some(hash) = sample.chain_hash {
+                    read_chain_hash = Some(hash);
+                }
+                read_sample = Some(sample);
+            }
+            _ => {}
+        }
+    }
 
     finish_live_bars(&[&write_bar, &read_bar, &latency_gap], &latency_tables);
 
@@ -993,8 +1164,8 @@ pub async fn run(
         );
     }
 
-    let ack_latency_snapshot = ack_latency_stats.snapshot();
-    let e2e_latency_snapshot = e2e_latency_stats.snapshot();
+    let ack_latency_snapshot = correlator.ack_snapshot();
+    let e2e_latency_snapshot = correlator.e2e_snapshot();
     if ack_latency_snapshot.is_some() || e2e_latency_snapshot.is_some() {
         eprintln!();
         print_latency_stats(
@@ -1039,7 +1210,10 @@ pub async fn run(
     );
     let mut catchup_sample: Option<BenchReadSample> = None;
     let mut catchup_chain_hash: Option<u64> = None;
-    let catchup_stream = bench_read_catchup(stream.clone(), record_size, bench_start);
+    let catchup_stream = bench_read_catchup(
+        stream.with_timing(TimingConfig::new().without_on_append().without_on_read()),
+        record_size,
+    );
     let mut catchup_stream = std::pin::pin!(catchup_stream);
     let catchup_timeout = Duration::from_secs(300);
     let catchup_deadline = tokio::time::Instant::now() + catchup_timeout;
@@ -1122,8 +1296,8 @@ pub async fn run(
 }
 
 fn print_latency_stats(
-    ack: Option<&LiveLatencySnapshot>,
-    e2e: Option<&LiveLatencySnapshot>,
+    ack: Option<&LatencyPairSnapshot>,
+    e2e: Option<&LatencyPairSnapshot>,
     layout: LatencyTableLayout,
 ) {
     for line in format_latency_tables(ack, e2e, layout, true) {
@@ -1135,7 +1309,16 @@ fn print_latency_stats(
 mod tests {
     use std::time::Duration;
 
-    use super::{LatencyTableLayout, StreamingLatencyStats, format_latency_tables};
+    use s2_sdk::types::{
+        AppendAck, AppendTimingEvent, BasinName, ReadTimingEvent, RecordTiming, StreamName,
+        StreamPosition,
+    };
+    use tokio::time::Instant;
+
+    use super::{
+        LatencyCorrelator, LatencyPairSnapshot, LatencyTableLayout, StreamingLatencyStats,
+        format_latency_tables,
+    };
 
     #[test]
     fn streaming_latency_stats_tracks_percentiles() {
@@ -1153,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_latency_stats_counts_duplicate_samples() {
+    fn streaming_latency_stats_counts_duplicate_samples_and_clamps_single_subbucket() {
         let mut stats = StreamingLatencyStats::default();
         stats.extend([
             Duration::from_millis(1),
@@ -1168,17 +1351,162 @@ mod tests {
         assert_eq!(snapshot.stats.p50, Duration::from_millis(5));
         assert_eq!(snapshot.stats.p90, Duration::from_millis(10));
         assert_eq!(snapshot.stats.p99, Duration::from_millis(10));
+
+        // Exact min/max and clamped percentiles on a single sub-bucket sample.
+        let mut single = StreamingLatencyStats::default();
+        let exact = Duration::from_nanos(1_234_567);
+        single.record(exact);
+        let snap = single.snapshot().expect("single snapshot");
+        assert_eq!(snap.stats.min, exact);
+        assert_eq!(snap.stats.p50, exact);
+        assert_eq!(snap.stats.p90, exact);
+        assert_eq!(snap.stats.p99, exact);
+        assert_eq!(snap.stats.max, exact);
+    }
+
+    #[test]
+    fn latency_correlator_handles_both_orders_and_split_batches() {
+        let t0 = Instant::now();
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream: StreamName = "bench/test".parse().unwrap();
+
+        let mut corr = LatencyCorrelator::default();
+
+        // Batch 1 (seqs 0..2): read arrives BEFORE append ack (received_at < acked_at), split
+        // across two single-record read batches.
+        let r0 = ReadTimingEvent::new(
+            "read_batch_session",
+            basin.clone(),
+            stream.clone(),
+            0,
+            1,
+            128,
+            t0 + Duration::from_millis(15),
+        );
+        let r1 = ReadTimingEvent::new(
+            "read_batch_session",
+            basin.clone(),
+            stream.clone(),
+            1,
+            1,
+            128,
+            t0 + Duration::from_millis(18),
+        );
+        corr.on_read(&r0);
+        corr.on_read(&r1);
+        assert!(corr.ack_snapshot().is_none());
+        assert!(corr.e2e_snapshot().is_none());
+
+        let a0 = AppendTimingEvent::new(
+            "producer",
+            basin.clone(),
+            stream.clone(),
+            AppendAck::new(
+                StreamPosition::new(0, 1),
+                StreamPosition::new(2, 1),
+                StreamPosition::new(2, 1),
+            ),
+            256,
+            2,
+            t0,
+        )
+        .with_submitted_at(t0 + Duration::from_millis(5))
+        .with_accepted_at(t0 + Duration::from_millis(5))
+        .with_first_sent_at(t0 + Duration::from_millis(5))
+        .with_sent_at(t0 + Duration::from_millis(5))
+        .with_acked_at(t0 + Duration::from_millis(20))
+        .with_records([
+            RecordTiming::new(0, t0, t0),
+            RecordTiming::new(
+                1,
+                t0 + Duration::from_millis(2),
+                t0 + Duration::from_millis(2),
+            ),
+        ]);
+        corr.on_append(&a0);
+
+        // Batch 2 (seq 2): append ack arrives BEFORE read.
+        let a1 = AppendTimingEvent::new(
+            "producer",
+            basin.clone(),
+            stream.clone(),
+            AppendAck::new(
+                StreamPosition::new(2, 2),
+                StreamPosition::new(3, 2),
+                StreamPosition::new(3, 2),
+            ),
+            128,
+            1,
+            t0 + Duration::from_millis(30),
+        )
+        .with_submitted_at(t0 + Duration::from_millis(30))
+        .with_accepted_at(t0 + Duration::from_millis(30))
+        .with_first_sent_at(t0 + Duration::from_millis(30))
+        .with_sent_at(t0 + Duration::from_millis(30))
+        .with_acked_at(t0 + Duration::from_millis(40))
+        .with_records([RecordTiming::new(
+            2,
+            t0 + Duration::from_millis(26),
+            t0 + Duration::from_millis(26),
+        )]);
+        corr.on_append(&a1);
+
+        let r2 = ReadTimingEvent::new(
+            "read_batch_session",
+            basin,
+            stream,
+            2,
+            1,
+            128,
+            t0 + Duration::from_millis(42),
+        );
+        corr.on_read(&r2);
+
+        assert!(corr.pending_appends.is_empty());
+        assert!(corr.pending_reads.is_empty());
+
+        let ack = corr.ack_snapshot().expect("ack stats");
+        assert_eq!(ack.total.count, 3);
+        assert_eq!(ack.wire.count, 3);
+        // Ack total: [20ms, 18ms, 14ms] -> min 14ms, max 20ms.
+        assert_eq!(ack.total.stats.min, Duration::from_millis(14));
+        assert_eq!(ack.total.stats.max, Duration::from_millis(20));
+        // Ack wire: [15ms, 15ms, 10ms] -> min 10ms, p50 15ms, max 15ms.
+        assert_eq!(ack.wire.stats.min, Duration::from_millis(10));
+        assert_eq!(ack.wire.stats.p50, Duration::from_millis(15));
+        assert_eq!(ack.wire.stats.max, Duration::from_millis(15));
+
+        let e2e = corr.e2e_snapshot().expect("e2e stats");
+        assert_eq!(e2e.total.count, 3);
+        assert_eq!(e2e.wire.count, 3);
+        // E2E total: [15ms, 16ms, 16ms] -> min 15ms, max 16ms.
+        assert_eq!(e2e.total.stats.min, Duration::from_millis(15));
+        assert_eq!(e2e.total.stats.max, Duration::from_millis(16));
+        // E2E wire: [10ms, 13ms, 12ms] -> min 10ms, p50 12ms, max 13ms.
+        assert_eq!(e2e.wire.stats.min, Duration::from_millis(10));
+        assert_eq!(e2e.wire.stats.p50, Duration::from_millis(12));
+        assert_eq!(e2e.wire.stats.max, Duration::from_millis(13));
     }
 
     #[test]
     fn latency_tables_can_render_side_by_side() {
-        let mut ack_stats = StreamingLatencyStats::default();
-        ack_stats.extend((1..=10).map(Duration::from_millis));
-        let ack = ack_stats.snapshot().expect("ack stats available");
+        let mut ack_total = StreamingLatencyStats::default();
+        ack_total.extend((1..=10).map(Duration::from_millis));
+        let mut ack_wire = StreamingLatencyStats::default();
+        ack_wire.extend((1..=10).map(|ms| Duration::from_micros(ms * 500)));
+        let ack = LatencyPairSnapshot {
+            total: ack_total.snapshot().expect("ack total"),
+            wire: ack_wire.snapshot().expect("ack wire"),
+        };
 
-        let mut e2e_stats = StreamingLatencyStats::default();
-        e2e_stats.extend((11..=20).map(Duration::from_millis));
-        let e2e = e2e_stats.snapshot().expect("e2e stats available");
+        let mut e2e_total = StreamingLatencyStats::default();
+        e2e_total.extend((11..=20).map(Duration::from_millis));
+        let mut e2e_wire = StreamingLatencyStats::default();
+        e2e_wire.extend((6..=15).map(Duration::from_millis));
+        let e2e = LatencyPairSnapshot {
+            total: e2e_total.snapshot().expect("e2e total"),
+            wire: e2e_wire.snapshot().expect("e2e wire"),
+        };
 
         let lines = format_latency_tables(
             Some(&ack),
@@ -1187,11 +1515,14 @@ mod tests {
             false,
         );
 
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
         assert!(lines[0].contains("Ack Latency Statistics (n=10)"));
         assert!(lines[0].contains("End-to-End Latency Statistics (n=10)"));
-        assert!(lines[1].contains("min"));
-        assert!(lines[1].contains("1.00ms"));
-        assert!(lines[1].contains("11.00ms"));
+        assert!(lines[1].contains("total") && lines[1].contains("wire"));
+        assert!(lines[2].contains("min"));
+        assert!(lines[2].contains("1.00ms"));
+        assert!(lines[2].contains("500.0us"));
+        assert!(lines[2].contains("11.00ms"));
+        assert!(lines[2].contains("6.00ms"));
     }
 }

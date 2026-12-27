@@ -1089,11 +1089,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
             let mut stream_config = SdkStreamConfig::new()
                 .with_retention_policy(RetentionPolicy::AgeSecs(3600))
                 .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(60))
-                .with_timestamping(
-                    TimestampingConfig::new()
-                        .with_mode(TimestampingMode::ClientRequire)
-                        .with_uncapped(true),
-                );
+                .with_timestamping(TimestampingConfig::new().with_mode(TimestampingMode::Arrival));
             if let Some(storage_class) = args.storage_class {
                 stream_config = stream_config.with_storage_class(storage_class);
             }
