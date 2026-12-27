@@ -2,6 +2,7 @@ use std::{fmt, ops::Range, sync::Arc};
 
 use tokio::time::Instant;
 
+use super::run_callback_isolated;
 use crate::types::{AppendAck, BasinName, ReadBatch, SequencedRecord, StreamName};
 
 /// Per-record monotonic instants captured on a [`Producer`](crate::producer::Producer).
@@ -19,7 +20,7 @@ pub struct RecordTiming {
     /// [`RecordPermit::submit`](crate::producer::RecordPermit::submit) was called.
     pub submitted_at: Instant,
     /// Monotonic instant when the record was accepted after `max_unacked_bytes` capacity was
-    /// granted (equal to `submitted_at` when uncontested or submitted via
+    /// granted (equal to `submitted_at` for
     /// [`RecordPermit::submit`](crate::producer::RecordPermit::submit)).
     pub accepted_at: Instant,
 }
@@ -65,6 +66,93 @@ pub struct AppendTimingEvent {
 }
 
 impl AppendTimingEvent {
+    /// Construct an [`AppendTimingEvent`] with all lifecycle instants initialized to `at`,
+    /// `send_attempts == 1`, and `records == None`.
+    ///
+    /// Chain [`with_submitted_at`](Self::with_submitted_at),
+    /// [`with_accepted_at`](Self::with_accepted_at),
+    /// [`with_first_sent_at`](Self::with_first_sent_at),
+    /// [`with_sent_at`](Self::with_sent_at), [`with_acked_at`](Self::with_acked_at),
+    /// [`with_send_attempts`](Self::with_send_attempts), and
+    /// [`with_records`](Self::with_records) as needed.
+    ///
+    /// This is intended for building fixtures in downstream tests.
+    #[must_use]
+    pub fn new(
+        operation: &'static str,
+        basin: BasinName,
+        stream: StreamName,
+        ack: AppendAck,
+        metered_bytes: usize,
+        num_records: usize,
+        at: Instant,
+    ) -> Self {
+        Self {
+            operation,
+            basin,
+            stream,
+            ack,
+            metered_bytes,
+            num_records,
+            submitted_at: at,
+            accepted_at: at,
+            first_sent_at: at,
+            sent_at: at,
+            acked_at: at,
+            send_attempts: 1,
+            records: None,
+        }
+    }
+
+    /// Override `submitted_at` on this timing event fixture.
+    #[must_use]
+    pub fn with_submitted_at(mut self, submitted_at: Instant) -> Self {
+        self.submitted_at = submitted_at;
+        self
+    }
+
+    /// Override `accepted_at` on this timing event fixture.
+    #[must_use]
+    pub fn with_accepted_at(mut self, accepted_at: Instant) -> Self {
+        self.accepted_at = accepted_at;
+        self
+    }
+
+    /// Override `first_sent_at` on this timing event fixture.
+    #[must_use]
+    pub fn with_first_sent_at(mut self, first_sent_at: Instant) -> Self {
+        self.first_sent_at = first_sent_at;
+        self
+    }
+
+    /// Override `sent_at` on this timing event fixture.
+    #[must_use]
+    pub fn with_sent_at(mut self, sent_at: Instant) -> Self {
+        self.sent_at = sent_at;
+        self
+    }
+
+    /// Override `acked_at` on this timing event fixture.
+    #[must_use]
+    pub fn with_acked_at(mut self, acked_at: Instant) -> Self {
+        self.acked_at = acked_at;
+        self
+    }
+
+    /// Override `send_attempts` on this timing event fixture.
+    #[must_use]
+    pub fn with_send_attempts(mut self, send_attempts: u32) -> Self {
+        self.send_attempts = send_attempts;
+        self
+    }
+
+    /// Attach per-record timings (for `operation == "producer"`) to this timing event fixture.
+    #[must_use]
+    pub fn with_records(mut self, records: impl Into<Arc<[RecordTiming]>>) -> Self {
+        self.records = Some(records.into());
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         operation: &'static str,
@@ -219,29 +307,27 @@ impl fmt::Debug for AppendTimingEvent {
 
 #[derive(Debug, Clone)]
 enum SeqNumRanges {
-    Single(Range<u64>),
-    Many(Arc<[Range<u64>]>),
+    Single(Range<u128>),
+    Many(Arc<[Range<u128>]>),
 }
 
 impl SeqNumRanges {
     fn from_records(records: &[SequencedRecord]) -> Self {
-        let mut iter = records.iter().map(|r| r.seq_num);
+        let mut iter = records.iter().map(|r| u128::from(r.seq_num));
         let Some(first) = iter.next() else {
             return Self::Many(Arc::from([]));
         };
         let mut start = first;
-        let mut end = first.saturating_add(1);
-        let mut ranges: Option<Vec<Range<u64>>> = None;
+        let mut end = first + 1;
+        let mut ranges: Option<Vec<Range<u128>>> = None;
         for seq in iter {
-            if seq == end
-                && let Some(next_end) = seq.checked_add(1)
-            {
-                end = next_end;
+            if seq == end {
+                end += 1;
             } else {
                 let vec = ranges.get_or_insert_with(|| Vec::with_capacity(2));
                 vec.push(start..end);
                 start = seq;
-                end = seq.saturating_add(1);
+                end = seq + 1;
             }
         }
         match ranges {
@@ -253,7 +339,22 @@ impl SeqNumRanges {
         }
     }
 
-    fn as_slice(&self) -> &[Range<u64>] {
+    fn from_ranges(ranges: impl IntoIterator<Item = Range<u128>>) -> Self {
+        let mut iter = ranges.into_iter();
+        let Some(first) = iter.next() else {
+            return Self::Many(Arc::from([]));
+        };
+        let Some(second) = iter.next() else {
+            return Self::Single(first);
+        };
+        let mut vec = Vec::with_capacity(2 + iter.size_hint().0);
+        vec.push(first);
+        vec.push(second);
+        vec.extend(iter);
+        Self::Many(Arc::from(vec))
+    }
+
+    fn as_slice(&self) -> &[Range<u128>] {
         match self {
             Self::Single(single) => std::slice::from_ref(single),
             Self::Many(many) => many,
@@ -289,6 +390,55 @@ pub struct ReadTimingEvent {
 }
 
 impl ReadTimingEvent {
+    /// Construct a [`ReadTimingEvent`] covering the contiguous half-open range
+    /// `start_seq_num..(start_seq_num + num_records)` with `attempt == 1`.
+    ///
+    /// Chain [`with_seq_num_ranges`](Self::with_seq_num_ranges) and
+    /// [`with_attempt`](Self::with_attempt) as needed.
+    ///
+    /// This is intended for building fixtures in downstream tests.
+    #[must_use]
+    pub fn new(
+        operation: &'static str,
+        basin: BasinName,
+        stream: StreamName,
+        start_seq_num: u64,
+        num_records: usize,
+        metered_bytes: usize,
+        received_at: Instant,
+    ) -> Self {
+        let seq_num_ranges = if num_records == 0 {
+            SeqNumRanges::Many(Arc::from([]))
+        } else {
+            let start = u128::from(start_seq_num);
+            SeqNumRanges::Single(start..(start + num_records as u128))
+        };
+        Self {
+            operation,
+            basin,
+            stream,
+            seq_num_ranges,
+            num_records,
+            metered_bytes,
+            attempt: 1,
+            received_at,
+        }
+    }
+
+    /// Override `seq_num_ranges` (for sparse batches) on this timing event fixture.
+    #[must_use]
+    pub fn with_seq_num_ranges(mut self, ranges: impl IntoIterator<Item = Range<u128>>) -> Self {
+        self.seq_num_ranges = SeqNumRanges::from_ranges(ranges);
+        self
+    }
+
+    /// Override `attempt` on this timing event fixture.
+    #[must_use]
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
     pub(crate) fn from_batch(
         operation: &'static str,
         basin: BasinName,
@@ -331,14 +481,21 @@ impl ReadTimingEvent {
 
     /// Ordered, maximal contiguous half-open `[start, end)` ranges covering the sequence numbers
     /// delivered in this batch (normally a single range).
+    ///
+    /// Endpoints use `u128` so an exclusive upper bound remains representable even if a unary
+    /// [`S2Stream::read`](crate::S2Stream::read) returns a record with `seq_num == u64::MAX`.
+    /// Use [`seq_nums`](Self::seq_nums) to iterate delivered sequence numbers directly as `u64`.
     #[must_use]
-    pub fn seq_num_ranges(&self) -> &[Range<u64>] {
+    pub fn seq_num_ranges(&self) -> &[Range<u128>] {
         self.seq_num_ranges.as_slice()
     }
 
-    /// Iterate over every sequence number delivered in this batch in order.
+    /// Iterate over every sequence number delivered in this batch in order as `u64`.
     pub fn seq_nums(&self) -> impl Iterator<Item = u64> + '_ {
-        self.seq_num_ranges().iter().flat_map(Clone::clone)
+        self.seq_num_ranges()
+            .iter()
+            .flat_map(Clone::clone)
+            .filter_map(|seq| u64::try_from(seq).ok())
     }
 
     /// Number of records in the batch (`>= 1`).
@@ -439,7 +596,7 @@ impl<F: ?Sized> CallbackSlot<F> {
 /// Callbacks left unset inherit from the parent handle, setting a callback replaces (never
 /// chains) any inherited callback, and [`without_on_append`](Self::without_on_append) /
 /// [`without_on_read`](Self::without_on_read) suppress an inherited callback without reading
-/// timing clocks.
+/// timing clocks or allocating per-batch timing state.
 #[derive(Default, Clone)]
 #[must_use]
 pub struct TimingConfig {
@@ -472,9 +629,11 @@ impl TimingConfig {
     /// callbacks run inline and serially in acknowledgement order after committing session state
     /// and before settling tickets, `flush()`, or `close()`, with no internal SDK locks held.
     /// Callbacks should remain fast and non-blocking:
-    /// - Inspecting `state()` or initiating `abort()` / [`S2::close`](crate::S2::close) is safe and
-    ///   cannot undo the committed acknowledgement; blocking on `close()`, `flush()`, or a ticket
-    ///   would deadlock the session worker.
+    /// - Inspecting `state()` or calling `abort()` / [`S2::close`](crate::S2::close) is safe and
+    ///   cannot undo the committed acknowledgement. Because `close()` returns a lazy future, to
+    ///   initiate graceful close from inside a callback without deadlocking the session worker,
+    ///   spawn it on a task or poll it once non-blockingly (`now_or_never()`) rather than awaiting
+    ///   completion inline; blocking on `close()`, `flush()`, or a ticket would deadlock.
     /// - Never invoked for failed or aborted appends.
     /// - Unwinding panics are caught and ignored (logged at `debug` level; the process panic hook
     ///   still runs before unwinding is caught, and panics cannot be caught under `panic =
@@ -489,7 +648,8 @@ impl TimingConfig {
         }
     }
 
-    /// Suppress any inherited append timing callback on a derived handle without timing overhead.
+    /// Suppress any inherited append timing callback on a derived handle without reading timing
+    /// clocks or allocating per-batch timing state.
     pub fn without_on_append(self) -> Self {
         Self {
             on_append: CallbackSlot::Disabled,
@@ -514,7 +674,8 @@ impl TimingConfig {
         }
     }
 
-    /// Suppress any inherited read timing callback on a derived handle without timing overhead.
+    /// Suppress any inherited read timing callback on a derived handle without reading timing
+    /// clocks.
     pub fn without_on_read(self) -> Self {
         Self {
             on_read: CallbackSlot::Disabled,
@@ -547,7 +708,7 @@ impl TimingConfig {
             return;
         };
         let event = make_event();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&event))).is_err() {
+        if run_callback_isolated(|| callback(&event)) {
             tracing::debug!(
                 op = event.operation(),
                 basin = %event.basin(),
@@ -566,7 +727,7 @@ impl TimingConfig {
 }
 
 pub(crate) fn invoke_on_read(callback: &OnReadCallback, event: &ReadTimingEvent) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event))).is_err() {
+    if run_callback_isolated(|| callback(event)) {
         tracing::debug!(
             op = event.operation(),
             basin = %event.basin(),
@@ -655,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn seq_num_ranges_coalesce_contiguous_and_preserve_gaps() {
+    fn seq_num_ranges_coalesce_contiguous_preserve_gaps_and_handle_u64_max() {
         let make = |seqs: &[u64]| -> Vec<SequencedRecord> {
             seqs.iter()
                 .map(|&seq_num| SequencedRecord::new(seq_num, "", Vec::<Header>::new(), 1))
@@ -672,18 +833,76 @@ mod tests {
         assert_eq!(sparse_b.as_slice(), &[10..12, 13..14]);
         assert_ne!(sparse_a, sparse_b);
 
-        let batch = ReadBatch::new(make(&[10, 12, 13]), Some(StreamPosition::new(14, 1)));
-        let ev = ReadTimingEvent::from_batch(
+        // Unary reads can observe `u64::MAX` without overflow or empty ranges.
+        let max_single = ReadBatch::new(make(&[u64::MAX]), None);
+        let ev_max_single = ReadTimingEvent::from_batch(
             "read",
             "test-basin".parse().unwrap(),
             "test-stream".parse().unwrap(),
-            &batch,
-            batch.metered_bytes(),
+            &max_single,
+            max_single.metered_bytes(),
             1,
             Instant::now(),
         );
-        assert_eq!(ev.seq_num_ranges(), &[10..11, 12..14]);
-        assert_eq!(ev.seq_nums().collect::<Vec<_>>(), vec![10, 12, 13]);
+        let max_u128 = u128::from(u64::MAX);
+        assert_eq!(
+            ev_max_single.seq_num_ranges(),
+            std::slice::from_ref(&(max_u128..(max_u128 + 1)))
+        );
+        assert_eq!(ev_max_single.num_records(), 1);
+        assert_eq!(ev_max_single.seq_nums().collect::<Vec<_>>(), vec![u64::MAX]);
+
+        let max_pair = ReadBatch::new(make(&[u64::MAX - 1, u64::MAX]), None);
+        let ev_max_pair = ReadTimingEvent::from_batch(
+            "read",
+            "test-basin".parse().unwrap(),
+            "test-stream".parse().unwrap(),
+            &max_pair,
+            max_pair.metered_bytes(),
+            1,
+            Instant::now(),
+        );
+        assert_eq!(
+            ev_max_pair.seq_num_ranges(),
+            std::slice::from_ref(&((max_u128 - 1)..(max_u128 + 1)))
+        );
+        assert_eq!(ev_max_pair.num_records(), 2);
+        assert_eq!(
+            ev_max_pair.seq_nums().collect::<Vec<_>>(),
+            vec![u64::MAX - 1, u64::MAX]
+        );
+    }
+
+    #[test]
+    fn timing_event_fixture_constructors_and_panic_on_drop_isolation() {
+        let now = Instant::now();
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream: StreamName = "test-stream".parse().unwrap();
+        let ack = AppendAck::new(
+            StreamPosition::new(5, 100),
+            StreamPosition::new(6, 100),
+            StreamPosition::new(6, 100),
+        );
+        let a_ev =
+            AppendTimingEvent::new("producer", basin.clone(), stream.clone(), ack, 12, 1, now)
+                .with_send_attempts(2)
+                .with_records([RecordTiming::new(5, now, now)]);
+        assert_eq!(a_ev.send_attempts(), 2);
+        assert_eq!(a_ev.records().unwrap().len(), 1);
+
+        let r_ev = ReadTimingEvent::new("read_session", basin, stream, 10, 3, 42, now)
+            .with_seq_num_ranges([10..11, 12..14])
+            .with_attempt(3);
+        assert_eq!(r_ev.attempt(), 3);
+        assert_eq!(r_ev.seq_nums().collect::<Vec<_>>(), vec![10, 12, 13]);
+
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("destructor boom");
+            }
+        }
+        assert!(run_callback_isolated(|| std::panic::panic_any(PanicOnDrop)));
     }
 
     #[test]

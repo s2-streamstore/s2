@@ -845,6 +845,10 @@ impl SessionShared {
         &self.context
     }
 
+    pub(crate) fn capture_submit_instant(&self) -> Option<Instant> {
+        self.has_on_append.then(Instant::now)
+    }
+
     /// Acquire `state`, lazily folding a parent `S2::close()` (`C12`) into `Phase::Sealed` so
     /// every reader and mutator observes one authoritative `state.phase` (every waiter already
     /// listens on `abort_token.cancelled()`, `PermitWaiter` holds no `Waker`s, and any detached
@@ -1001,8 +1005,7 @@ impl SessionShared {
 
     /// Acquire `bytes` of FIFO capacity (`A4a`, `A4c`, `E6`) and run `on_grant` atomically under
     /// the same `SessionShared::state` lock once capacity is available — both on the uncontested
-    /// fast path (`waited == false`) and when woken at the head of the waiter queue
-    /// (`waited == true`).
+    /// fast path and when woken at the head of the waiter queue.
     ///
     /// `on_grant` must only debit `bytes` (via `state.permits.debit` or `take_permit`) when it
     /// succeeds; on error (e.g. `match_seq` overflow), capacity stays untouched and the next
@@ -1010,7 +1013,7 @@ impl SessionShared {
     async fn acquire_capacity<T>(
         self: &Arc<Self>,
         bytes: usize,
-        mut on_grant: impl FnMut(&mut SessionMutexState, &mut PostLock, bool) -> Result<T, AppendError>,
+        mut on_grant: impl FnMut(&mut SessionMutexState, &mut PostLock) -> Result<T, AppendError>,
     ) -> Result<T, AppendError> {
         enum FastOutcome<T> {
             Granted(T),
@@ -1039,7 +1042,7 @@ impl SessionShared {
                     _ => None,
                 };
                 let avail_before = state.permits.available_bytes;
-                let res = on_grant(state, post, false);
+                let res = on_grant(state, post);
                 debug_assert_eq!(
                     state.permits.available_bytes,
                     if res.is_ok() {
@@ -1108,7 +1111,7 @@ impl SessionShared {
                 if state.permits.pop_eligible_waiter(waiter_id) {
                     guard.waiter_id = None;
                     let avail_before = state.permits.available_bytes;
-                    let res = on_grant(state, post, true);
+                    let res = on_grant(state, post);
                     debug_assert_eq!(
                         state.permits.available_bytes,
                         if res.is_ok() {
@@ -1137,19 +1140,16 @@ impl SessionShared {
     async fn submit_batch(
         self: &Arc<Self>,
         input: AppendInput,
+        submitted_at: Option<Instant>,
     ) -> Result<BatchTicket, AppendError> {
         let bytes = input.metered_bytes();
-        let submitted_at = self.has_on_append.then(Instant::now);
         // Keep `input` outside lock closures so error/cancel drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
         let mut input = Some(input);
         let slot = self
-            .acquire_capacity(bytes, |state, post, waited| {
+            .acquire_capacity(bytes, |state, post| {
                 state.permits.debit(bytes);
-                let timing = submitted_at.map(|sub| {
-                    let acc = if waited { Instant::now() } else { sub };
-                    (sub, acc)
-                });
+                let timing = submitted_at.map(|sub| (sub, Instant::now()));
                 Ok(self.push_batch_locked(state, post, &mut input, timing))
             })
             .await?;
@@ -1163,19 +1163,16 @@ impl SessionShared {
         self: &Arc<Self>,
         record: AppendRecord,
         bytes: usize,
+        submitted_at: Option<Instant>,
     ) -> Result<SubmitTicket<RecordAck>, AppendError> {
-        let submitted_at = self.has_on_append.then(Instant::now);
         // Keep `record` outside lock closures so error/cancel drops (including caller-owned
         // `Bytes::from_owner` buffers) run strictly outside `SessionShared::state` (`C11`, `A9`).
         let mut record = Some(record);
         let slot = self
-            .acquire_capacity(bytes, |state, post, waited| {
+            .acquire_capacity(bytes, |state, post| {
                 let match_seq_num = self.claim_match_seq_locked(state)?;
                 state.permits.debit(bytes);
-                let timing = submitted_at.map(|sub| {
-                    let acc = if waited { Instant::now() } else { sub };
-                    (sub, acc)
-                });
+                let timing = submitted_at.map(|sub| (sub, Instant::now()));
                 Ok(self.push_record_locked(state, post, &mut record, bytes, match_seq_num, timing))
             })
             .await?;
@@ -1187,10 +1184,8 @@ impl SessionShared {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<AppendPermit, AppendError> {
-        self.acquire_capacity(bytes, |state, _, _| {
-            Ok(state.permits.take_permit(bytes, self))
-        })
-        .await
+        self.acquire_capacity(bytes, |state, _| Ok(state.permits.take_permit(bytes, self)))
+            .await
     }
 
     pub(crate) async fn flush(&self) -> Result<(), AppendError> {
@@ -1519,11 +1514,12 @@ impl AppendSession {
     ///
     /// Panics if the session was neither constructed nor first used within a Tokio runtime.
     pub async fn submit(&self, input: impl Into<AppendInput>) -> Result<BatchTicket, AppendError> {
+        let submitted_at = self.shared.capture_submit_instant();
         let input = input.into();
         input
             .validate()
             .map_err(|e| self.shared.context.format_validation(e))?;
-        self.shared.submit_batch(input).await
+        self.shared.submit_batch(input, submitted_at).await
     }
 
     /// Reserve capacity for a batch of up to `bytes` metered bytes to be submitted.
@@ -2309,7 +2305,7 @@ impl AppendSessionTask {
         let (queued, acked, session_failure, final_err) = self.shared.with_state(|state, post| {
             let queued = std::mem::take(&mut state.commands);
             let acked = state.acked_count;
-            debug_assert_eq!(state.settled_count, state.acked_count);
+            debug_assert!(state.settled_count <= state.acked_count);
             let (session_failure, final_err) = if state.phase.is_sealed() {
                 (state.terminal_err.clone(), state.terminal_err.clone())
             } else if let Some(err) = failure {
@@ -2625,8 +2621,15 @@ fn on_ack(
     let ack_count = front.ack_count();
     let has_on_append = shared.has_on_append;
     let mut settled = None;
+    let mut acked_at = None;
     let commit = shared
         .try_settle_ack(ack_count, ack.clone(), !has_on_append, |state, post| {
+            // Capture `acked_at` immediately after A1 monotonicity validation, strictly before
+            // releasing capacity or waking any waiters (`A10`).
+            let now = Instant::now();
+            if has_on_append {
+                acked_at = Some(now);
+            }
             let append = inflight_appends
                 .pop_front()
                 .expect("inflight front checked during validation");
@@ -2640,7 +2643,7 @@ fn on_ack(
             }
             settled = Some(append);
             attempt.acked += 1;
-            attempt.phase_since = Instant::now();
+            attempt.phase_since = now;
         })
         .map_err(AttemptExit::error)?;
     let Some(append) = settled else {
@@ -2649,7 +2652,7 @@ fn on_ack(
     };
     if has_on_append {
         if let Some(timing_state) = append.timing {
-            let acked_at = Instant::now();
+            let acked_at = acked_at.expect("acked_at captured on commit");
             timing.notify_append(|| {
                 let records = timing_state.records.map(|recs| {
                     let base = ack.start.seq_num;
@@ -2672,6 +2675,9 @@ fn on_ack(
                 )
             });
         }
+        // Refresh the watchdog / idle clock after `on_append` returns so a slow callback cannot
+        // consume the next batch's `T7c` acknowledgement timeout.
+        attempt.phase_since = Instant::now();
         // Publish ticket outcomes, advance `settled_count`, publish `progress` for `flush()`,
         // then wake ticket wakers strictly after `on_append` returns (`A7`, `A10`).
         let mut wakers = SmallVec::<[Waker; 4]>::new();
@@ -2685,8 +2691,7 @@ fn on_ack(
         }
     }
     drop(append.frame);
-    if matches!(commit, AckCommit::CommittedClosed) || (has_on_append && shared.phase().is_sealed())
-    {
+    if matches!(commit, AckCommit::CommittedClosed) || shared.abort_token.is_cancelled() {
         return Err(AttemptExit::Sealed);
     }
 
@@ -3606,7 +3611,7 @@ mod tests {
         shared.lock().match_seq = MatchSeqState(Some(u64::MAX - 1));
         let (rec0, bytes0, dropped0) = probe_record(&shared, b"hello");
         let _ticket0 = shared
-            .submit_record(rec0, bytes0)
+            .submit_record(rec0, bytes0, None)
             .now_or_never()
             .expect("uncontested submit_record resolves synchronously")
             .expect("first record at u64::MAX - 1 succeeds");
@@ -3618,7 +3623,7 @@ mod tests {
         // caller-owned buffer strictly outside the mutex.
         let (overflow_rec, overflow_bytes, dropped_overflow) = probe_record(&shared, b"overflow");
         let err = shared
-            .submit_record(overflow_rec, overflow_bytes)
+            .submit_record(overflow_rec, overflow_bytes, None)
             .now_or_never()
             .expect("overflow resolves immediately")
             .expect_err("match_seq overflow must fail");
@@ -3649,7 +3654,7 @@ mod tests {
         shared.abort("test");
         let (closed_rec, closed_bytes, dropped_closed) = probe_record(&shared, b"closed");
         let err = shared
-            .submit_record(closed_rec, closed_bytes)
+            .submit_record(closed_rec, closed_bytes, None)
             .now_or_never()
             .expect("closed submit resolves immediately")
             .expect_err("closed submit must fail");
@@ -3679,7 +3684,7 @@ mod tests {
         let (rec_b, bytes_b, dropped_b) = probe_record(&shared, b"second-waiter");
         assert!(bytes_a > 10 && bytes_a + bytes_b <= 50);
 
-        let mut fut_a = pin!(shared.submit_record(rec_a, bytes_a));
+        let mut fut_a = pin!(shared.submit_record(rec_a, bytes_a, None));
         assert!(fut_a.as_mut().now_or_never().is_none(), "A must queue");
 
         // Free capacity before A resumes; newcomer B must still queue behind A and register its
@@ -3693,7 +3698,7 @@ mod tests {
         });
         let waker_b = std::task::Waker::from(probe_waker.clone());
         let mut cx_b = std::task::Context::from_waker(&waker_b);
-        let mut fut_b = pin!(shared.submit_record(rec_b, bytes_b));
+        let mut fut_b = pin!(shared.submit_record(rec_b, bytes_b, None));
         assert!(
             fut_b.as_mut().poll(&mut cx_b).is_pending(),
             "newcomer B must not overtake queued head waiter A"
@@ -3748,7 +3753,7 @@ mod tests {
         shared.lock().match_seq = MatchSeqState(Some(u64::MAX));
         let blocker = shared.reserve(40).await.unwrap();
         let (rec_ov, bytes_ov, dropped_ov) = probe_record(&shared, b"contended-ov");
-        let mut fut_ov = Box::pin(shared.submit_record(rec_ov, bytes_ov));
+        let mut fut_ov = Box::pin(shared.submit_record(rec_ov, bytes_ov, None));
         let mut fut_next = Box::pin(shared.reserve(30));
         assert!(fut_ov.as_mut().now_or_never().is_none());
         assert!(fut_next.as_mut().now_or_never().is_none());
@@ -3777,7 +3782,7 @@ mod tests {
         let blocker = shared.reserve(30).await.unwrap();
         let (rec_cancel, bytes_cancel, dropped_cancel) = probe_record(&shared, b"0123456789012345");
         assert!(bytes_cancel > 20, "must block behind 30-byte blocker");
-        let mut fut_cancel = Box::pin(shared.submit_record(rec_cancel, bytes_cancel));
+        let mut fut_cancel = Box::pin(shared.submit_record(rec_cancel, bytes_cancel, None));
         let mut fut_behind = Box::pin(shared.reserve(20));
         assert!(fut_cancel.as_mut().now_or_never().is_none());
         assert!(fut_behind.as_mut().now_or_never().is_none());
@@ -3802,13 +3807,13 @@ mod tests {
             let shared = test_shared(50);
             let (rec_pending, bytes_pending, dropped_pending) = probe_record(&shared, b"p");
             let _pending_ticket = shared
-                .submit_record(rec_pending, bytes_pending)
+                .submit_record(rec_pending, bytes_pending, None)
                 .now_or_never()
                 .expect("pending record resolves")
                 .expect("pending record accepted");
             let blocker = shared.reserve(50 - bytes_pending).await.unwrap();
             let (rec_q, bytes_q, dropped_q) = probe_record(&shared, b"queued-close");
-            let mut fut_q = Box::pin(shared.submit_record(rec_q, bytes_q));
+            let mut fut_q = Box::pin(shared.submit_record(rec_q, bytes_q, None));
             assert!(fut_q.as_mut().now_or_never().is_none());
             if graceful {
                 shared.start_close();
@@ -3851,7 +3856,7 @@ mod tests {
         let bytes_ba = batch_a.metered_bytes();
         let bytes_bb = batch_b.metered_bytes();
 
-        let mut fut_ba = pin!(shared.submit_batch(batch_a));
+        let mut fut_ba = pin!(shared.submit_batch(batch_a, None));
         assert!(fut_ba.as_mut().now_or_never().is_none());
         // Caller-owned buffer is still live while queued — proving encoding was deferred.
         assert!(!dropped_a.load(Ordering::SeqCst));
@@ -3865,7 +3870,7 @@ mod tests {
         });
         let waker_b = std::task::Waker::from(probe_waker.clone());
         let mut cx_b = std::task::Context::from_waker(&waker_b);
-        let mut fut_bb = pin!(shared.submit_batch(batch_b));
+        let mut fut_bb = pin!(shared.submit_batch(batch_b, None));
         assert!(fut_bb.as_mut().poll(&mut cx_b).is_pending());
         assert!(!dropped_b.load(Ordering::SeqCst));
 
@@ -3896,7 +3901,7 @@ mod tests {
         let (rec_closed, _, dropped_closed) = probe_record(&shared, b"batch-closed");
         let batch_closed = AppendInput::new([rec_closed]);
         let err = shared
-            .submit_batch(batch_closed)
+            .submit_batch(batch_closed, None)
             .now_or_never()
             .expect("closed batch submit resolves immediately")
             .expect_err("closed batch submit must fail");
@@ -3935,7 +3940,7 @@ mod tests {
         }));
         let batch1 = AppendInput::new([rec1]);
         let ticket1 = shared
-            .submit_batch(batch1)
+            .submit_batch(batch1, None)
             .now_or_never()
             .expect("batch 1 resolves")
             .expect("batch 1 accepted");
@@ -3944,7 +3949,7 @@ mod tests {
         let (rec2, _, dropped2) = probe_record(&shared, b"batch-2");
         let batch2 = AppendInput::new([rec2]);
         let ticket2 = shared
-            .submit_batch(batch2)
+            .submit_batch(batch2, None)
             .now_or_never()
             .expect("batch 2 resolves")
             .expect("batch 2 accepted");
@@ -4042,7 +4047,7 @@ mod tests {
 
         let mut task = test_task(shared.clone(), None);
         let mut ticket = shared
-            .submit_batch(batch)
+            .submit_batch(batch, None)
             .now_or_never()
             .expect("queued batch resolves")
             .expect("queued batch accepted");

@@ -922,7 +922,7 @@ impl RetryConfig {
             return;
         };
         let event = make_event();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&event))).is_err() {
+        if super::run_callback_isolated(|| callback(&event)) {
             tracing::debug!(
                 op = event.operation(),
                 attempt = event.attempt(),

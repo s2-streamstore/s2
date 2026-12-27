@@ -67,6 +67,22 @@ pub use s2_common::stream::StreamName;
 pub use self::{
     access::*, config::*, metrics::*, network_policy::*, records::*, resources::*, timing::*,
 };
+/// Run a user callback and isolate both unwinding panics and panic payloads whose `Drop` itself
+/// panics (`T11`, `A10`, `R11`). Returns `true` if the callback panicked.
+pub(crate) fn run_callback_isolated(f: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => false,
+        Err(payload) => {
+            if let Err(nested) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(nested);
+            }
+            true
+        }
+    }
+}
+
 pub(crate) use self::{
     config::AccessToken,
     timing::{AppendTimer, OnReadCallback, invoke_on_read},

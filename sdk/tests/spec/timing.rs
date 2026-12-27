@@ -384,10 +384,6 @@ async fn spec_a10_append_session_ordering_backpressure_permits_handovers_and_ree
     let ticket_slot: Arc<Mutex<Option<BatchTicket>>> = Arc::new(Mutex::new(None));
     let observed_states = Arc::new(Mutex::new(Vec::<(u64, usize, bool)>::new()));
     let ticket_settled_during_cb = Arc::new(AtomicBool::new(false));
-    let cb_gate_enter = Arc::new(Notify::new());
-    let cb_gate_release = Arc::new(Notify::new());
-    let cb_returned = Arc::new(AtomicBool::new(false));
-    let gate_on_seq = Arc::new(AtomicUsize::new(usize::MAX));
 
     let stream = server.stream_with(|cfg| {
         cfg.with_retry(no_retry_config())
@@ -397,10 +393,6 @@ async fn spec_a10_append_session_ordering_backpressure_permits_handovers_and_ree
                 let ticket_slot = ticket_slot.clone();
                 let observed_states = observed_states.clone();
                 let ticket_settled_during_cb = ticket_settled_during_cb.clone();
-                let cb_gate_enter = cb_gate_enter.clone();
-                let cb_gate_release = cb_gate_release.clone();
-                let cb_returned = cb_returned.clone();
-                let gate_on_seq = gate_on_seq.clone();
                 move |ev| {
                     events.lock().unwrap().push(ev.clone());
                     if let Some(sess) = session_slot.lock().unwrap().as_ref() {
@@ -416,14 +408,6 @@ async fn spec_a10_append_session_ordering_backpressure_permits_handovers_and_ree
                         && t.now_or_never().is_some()
                     {
                         ticket_settled_during_cb.store(true, Ordering::SeqCst);
-                    }
-                    if ev.ack().start.seq_num as usize == gate_on_seq.load(Ordering::SeqCst) {
-                        cb_gate_enter.notify_one();
-                        // Block synchronously for a tiny window so a concurrent flush()/close()
-                        // task can run and prove it cannot complete before on_append returns.
-                        std::thread::sleep(Duration::from_millis(35));
-                        cb_returned.store(true, Ordering::SeqCst);
-                        let _ = &cb_gate_release;
                     }
                 }
             }))
@@ -448,7 +432,6 @@ async fn spec_a10_append_session_ordering_backpressure_permits_handovers_and_ree
 
     // Delayed first poll: construct future, sleep 30ms, then start polling (blocked on capacity).
     let mut b1_fut = std::pin::pin!(session.submit(b1));
-    let before_first_poll = Instant::now();
     tokio::time::sleep(Duration::from_millis(30)).await;
     let first_poll_at = Instant::now();
     assert!(futures_util::poll!(b1_fut.as_mut()).is_pending());
@@ -468,41 +451,19 @@ async fn spec_a10_append_session_ordering_backpressure_permits_handovers_and_ree
     let t2 = permit.submit(sample_append_input()).unwrap();
     t2.await.unwrap();
 
-    // Test final ack during Closing: concurrent flush() and close() must NOT return before
-    // on_append finishes, while state() inside on_append already observes status == Closed.
-    gate_on_seq.store(3, Ordering::SeqCst);
+    // Final ack during Closing: state() inside on_append already observes status == Closed.
     let gate3 = Arc::new(Notify::new());
     ack_gates.lock().unwrap().push(gate3.clone());
     let t3 = session.submit(sample_append_input()).await.unwrap();
-    let flush_task = tokio::spawn({
-        let session = session.clone();
-        let cb_returned = cb_returned.clone();
-        async move {
-            session.flush().await.unwrap();
-            assert!(
-                cb_returned.load(Ordering::SeqCst),
-                "A10: flush() must not resolve before on_append returns"
-            );
-        }
-    });
     let close_task = tokio::spawn({
         let session = session.clone();
-        let cb_returned = cb_returned.clone();
-        async move {
-            session.close().await.unwrap();
-            assert!(
-                cb_returned.load(Ordering::SeqCst),
-                "A10: close() must not resolve before on_append returns"
-            );
-        }
+        async move { session.close().await }
     });
-    // Wait until session enters Closing, then release the final ack.
     tokio::time::sleep(Duration::from_millis(15)).await;
     gate3.notify_one();
-    let (flush_res, close_res, ack3) = tokio::join!(flush_task, close_task, t3);
-    flush_res.unwrap();
-    close_res.unwrap();
-    let _ = (ack3.unwrap(), before_first_poll);
+    let (close_res, ack3) = tokio::join!(close_task, t3);
+    close_res.unwrap().unwrap();
+    ack3.unwrap();
 
     assert!(
         !ticket_settled_during_cb.load(Ordering::SeqCst),
@@ -673,6 +634,384 @@ async fn spec_a10_append_session_ordering_backpressure_permits_handovers_and_ree
 }
 
 // ---------------------------------------------------------------------------
+// A10: multi-threaded strict flush/close/ticket ordering & reentrant actions
+// ---------------------------------------------------------------------------
+
+// spec: r1 A10, A7, A8, A9, C12
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
+    // 1. Multi-threaded strict ordering: hold `on_append` on an AtomicBool while concurrent
+    //    `ticket`, `flush()`, and `close()` (both pre-existing AND started *after* callback entry
+    //    while `state().status` is already `Closed`) run on other worker threads. None may finish
+    //    until `on_append` returns.
+    let ack_gate = Arc::new(Notify::new());
+    let server = MockH2Server::start({
+        let ack_gate = ack_gate.clone();
+        move |_conn_id, req, respond| {
+            let ack_gate = ack_gate.clone();
+            async move {
+                let Some(mut tx) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                let mut seq = 0u64;
+                while let Some(input) = read_append_input(&mut body, &mut buf).await {
+                    ack_gate.notified().await;
+                    let end = seq + input.records.len() as u64;
+                    tx.send_ack(seq, end, false, false);
+                    seq = end;
+                }
+            }
+        }
+    })
+    .await;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let stream = server.stream_with(|cfg| {
+        cfg.with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |_| {
+                    entered.store(true, Ordering::Release);
+                    while !release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }))
+    });
+
+    let session = Arc::new(stream.append_session(AppendSessionConfig::new()).unwrap());
+    let ticket = session.submit(sample_append_input()).await.unwrap();
+    let ticket_task = tokio::spawn(ticket);
+    let flush_before = tokio::spawn({
+        let session = session.clone();
+        async move { session.flush().await }
+    });
+    let close_before = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+
+    // Wait for `close_before` to move the session into `Closing`, then release the ack.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !matches!(session.state().status, AppendSessionStatus::Closing) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session did not enter Closing"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    ack_gate.notify_one();
+
+    // Wait on the OS thread until the worker is blocked inside `on_append`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "on_append was never entered"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // While `on_append` is blocked, A9 state already shows the committed ack and `Closed`.
+    let st = session.state();
+    assert_eq!(st.acked_batches, 1);
+    assert_eq!(st.unacked_batches, 0);
+    assert!(matches!(st.status, AppendSessionStatus::Closed));
+
+    // Start a NEW `flush()` and NEW `close()` AFTER callback entry while state is already Closed.
+    let flush_during = tokio::spawn({
+        let session = session.clone();
+        async move { session.flush().await }
+    });
+    let close_during = tokio::spawn({
+        let session = session.clone();
+        async move { session.close().await }
+    });
+
+    // Use OS sleep (the blocked worker thread may own Tokio's timer driver).
+    std::thread::sleep(Duration::from_millis(30));
+
+    assert!(
+        !ticket_task.is_finished(),
+        "A10: ticket must not settle while on_append is running"
+    );
+    assert!(
+        !flush_before.is_finished(),
+        "A10: pre-existing flush() must not finish while on_append is running"
+    );
+    assert!(
+        !close_before.is_finished(),
+        "A10: pre-existing close() must not finish while on_append is running"
+    );
+    assert!(
+        !flush_during.is_finished(),
+        "A10: concurrent flush() started during on_append must not finish early"
+    );
+    assert!(
+        !close_during.is_finished(),
+        "A10: concurrent close() started during on_append must not finish early"
+    );
+
+    release.store(true, Ordering::Release);
+
+    assert_eq!(ticket_task.await.unwrap().unwrap().start.seq_num, 0);
+    flush_before.await.unwrap().unwrap();
+    close_before.await.unwrap().unwrap();
+    flush_during.await.unwrap().unwrap();
+    close_during.await.unwrap().unwrap();
+
+    // 2. Reentrant `S2::close()`, reentrant graceful `session.close().now_or_never()` (idle), and
+    //    reentrant `submit()` + `close().now_or_never()` inside `on_append`.
+    let (basin_name, stream_name) = test_basin_and_stream();
+
+    // 2a. Reentrant `S2::close()` inside `on_append`: batch 0 settles Ok, batch 1 fails,
+    //     on_append fires once.
+    let hold_b1 = Arc::new(Notify::new());
+    let s2_close_server = MockH2Server::start({
+        let hold_b1 = hold_b1.clone();
+        move |_conn_id, req, respond| {
+            let hold_b1 = hold_b1.clone();
+            async move {
+                let Some(mut tx) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                let _ = read_append_input(&mut body, &mut buf).await.unwrap();
+                let _ = read_append_input(&mut body, &mut buf).await.unwrap();
+                tx.send_ack(0, 1, false, false);
+                hold_b1.notified().await;
+            }
+        }
+    })
+    .await;
+
+    let client_slot: Arc<Mutex<Option<S2>>> = Arc::new(Mutex::new(None));
+    let s2_close_hits = Arc::new(AtomicUsize::new(0));
+    let client = s2_close_server.client_with(|cfg| {
+        cfg.with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append({
+                let client_slot = client_slot.clone();
+                let hits = s2_close_hits.clone();
+                move |_| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(c) = client_slot.lock().unwrap().as_ref() {
+                        c.close();
+                    }
+                }
+            }))
+    });
+    *client_slot.lock().unwrap() = Some(client.clone());
+    let sess_c = client
+        .basin(basin_name.clone())
+        .stream(stream_name.clone())
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let tc0 = sess_c.submit(sample_append_input()).await.unwrap();
+    let tc1 = sess_c.submit(sample_append_input()).await.unwrap();
+    assert_eq!(tc0.await.unwrap().start.seq_num, 0);
+    assert!(tc1.await.is_err());
+    assert!(sess_c.close().await.is_err());
+    hold_b1.notify_one();
+    assert_eq!(s2_close_hits.load(Ordering::SeqCst), 1);
+
+    // 2b. Reentrant graceful `close().now_or_never()` on idle session + reentrant
+    //     `submit()` followed by `close().now_or_never()`.
+    let echo_server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let Some(mut tx) = S2sResponder::open(respond) else {
+            return;
+        };
+        let mut body = req.into_body();
+        let mut buf = BytesMut::new();
+        let mut seq = 0u64;
+        while let Some(input) = read_append_input(&mut body, &mut buf).await {
+            let end = seq + input.records.len() as u64;
+            tx.send_ack(seq, end, false, false);
+            seq = end;
+        }
+    })
+    .await;
+
+    // 2b-i: idle `close().now_or_never()` returns None (waits for callback + settlement), then
+    // finishes cleanly and rejects subsequent submits.
+    let idle_sess_slot: Arc<Mutex<Option<Arc<AppendSession>>>> = Arc::new(Mutex::new(None));
+    let idle_close_polled_pending = Arc::new(AtomicBool::new(false));
+    let idle_stream = echo_server.stream_with(|cfg| {
+        cfg.with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append({
+                let slot = idle_sess_slot.clone();
+                let pending = idle_close_polled_pending.clone();
+                move |_| {
+                    if let Some(s) = slot.lock().unwrap().as_ref() {
+                        pending.store(s.close().now_or_never().is_none(), Ordering::SeqCst);
+                    }
+                }
+            }))
+    });
+    let idle_sess = Arc::new(
+        idle_stream
+            .append_session(AppendSessionConfig::new())
+            .unwrap(),
+    );
+    *idle_sess_slot.lock().unwrap() = Some(idle_sess.clone());
+    let ti0 = idle_sess.submit(sample_append_input()).await.unwrap();
+    assert_eq!(ti0.await.unwrap().start.seq_num, 0);
+    assert!(idle_close_polled_pending.load(Ordering::SeqCst));
+    idle_sess.close().await.unwrap();
+    assert!(matches!(
+        idle_sess.submit(sample_append_input()).await,
+        Err(AppendError::SessionClosed(_))
+    ));
+
+    // 2b-ii: reentrant `submit()` + `close().now_or_never()` on ack 0 -> batch 1 drains cleanly
+    // before close finishes, and both batches fire `on_append` in order [0, 1].
+    let sc_sess_slot: Arc<Mutex<Option<Arc<AppendSession>>>> = Arc::new(Mutex::new(None));
+    let sc_ticket1: Arc<Mutex<Option<BatchTicket>>> = Arc::new(Mutex::new(None));
+    let sc_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let sc_stream = echo_server.stream_with(|cfg| {
+        cfg.with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append({
+                let slot = sc_sess_slot.clone();
+                let ticket1 = sc_ticket1.clone();
+                let seqs = sc_seqs.clone();
+                move |ev| {
+                    seqs.lock().unwrap().push(ev.ack().start.seq_num);
+                    if ev.ack().start.seq_num == 0
+                        && let Some(s) = slot.lock().unwrap().as_ref()
+                    {
+                        let t1 = s
+                            .submit(sample_append_input())
+                            .now_or_never()
+                            .expect("capacity free for reentrant submit")
+                            .expect("reentrant submit succeeds");
+                        *ticket1.lock().unwrap() = Some(t1);
+                        assert!(s.close().now_or_never().is_none());
+                    }
+                }
+            }))
+    });
+    let sc_sess = Arc::new(
+        sc_stream
+            .append_session(AppendSessionConfig::new())
+            .unwrap(),
+    );
+    *sc_sess_slot.lock().unwrap() = Some(sc_sess.clone());
+    let ts0 = sc_sess.submit(sample_append_input()).await.unwrap();
+    assert_eq!(ts0.await.unwrap().start.seq_num, 0);
+    sc_sess.close().await.unwrap();
+    let ts1 = sc_ticket1.lock().unwrap().take().expect("reentrant ticket");
+    assert_eq!(ts1.await.unwrap().start.seq_num, 1);
+    assert_eq!(*sc_seqs.lock().unwrap(), vec![0, 1]);
+}
+
+// ---------------------------------------------------------------------------
+// A10 & R11: slow callback watchdog reset & panicking-Drop payload isolation
+// ---------------------------------------------------------------------------
+
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("panic while dropping callback panic payload");
+    }
+}
+
+// spec: r1 A10, R11, T7c
+#[tokio::test]
+async fn spec_a10_r11_slow_callback_watchdog_and_panic_on_drop_isolation() {
+    // 1. A slow `on_append` exceeding `request_timeout` must NOT trigger a false `T7c` ack timeout
+    //    on the next pipelined batch.
+    let slow_server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let Some(mut tx) = S2sResponder::open(respond) else {
+            return;
+        };
+        let mut body = req.into_body();
+        let mut buf = BytesMut::new();
+        let _ = read_append_input(&mut body, &mut buf).await.unwrap();
+        let _ = read_append_input(&mut body, &mut buf).await.unwrap();
+        tx.send_ack(0, 1, false, false);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        tx.send_ack(1, 2, false, false);
+        // Keep the HTTP/2 stream open until the client closes cleanly so `h2` doesn't send
+        // `RST_STREAM(CANCEL)` while the client is blocked inside `on_append`.
+        while read_append_input(&mut body, &mut buf).await.is_some() {}
+    })
+    .await;
+
+    let slow_stream = slow_server.stream_with(|cfg| {
+        cfg.with_request_timeout(Duration::from_millis(120))
+            .with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append(|ev| {
+                if ev.ack().start.seq_num == 0 {
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+            }))
+    });
+    let slow_sess = slow_stream
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let st0 = slow_sess.submit(sample_append_input()).await.unwrap();
+    let st1 = slow_sess.submit(sample_append_input()).await.unwrap();
+    assert_eq!(st0.await.unwrap().start.seq_num, 0);
+    assert_eq!(
+        st1.await
+            .expect("slow on_append on batch 0 must not falsely time out batch 1")
+            .start
+            .seq_num,
+        1
+    );
+    slow_sess.close().await.unwrap();
+
+    // 2. `panic_any(PanicOnDrop)` inside `AppendSession::on_append` and `ReadSession::on_read` must
+    //    not unwind the worker or undo a committed ack / delivered record.
+    let panic_drop_server = MockH2Server::start(|_conn_id, req, respond| async move {
+        let method = req.method().clone();
+        let Some(mut tx) = S2sResponder::open(respond) else {
+            return;
+        };
+        if method == Method::GET {
+            tx.send_regular(&proto_read_batch_records(&[0], Some(1)), false, true);
+            return;
+        }
+        let mut body = req.into_body();
+        let mut buf = BytesMut::new();
+        let mut seq = 0u64;
+        while let Some(input) = read_append_input(&mut body, &mut buf).await {
+            let end = seq + input.records.len() as u64;
+            tx.send_ack(seq, end, false, false);
+            seq = end;
+        }
+    })
+    .await;
+
+    let pd_stream = panic_drop_server.stream_with(|cfg| {
+        cfg.with_retry(no_retry_config()).with_timing(
+            TimingConfig::new()
+                .with_on_append(|_| std::panic::panic_any(PanicOnDrop))
+                .with_on_read(|_| std::panic::panic_any(PanicOnDrop)),
+        )
+    });
+    let pd_sess = pd_stream
+        .append_session(AppendSessionConfig::new())
+        .unwrap();
+    let pt0 = pd_sess.submit(sample_append_input()).await.unwrap();
+    let pt1 = pd_sess.submit(sample_append_input()).await.unwrap();
+    assert_eq!(pt0.await.unwrap().start.seq_num, 0);
+    assert_eq!(pt1.await.unwrap().start.seq_num, 1);
+    pd_sess.close().await.unwrap();
+
+    let mut pd_read = pd_stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)).with_count(1))
+        .unwrap();
+    assert_eq!(pd_read.next().await.unwrap().unwrap().seq_num, 0);
+    assert!(pd_read.next().await.is_none());
+}
+
+// ---------------------------------------------------------------------------
 // A10: Producer per-record timings, linger, backpressure, permits, single fire
 // ---------------------------------------------------------------------------
 
@@ -715,6 +1054,7 @@ async fn spec_a10_producer_per_record_timings_linger_backpressure_permits_and_si
 
     let events = Arc::new(Mutex::new(Vec::<AppendTimingEvent>::new()));
     let producer_slot: Arc<Mutex<Option<Arc<Producer>>>> = Arc::new(Mutex::new(None));
+    let observed_acked = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
     let ticket_settled_in_cb = Arc::new(AtomicBool::new(false));
     let watched_ticket: Arc<Mutex<Option<RecordTicket>>> = Arc::new(Mutex::new(None));
 
@@ -723,12 +1063,16 @@ async fn spec_a10_producer_per_record_timings_linger_backpressure_permits_and_si
             .with_timing(TimingConfig::new().with_on_append({
                 let events = events.clone();
                 let producer_slot = producer_slot.clone();
+                let observed_acked = observed_acked.clone();
                 let ticket_settled_in_cb = ticket_settled_in_cb.clone();
                 let watched_ticket = watched_ticket.clone();
                 move |ev| {
                     events.lock().unwrap().push(ev.clone());
                     if let Some(p) = producer_slot.lock().unwrap().as_ref() {
-                        assert!(p.state().acked_records >= ev.ack().end.seq_num);
+                        observed_acked
+                            .lock()
+                            .unwrap()
+                            .push((p.state().acked_records, ev.ack().end.seq_num));
                     }
                     if ev.ack().start.seq_num == 0
                         && let Some(t) = watched_ticket.lock().unwrap().as_mut()
@@ -789,6 +1133,14 @@ async fn spec_a10_producer_per_record_timings_linger_backpressure_permits_and_si
         !ticket_settled_in_cb.load(Ordering::SeqCst),
         "A10: RecordTicket must not settle before Producer on_append returns"
     );
+    let acked_snapshots = observed_acked.lock().unwrap().clone();
+    assert_eq!(acked_snapshots.len(), 4);
+    for (acked_records, ack_end) in acked_snapshots {
+        assert!(
+            acked_records >= ack_end,
+            "A9/A10: producer.state().acked_records ({acked_records}) must already include ack.end ({ack_end}) inside on_append"
+        );
+    }
 
     let recorded = events.lock().unwrap().clone();
     // Exactly 1 event for the 3-record linger batch + 3 events for the 3 big batches (never a
@@ -854,8 +1206,8 @@ async fn spec_a10_producer_per_record_timings_linger_backpressure_permits_and_si
 async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_panics() {
     let (basin_name, stream_name) = test_basin_and_stream();
 
-    // 1. Unary read(): retried sparse batch [10, 12, 13], empty batch skipped, 416 skipped, panic
-    //    caught.
+    // 1. Unary read(): retried sparse batch [10, 12, 13], empty batch skipped, 416 skipped,
+    //    u64::MAX boundary batches, and panic caught.
     let unary_server = MockH2Server::from_responses([
         CannedResponse::new(503, r#"{"code":"unavailable","message":"busy"}"#),
         CannedResponse::new(200, proto_read_batch_records(&[10, 12, 13], Some(14)))
@@ -863,6 +1215,13 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
         CannedResponse::new(200, proto_read_batch_records(&[], Some(14)))
             .with_header("content-type", "application/protobuf"),
         CannedResponse::new(416, r#"{"tail":{"seq_num":14,"timestamp":1014}}"#),
+        CannedResponse::new(200, proto_read_batch_records(&[u64::MAX], None))
+            .with_header("content-type", "application/protobuf"),
+        CannedResponse::new(
+            200,
+            proto_read_batch_records(&[u64::MAX - 1, u64::MAX], None),
+        )
+        .with_header("content-type", "application/protobuf"),
         CannedResponse::new(200, proto_read_batch_records(&[0], Some(1)))
             .with_header("content-type", "application/protobuf"),
     ])
@@ -885,9 +1244,19 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
         unary_stream.read(ReadStart::SeqNum(99)).await,
         Err(ReadError::ReadUnwritten(_))
     ));
+    let max_single = unary_stream
+        .read(ReadStart::SeqNum(u64::MAX))
+        .await
+        .unwrap();
+    assert_eq!(max_single.records.len(), 1);
+    let max_pair = unary_stream
+        .read(ReadStart::SeqNum(u64::MAX - 1))
+        .await
+        .unwrap();
+    assert_eq!(max_pair.records.len(), 2);
 
     let recorded = unary_events.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[0].operation(), "read");
     assert_eq!(recorded[0].basin(), &basin_name);
     assert_eq!(recorded[0].stream(), &stream_name);
@@ -897,6 +1266,23 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
     assert_eq!(recorded[0].metered_bytes(), batch.metered_bytes());
     assert_eq!(recorded[0].attempt(), 2);
     assert!(format!("{:?}", recorded[0]).contains("read"));
+
+    let max_u128 = u128::from(u64::MAX);
+    assert_eq!(
+        recorded[1].seq_num_ranges(),
+        std::slice::from_ref(&(max_u128..(max_u128 + 1)))
+    );
+    assert_eq!(recorded[1].seq_nums().collect::<Vec<_>>(), vec![u64::MAX]);
+    assert_eq!(recorded[1].num_records(), 1);
+    assert_eq!(
+        recorded[2].seq_num_ranges(),
+        std::slice::from_ref(&((max_u128 - 1)..(max_u128 + 1)))
+    );
+    assert_eq!(
+        recorded[2].seq_nums().collect::<Vec<_>>(),
+        vec![u64::MAX - 1, u64::MAX]
+    );
+    assert_eq!(recorded[2].num_records(), 2);
 
     // Panicking unary on_read still returns Ok(batch).
     let panic_stream = unary_stream.with_timing(TimingConfig::new().with_on_read(|_| {

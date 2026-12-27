@@ -308,13 +308,14 @@ impl Producer {
         &self,
         record: impl Into<AppendRecord>,
     ) -> Result<RecordTicket, AppendError> {
+        let submitted_at = self.shared.capture_submit_instant();
         let record = record.into();
         let bytes = record
             .validate_for_write()
             .map_err(|e| self.shared.context().format_validation(e))?;
         validate_record_size(bytes, self.max_batch_bytes)
             .map_err(|e| self.shared.context().format_validation(e))?;
-        self.shared.submit_record(record, bytes).await
+        self.shared.submit_record(record, bytes, submitted_at).await
     }
 
     /// Reserve capacity for a record of up to `bytes` metered bytes to be submitted.

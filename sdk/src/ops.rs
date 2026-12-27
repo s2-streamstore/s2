@@ -1325,16 +1325,16 @@ impl S2Stream {
     pub async fn append(&self, input: impl Into<AppendInput>) -> Result<AppendAck, AppendError> {
         use prost::Message as _;
 
-        let input = input.into();
-        let scope = self.client.stream_scope("append", &self.name, false);
-        // Validate inputs before encoding or sending (`A2`, `C12`).
-        input.validate().map_err(|e| scope.validation(e))?;
-        self.ensure_open("append")?;
         let timing = self.client.base().timing_config();
         let mut timer = timing.has_on_append().then(|| {
             let now = Instant::now();
             AppendTimer::new(now, now)
         });
+        let input = input.into();
+        let scope = self.client.stream_scope("append", &self.name, false);
+        // Validate inputs before encoding or sending (`A2`, `C12`).
+        input.validate().map_err(|e| scope.validation(e))?;
+        self.ensure_open("append")?;
         let metered_bytes = input.metered_bytes();
         let num_records = input.records().len();
         let expected_records = num_records as u64;
