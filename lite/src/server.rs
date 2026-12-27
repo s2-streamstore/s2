@@ -367,10 +367,10 @@ pub struct InspectArgs {
     #[arg(long, value_name = "DIR", group = "inspect_source")]
     pub from_local_root: Option<PathBuf>,
 
-    /// Prefix of the exported basin, ending in `basin=<basin>`.
+    /// Prefix of the exported basin, ending in `<basin>`.
     ///
     /// May be omitted if included in an `s3://<bucket>/<prefix>` URI passed to `--from-bucket`
-    /// or if `--from-local-root` points directly at the `basin=<basin>` directory.
+    /// or if `--from-local-root` points directly at the exported basin directory.
     #[arg(long)]
     pub prefix: Option<String>,
 
@@ -441,10 +441,10 @@ pub struct ImportArgs {
     #[arg(long, value_name = "DIR", group = "import_source")]
     pub from_local_root: Option<PathBuf>,
 
-    /// Prefix of the exported basin, ending in `basin=<basin>`.
+    /// Prefix of the exported basin, ending in `<basin>`.
     ///
     /// May be omitted if included in an `s3://<bucket>/<prefix>` URI passed to `--from-bucket`
-    /// or if `--from-local-root` points directly at the `basin=<basin>` directory.
+    /// or if `--from-local-root` points directly at the exported basin directory.
     #[arg(long)]
     pub prefix: Option<String>,
 
@@ -548,29 +548,82 @@ pub enum ImportCommandReport {
     },
 }
 
-fn prefix_ends_with_basin_segment(prefix: &str) -> bool {
-    prefix
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .is_some_and(|segment| {
-            segment
-                .strip_prefix("basin=")
-                .is_some_and(|name| !name.is_empty())
+fn dir_has_direct_file_with_ext(dir: &std::path::Path, ext: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.ok().is_some_and(|e| {
+                let path = e.path();
+                path.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext)
+            })
+        })
+    })
+}
+
+fn gen_dirs(parent: &std::path::Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let is_gen = entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("gen=")
+                    .is_some_and(|rest| rest.parse::<u64>().is_ok())
+            });
+            let path = entry.path();
+            (is_gen && path.is_dir()).then_some(path)
         })
 }
 
-fn no_basin_config_hint(prefix: &str) -> String {
-    let trimmed = prefix.trim_matches('/');
-    let example = if trimmed.is_empty() {
-        "basin=<basin>".to_owned()
+/// Returns true only when `root` directly holds export objects at their expected depth
+/// (`config/gen=<g>/*.json`, `status/gen=<g>/delivered.json`, or
+/// `{catalog,checkpoints,data}/gen=<g>/lane=<lane>/*.parquet`), so an archive nested under an
+/// export-shaped custom prefix (e.g. `config/gen=1/<basin>/...`) is not mistaken for a basin root.
+fn local_root_is_basin_dir(root: &std::path::Path) -> bool {
+    if gen_dirs(&root.join("config")).any(|gen_dir| dir_has_direct_file_with_ext(&gen_dir, "json"))
+    {
+        return true;
+    }
+    if gen_dirs(&root.join("status")).any(|gen_dir| gen_dir.join("delivered.json").is_file()) {
+        return true;
+    }
+    ["catalog", "checkpoints", "data"].iter().any(|kind| {
+        gen_dirs(&root.join(kind)).any(|gen_dir| {
+            std::fs::read_dir(&gen_dir).is_ok_and(|mut lanes| {
+                lanes.any(|lane| {
+                    lane.ok().is_some_and(|entry| {
+                        let is_lane = entry.file_name().to_str().is_some_and(|name| {
+                            name.strip_prefix("lane=")
+                                .is_some_and(|rest| !rest.is_empty())
+                        });
+                        let path = entry.path();
+                        is_lane && path.is_dir() && dir_has_direct_file_with_ext(&path, "parquet")
+                    })
+                })
+            })
+        })
+    })
+}
+
+fn no_generations_error(prefix: &str) -> eyre::Report {
+    if prefix.trim_matches('/').is_empty() {
+        eyre::eyre!("no export generations found")
     } else {
-        format!("{trimmed}/basin=<basin>")
-    };
-    format!(
-        "the export has no basin configuration yet (hint: --prefix must end with \
-         `basin=<basin>`, e.g. `--prefix {example}`)"
-    )
+        eyre::eyre!(
+            "no export generations found under prefix `{prefix}` (hint: --prefix must point to \
+             the exported basin directory, `[<prefix>/]<basin>`)"
+        )
+    }
+}
+
+fn no_basin_config_error(prefix: &str) -> eyre::Report {
+    if prefix.trim_matches('/').is_empty() {
+        crate::backend::import::ImportError::NoBasinConfig.into()
+    } else {
+        eyre::eyre!(
+            "the export has no basin configuration yet (hint: verify --prefix points to the \
+             exported basin directory, `[<prefix>/]<basin>`)"
+        )
+    }
 }
 
 fn parse_s3_bucket_and_prefix(raw: &str, flag: &str) -> eyre::Result<(String, Option<String>)> {
@@ -616,7 +669,7 @@ fn resolve_export_source(
     from_bucket: Option<String>,
     from_local_root: Option<PathBuf>,
     prefix: Option<String>,
-) -> eyre::Result<(StoreType, String, bool)> {
+) -> eyre::Result<(StoreType, String)> {
     match (from_bucket, from_local_root) {
         (Some(raw_bucket), _) => {
             let (bucket, uri_prefix) = parse_s3_bucket_and_prefix(&raw_bucket, "--from-bucket")?;
@@ -631,38 +684,29 @@ fn resolve_export_source(
                 (Some(p), None) | (None, Some(p)) => p,
                 (None, None) => {
                     eyre::bail!(
-                        "--prefix is required (e.g. `--prefix basin=<basin>`, or pass \
-                         `--from-bucket s3://<bucket>/<prefix>`)"
+                        "--prefix is required (e.g. `--prefix <basin>`, or pass \
+                         `--from-bucket s3://<bucket>/[<prefix>/]<basin>`)"
                     );
                 }
             };
-            let has_basin = prefix_ends_with_basin_segment(&resolved_prefix);
-            Ok((StoreType::S3Bucket(bucket), resolved_prefix, has_basin))
+            Ok((StoreType::S3Bucket(bucket), resolved_prefix))
         }
         (None, Some(root)) => {
             if !root.is_dir() {
                 eyre::bail!("{} is not a directory", root.display());
             }
-            let root_is_basin = root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(prefix_ends_with_basin_segment);
-            let (resolved_prefix, has_basin) = match prefix {
-                Some(p) if !p.trim_matches('/').is_empty() => {
-                    let has_basin = prefix_ends_with_basin_segment(&p);
-                    (p, has_basin)
-                }
-                Some(_) if root_is_basin => (String::new(), true),
-                Some(p) => (p, false),
-                None if root_is_basin => (String::new(), true),
+            let arg_prefix = prefix.filter(|p| !p.trim_matches('/').is_empty());
+            let resolved_prefix = match arg_prefix {
+                Some(p) => p,
+                None if local_root_is_basin_dir(&root) => String::new(),
                 None => {
                     eyre::bail!(
-                        "--prefix is required (e.g. `--prefix basin=<basin>`, or point \
-                         --from-local-root at the `basin=<basin>` directory)"
+                        "--prefix is required (e.g. `--prefix <basin>`, or point \
+                         --from-local-root at the exported basin directory)"
                     );
                 }
             };
-            Ok((StoreType::LocalFileSystem(root), resolved_prefix, has_basin))
+            Ok((StoreType::LocalFileSystem(root), resolved_prefix))
         }
         (None, None) => unreachable!("clap requires a source"),
     }
@@ -686,7 +730,7 @@ pub async fn inspect(
 ) -> eyre::Result<crate::backend::import::InspectReport> {
     use crate::backend::import::{CatalogMode, ImportError, InspectOptions, StreamFilter};
 
-    let (source_type, prefix, has_basin_segment) =
+    let (source_type, prefix) =
         resolve_export_source(args.from_bucket, args.from_local_root, args.prefix)?;
     let source = open_export_source(&source_type).await?;
     let (generation, available_generations) = match args.generation {
@@ -695,10 +739,7 @@ pub async fn inspect(
             let generations =
                 crate::backend::import::list_generations(source.as_ref(), &prefix).await?;
             let Some(&latest) = generations.last() else {
-                if !has_basin_segment {
-                    eyre::bail!("{}", no_basin_config_hint(&prefix));
-                }
-                eyre::bail!("no export generations found under prefix `{prefix}`");
+                return Err(no_generations_error(&prefix));
             };
             (latest, generations)
         }
@@ -726,9 +767,7 @@ pub async fn inspect(
         crate::backend::import::inspect(source.as_ref(), &prefix, generation, options).await;
     let mut report = match result {
         Ok(report) => report,
-        Err(ImportError::NoBasinConfig) if !has_basin_segment => {
-            eyre::bail!("{}", no_basin_config_hint(&prefix));
-        }
+        Err(ImportError::NoBasinConfig) => return Err(no_basin_config_error(&prefix)),
         Err(err) => return Err(err.into()),
     };
     report.available_generations = available_generations;
@@ -739,7 +778,6 @@ pub async fn inspect(
 async fn resolve_import_generation(
     source: &dyn object_store::ObjectStore,
     prefix: &str,
-    has_basin_segment: bool,
     requested: Option<u64>,
 ) -> eyre::Result<u64> {
     if let Some(generation) = requested {
@@ -747,12 +785,7 @@ async fn resolve_import_generation(
     }
     let generations = crate::backend::import::list_generations(source, prefix).await?;
     match generations.as_slice() {
-        [] => {
-            if !has_basin_segment {
-                eyre::bail!("{}", no_basin_config_hint(prefix));
-            }
-            eyre::bail!("no export generations found under prefix `{prefix}`");
-        }
+        [] => Err(no_generations_error(prefix)),
         [only] => Ok(*only),
         many => {
             let list = many
@@ -822,7 +855,7 @@ pub async fn import(
             .map_err(|e| eyre::eyre!("invalid --retention: {e}"))?;
     }
 
-    let (source_type, prefix, has_basin_segment) = resolve_export_source(
+    let (source_type, prefix) = resolve_export_source(
         import.from_bucket.clone(),
         import.from_local_root.clone(),
         import.prefix.clone(),
@@ -831,13 +864,8 @@ pub async fn import(
     if import.dry_run {
         args.validate_store_args()?;
         let source = open_export_source(&source_type).await?;
-        let generation = resolve_import_generation(
-            source.as_ref(),
-            &prefix,
-            has_basin_segment,
-            import.generation,
-        )
-        .await?;
+        let generation =
+            resolve_import_generation(source.as_ref(), &prefix, import.generation).await?;
         let report = inspect(
             InspectArgs {
                 from_bucket: import.from_bucket,
@@ -869,13 +897,7 @@ pub async fn import(
         eyre::bail!("import needs a database to write to: pass --bucket or --local-root");
     }
     let source = open_export_source(&source_type).await?;
-    let generation = resolve_import_generation(
-        source.as_ref(),
-        &prefix,
-        has_basin_segment,
-        import.generation,
-    )
-    .await?;
+    let generation = resolve_import_generation(source.as_ref(), &prefix, import.generation).await?;
 
     let mut builder = slatedb::Db::builder(args.path, object_store).with_settings(db_settings);
     if let Some(wal_object_store) = wal_object_store {
@@ -912,9 +934,7 @@ pub async fn import(
             close_result?;
             report
         }
-        Err(ImportError::NoBasinConfig) if !has_basin_segment => {
-            eyre::bail!("{}", no_basin_config_hint(&prefix));
-        }
+        Err(ImportError::NoBasinConfig) => return Err(no_basin_config_error(&prefix)),
         Err(err) => return Err(err.into()),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1629,7 +1649,7 @@ mod tests {
     use super::{
         BoundSocket, IMPORT_S3_OVERRIDE_PREFIX, LiteArgs, LiteCommand, S3Overrides, ServerProtocol,
         StoreType, WAL_S3_OVERRIDE_PREFIX, apply_aws_config, cli_endpoint, cli_env_hint,
-        parse_s3_bucket_only, prefix_ends_with_basin_segment, resolve_export_source,
+        parse_s3_bucket_only, resolve_export_source,
     };
 
     const ANY_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -1896,7 +1916,7 @@ mod tests {
             "--from-bucket",
             "src-bucket",
             "--prefix",
-            "p/basin=b",
+            "p/b",
             "--generation",
             "7",
             "--stream",
@@ -1917,7 +1937,7 @@ mod tests {
             "--from-bucket",
             "src-bucket",
             "--prefix",
-            "p/basin=b",
+            "p/b",
             "--generation",
             "7",
             "--stream",
@@ -1951,7 +1971,7 @@ mod tests {
             "--from-bucket",
             "src-bucket",
             "--prefix",
-            "basin=b",
+            "b",
             "--generation",
             "7",
         ]);
@@ -2086,37 +2106,26 @@ mod tests {
     }
 
     #[test]
-    fn prefix_basin_segment_check() {
-        assert!(prefix_ends_with_basin_segment("basin=orders"));
-        assert!(prefix_ends_with_basin_segment("prod/basin=orders"));
-        assert!(prefix_ends_with_basin_segment("prod/basin=orders/"));
-        assert!(!prefix_ends_with_basin_segment(""));
-        assert!(!prefix_ends_with_basin_segment("maclogs-demo"));
-        assert!(!prefix_ends_with_basin_segment("prod/basin="));
-    }
-
-    #[test]
     fn s3_bucket_uris_and_export_source_resolution() {
         // Bare bucket + --prefix, s3://bucket/ + --prefix, and combined s3://bucket/prefix URI.
         for (raw, prefix) in [
-            ("my-bucket", Some("p/basin=demo")),
-            ("s3://my-bucket/", Some("p/basin=demo")),
-            ("S3://my-bucket/p/basin=demo/", None),
+            ("my-bucket", Some("p/demo")),
+            ("s3://my-bucket/", Some("p/demo")),
+            ("S3://my-bucket/p/demo/", None),
         ] {
-            let (store, resolved_prefix, has_basin) =
+            let (store, resolved_prefix) =
                 resolve_export_source(Some(raw.to_owned()), None, prefix.map(str::to_owned))
                     .unwrap();
             assert!(matches!(store, StoreType::S3Bucket(b) if b == "my-bucket"));
-            assert_eq!(resolved_prefix, "p/basin=demo");
-            assert!(has_basin);
+            assert_eq!(resolved_prefix, "p/demo");
         }
 
         // Rejects conflicting prefixes, missing prefix, unknown schemes, and bare paths.
         assert!(
             resolve_export_source(
-                Some("s3://my-bucket/p/basin=demo".to_owned()),
+                Some("s3://my-bucket/p/demo".to_owned()),
                 None,
-                Some("other/basin=demo".to_owned()),
+                Some("other/demo".to_owned()),
             )
             .is_err()
         );
@@ -2125,13 +2134,11 @@ mod tests {
             resolve_export_source(
                 Some("https://my-bucket".to_owned()),
                 None,
-                Some("basin=demo".to_owned()),
+                Some("demo".to_owned()),
             )
             .is_err()
         );
-        assert!(
-            resolve_export_source(Some("my-bucket/p/basin=demo".to_owned()), None, None,).is_err()
-        );
+        assert!(resolve_export_source(Some("my-bucket/p/demo".to_owned()), None, None).is_err());
 
         // --bucket / --wal-bucket strip s3:// and trailing slash, but reject a key prefix.
         assert_eq!(
@@ -2140,15 +2147,59 @@ mod tests {
         );
         assert!(parse_s3_bucket_only("s3://my-bucket/sub", "--bucket").is_err());
 
-        // Local root pointing directly at `basin=<basin>` works without `--prefix`.
+        // Local root pointing directly at an exported basin directory works without `--prefix`,
+        // while a parent directory (even one holding a basin literally named `checkpoints`, or
+        // an export nested below an export-shaped custom prefix like `config/gen=1` or
+        // `data/gen=1/lane=r0`) still requires `--prefix`.
         let dir = std::env::temp_dir().join(format!("s2-lite-export-src-{}", uuid::Uuid::new_v4()));
-        let basin_dir = dir.join("basin=demo");
-        std::fs::create_dir_all(&basin_dir).unwrap();
-        let (_, prefix, has_basin) = resolve_export_source(None, Some(basin_dir), None).unwrap();
+        let basin_dir = dir.join("checkpoints");
+        std::fs::create_dir_all(basin_dir.join("config/gen=1")).unwrap();
+        std::fs::write(basin_dir.join("config/gen=1/fffffffe_rev=1.json"), b"{}").unwrap();
+        let (_, prefix) = resolve_export_source(None, Some(basin_dir), None).unwrap();
         assert_eq!(prefix, "");
-        assert!(has_basin);
         assert!(resolve_export_source(None, Some(dir.clone()), None).is_err());
+        let (_, prefix) =
+            resolve_export_source(None, Some(dir.clone()), Some("checkpoints".to_owned())).unwrap();
+        assert_eq!(prefix, "checkpoints");
+
+        let shadowed =
+            std::env::temp_dir().join(format!("s2-lite-export-shadow-{}", uuid::Uuid::new_v4()));
+        let nested_config_basin = shadowed.join("config/gen=1/orders");
+        std::fs::create_dir_all(nested_config_basin.join("config/gen=1")).unwrap();
+        std::fs::write(
+            nested_config_basin.join("config/gen=1/fffffffe_rev=1.json"),
+            b"{}",
+        )
+        .unwrap();
+        let nested_data_basin = shadowed.join("data/gen=1/lane=r0/orders");
+        std::fs::create_dir_all(nested_data_basin.join("data/gen=1/lane=r0")).unwrap();
+        std::fs::write(
+            nested_data_basin.join("data/gen=1/lane=r0/00000001_00000000.parquet"),
+            b"",
+        )
+        .unwrap();
+        let nested_status_basin = shadowed.join("status/gen=1/orders");
+        std::fs::create_dir_all(nested_status_basin.join("status/gen=1")).unwrap();
+        std::fs::write(
+            nested_status_basin.join("status/gen=1/delivered.json"),
+            b"{}",
+        )
+        .unwrap();
+        assert!(resolve_export_source(None, Some(shadowed.clone()), None).is_err());
+        let (_, prefix) = resolve_export_source(
+            None,
+            Some(shadowed.clone()),
+            Some("config/gen=1/orders".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(prefix, "config/gen=1/orders");
+        for basin_root in [nested_config_basin, nested_data_basin, nested_status_basin] {
+            let (_, prefix) = resolve_export_source(None, Some(basin_root), None).unwrap();
+            assert_eq!(prefix, "");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&shadowed);
     }
 
     #[test]
