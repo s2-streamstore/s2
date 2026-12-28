@@ -1415,6 +1415,14 @@ impl S2Stream {
         let (batch, attempts): (api::stream::proto::ReadBatch, u32) =
             call.send_proto::<_, ReadError>().await?;
         let batch = ReadBatch::from_proto(batch);
+        if batch.records.iter().any(|r| r.seq_num == u64::MAX) {
+            return Err(ProtocolError::new_with_context(
+                "read batch record seq_num u64::MAX has no representable successor",
+                scope.context(attempts),
+            )
+            .with_no_side_effects(true)
+            .into());
+        }
         if !batch.records.is_empty() {
             let timing = self.client.base().timing_config();
             if timing.has_on_read() {

@@ -83,8 +83,8 @@ impl AppendTimingEvent {
         basin: BasinName,
         stream: StreamName,
         ack: AppendAck,
-        metered_bytes: usize,
         num_records: usize,
+        metered_bytes: usize,
         at: Instant,
     ) -> Self {
         Self {
@@ -306,32 +306,33 @@ impl fmt::Debug for AppendTimingEvent {
     }
 }
 
-/// Exclusive upper bound of the valid `u64` sequence-number domain (`u64::MAX + 1`).
-const MAX_SEQ_NUM_END: u128 = (u64::MAX as u128) + 1;
-
 #[derive(Debug, Clone)]
 enum SeqNumRanges {
-    Single(Range<u128>),
-    Many(Arc<[Range<u128>]>),
+    Single(Range<u64>),
+    Many(Arc<[Range<u64>]>),
 }
 
 impl SeqNumRanges {
     fn from_records(records: &[SequencedRecord]) -> Self {
-        let mut iter = records.iter().map(|r| u128::from(r.seq_num));
-        let Some(first) = iter.next() else {
+        let mut iter = records.iter().filter_map(|r| {
+            debug_assert!(
+                r.seq_num < u64::MAX,
+                "valid records always have seq_num < u64::MAX"
+            );
+            r.seq_num.checked_add(1).map(|end| (r.seq_num, end))
+        });
+        let Some((mut start, mut end)) = iter.next() else {
             return Self::Many(Arc::from([]));
         };
-        let mut start = first;
-        let mut end = first + 1;
-        let mut ranges: Option<Vec<Range<u128>>> = None;
-        for seq in iter {
+        let mut ranges: Option<Vec<Range<u64>>> = None;
+        for (seq, next_end) in iter {
             if seq == end {
-                end += 1;
+                end = next_end;
             } else {
                 let vec = ranges.get_or_insert_with(|| Vec::with_capacity(2));
                 vec.push(start..end);
                 start = seq;
-                end = seq + 1;
+                end = next_end;
             }
         }
         match ranges {
@@ -343,30 +344,28 @@ impl SeqNumRanges {
         }
     }
 
-    fn from_ranges(ranges: impl IntoIterator<Item = Range<u128>>) -> (Self, usize) {
-        let mut iter = ranges.into_iter().filter_map(|r| {
-            let end = r.end.min(MAX_SEQ_NUM_END);
-            (r.start < end).then_some(r.start..end)
-        });
+    fn from_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> (Self, usize) {
+        let mut iter = ranges.into_iter().filter(|r| r.start < r.end);
         let Some(first) = iter.next() else {
             return (Self::Many(Arc::from([])), 0);
         };
-        let mut total = (first.end - first.start).min(usize::MAX as u128) as usize;
+        let mut total = usize::try_from(first.end - first.start).unwrap_or(usize::MAX);
         let Some(second) = iter.next() else {
             return (Self::Single(first), total);
         };
-        total = total.saturating_add((second.end - second.start).min(usize::MAX as u128) as usize);
+        total =
+            total.saturating_add(usize::try_from(second.end - second.start).unwrap_or(usize::MAX));
         let mut vec = Vec::with_capacity(2 + iter.size_hint().0);
         vec.push(first);
         vec.push(second);
         for r in iter {
-            total = total.saturating_add((r.end - r.start).min(usize::MAX as u128) as usize);
+            total = total.saturating_add(usize::try_from(r.end - r.start).unwrap_or(usize::MAX));
             vec.push(r);
         }
         (Self::Many(Arc::from(vec)), total)
     }
 
-    fn as_slice(&self) -> &[Range<u128>] {
+    fn as_slice(&self) -> &[Range<u64>] {
         match self {
             Self::Single(single) => std::slice::from_ref(single),
             Self::Many(many) => many,
@@ -403,7 +402,7 @@ pub struct ReadTimingEvent {
 
 impl ReadTimingEvent {
     /// Construct a [`ReadTimingEvent`] covering the contiguous half-open range
-    /// `start_seq_num..(start_seq_num + num_records)` (clamped to `..=u64::MAX` so `num_records()`
+    /// `start_seq_num..(start_seq_num + num_records)` (clamped to `..u64::MAX` so `num_records()`
     /// always matches the covered sequence numbers) with `attempt == 1`.
     ///
     /// Chain [`with_seq_num_ranges`](Self::with_seq_num_ranges) and
@@ -420,12 +419,13 @@ impl ReadTimingEvent {
         metered_bytes: usize,
         received_at: Instant,
     ) -> Self {
-        let start = u128::from(start_seq_num);
-        let end = start
-            .saturating_add(num_records as u128)
-            .min(MAX_SEQ_NUM_END);
-        let (seq_num_ranges, num_records) = if start < end {
-            (SeqNumRanges::Single(start..end), (end - start) as usize)
+        let count = u64::try_from(num_records).unwrap_or(u64::MAX);
+        let end = start_seq_num.saturating_add(count);
+        let (seq_num_ranges, num_records) = if start_seq_num < end {
+            (
+                SeqNumRanges::Single(start_seq_num..end),
+                usize::try_from(end - start_seq_num).unwrap_or(usize::MAX),
+            )
         } else {
             (SeqNumRanges::Many(Arc::from([])), 0)
         };
@@ -441,11 +441,10 @@ impl ReadTimingEvent {
         }
     }
 
-    /// Override `seq_num_ranges` (for sparse batches) on this timing event fixture, clamping
-    /// endpoints to the valid `u64` sequence-number domain, dropping empty ranges, and updating
-    /// `num_records()` to match the covered range lengths.
+    /// Override `seq_num_ranges` (for sparse batches) on this timing event fixture, dropping empty
+    /// ranges and updating `num_records()` to match the covered range lengths.
     #[must_use]
-    pub fn with_seq_num_ranges(mut self, ranges: impl IntoIterator<Item = Range<u128>>) -> Self {
+    pub fn with_seq_num_ranges(mut self, ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
         let (seq_num_ranges, num_records) = SeqNumRanges::from_ranges(ranges);
         self.seq_num_ranges = seq_num_ranges;
         self.num_records = num_records;
@@ -501,21 +500,14 @@ impl ReadTimingEvent {
 
     /// Ordered, maximal contiguous half-open `[start, end)` ranges covering the sequence numbers
     /// delivered in this batch (normally a single range).
-    ///
-    /// Endpoints use `u128` so an exclusive upper bound remains representable even if a unary
-    /// [`S2Stream::read`](crate::S2Stream::read) returns a record with `seq_num == u64::MAX`.
-    /// Use [`seq_nums`](Self::seq_nums) to iterate delivered sequence numbers directly as `u64`.
     #[must_use]
-    pub fn seq_num_ranges(&self) -> &[Range<u128>] {
+    pub fn seq_num_ranges(&self) -> &[Range<u64>] {
         self.seq_num_ranges.as_slice()
     }
 
     /// Iterate over every sequence number delivered in this batch in order as `u64`.
     pub fn seq_nums(&self) -> impl Iterator<Item = u64> + '_ {
-        self.seq_num_ranges()
-            .iter()
-            .flat_map(|r| r.start..r.end.min(MAX_SEQ_NUM_END))
-            .map(|seq| seq as u64)
+        self.seq_num_ranges().iter().flat_map(Clone::clone)
     }
 
     /// Number of records in the batch (`>= 1`).
@@ -540,6 +532,10 @@ impl ReadTimingEvent {
     /// Monotonic instant when the batch finished decoding (and passed session validation on
     /// [`ReadSession`](crate::session::ReadSession) /
     /// [`ReadBatchSession`](crate::session::ReadBatchSession)).
+    ///
+    /// Because read sessions are pull-driven (on-demand), time spent parked between pulls or
+    /// processing earlier batches delays decoding the next batch; latency-measuring readers should
+    /// drain continuously.
     #[must_use]
     pub fn received_at(&self) -> Instant {
         self.received_at
@@ -648,12 +644,17 @@ impl TimingConfig {
     /// Replaces (never chains) any parent callback when set on a derived handle. Within a session,
     /// callbacks run inline and serially in acknowledgement order after committing session state
     /// and before settling tickets, `flush()`, or `close()`, with no internal SDK locks held.
-    /// Callbacks should remain fast and non-blocking:
+    /// Callbacks should remain fast, non-blocking, and thread-safe (concurrent operations or
+    /// sessions sharing a configuration may invoke the callback concurrently):
     /// - Inspecting `state()` or calling `abort()` / [`S2::close`](crate::S2::close) is safe and
     ///   cannot undo the committed acknowledgement. Because `close()` returns a lazy future, to
     ///   initiate graceful close from inside a callback without deadlocking the session worker,
     ///   spawn it on a task or poll it once non-blockingly (`now_or_never()`) rather than awaiting
     ///   completion inline; blocking on `close()`, `flush()`, or a ticket would deadlock.
+    /// - Avoid capturing strong clones of [`S2`](crate::S2), [`S2Basin`](crate::S2Basin),
+    ///   [`S2Stream`](crate::S2Stream), [`AppendSession`](crate::session::AppendSession), or
+    ///   [`Producer`](crate::producer::Producer) inside a callback stored on the same client, as
+    ///   reference cycles prevent drop-driven cleanup; prefer `Weak` handles or channels/signals.
     /// - Never invoked for failed or aborted appends.
     /// - Unwinding panics are caught and ignored (logged at `debug` level; the process panic hook
     ///   still runs before unwinding is caught, and panics cannot be caught under `panic =
@@ -685,8 +686,15 @@ impl TimingConfig {
     /// Replaces (never chains) any parent callback when set on a derived handle. On sessions,
     /// runs inline once per non-empty batch after the atomic session state update for that batch
     /// (or its first record) and before returning the item to iteration, with no internal SDK
-    /// locks held. Heartbeats carrying no records and failed/aborted reads do not invoke
-    /// `on_read`. Unwinding panics are caught and ignored (logged at `debug` level).
+    /// locks held. The event covers the entire decoded batch even if the caller later stops,
+    /// closes, or aborts the session before consuming remaining buffered records. Callbacks should
+    /// remain fast, non-blocking, and thread-safe (concurrent reads or sessions sharing a
+    /// configuration may invoke the callback concurrently); avoid capturing strong clones of
+    /// [`S2`](crate::S2), [`S2Basin`](crate::S2Basin), or [`S2Stream`](crate::S2Stream) inside a
+    /// callback stored on the same client, as reference cycles prevent drop-driven cleanup.
+    /// Heartbeats carrying no records and failed/aborted reads do not invoke `on_read`. Unwinding
+    /// panics are caught and ignored (logged at `debug` level; the process panic hook still runs
+    /// before unwinding is caught, and panics cannot be caught under `panic = "abort"`).
     pub fn with_on_read(self, callback: impl Fn(&ReadTimingEvent) + Send + Sync + 'static) -> Self {
         Self {
             on_read: CallbackSlot::Enabled(Arc::new(callback)),
@@ -778,6 +786,12 @@ impl AppendTimer {
         }
     }
 
+    /// Clear the winning-attempt send instant before starting a new unary attempt so an early
+    /// response on this attempt can never inherit a prior attempt's `sent_at`.
+    pub(crate) fn start_attempt(&mut self) {
+        self.sent_at = None;
+    }
+
     pub(crate) fn record_send_at(&mut self, at: Instant) {
         self.first_sent_at.get_or_insert(at);
         self.sent_at = Some(at);
@@ -796,6 +810,18 @@ impl AppendTimer {
         acked_at: Instant,
         records: Option<Arc<[RecordTiming]>>,
     ) -> AppendTimingEvent {
+        debug_assert!(
+            self.first_sent_at.is_some() && self.sent_at.is_some() && self.send_attempts >= 1,
+            "AppendTimer::into_event called without a recorded send on the winning attempt"
+        );
+        if self.first_sent_at.is_none() || self.sent_at.is_none() || self.send_attempts == 0 {
+            tracing::debug!(
+                op = operation,
+                basin = %basin,
+                stream = %stream,
+                "AppendTimer::into_event missing winning-attempt send instant; falling back"
+            );
+        }
         let first_sent_at = self.first_sent_at.unwrap_or(self.accepted_at);
         let sent_at = self.sent_at.unwrap_or(first_sent_at);
         AppendTimingEvent::from_parts(
@@ -823,6 +849,7 @@ mod tests {
 
     fn assert_clone_send_sync_static<T: Clone + Send + Sync + 'static>() {}
 
+    // spec: r1 A10, R11
     #[test]
     fn timing_events_are_clone_send_sync_static() {
         assert_clone_send_sync_static::<RecordTiming>();
@@ -833,7 +860,7 @@ mod tests {
 
     // spec: r1 R11
     #[test]
-    fn seq_num_ranges_coalesce_contiguous_preserve_gaps_and_handle_u64_max() {
+    fn seq_num_ranges_coalesce_contiguous_and_preserve_gaps() {
         let make = |seqs: &[u64]| -> Vec<SequencedRecord> {
             seqs.iter()
                 .map(|&seq_num| SequencedRecord::new(seq_num, "", Vec::<Header>::new(), 1))
@@ -850,48 +877,30 @@ mod tests {
         assert_eq!(sparse_b.as_slice(), &[10..12, 13..14]);
         assert_ne!(sparse_a, sparse_b);
 
-        // Unary reads can observe `u64::MAX` without overflow or empty ranges.
-        let max_single = ReadBatch::new(make(&[u64::MAX]), None);
-        let ev_max_single = ReadTimingEvent::from_batch(
+        // Highest valid record sequence number (`u64::MAX - 1`) stays in `Range<u64>` cleanly.
+        let top = ReadBatch::new(make(&[u64::MAX - 2, u64::MAX - 1]), None);
+        let ev_top = ReadTimingEvent::from_batch(
             "read",
             "test-basin".parse().unwrap(),
             "test-stream".parse().unwrap(),
-            &max_single,
-            max_single.metered_bytes(),
-            1,
-            Instant::now(),
-        );
-        let max_u128 = u128::from(u64::MAX);
-        assert_eq!(
-            ev_max_single.seq_num_ranges(),
-            std::slice::from_ref(&(max_u128..(max_u128 + 1)))
-        );
-        assert_eq!(ev_max_single.num_records(), 1);
-        assert_eq!(ev_max_single.seq_nums().collect::<Vec<_>>(), vec![u64::MAX]);
-
-        let max_pair = ReadBatch::new(make(&[u64::MAX - 1, u64::MAX]), None);
-        let ev_max_pair = ReadTimingEvent::from_batch(
-            "read",
-            "test-basin".parse().unwrap(),
-            "test-stream".parse().unwrap(),
-            &max_pair,
-            max_pair.metered_bytes(),
+            &top,
+            top.metered_bytes(),
             1,
             Instant::now(),
         );
         assert_eq!(
-            ev_max_pair.seq_num_ranges(),
-            std::slice::from_ref(&((max_u128 - 1)..(max_u128 + 1)))
+            ev_top.seq_num_ranges(),
+            std::slice::from_ref(&((u64::MAX - 2)..u64::MAX))
         );
-        assert_eq!(ev_max_pair.num_records(), 2);
+        assert_eq!(ev_top.num_records(), 2);
         assert_eq!(
-            ev_max_pair.seq_nums().collect::<Vec<_>>(),
-            vec![u64::MAX - 1, u64::MAX]
+            ev_top.seq_nums().collect::<Vec<_>>(),
+            vec![u64::MAX - 2, u64::MAX - 1]
         );
     }
 
     #[test]
-    fn timing_event_fixture_constructors_and_panic_on_drop_isolation() {
+    fn timing_event_fixture_constructors() {
         let now = Instant::now();
         let basin: BasinName = "test-basin".parse().unwrap();
         let stream: StreamName = "test-stream".parse().unwrap();
@@ -901,9 +910,11 @@ mod tests {
             StreamPosition::new(6, 100),
         );
         let a_ev =
-            AppendTimingEvent::new("producer", basin.clone(), stream.clone(), ack, 12, 1, now)
+            AppendTimingEvent::new("producer", basin.clone(), stream.clone(), ack, 1, 12, now)
                 .with_send_attempts(2)
                 .with_records([RecordTiming::new(5, now, now)]);
+        assert_eq!(a_ev.num_records(), 1);
+        assert_eq!(a_ev.metered_bytes(), 12);
         assert_eq!(a_ev.send_attempts(), 2);
         assert_eq!(a_ev.records().unwrap().len(), 1);
 
@@ -920,26 +931,37 @@ mod tests {
         .with_attempt(3);
         assert_eq!(r_ev.attempt(), 3);
         assert_eq!(r_ev.num_records(), 3);
+        assert_eq!(r_ev.metered_bytes(), 42);
         assert_eq!(r_ev.seq_nums().collect::<Vec<_>>(), vec![10, 12, 13]);
 
         // Clamping preserves consistency between seq_num_ranges, num_records, and seq_nums.
-        let clamped_new =
-            ReadTimingEvent::new("read", basin.clone(), stream.clone(), u64::MAX, 3, 12, now);
+        let clamped_new = ReadTimingEvent::new(
+            "read",
+            basin.clone(),
+            stream.clone(),
+            u64::MAX - 1,
+            3,
+            12,
+            now,
+        );
         assert_eq!(clamped_new.num_records(), 1);
-        assert_eq!(clamped_new.seq_nums().collect::<Vec<_>>(), vec![u64::MAX]);
+        assert_eq!(
+            clamped_new.seq_nums().collect::<Vec<_>>(),
+            vec![u64::MAX - 1]
+        );
 
         let clamped_ranges = ReadTimingEvent::new("read", basin, stream, 0, 0, 12, now)
-            .with_seq_num_ranges([
-                5..5,
-                u128::from(u64::MAX)..(u128::from(u64::MAX) + 100),
-                (u128::from(u64::MAX) + 5)..(u128::from(u64::MAX) + 50),
-            ]);
+            .with_seq_num_ranges([5..5, (u64::MAX - 1)..u64::MAX, u64::MAX..u64::MAX]);
         assert_eq!(clamped_ranges.num_records(), 1);
         assert_eq!(
             clamped_ranges.seq_nums().collect::<Vec<_>>(),
-            vec![u64::MAX]
+            vec![u64::MAX - 1]
         );
+    }
 
+    // spec: r1 T11
+    #[test]
+    fn run_callback_isolated_catches_panic_on_drop_payload() {
         struct PanicOnDrop;
         impl Drop for PanicOnDrop {
             fn drop(&mut self) {

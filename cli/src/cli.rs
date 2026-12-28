@@ -1400,7 +1400,7 @@ pub struct BenchArgs {
     pub duration: humantime::Duration,
 
     /// Initial warmup duration before recording latency statistics (runs in addition to
-    /// `--duration`).
+    /// `--duration`; throughput reflects the full run).
     #[arg(long, default_value = "0s")]
     pub warmup: humantime::Duration,
 
@@ -1409,7 +1409,9 @@ pub struct BenchArgs {
     pub catchup_delay: humantime::Duration,
 
     /// How long to wait for more records before sending a batch. Total ack and end-to-end
-    /// latencies include it, while wire latencies measure from transport send. Defaults to none
+    /// latencies measure from record submission (excluding permit-reserve backpressure) and
+    /// include linger; wire latencies measure from the winning transport send to acknowledgement
+    /// or read delivery (including server durability, excluding earlier retries). Defaults to none
     /// when the target is at most 200 records per second, and otherwise to 5ms, since S2 throttles
     /// a stream past 200 batches per second.
     #[arg(long)]

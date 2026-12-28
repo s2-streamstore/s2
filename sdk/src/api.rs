@@ -784,6 +784,9 @@ impl<'a> UnaryCall<'a> {
                 r
             };
 
+            if let Some(timer) = self.append_timer.as_deref_mut() {
+                timer.start_attempt();
+            }
             let response = self
                 .client
                 .send_attempt::<E>(
@@ -797,6 +800,15 @@ impl<'a> UnaryCall<'a> {
             let (err, retry_after, access_token) = match response {
                 Ok((mut resp, access_token)) => {
                     if resp.status().is_success() {
+                        // A1: on incremental HTTP/2 transports, reject an early 2xx append
+                        // response that arrived before any request body bytes were handed off.
+                        if matches!(self.retry_safety, RetrySafety::Append(_)) && !resp.body_sent()
+                        {
+                            return Err(E::from(ProtocolError::new_with_context(
+                                "received append ack before any request body bytes were sent",
+                                self.scope.context(attempts),
+                            )));
+                        }
                         return Ok((resp, attempts));
                     }
                     let retry_after = parse_retry_after_ms(resp.headers());

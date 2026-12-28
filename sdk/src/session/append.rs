@@ -2698,6 +2698,9 @@ fn on_ack(
     // start before this runs strictly outside `SessionShared::state`.
     if reconnect_advised && !attempt.draining_for_reconnect && advised_reconnects.should_reconnect()
     {
+        if shared.phase().is_sealed() {
+            return Err(AttemptExit::Sealed);
+        }
         advised_reconnects.record();
         attempt.start_draining_for_reconnect();
     }
@@ -3353,6 +3356,49 @@ mod tests {
         drop(p2);
         let drained = drain_commands_unlocked(&shared);
         settle_drained(&shared, drained);
+    }
+
+    // spec: r1 A10, C13
+    #[test]
+    fn disabled_and_suppressed_timing_skips_clock_capture_and_batch_timing_state() {
+        use std::collections::VecDeque;
+
+        let shared = test_shared(1024);
+        assert!(
+            !shared.has_on_append,
+            "disabled session must not enable timing"
+        );
+        assert!(
+            shared.capture_submit_instant().is_none(),
+            "disabled session must not capture submit instants"
+        );
+
+        // ProducerBatcher with `timing: None` must keep `record_timings` empty and produce
+        // `InflightAppend.timing == None`.
+        let mut batcher = super::ProducerBatcher::new(100, 1024, None, Duration::ZERO);
+        let mut inflight = VecDeque::new();
+        let (ack_tx, _slot) = super::ticket_channel();
+        let rec = super::AppendRecord::new("payload");
+        let metered = rec.metered_bytes();
+        batcher.push(
+            super::ProducerSubmit {
+                record: rec,
+                metered_bytes: metered,
+                match_seq_num: None,
+                ack_tx,
+                timing: shared.capture_submit_instant().map(|at| (at, at)),
+            },
+            &mut inflight,
+            super::s2s::CompressionAlgorithm::None,
+        );
+        batcher.cut(&mut inflight, super::s2s::CompressionAlgorithm::None);
+        assert_eq!(inflight.len(), 1);
+        assert!(batcher.record_timings.is_empty());
+        assert_eq!(batcher.record_timings.capacity(), 0);
+        assert!(
+            inflight[0].timing.is_none(),
+            "disabled session must not allocate AppendTimingState"
+        );
     }
 
     #[test]

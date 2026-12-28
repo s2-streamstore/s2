@@ -304,6 +304,9 @@ pub(crate) struct UnaryResponse {
     headers: HeaderMap,
     bytes: Bytes,
     retire_handle: Option<RetireHandle>,
+    /// Whether at least one request body `DATA` chunk was handed to HTTP/2 (always `true` when
+    /// the request had no body or went through a mock transport).
+    body_sent: bool,
 }
 
 impl UnaryResponse {
@@ -314,6 +317,7 @@ impl UnaryResponse {
             headers: HeaderMap::new(),
             bytes: bytes.into(),
             retire_handle: None,
+            body_sent: true,
         }
     }
 
@@ -329,6 +333,10 @@ impl UnaryResponse {
 
     pub(crate) fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+
+    pub(crate) fn body_sent(&self) -> bool {
+        self.body_sent
     }
 
     pub(crate) fn take_retire_handle(&mut self) -> Option<RetireHandle> {
@@ -2168,25 +2176,39 @@ impl Pool {
     }
 }
 
+async fn send_next_chunk(
+    send_stream: &mut h2::SendStream<Bytes>,
+    remaining: &mut Bytes,
+    body_sent: &mut bool,
+    on_send: &mut Option<&mut AppendTimer>,
+) -> bool {
+    let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
+    let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
+        return false;
+    };
+    let take = remaining.len().min(cap);
+    let chunk = remaining.split_to(take);
+    let eos = remaining.is_empty();
+    let sent_at = on_send.as_ref().map(|_| Instant::now());
+    if send_stream.send_data(chunk, eos).is_err() {
+        return false;
+    }
+    *body_sent = true;
+    if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
+        timer.record_send_at(at);
+    }
+    !remaining.is_empty()
+}
+
 async fn drive_full_body(
     send_stream: &mut h2::SendStream<Bytes>,
     remaining: &mut Bytes,
+    body_sent: &mut bool,
     on_send: &mut Option<&mut AppendTimer>,
 ) {
     while !remaining.is_empty() {
-        let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
-        let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
+        if !send_next_chunk(send_stream, remaining, body_sent, on_send).await {
             return;
-        };
-        let take = remaining.len().min(cap);
-        let chunk = remaining.split_to(take);
-        let eos = remaining.is_empty();
-        let sent_at = on_send.as_ref().map(|_| Instant::now());
-        if send_stream.send_data(chunk, eos).is_err() {
-            return;
-        }
-        if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
-            timer.record_send_at(at);
         }
     }
 }
@@ -2196,25 +2218,54 @@ async fn drive_with_upload<F: Future>(
     send_stream: &mut Option<ResetOnDrop>,
     remaining: &mut Bytes,
     body_done: &mut bool,
+    body_sent: &mut bool,
     on_send: &mut Option<&mut AppendTimer>,
 ) -> F::Output {
     let mut fut = pin!(fut);
     loop {
-        tokio::select! {
-            biased;
-            res = fut.as_mut() => return res,
-            () = async {
-                drive_full_body(
-                    send_stream
-                        .as_mut()
-                        .expect("non-empty unary body has open send_stream")
-                        .stream_mut(),
-                    remaining,
-                    on_send,
-                )
-                .await
-            }, if !*body_done => {
-                *body_done = true;
+        if !*body_done && !*body_sent {
+            // Before any body bytes reach h2, poll upload first so an immediate response on an
+            // open window does not race ahead of the initial `send_data` call. Once the first
+            // chunk is sent (or if flow control blocks on a zero window), prioritize `fut` so
+            // early responses still terminate uploads promptly.
+            tokio::select! {
+                biased;
+                more = async {
+                    send_next_chunk(
+                        send_stream
+                            .as_mut()
+                            .expect("non-empty unary body has open send_stream")
+                            .stream_mut(),
+                        remaining,
+                        body_sent,
+                        on_send,
+                    )
+                    .await
+                } => {
+                    if !more {
+                        *body_done = true;
+                    }
+                }
+                res = fut.as_mut() => return res,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                res = fut.as_mut() => return res,
+                () = async {
+                    drive_full_body(
+                        send_stream
+                            .as_mut()
+                            .expect("non-empty unary body has open send_stream")
+                            .stream_mut(),
+                        remaining,
+                        body_sent,
+                        on_send,
+                    )
+                    .await
+                }, if !*body_done => {
+                    *body_done = true;
+                }
             }
         }
     }
@@ -2259,6 +2310,7 @@ async fn execute_unary_on_stream(
     } = sent_stream;
 
     let mut body_done = remaining.is_empty();
+    let mut body_sent = body_done;
     let response = await_h2_response(
         deadline,
         &retire_handle,
@@ -2267,6 +2319,7 @@ async fn execute_unary_on_stream(
             &mut send_stream,
             &mut remaining,
             &mut body_done,
+            &mut body_sent,
             &mut on_send,
         ),
     )
@@ -2282,6 +2335,7 @@ async fn execute_unary_on_stream(
                 &mut send_stream,
                 &mut remaining,
                 &mut body_done,
+                &mut body_sent,
                 &mut on_send,
             ),
         )
@@ -2329,6 +2383,7 @@ async fn execute_unary_on_stream(
         headers: parts.headers,
         bytes,
         retire_handle: Some(retire_handle),
+        body_sent,
     })
 }
 

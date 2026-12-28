@@ -210,7 +210,7 @@ impl tower_service::Service<http::Uri> for FailFirstDialConnector {
     }
 }
 
-// spec: r1 A10, T11
+// spec: r1 A1, A10, T11
 #[tokio::test]
 async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
     let (basin_name, stream_name) = test_basin_and_stream();
@@ -394,6 +394,120 @@ async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
     assert_eq!(zw_ev.first_sent_at(), zw_ev.sent_at());
     assert!(zw_ev.first_sent_at().duration_since(zw_ev.accepted_at()) >= Duration::from_millis(20));
     zero_win_task.abort();
+
+    // 3b. A1: an early 200 AppendAck arriving before any DATA chunk is handed to h2 must fail
+    //     with ProtocolError (non-retryable) whether timing is disabled or enabled, and even after
+    //     a prior sent 503 attempt (never leaking attempt 1's sent_at or firing on_append).
+    let early_ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let early_ok_addr = early_ok_listener.local_addr().unwrap();
+    let release_early_body = Arc::new(Notify::new());
+    let early_ok_task = tokio::spawn({
+        let release_early_body = release_early_body.clone();
+        async move {
+            for conn_idx in 0usize..2 {
+                let Ok((socket, _)) = early_ok_listener.accept().await else {
+                    break;
+                };
+                let _ = socket.set_nodelay(true);
+                let release_early_body = release_early_body.clone();
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    if conn_idx == 0 {
+                        builder.initial_window_size(0);
+                    } else {
+                        // Use the 65,535-byte connection window and hold attempt 1's RecvStream
+                        // open without releasing capacity so attempt 1 exhausts the connection
+                        // window to 0 and attempt 2 cannot hand off any DATA before the early 200.
+                        builder.initial_connection_window_size(65_535);
+                    }
+                    let Ok(mut conn) = builder.handshake(socket).await else {
+                        return;
+                    };
+                    let conn_posts = Arc::new(AtomicUsize::new(0));
+                    while let Some(Ok((req, respond))) = conn.accept().await {
+                        let conn_posts = conn_posts.clone();
+                        let release_early_body = release_early_body.clone();
+                        tokio::spawn(async move {
+                            if req.method() == Method::GET {
+                                send_tail_json(respond, 200, 0, 1000);
+                                return;
+                            }
+                            let post_n = conn_posts.fetch_add(1, Ordering::SeqCst);
+                            if conn_idx == 1 && post_n == 0 {
+                                let mut body = req.into_body();
+                                let mut received = 0usize;
+                                while received < 65_535 {
+                                    let Some(Ok(chunk)) = body.data().await else {
+                                        break;
+                                    };
+                                    received += chunk.len();
+                                }
+                                send_json(
+                                    respond,
+                                    503,
+                                    r#"{"code":"unavailable","message":"busy"}"#,
+                                );
+                                // Keep `body` alive so h2 does not reclaim the 65,535-byte
+                                // connection window before attempt 2 opens on this connection.
+                                release_early_body.notified().await;
+                                drop(body);
+                            } else {
+                                send_proto(respond, proto_append_ack(0, 1));
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+    let early_ok_endpoints =
+        S2Endpoints::single(format!("http://{early_ok_addr}")).expect("valid endpoint");
+
+    // Disabled-timing client hits conn 0 (zero stream window -> early 200 -> ProtocolError).
+    let early_disabled = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(early_ok_endpoints.clone())
+            .with_retry(fast_retry_config(2)),
+    )
+    .unwrap()
+    .basin(basin_name.clone())
+    .stream(stream_name.clone());
+    early_disabled.check_tail().await.unwrap();
+    assert!(matches!(
+        early_disabled.append(sample_append_input()).await,
+        Err(AppendError::Protocol(_))
+    ));
+
+    // Enabled-timing client hits conn 1: attempt 1 sends 65,535 bytes (exhausting connection
+    // window) then gets 503 unavailable; attempt 2 reuses conn 1 with 0 window and receives early
+    // 200 before any DATA -> ProtocolError, zero on_append callbacks (attempt 1's sent_at never
+    // leaks).
+    let early_events = Arc::new(Mutex::new(Vec::<AppendTimingEvent>::new()));
+    let early_enabled = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(early_ok_endpoints)
+            .with_retry(fast_retry_config(2))
+            .with_timing(TimingConfig::new().with_on_append({
+                let events = early_events.clone();
+                move |ev| events.lock().unwrap().push(ev.clone())
+            })),
+    )
+    .unwrap()
+    .basin(basin_name.clone())
+    .stream(stream_name.clone());
+    early_enabled.check_tail().await.unwrap();
+    let large_input = AppendInput::new([AppendRecord::new(vec![b'x'; 70 * 1024])]);
+    let early_res = early_enabled.append(large_input).await;
+    assert!(
+        matches!(early_res, Err(AppendError::Protocol(_))),
+        "expected ProtocolError for early 200 on attempt 2, got {early_res:?}"
+    );
+    assert!(
+        early_events.lock().unwrap().is_empty(),
+        "early 200 before DATA handoff must not invoke on_append"
+    );
+    release_early_body.notify_waiters();
+    early_ok_task.abort();
 
     // 4. Panicking on_append is caught and ignored; append() still succeeds.
     let panic_hits = Arc::new(AtomicUsize::new(0));
@@ -814,45 +928,28 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
     assert_eq!(st.unacked_batches, 0);
     assert!(matches!(st.status, AppendSessionStatus::Closed));
 
-    // Start a NEW `flush()` and NEW `close()` AFTER callback entry while state is already Closed,
-    // and wait until both tasks have actually started polling before checking `!is_finished()`.
-    let flush_during_started = Arc::new(AtomicBool::new(false));
-    let close_during_started = Arc::new(AtomicBool::new(false));
-    let flush_during = tokio::spawn({
-        let session = session.clone();
-        let started = flush_during_started.clone();
-        async move {
-            started.store(true, Ordering::Release);
-            session.flush().await
-        }
-    });
-    let close_during = tokio::spawn({
-        let session = session.clone();
-        let started = close_during_started.clone();
-        async move {
-            started.store(true, Ordering::Release);
-            session.close().await
-        }
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !(flush_during_started.load(Ordering::Acquire)
-        && close_during_started.load(Ordering::Acquire))
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "concurrent flush/close tasks did not start"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    // Poll concurrent `flush()` and `close()` directly on this thread while `on_append` is blocked
+    // (after state is already Closed), proving both futures actually poll to `Pending` rather than
+    // settling early.
+    let mut flush_during = std::pin::pin!(session.flush());
+    let mut close_during = std::pin::pin!(session.close());
 
     // Use OS sleep (the blocked worker thread may own Tokio's timer driver).
     std::thread::sleep(Duration::from_millis(30));
 
-    // Poll `ticket` directly on the test thread so LIFO-slot scheduling cannot mask an early
-    // settlement.
+    // Poll `ticket`, `flush_during`, and `close_during` directly on the test thread so LIFO-slot
+    // scheduling cannot mask an early settlement.
     assert!(
         (&mut ticket).now_or_never().is_none(),
         "A10: ticket must not settle while on_append is running"
+    );
+    assert!(
+        (&mut flush_during).now_or_never().is_none(),
+        "A10: concurrent flush() started during on_append must remain Pending"
+    );
+    assert!(
+        (&mut close_during).now_or_never().is_none(),
+        "A10: concurrent close() started during on_append must remain Pending"
     );
     assert!(
         !flush_before.is_finished(),
@@ -862,22 +959,14 @@ async fn spec_a10_multi_thread_strict_ordering_and_reentrant_callbacks() {
         !close_before.is_finished(),
         "A10: pre-existing close() must not finish while on_append is running"
     );
-    assert!(
-        !flush_during.is_finished(),
-        "A10: concurrent flush() started during on_append must not finish early"
-    );
-    assert!(
-        !close_during.is_finished(),
-        "A10: concurrent close() started during on_append must not finish early"
-    );
 
     drop(release_guard);
 
     assert_eq!(ticket.await.unwrap().start.seq_num, 0);
     flush_before.await.unwrap().unwrap();
     close_before.await.unwrap().unwrap();
-    flush_during.await.unwrap().unwrap();
-    close_during.await.unwrap().unwrap();
+    flush_during.await.unwrap();
+    close_during.await.unwrap();
 
     // 2. Reentrant `S2::close()`, reentrant graceful `session.close().now_or_never()` (idle), and
     //    reentrant `submit()` + `close().now_or_never()` inside `on_append`.
@@ -1281,6 +1370,76 @@ async fn spec_a10_r11_slow_callback_watchdog_and_panic_on_drop_isolation() {
     );
 }
 
+// spec: r1 A10, T7c
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spec_a10_t7c_slow_callback_timeout_extension_is_bounded_for_stalled_server() {
+    let hold_stream = Arc::new(Notify::new());
+    let server = MockH2Server::start({
+        let hold_stream = hold_stream.clone();
+        move |_conn_id, req, respond| {
+            let hold_stream = hold_stream.clone();
+            async move {
+                let Some(mut tx) = S2sResponder::open(respond) else {
+                    return;
+                };
+                let mut body = req.into_body();
+                let mut buf = BytesMut::new();
+                let _ = read_append_input(&mut body, &mut buf).await.unwrap();
+                let _ = read_append_input(&mut body, &mut buf).await.unwrap();
+                // Ack batch 0 immediately, then withhold batch 1's ack indefinitely.
+                tx.send_ack(0, 1, false, false);
+                hold_stream.notified().await;
+            }
+        }
+    })
+    .await;
+
+    let callback_returned_at: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
+    let request_timeout = Duration::from_millis(120);
+    let callback_sleep = Duration::from_millis(180);
+    let stream = server.stream_with(|cfg| {
+        cfg.with_request_timeout(request_timeout)
+            .with_retry(no_retry_config())
+            .with_timing(TimingConfig::new().with_on_append({
+                let returned_at = callback_returned_at.clone();
+                move |ev| {
+                    if ev.ack().start.seq_num == 0 {
+                        std::thread::sleep(callback_sleep);
+                        *returned_at.lock().unwrap() = Some(tokio::time::Instant::now());
+                    }
+                }
+            }))
+    });
+
+    let sess = stream.append_session(AppendSessionConfig::new()).unwrap();
+    let t0 = sess.submit(sample_append_input()).await.unwrap();
+    let t1 = sess.submit(sample_append_input()).await.unwrap();
+    assert_eq!(t0.await.unwrap().start.seq_num, 0);
+    let err = t1
+        .await
+        .expect_err("stalled server must still time out batch 1 after callback returns");
+    let timed_out_at = tokio::time::Instant::now();
+    assert!(
+        matches!(err, AppendError::Timeout(_)),
+        "expected TimeoutError for stalled batch 1, got {err:?}"
+    );
+    let cb_done = callback_returned_at
+        .lock()
+        .unwrap()
+        .expect("callback ran for batch 0");
+    let post_callback_wait = timed_out_at.saturating_duration_since(cb_done);
+    assert!(
+        post_callback_wait >= Duration::from_millis(90),
+        "T7c timer must start after on_append returns (post-callback wait: {post_callback_wait:?})"
+    );
+    assert!(
+        post_callback_wait < Duration::from_millis(600),
+        "T7c timeout must remain bounded near request_timeout (post-callback wait: {post_callback_wait:?})"
+    );
+    let _ = sess.close().await;
+    hold_stream.notify_one();
+}
+
 // ---------------------------------------------------------------------------
 // A10: Producer per-record timings, linger, backpressure, permits, single fire
 // ---------------------------------------------------------------------------
@@ -1471,13 +1630,14 @@ async fn spec_a10_producer_per_record_timings_linger_backpressure_permits_and_si
 // R11: unary read(), ReadSession, ReadBatchSession
 // ---------------------------------------------------------------------------
 
-// spec: r1 R11, R6, R7, R8, R9, T11
+// spec: r1 R3, R11, R6, R7, R8, R9, T11
 #[tokio::test]
 async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_panics() {
     let (basin_name, stream_name) = test_basin_and_stream();
 
-    // 1. Unary read(): retried sparse batch [10, 12, 13], empty batch skipped, 416 skipped,
-    //    u64::MAX boundary batches, and panic caught.
+    // 1. Unary read(): retried sparse batch [10, 12, 13], empty batch skipped, 416 skipped, highest
+    //    valid [u64::MAX - 2, u64::MAX - 1] batch, invalid u64::MAX rejected with ProtocolError
+    //    (both with and without timing), and panic caught.
     let unary_server = MockH2Server::from_responses([
         CannedResponse::new(503, r#"{"code":"unavailable","message":"busy"}"#),
         CannedResponse::new(200, proto_read_batch_records(&[10, 12, 13], Some(14)))
@@ -1485,13 +1645,15 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
         CannedResponse::new(200, proto_read_batch_records(&[], Some(14)))
             .with_header("content-type", "application/protobuf"),
         CannedResponse::new(416, r#"{"tail":{"seq_num":14,"timestamp":1014}}"#),
-        CannedResponse::new(200, proto_read_batch_records(&[u64::MAX], None))
-            .with_header("content-type", "application/protobuf"),
         CannedResponse::new(
             200,
-            proto_read_batch_records(&[u64::MAX - 1, u64::MAX], None),
+            proto_read_batch_records(&[u64::MAX - 2, u64::MAX - 1], None),
         )
         .with_header("content-type", "application/protobuf"),
+        CannedResponse::new(200, proto_read_batch_records(&[u64::MAX], None))
+            .with_header("content-type", "application/protobuf"),
+        CannedResponse::new(200, proto_read_batch_records(&[u64::MAX], None))
+            .with_header("content-type", "application/protobuf"),
         CannedResponse::new(200, proto_read_batch_records(&[0], Some(1)))
             .with_header("content-type", "application/protobuf"),
     ])
@@ -1506,7 +1668,9 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
             }))
     });
 
+    let before_read = tokio::time::Instant::now();
     let batch = unary_stream.read(ReadStart::SeqNum(10)).await.unwrap();
+    let after_read = tokio::time::Instant::now();
     assert_eq!(batch.records.len(), 3);
     let empty = unary_stream.read(ReadStart::SeqNum(14)).await.unwrap();
     assert!(empty.records.is_empty());
@@ -1514,19 +1678,24 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
         unary_stream.read(ReadStart::SeqNum(99)).await,
         Err(ReadError::ReadUnwritten(_))
     ));
-    let max_single = unary_stream
-        .read(ReadStart::SeqNum(u64::MAX))
+    let top_pair = unary_stream
+        .read(ReadStart::SeqNum(u64::MAX - 2))
         .await
         .unwrap();
-    assert_eq!(max_single.records.len(), 1);
-    let max_pair = unary_stream
-        .read(ReadStart::SeqNum(u64::MAX - 1))
-        .await
-        .unwrap();
-    assert_eq!(max_pair.records.len(), 2);
+    assert_eq!(top_pair.records.len(), 2);
+    // R3: u64::MAX record has no representable successor -> ProtocolError without invoking on_read.
+    assert!(matches!(
+        unary_stream.read(ReadStart::SeqNum(u64::MAX)).await,
+        Err(ReadError::Protocol(_))
+    ));
+    let disabled_unary = unary_stream.with_timing(TimingConfig::new().without_on_read());
+    assert!(matches!(
+        disabled_unary.read(ReadStart::SeqNum(u64::MAX)).await,
+        Err(ReadError::Protocol(_))
+    ));
 
     let recorded = unary_events.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0].operation(), "read");
     assert_eq!(recorded[0].basin(), &basin_name);
     assert_eq!(recorded[0].stream(), &stream_name);
@@ -1535,24 +1704,18 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
     assert_eq!(recorded[0].num_records(), 3);
     assert_eq!(recorded[0].metered_bytes(), batch.metered_bytes());
     assert_eq!(recorded[0].attempt(), 2);
+    assert!(recorded[0].received_at() >= before_read && recorded[0].received_at() <= after_read);
     assert!(format!("{:?}", recorded[0]).contains("read"));
 
-    let max_u128 = u128::from(u64::MAX);
     assert_eq!(
         recorded[1].seq_num_ranges(),
-        std::slice::from_ref(&(max_u128..(max_u128 + 1)))
-    );
-    assert_eq!(recorded[1].seq_nums().collect::<Vec<_>>(), vec![u64::MAX]);
-    assert_eq!(recorded[1].num_records(), 1);
-    assert_eq!(
-        recorded[2].seq_num_ranges(),
-        std::slice::from_ref(&((max_u128 - 1)..(max_u128 + 1)))
+        std::slice::from_ref(&((u64::MAX - 2)..u64::MAX))
     );
     assert_eq!(
-        recorded[2].seq_nums().collect::<Vec<_>>(),
-        vec![u64::MAX - 1, u64::MAX]
+        recorded[1].seq_nums().collect::<Vec<_>>(),
+        vec![u64::MAX - 2, u64::MAX - 1]
     );
-    assert_eq!(recorded[2].num_records(), 2);
+    assert_eq!(recorded[1].num_records(), 2);
 
     // Panicking unary on_read still returns Ok(batch).
     let panic_stream = unary_stream.with_timing(TimingConfig::new().with_on_read(|_| {
@@ -1762,12 +1925,15 @@ async fn spec_r11_unary_read_and_sessions_ranges_attempts_state_ordering_and_pan
 async fn spec_a10_r11_same_process_e2e_correlation() {
     let fanout: Arc<Mutex<Option<S2sResponder>>> = Arc::new(Mutex::new(None));
     let seq = Arc::new(AtomicUsize::new(0));
+    let read_observed_gate = Arc::new(Notify::new());
     let server = MockH2Server::start({
         let fanout = fanout.clone();
         let seq = seq.clone();
+        let read_observed_gate = read_observed_gate.clone();
         move |_conn_id, req, respond| {
             let fanout = fanout.clone();
             let seq = seq.clone();
+            let read_observed_gate = read_observed_gate.clone();
             async move {
                 let method = req.method().clone();
                 if method == Method::GET && req.uri().path().ends_with("/tail") {
@@ -1792,8 +1958,9 @@ async fn spec_a10_r11_same_process_e2e_correlation() {
                     let start = seq.fetch_add(input.records.len(), Ordering::SeqCst) as u64;
                     let end = start + input.records.len() as u64;
                     let seqs: Vec<u64> = (start..end).collect();
-                    // Fan out to the live reader BEFORE delaying and sending the AppendAck,
-                    // exercising `received_at <= acked_at` while `received_at >= sent_at`.
+                    // Fan out to the live reader and wait until `on_read` fires before sending
+                    // `AppendAck`, deterministically exercising `received_at <= acked_at` while
+                    // `received_at >= sent_at`.
                     if let Some(read_tx) = fanout.lock().unwrap().as_mut() {
                         read_tx.send_regular(
                             &proto_read_batch_records(&seqs, Some(end)),
@@ -1801,7 +1968,7 @@ async fn spec_a10_r11_same_process_e2e_correlation() {
                             false,
                         );
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    read_observed_gate.notified().await;
                     ack_tx.send_ack(start, end, false, false);
                 }
             }
@@ -1820,7 +1987,11 @@ async fn spec_a10_r11_same_process_e2e_correlation() {
             })
             .with_on_read({
                 let events = read_events.clone();
-                move |ev| events.lock().unwrap().push(ev.clone())
+                let gate = read_observed_gate.clone();
+                move |ev| {
+                    events.lock().unwrap().push(ev.clone());
+                    gate.notify_one();
+                }
             }),
     );
 
