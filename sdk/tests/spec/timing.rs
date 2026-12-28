@@ -509,6 +509,109 @@ async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
     release_early_body.notify_waiters();
     early_ok_task.abort();
 
+    // 3c. A1 / T10: if 200 headers arrive before any DATA handoff and upload window opens while
+    //     collecting the response body, the client must not retroactively upload DATA or accept
+    //     the early ack.
+    let late_window_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let late_window_addr = late_window_listener.local_addr().unwrap();
+    let (leaked_tx, leaked_rx) = tokio::sync::oneshot::channel::<usize>();
+    let late_window_task = tokio::spawn(async move {
+        let Ok((socket, _)) = late_window_listener.accept().await else {
+            return;
+        };
+        let _ = socket.set_nodelay(true);
+        let Ok(mut conn) = h2::server::Builder::new()
+            .initial_connection_window_size(65_535)
+            .handshake(socket)
+            .await
+        else {
+            return;
+        };
+        let held_body: Arc<Mutex<Option<h2::RecvStream>>> = Arc::new(Mutex::new(None));
+        let leaked_tx = Arc::new(Mutex::new(Some(leaked_tx)));
+        let posts = Arc::new(AtomicUsize::new(0));
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let held_body = held_body.clone();
+            let leaked_tx = leaked_tx.clone();
+            let posts = posts.clone();
+            tokio::spawn(async move {
+                if req.method() == Method::GET {
+                    send_tail_json(respond, 200, 0, 1000);
+                    return;
+                }
+                if posts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut body = req.into_body();
+                    let mut received = 0usize;
+                    while received < 65_535 {
+                        let Some(Ok(chunk)) = body.data().await else {
+                            break;
+                        };
+                        received += chunk.len();
+                    }
+                    *held_body.lock().unwrap() = Some(body);
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#);
+                } else {
+                    let mut body = req.into_body();
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/protobuf")
+                        .body(())
+                        .unwrap();
+                    let Ok(mut send) = respond.send_response(resp, false) else {
+                        return;
+                    };
+                    // Give the client time to observe the early 200 headers, then release the
+                    // exhausted connection window before sending the response body.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = held_body.lock().unwrap().take();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = send.send_data(proto_append_ack(0, 1).into(), true);
+                    let leaked = drain_until_cancel(
+                        &mut body,
+                        "early 200 before DATA handoff must not upload during body collection",
+                    )
+                    .await;
+                    if let Some(tx) = leaked_tx.lock().unwrap().take() {
+                        let _ = tx.send(leaked);
+                    }
+                }
+            });
+        }
+    });
+    let late_window_events = Arc::new(Mutex::new(Vec::<AppendTimingEvent>::new()));
+    let late_window_stream = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(
+                S2Endpoints::single(format!("http://{late_window_addr}")).expect("valid endpoint"),
+            )
+            .with_retry(fast_retry_config(2))
+            .with_timing(TimingConfig::new().with_on_append({
+                let events = late_window_events.clone();
+                move |ev| events.lock().unwrap().push(ev.clone())
+            })),
+    )
+    .unwrap()
+    .basin(basin_name)
+    .stream(stream_name);
+    late_window_stream.check_tail().await.unwrap();
+    let late_window_res = late_window_stream
+        .append(AppendInput::new([AppendRecord::new(vec![b'y'; 70 * 1024])]))
+        .await;
+    assert!(
+        matches!(late_window_res, Err(AppendError::Protocol(_))),
+        "expected ProtocolError when 200 headers precede window opening, got {late_window_res:?}"
+    );
+    assert!(
+        late_window_events.lock().unwrap().is_empty(),
+        "early 200 before DATA handoff must not invoke on_append"
+    );
+    assert_eq!(
+        leaked_rx.await.unwrap(),
+        0,
+        "client must not retroactively send DATA after early 200 headers"
+    );
+    late_window_task.abort();
+
     // 4. Panicking on_append is caught and ignored; append() still succeeds.
     let panic_hits = Arc::new(AtomicUsize::new(0));
     let panic_stream = ok_server.stream_with(|cfg| {

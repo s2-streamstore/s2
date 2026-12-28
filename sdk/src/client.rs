@@ -2176,30 +2176,6 @@ impl Pool {
     }
 }
 
-async fn send_next_chunk(
-    send_stream: &mut h2::SendStream<Bytes>,
-    remaining: &mut Bytes,
-    body_sent: &mut bool,
-    on_send: &mut Option<&mut AppendTimer>,
-) -> bool {
-    let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
-    let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
-        return false;
-    };
-    let take = remaining.len().min(cap);
-    let chunk = remaining.split_to(take);
-    let eos = remaining.is_empty();
-    let sent_at = on_send.as_ref().map(|_| Instant::now());
-    if send_stream.send_data(chunk, eos).is_err() {
-        return false;
-    }
-    *body_sent = true;
-    if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
-        timer.record_send_at(at);
-    }
-    !remaining.is_empty()
-}
-
 async fn drive_full_body(
     send_stream: &mut h2::SendStream<Bytes>,
     remaining: &mut Bytes,
@@ -2207,8 +2183,20 @@ async fn drive_full_body(
     on_send: &mut Option<&mut AppendTimer>,
 ) {
     while !remaining.is_empty() {
-        if !send_next_chunk(send_stream, remaining, body_sent, on_send).await {
+        let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
+        let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
             return;
+        };
+        let take = remaining.len().min(cap);
+        let chunk = remaining.split_to(take);
+        let eos = remaining.is_empty();
+        let sent_at = on_send.as_ref().map(|_| Instant::now());
+        if send_stream.send_data(chunk, eos).is_err() {
+            return;
+        }
+        *body_sent = true;
+        if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
+            timer.record_send_at(at);
         }
     }
 }
@@ -2223,49 +2211,22 @@ async fn drive_with_upload<F: Future>(
 ) -> F::Output {
     let mut fut = pin!(fut);
     loop {
-        if !*body_done && !*body_sent {
-            // Before any body bytes reach h2, poll upload first so an immediate response on an
-            // open window does not race ahead of the initial `send_data` call. Once the first
-            // chunk is sent (or if flow control blocks on a zero window), prioritize `fut` so
-            // early responses still terminate uploads promptly.
-            tokio::select! {
-                biased;
-                more = async {
-                    send_next_chunk(
-                        send_stream
-                            .as_mut()
-                            .expect("non-empty unary body has open send_stream")
-                            .stream_mut(),
-                        remaining,
-                        body_sent,
-                        on_send,
-                    )
-                    .await
-                } => {
-                    if !more {
-                        *body_done = true;
-                    }
-                }
-                res = fut.as_mut() => return res,
-            }
-        } else {
-            tokio::select! {
-                biased;
-                res = fut.as_mut() => return res,
-                () = async {
-                    drive_full_body(
-                        send_stream
-                            .as_mut()
-                            .expect("non-empty unary body has open send_stream")
-                            .stream_mut(),
-                        remaining,
-                        body_sent,
-                        on_send,
-                    )
-                    .await
-                }, if !*body_done => {
-                    *body_done = true;
-                }
+        tokio::select! {
+            biased;
+            res = fut.as_mut() => return res,
+            () = async {
+                drive_full_body(
+                    send_stream
+                        .as_mut()
+                        .expect("non-empty unary body has open send_stream")
+                        .stream_mut(),
+                    remaining,
+                    body_sent,
+                    on_send,
+                )
+                .await
+            }, if !*body_done => {
+                *body_done = true;
             }
         }
     }
@@ -2325,6 +2286,13 @@ async fn execute_unary_on_stream(
     )
     .await?;
 
+    let body_sent_before_response = body_sent;
+    if !body_sent_before_response {
+        // Peer responded before any request body `DATA` was handed to h2; stop uploading so
+        // collecting the response body cannot retroactively flip `body_sent` or leak `DATA`.
+        body_done = true;
+    }
+
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
         validate_content_encoding(&parts.headers, compression)?;
@@ -2383,7 +2351,7 @@ async fn execute_unary_on_stream(
         headers: parts.headers,
         bytes,
         retire_handle: Some(retire_handle),
-        body_sent,
+        body_sent: body_sent_before_response,
     })
 }
 

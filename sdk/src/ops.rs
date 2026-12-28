@@ -89,6 +89,15 @@ where
             let (page, attempts) = fetch(cursor.clone()).await?;
             let last_key = page.values.last().map(item_key);
             if let Some(last_key) = last_key {
+                if page.has_more && last_key.is_empty() {
+                    Err(RequestError::Protocol(
+                        ProtocolError::new_with_context(
+                            "list page has_more is true with empty last key",
+                            context.clone().with_attempts(attempts),
+                        )
+                        .into_read_only(),
+                    ))?;
+                }
                 let sent_start_after = start_after(&cursor);
                 if !sent_start_after.is_empty() && last_key <= sent_start_after {
                     Err(RequestError::Protocol(
