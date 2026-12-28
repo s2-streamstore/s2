@@ -2106,18 +2106,19 @@ impl Pool {
 
     #[cfg(test)]
     pub(crate) async fn execute_unary(&self, request: Request) -> Result<UnaryResponse, HttpError> {
-        self.execute_unary_with_timer(request, None).await
+        self.execute_unary_with_timer(request, false, None).await
     }
 
     pub(crate) async fn execute_unary_with_timer(
         &self,
         request: Request,
+        require_body_before_response: bool,
         on_send: Option<&mut AppendTimer>,
     ) -> Result<UnaryResponse, HttpError> {
         let remaining = request.body;
         let end_of_stream = remaining.is_empty();
         debug_assert!(
-            !end_of_stream || on_send.is_none(),
+            !end_of_stream || (!require_body_before_response && on_send.is_none()),
             "unary append always carries a non-empty request body"
         );
         let content_length = (!end_of_stream).then_some(remaining.len());
@@ -2132,7 +2133,14 @@ impl Pool {
             let sent_stream = self
                 .checkout_and_send(http_request, end_of_stream, request.timeout)
                 .await?;
-            execute_unary_on_stream(sent_stream, remaining, compression, on_send).await
+            execute_unary_on_stream(
+                sent_stream,
+                remaining,
+                compression,
+                require_body_before_response,
+                on_send,
+            )
+            .await
         })
         .await
     }
@@ -2258,6 +2266,7 @@ async fn execute_unary_on_stream(
     sent_stream: SentStream,
     mut remaining: Bytes,
     compression: Compression,
+    require_body_before_response: bool,
     mut on_send: Option<&mut AppendTimer>,
 ) -> Result<UnaryResponse, HttpError> {
     // Declare `_permit` before `resp_fut` and `send_stream` so stream teardown/reset finishes
@@ -2287,46 +2296,48 @@ async fn execute_unary_on_stream(
     .await?;
 
     let body_sent_before_response = body_sent;
-    if !body_sent_before_response {
-        // Peer responded before any request body `DATA` was handed to h2; stop uploading so
-        // collecting the response body cannot retroactively flip `body_sent` or leak `DATA`.
-        body_done = true;
-    }
-
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
-        validate_content_encoding(&parts.headers, compression)?;
-        let collect_res = with_deadline(
-            deadline,
-            drive_with_upload(
-                collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None),
-                &mut send_stream,
-                &mut remaining,
-                &mut body_done,
-                &mut body_sent,
-                &mut on_send,
-            ),
-        )
-        .await
-        .unwrap_or(Err(CollectBodyError::Timeout));
-        let bytes = collect_res.map_err(|err| match err {
-            CollectBodyError::Timeout => {
-                retire_handle.retire();
-                HttpError::Timeout
-            }
-            CollectBodyError::TooLarge => HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES),
-            CollectBodyError::Transport(h2_err) => {
-                if is_dead_connection_h2_error(&h2_err) {
+        if require_body_before_response && !body_sent_before_response {
+            // A1 / T10: unary append received 2xx headers before any request body `DATA` was
+            // handed to h2. Stop uploading immediately and reset the unfinished request stream so
+            // collecting the response body cannot retroactively upload `DATA` or validate the ack.
+            drop(send_stream);
+            Bytes::new()
+        } else {
+            validate_content_encoding(&parts.headers, compression)?;
+            let collect_res = with_deadline(
+                deadline,
+                drive_with_upload(
+                    collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None),
+                    &mut send_stream,
+                    &mut remaining,
+                    &mut body_done,
+                    &mut body_sent,
+                    &mut on_send,
+                ),
+            )
+            .await
+            .unwrap_or(Err(CollectBodyError::Timeout));
+            let bytes = collect_res.map_err(|err| match err {
+                CollectBodyError::Timeout => {
                     retire_handle.retire();
+                    HttpError::Timeout
                 }
-                HttpError::Transport(h2_err)
-            }
-        })?;
-        // Dropping `send_stream` (`ResetOnDrop`) is a no-op once both directions are closed and
-        // flushed (`h2 0.4.21` `send.rs:245`), and clears any still-queued outbound `DATA` if the
-        // peer completed an early 2xx response (`T10`).
-        drop(send_stream);
-        decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES, compression)?
+                CollectBodyError::TooLarge => HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES),
+                CollectBodyError::Transport(h2_err) => {
+                    if is_dead_connection_h2_error(&h2_err) {
+                        retire_handle.retire();
+                    }
+                    HttpError::Transport(h2_err)
+                }
+            })?;
+            // Dropping `send_stream` (`ResetOnDrop`) is a no-op once both directions are closed
+            // and flushed (`h2 0.4.21` `send.rs:245`), and clears any still-queued outbound `DATA`
+            // if the peer completed an early 2xx response (`T10`).
+            drop(send_stream);
+            decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES, compression)?
+        }
     } else {
         // Non-2xx headers already received (`E2`): stop uploading without sending a short
         // `END_STREAM` (which would violate `Content-Length` under RFC 9113 §8.1.1 and cause the

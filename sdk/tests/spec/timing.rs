@@ -612,6 +612,98 @@ async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
     );
     late_window_task.abort();
 
+    // 3d. Non-append unary requests (e.g. create_stream) still continue uploading while
+    //     collecting a 2xx response if the server sends 2xx headers before opening the window.
+    let non_append_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let non_append_addr = non_append_listener.local_addr().unwrap();
+    let non_append_task = tokio::spawn(async move {
+        let Ok((socket, _)) = non_append_listener.accept().await else {
+            return;
+        };
+        let _ = socket.set_nodelay(true);
+        let Ok(mut conn) = h2::server::Builder::new()
+            .initial_connection_window_size(65_535)
+            .handshake(socket)
+            .await
+        else {
+            return;
+        };
+        let held_body: Arc<Mutex<Option<h2::RecvStream>>> = Arc::new(Mutex::new(None));
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let held_body = held_body.clone();
+            tokio::spawn(async move {
+                if req.method() == Method::GET {
+                    send_tail_json(respond, 200, 0, 1000);
+                    return;
+                }
+                if req.uri().path().ends_with("/records") {
+                    let mut body = req.into_body();
+                    let mut received = 0usize;
+                    while received < 65_535 {
+                        let Some(Ok(chunk)) = body.data().await else {
+                            break;
+                        };
+                        received += chunk.len();
+                    }
+                    *held_body.lock().unwrap() = Some(body);
+                    send_json(respond, 503, r#"{"code":"unavailable","message":"busy"}"#);
+                    return;
+                }
+                // Non-append JSON POST (`create_stream`): send 201 headers while connection window
+                // is exhausted, release the window, read the request body to completion, then
+                // finish the response body.
+                let mut body = req.into_body();
+                let resp = http::Response::builder()
+                    .status(201)
+                    .header("content-type", "application/json")
+                    .body(())
+                    .unwrap();
+                let Ok(mut send) = respond.send_response(resp, false) else {
+                    return;
+                };
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = held_body.lock().unwrap().take();
+                let req_body = drain_body(&mut body).await;
+                assert!(
+                    !req_body.is_empty(),
+                    "non-append unary request must finish uploading while collecting 2xx response"
+                );
+                let _ = send.send_data(
+                    bytes::Bytes::from_static(
+                        br#"{"name":"my-stream","created_at":"2026-01-01T00:00:00Z"}"#,
+                    ),
+                    true,
+                );
+            });
+        }
+    });
+    let non_append_client = S2::new(
+        S2Config::new("test-token")
+            .with_endpoints(
+                S2Endpoints::single(format!("http://{non_append_addr}")).expect("valid endpoint"),
+            )
+            .with_retry(no_retry_config())
+            .with_request_timeout(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let (non_append_basin_name, non_append_stream_name) = test_basin_and_stream();
+    let non_append_basin = non_append_client.basin(non_append_basin_name);
+    let non_append_stream = non_append_basin.stream(non_append_stream_name.clone());
+    non_append_stream.check_tail().await.unwrap();
+    // Exhaust connection window with a failed append.
+    let _ = non_append_stream
+        .append(AppendInput::new([AppendRecord::new(vec![b'z'; 70 * 1024])]))
+        .await;
+    // Now `create_stream` must still upload its JSON body after early 201 headers and succeed.
+    let created = non_append_basin
+        .create_stream(s2_sdk::types::CreateStreamInput::new(
+            non_append_stream_name,
+        ))
+        .await
+        .expect("non-append unary request must continue uploading while collecting 2xx response");
+    assert_eq!(created.name.as_ref(), "my-stream");
+    non_append_task.abort();
+
     // 4. Panicking on_append is caught and ignored; append() still succeeds.
     let panic_hits = Arc::new(AtomicUsize::new(0));
     let panic_stream = ok_server.stream_with(|cfg| {

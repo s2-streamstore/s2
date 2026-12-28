@@ -189,10 +189,14 @@ impl Transport {
     async fn execute_unary(
         &self,
         request: client::Request,
+        require_body_before_response: bool,
         on_send: Option<&mut AppendTimer>,
     ) -> Result<UnaryResponse, client::HttpError> {
         match self {
-            Self::Pool(pool) => pool.execute_unary_with_timer(request, on_send).await,
+            Self::Pool(pool) => {
+                pool.execute_unary_with_timer(request, require_body_before_response, on_send)
+                    .await
+            }
             #[cfg(all(test, feature = "_hidden"))]
             Self::Mock(mock) => {
                 if let Some(timer) = on_send {
@@ -522,6 +526,7 @@ impl BaseClient {
         mut request: client::Request,
         scope: OpScope<'_>,
         attempts: u32,
+        require_body_before_response: bool,
         on_send: Option<&mut AppendTimer>,
     ) -> Result<(UnaryResponse, Option<String>), E> {
         let access_token = self
@@ -531,7 +536,7 @@ impl BaseClient {
         let response = self
             .inner
             .client
-            .execute_unary(request, on_send)
+            .execute_unary(request, require_body_before_response, on_send)
             .await
             .map_err(|e| {
                 self.http_err::<E>(e, scope.context(attempts))
@@ -787,12 +792,14 @@ impl<'a> UnaryCall<'a> {
             if let Some(timer) = self.append_timer.as_deref_mut() {
                 timer.start_attempt();
             }
+            let require_body_before_response = matches!(self.retry_safety, RetrySafety::Append(_));
             let response = self
                 .client
                 .send_attempt::<E>(
                     attempt_request,
                     self.scope,
                     attempts,
+                    require_body_before_response,
                     self.append_timer.as_deref_mut(),
                 )
                 .await;
@@ -802,8 +809,7 @@ impl<'a> UnaryCall<'a> {
                     if resp.status().is_success() {
                         // A1: on incremental HTTP/2 transports, reject an early 2xx append
                         // response that arrived before any request body bytes were handed off.
-                        if matches!(self.retry_safety, RetrySafety::Append(_)) && !resp.body_sent()
-                        {
+                        if require_body_before_response && !resp.body_sent() {
                             return Err(E::from(ProtocolError::new_with_context(
                                 "received append ack before any request body bytes were sent",
                                 self.scope.context(attempts),
