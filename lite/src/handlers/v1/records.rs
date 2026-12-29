@@ -2635,7 +2635,7 @@ mod tests {
             request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
                 .header(header::CONTENT_TYPE, "s2s/proto")
                 .extension(
-                    s2_api::v1::stream::extract::S2sAppendTimeouts::new()
+                    s2_api::v1::stream::extract::S2sAppendTimeouts::default()
                         .with_frame(Some(Duration::from_millis(50))),
                 )
                 .body(Body::from_stream(body_stream))
@@ -2692,7 +2692,7 @@ mod tests {
             request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
                 .header(header::CONTENT_TYPE, "s2s/proto")
                 .extension(
-                    s2_api::v1::stream::extract::S2sAppendTimeouts::new()
+                    s2_api::v1::stream::extract::S2sAppendTimeouts::default()
                         .with_idle(Some(Duration::from_millis(50))),
                 )
                 .body(Body::from_stream(body_stream))
