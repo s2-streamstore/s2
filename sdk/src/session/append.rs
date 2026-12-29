@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
+use atomic_waker::AtomicWaker;
 use bytes::Bytes;
 use futures_core::FusedFuture;
-use futures_util::{StreamExt, task::AtomicWaker};
 use s2_api::v1::stream::{proto, s2s};
 use smallvec::SmallVec;
 use tokio::{

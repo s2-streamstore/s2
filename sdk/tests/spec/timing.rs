@@ -1,12 +1,9 @@
 use std::{
     collections::BTreeMap,
-    future::Future,
-    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
@@ -177,39 +174,6 @@ async fn spec_a10_r11_config_inheritance_replacement_suppression_pool_sharing_an
 // A10: unary append() timing, retries, pre-send connect failures, and panics
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct FailFirstDialConnector {
-    attempts: Arc<AtomicUsize>,
-    delay: Duration,
-    inner: hyper_util::client::legacy::connect::HttpConnector,
-}
-
-impl tower_service::Service<http::Uri> for FailFirstDialConnector {
-    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx).map_err(Into::into)
-    }
-
-    fn call(&mut self, dst: http::Uri) -> Self::Future {
-        let n = self.attempts.fetch_add(1, Ordering::SeqCst);
-        let delay = self.delay;
-        let mut inner = self.inner.clone();
-        Box::pin(async move {
-            if n == 0 {
-                tokio::time::sleep(delay).await;
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "synthetic pre-send dial failure",
-                )) as Self::Error);
-            }
-            inner.call(dst).await.map_err(Into::into)
-        })
-    }
-}
-
 // spec: r1 A1, A10, T11
 #[tokio::test]
 async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
@@ -281,10 +245,22 @@ async fn spec_a10_unary_append_timing_retries_pre_send_failures_and_panics() {
         .await;
     let pre_send_events = Arc::new(Mutex::new(Vec::<AppendTimingEvent>::new()));
     let dial_attempts = Arc::new(AtomicUsize::new(0));
-    let connector = FailFirstDialConnector {
-        attempts: dial_attempts.clone(),
-        delay: Duration::from_millis(30),
-        inner: hyper_util::client::legacy::connect::HttpConnector::new(),
+    let connector = {
+        let attempts = dial_attempts.clone();
+        let delay = Duration::from_millis(30);
+        move |dst: http::Uri| {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    tokio::time::sleep(delay).await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "synthetic pre-send dial failure",
+                    ));
+                }
+                tokio::net::TcpStream::connect(dst.authority().unwrap().as_str()).await
+            }
+        }
     };
     let endpoints = S2Endpoints::single(ok_server.endpoint_url()).unwrap();
     let cfg = S2Config::new("test-token")

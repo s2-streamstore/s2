@@ -30,7 +30,7 @@ fn client(retry: RetryConfig) -> eyre::Result<S2> {
         S2Config::new("unused-token")
             .with_endpoints(endpoints)
             .with_retry(retry),
-        net::TurmoilConnector,
+        net::connect_tcp,
     )?)
 }
 

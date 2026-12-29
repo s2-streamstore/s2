@@ -239,6 +239,7 @@ issue.
 mod api;
 mod cancel;
 mod client;
+mod dial;
 mod limits;
 mod reconnect;
 mod timer;
@@ -270,6 +271,26 @@ impl<T> SyncCell<T> {
         self.0
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// [`tokio::task::JoinHandle`] wrapper that aborts the underlying task when dropped.
+pub(crate) struct AbortOnDropHandle<T>(pub(crate) tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDropHandle<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
     }
 }
 

@@ -3756,20 +3756,18 @@ name = "s2-sdk"
 version = "0.58.2"
 dependencies = [
  "async-trait",
+ "atomic-waker",
  "base64ct",
  "bytes",
  "futures-core",
- "futures-util",
  "h2",
  "http",
- "hyper",
- "hyper-rustls",
- "hyper-util",
  "jiff 1.1.1",
  "pin-project-lite",
  "prost",
  "rand 0.10.5",
  "rustls",
+ "rustls-native-certs",
  "s2-api",
  "s2-common",
  "secrecy",
@@ -3779,8 +3777,8 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
- "tower-service",
  "tracing",
 ]
 

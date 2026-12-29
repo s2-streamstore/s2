@@ -19,11 +19,37 @@ use tower::Service;
 use tracing::debug;
 use turmoil::net::{TcpListener, TcpStream};
 
+/// Dial a TCP connection over the turmoil simulated network, resolving turmoil
+/// host names.
+///
+/// Used directly by `s2-sdk` (via `S2::new_with_connector`) and wrapped by
+/// [`TurmoilConnector`] for hyper clients (see [`crate::object_store_http`]).
+pub async fn connect_tcp(uri: http::Uri) -> io::Result<TcpStream> {
+    // Under message loss, a dropped SYN would otherwise hang the connect
+    // future forever (turmoil does not retransmit); time out and let the
+    // caller retry. Timeouts use simulated time, so this is deterministic.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+    let host = uri
+        .host()
+        .ok_or_else(|| io::Error::other("uri has no host"))?;
+    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some("https") => 443,
+        _ => 80,
+    });
+    tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect timeout: {host}:{port}"),
+            )
+        })?
+}
+
 /// A `hyper_util::client::legacy::connect::Connect` implementation that dials
 /// over the turmoil simulated network, resolving turmoil host names.
 ///
-/// Usable both by the s2-sdk (via `S2::new_with_connector`) and by hyper
-/// clients embedded in other adapters (see [`crate::object_store_http`]).
+/// Used by hyper clients embedded in adapters (see [`crate::object_store_http`]).
 #[derive(Debug, Clone)]
 pub struct TurmoilConnector;
 
@@ -74,26 +100,8 @@ impl Service<http::Uri> for TurmoilConnector {
     }
 
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        // Under message loss, a dropped SYN would otherwise hang the connect
-        // future forever (turmoil does not retransmit); time out and let the
-        // caller retry. Timeouts use simulated time, so this is deterministic.
-        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
         Box::pin(async move {
-            let host = uri
-                .host()
-                .ok_or_else(|| io::Error::other("uri has no host"))?;
-            let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-                Some("https") => 443,
-                _ => 80,
-            });
-            let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("connect timeout: {host}:{port}"),
-                    )
-                })??;
+            let stream = connect_tcp(uri).await?;
             Ok(TurmoilConnection(TokioIo::new(stream)))
         })
     }

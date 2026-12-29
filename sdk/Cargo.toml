@@ -25,28 +25,26 @@ features = [
 default = ["rustls-aws-lc-rs", "rustls-native-roots", "zstd"]
 _hidden = ["dep:async-trait"]
 gzip = ["s2-api/gzip"]
-rustls-aws-lc-rs = ["hyper-rustls/aws-lc-rs", "rustls/aws-lc-rs"]
-rustls-native-roots = ["hyper-rustls/native-tokio"]
-rustls-ring = ["hyper-rustls/ring", "rustls/ring"]
-rustls-webpki-roots = ["hyper-rustls/webpki-tokio"]
+rustls-aws-lc-rs = ["rustls/aws-lc-rs"]
+rustls-native-roots = ["dep:rustls-native-certs"]
+rustls-ring = ["rustls/ring"]
+rustls-webpki-roots = ["dep:webpki-roots"]
 zstd = ["s2-api/zstd"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
+atomic-waker = { workspace = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 futures-core = { workspace = true }
-futures-util = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
-hyper = { workspace = true }
-hyper-rustls = { workspace = true, features = ["http2", "tls12"] }
-hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 jiff = { workspace = true }
 pin-project-lite = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true, optional = true }
 s2-api = { workspace = true, default-features = false }
 s2-common = { workspace = true }
 secrecy = { workspace = true }
@@ -55,10 +53,11 @@ serde_json = { workspace = true }
 serde_urlencoded = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["tls12"] }
 tokio-util = { workspace = true }
-tower-service = { workspace = true }
 tracing = { workspace = true }
+webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
 assert_matches = { workspace = true }

@@ -264,12 +264,15 @@ impl S2 {
 
     #[doc(hidden)]
     #[cfg(feature = "_hidden")]
-    pub fn new_with_connector<C>(config: S2Config, connector: C) -> Result<Self, ValidationError>
+    pub fn new_with_connector<F, Fut, Io, E>(
+        config: S2Config,
+        connector: F,
+    ) -> Result<Self, ValidationError>
     where
-        C: tower_service::Service<http::Uri> + Clone + Send + Sync + 'static,
-        C::Response: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-        C::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        C::Future: Send + 'static,
+        F: Fn(http::Uri) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Io, E>> + Send + 'static,
+        Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let base = BaseClient::init_with_connector(&config, connector)
             .map_err(|e| init_error(e, "S2::new_with_connector"))?;
