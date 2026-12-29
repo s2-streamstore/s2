@@ -1044,7 +1044,19 @@ pub async fn import(
     Ok(ImportCommandReport::Imported(report))
 }
 
-pub async fn run(args: LiteArgs) -> eyre::Result<()> {
+/// How [`run`] exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Drained HTTP requests and closed SlateDB cleanly.
+    Graceful,
+    /// Interrupted a second time; aborted HTTP serving or skipped waiting for
+    /// SlateDB close. CLI entry points can call [`std::process::exit`] with
+    /// `exit_code` before Tokio runtime teardown so stalled blocking I/O does
+    /// not block exit.
+    Forced { exit_code: i32 },
+}
+
+pub async fn run(args: LiteArgs) -> eyre::Result<ShutdownOutcome> {
     info!(?args);
 
     let protocol = ServerProtocol::from_args(&args);
@@ -1173,43 +1185,78 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
     let listener = socket.listen()?;
     let server = axum_server::from_tcp(listener)?;
     let server_handle = axum_server::Handle::new();
-    let shutdown_task = tokio::spawn(shutdown_signal(
-        server_handle.clone(),
-        args.timeouts.shutdown_timeout.get(),
-    ));
+    let shutdown_timeout = args.timeouts.shutdown_timeout.get();
+    let mut signals = InterruptSignals::new();
+    let mut graceful_started = false;
+
     info!("{}", cli_hint);
     let tcp_config = tcp_config_acceptor();
-    let serve_result = match rustls_config {
-        Some(rustls_config) => {
-            let acceptor = RustlsAcceptor::new(rustls_config)
-                .handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
-                .acceptor(tcp_config);
-            configure_server(server.acceptor(acceptor), server_handle)
-                .serve(app.into_make_service())
-                .await
-        }
-        None => {
-            configure_server(server.acceptor(tcp_config), server_handle)
-                .serve(app.into_make_service())
-                .await
+    let serve_fut = async {
+        match rustls_config {
+            Some(rustls_config) => {
+                let acceptor = RustlsAcceptor::new(rustls_config)
+                    .handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
+                    .acceptor(tcp_config);
+                configure_server(server.acceptor(acceptor), server_handle.clone())
+                    .serve(app.into_make_service())
+                    .await
+            }
+            None => {
+                configure_server(server.acceptor(tcp_config), server_handle.clone())
+                    .serve(app.into_make_service())
+                    .await
+            }
         }
     };
-    if let Err(err) = serve_result {
-        shutdown_task.abort();
-        return Err(err.into());
+    tokio::pin!(serve_fut);
+
+    let forced_exit = loop {
+        tokio::select! {
+            biased;
+            res = &mut serve_fut => {
+                res?;
+                break None;
+            }
+            kind = signals.recv() => {
+                if !graceful_started {
+                    graceful_started = true;
+                    info!(
+                        ?shutdown_timeout,
+                        "starting graceful shutdown (send another interrupt to force)"
+                    );
+                    server_handle.graceful_shutdown(shutdown_timeout);
+                } else {
+                    warn!("second interrupt received; forcing immediate shutdown");
+                    server_handle.shutdown();
+                    break Some(kind.exit_code());
+                }
+            }
+        }
+    };
+
+    if let Some(exit_code) = forced_exit {
+        return Ok(ShutdownOutcome::Forced { exit_code });
     }
 
     info!("http server stopped; closing SlateDB");
     let close_started = Instant::now();
-    let close_result = shutdown_backend.close().await;
-    shutdown_task.abort();
-    close_result.map_err(|error| eyre::eyre!("SlateDB close: {error}"))?;
-    info!(
-        elapsed_ms = close_started.elapsed().as_millis(),
-        "SlateDB closed"
-    );
-
-    Ok(())
+    tokio::select! {
+        biased;
+        res = shutdown_backend.close() => {
+            res.map_err(|error| eyre::eyre!("SlateDB close: {error}"))?;
+            info!(
+                elapsed_ms = close_started.elapsed().as_millis(),
+                "SlateDB closed"
+            );
+            Ok(ShutdownOutcome::Graceful)
+        }
+        kind = signals.recv() => {
+            warn!("second interrupt received while closing SlateDB; exiting immediately");
+            Ok(ShutdownOutcome::Forced {
+                exit_code: kind.exit_code(),
+            })
+        }
+    }
 }
 
 async fn init_object_store(
@@ -1693,22 +1740,6 @@ impl InterruptSignals {
             InterruptKind::CtrlC
         }
     }
-}
-
-async fn shutdown_signal(
-    handle: axum_server::Handle<SocketAddr>,
-    shutdown_timeout: Option<Duration>,
-) {
-    let mut signals = InterruptSignals::new();
-    signals.recv().await;
-    info!(
-        ?shutdown_timeout,
-        "starting graceful shutdown (send another interrupt to force)"
-    );
-    handle.graceful_shutdown(shutdown_timeout);
-    let second = signals.recv().await;
-    warn!("second interrupt received; exiting immediately");
-    std::process::exit(second.exit_code());
 }
 
 async fn import_interrupt_signal(cancel: tokio_util::sync::CancellationToken) {
