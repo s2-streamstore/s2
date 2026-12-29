@@ -224,7 +224,7 @@ fn is_success_status_line(response: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use s2_sdk::types::{BasinName, StreamName};
-    use testcontainers::Image;
+    use testcontainers::{Image, core::ImageSelection};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -333,7 +333,10 @@ mod tests {
         let image = s2_image_with_tag("test-tag");
 
         assert_eq!(image.name(), IMAGE);
-        assert_eq!(image.tag(), "test-tag");
+        assert_eq!(
+            image.image_selection(),
+            ImageSelection::from_tag("test-tag")
+        );
         assert!(image.expose_ports().is_empty());
     }
 
@@ -342,7 +345,10 @@ mod tests {
         let request = s2_lite_image_with_tag("test-tag");
 
         assert_eq!(request.image().name(), IMAGE);
-        assert_eq!(request.image().tag(), "test-tag");
+        assert_eq!(
+            request.image().image_selection(),
+            ImageSelection::from_tag("test-tag")
+        );
         assert_eq!(request.image().expose_ports(), &[PORT.tcp()]);
         assert_eq!(request.cmd().collect::<Vec<_>>(), ["lite"]);
     }
