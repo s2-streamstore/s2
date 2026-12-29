@@ -227,7 +227,7 @@ pub async fn read(
             let session = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read(start, end, request_timeout)
+                .read(start, end, None)
                 .await?;
             let batch = merge_read_session(session).await?;
             match response_mime {

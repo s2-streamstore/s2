@@ -119,6 +119,10 @@ impl StreamHandle {
                     Some(res) = OptionFuture::from(permit_opt.as_mut()) => {
                         permit_opt = None;
                         let deadline = permit_deadline.take();
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            yield Err(AppendError::Timeout);
+                            break;
+                        }
                         match res {
                             Ok(permit) => {
                                 append_futs.push_back(permit.submit_session(session.clone()));

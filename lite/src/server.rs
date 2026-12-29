@@ -1664,8 +1664,14 @@ async fn shutdown_signal(
     shutdown_timeout: Option<Duration>,
 ) {
     wait_for_interrupt_signal().await;
-    info!(?shutdown_timeout, "starting graceful shutdown");
+    info!(
+        ?shutdown_timeout,
+        "starting graceful shutdown (send another interrupt to force)"
+    );
     handle.graceful_shutdown(shutdown_timeout);
+    wait_for_interrupt_signal().await;
+    warn!("second interrupt received; forcing immediate shutdown");
+    handle.shutdown();
 }
 
 async fn import_interrupt_signal(cancel: tokio_util::sync::CancellationToken) {

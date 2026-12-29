@@ -7,11 +7,11 @@ use std::{
 };
 
 use axum::{
-    extract::{FromRequest, FromRequestParts, MatchedPath, NestedPath, Request, State},
+    extract::{FromRequest, FromRequestParts, MatchedPath, NestedPath, Query, Request, State},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use http::{HeaderMap, Method, request::Parts};
+use http::{HeaderMap, Method, Uri, request::Parts};
 use s2_api::v1::{
     error::{ErrorCode, ErrorInfo, ErrorResponse, StandardError},
     stream::extract::S2sAppendTimeouts,
@@ -155,7 +155,7 @@ pub(crate) async fn timeout_middleware(
         is_read_method,
         is_s2s,
         req.headers(),
-        req.uri().query(),
+        req.uri(),
         base,
     );
     let body_tracker = has_unary_body.then(|| {
@@ -193,16 +193,17 @@ fn effective_request_timeout(
     is_read_method: bool,
     is_s2s: bool,
     headers: &HeaderMap,
-    query: Option<&str>,
+    uri: &Uri,
     base: Duration,
 ) -> Duration {
     if is_read_route
         && is_read_method
         && !is_s2s
         && !is_event_stream(headers)
-        && let Some(wait) = query.and_then(parse_wait)
+        && let Ok(Query(end)) = Query::<s2_api::v1::stream::ReadEnd>::try_from_uri(uri)
+        && let Some(wait) = end.wait
     {
-        base.saturating_add(wait.min(MAX_UNARY_READ_WAIT))
+        base.saturating_add(Duration::from_secs(u64::from(wait)).min(MAX_UNARY_READ_WAIT))
     } else {
         base
     }
@@ -218,20 +219,6 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
     s2_api::mime::accept(headers)
         .as_ref()
         .is_some_and(s2_api::mime::is_event_stream)
-}
-
-fn parse_wait(query: &str) -> Option<Duration> {
-    for pair in query.split('&') {
-        let Some((key, val)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == "wait"
-            && let Ok(secs) = val.parse::<u32>()
-        {
-            return Some(Duration::from_secs(u64::from(secs)));
-        }
-    }
-    None
 }
 
 fn timeout_response(code: ErrorCode) -> Response {
@@ -397,19 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_wait_query_values() {
-        assert_eq!(parse_wait("wait=10"), Some(Duration::from_secs(10)));
-        assert_eq!(parse_wait("a=1&wait=2&b=3"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_wait("wait=0"), Some(Duration::ZERO));
-        assert_eq!(parse_wait("flag&wait=15"), Some(Duration::from_secs(15)));
-        assert_eq!(parse_wait("wait="), None);
-        assert_eq!(parse_wait("wait=abc"), None);
-        assert_eq!(parse_wait("wait=-5"), None);
-        assert_eq!(parse_wait("wait=4294967296"), None);
-        assert_eq!(parse_wait("foo=1&bar=2"), None);
-    }
-
-    #[test]
     fn effective_timeout_adjusts_only_for_unary_reads() {
         let base = Duration::from_secs(10);
         let compute =
@@ -426,7 +400,7 @@ mod tests {
                     req.method() == Method::GET || req.method() == Method::HEAD,
                     is_s2s_request(req.headers()),
                     req.headers(),
-                    req.uri().query(),
+                    req.uri(),
                     base,
                 )
             };
@@ -434,6 +408,10 @@ mod tests {
         assert_eq!(
             compute(true, Method::GET, "wait=25", None),
             Duration::from_secs(35)
+        );
+        assert_eq!(
+            compute(true, Method::GET, "seq_num=0&wait=%33%30", None),
+            Duration::from_secs(40)
         );
         assert_eq!(
             compute(true, Method::GET, "wait=120", None),
@@ -643,8 +621,9 @@ mod tests {
         )
         .await;
 
-        // Healthy unary long polls outlive `base` (2s) up to the 60s wait cap.
-        for (wait_param, expected_elapsed) in [(15, 15), (120, 60)] {
+        // Healthy unary long polls (including percent-encoded `wait`) outlive `base` (2s) up to
+        // the 60s wait cap.
+        for (wait_param, expected_elapsed) in [("15", 15), ("%31%35", 15), ("120", 60)] {
             let started = Instant::now();
             let req = Request::builder()
                 .method(Method::GET)
@@ -940,8 +919,9 @@ mod tests {
             "upstream_timeout"
         );
 
-        // 5. Blocked admission permit (1 MiB in-flight cap held by an unflushed append on `s`)
-        // times out a second session on `s2` with 504 upstream_timeout before submitting to `s2`.
+        // 5. A timed-out append keeps its admission bytes reserved until durability completes,
+        // blocking a second 900 KiB session on `s2` with 504 upstream_timeout before submission,
+        // and releases capacity once flushed.
         let (app, backend, db) = setup_app(
             HandlerTimeouts {
                 request: Some(Duration::from_secs(2)),
@@ -959,9 +939,8 @@ mod tests {
         let basin: BasinName = "s2s-admit".parse().unwrap();
         let s1: StreamName = "s".parse().unwrap();
         let s2: StreamName = "s2".parse().unwrap();
-        // Open both handles while DB is durable so neither streamer init blocks on `holder`'s
-        // unflushed WAL write.
-        let holder_handle = backend
+        // Warm both streamers while DB is durable so neither init blocks on the unflushed write.
+        let _s1_warm = backend
             .open_for_append(&basin, &s1, None, OptionalStreamConfig::default())
             .await
             .unwrap();
@@ -971,34 +950,34 @@ mod tests {
             .unwrap();
 
         let big_payload = vec![b'x'; 900 * 1024];
-        let holder = tokio::spawn({
-            let big_payload = big_payload.clone();
-            async move {
-                let rec = AppendRecord::try_from(AppendRecordParts {
-                    timestamp: None,
-                    record: Metered::from(
-                        Record::try_from_parts(vec![], Bytes::from(big_payload)).unwrap(),
-                    ),
-                })
-                .unwrap();
-                holder_handle
-                    .append(AppendInput {
-                        records: vec![rec].try_into().unwrap(),
-                        match_seq_num: None,
-                        fencing_token: None,
-                    })
-                    .await
-                    .expect("holder append commits on flush")
-            }
-        });
-        // Let `holder` acquire 900 KiB of the 1 MiB admission semaphore and park on WAL flush.
-        tokio::task::yield_now().await;
+        let unary_big_body = format!(
+            r#"{{"records":[{{"body":"{}"}}]}}"#,
+            std::str::from_utf8(&big_payload).unwrap()
+        );
+        // Unary append on `s` acquires 900 KiB, submits to streamer, and times out at 2s while
+        // durability is stalled — its semaphore permit must stay held by the streamer.
+        assert_times_out_at(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/streams/s/records")
+                .header("s2-basin", "s2s-admit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(unary_big_body))
+                .unwrap(),
+            Duration::from_secs(2),
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream_timeout",
+        )
+        .await;
 
+        // Second 900 KiB S2S session on `s2` must block on admission and time out at 2s.
         let started = Instant::now();
         let body_stream =
             futures::stream::iter([Ok::<_, std::io::Error>(s2s_append_frame(&big_payload))])
                 .chain(futures::stream::pending());
         let resp = app
+            .clone()
             .oneshot(s2s_post("s2s-admit", "s2", Body::from_stream(body_stream)))
             .await
             .unwrap();
@@ -1017,10 +996,17 @@ mod tests {
             "upstream_timeout"
         );
 
-        // Flush `holder`'s write and confirm `s2` never accepted a batch (proving the second
-        // session timed out on semaphore admission rather than durability).
+        // Flush `s`'s pending write: `s` reaches seq 1, `s2` stays at seq 0 (proving `s2` never
+        // got past admission), and the released 900 KiB permit allows a subsequent append on `s2`.
         db.flush().await.expect("flush db");
-        assert_eq!(holder.await.unwrap().end.seq_num, 1);
+        let s1_tail = backend
+            .open_for_check_tail(&basin, &s1, OptionalStreamConfig::default())
+            .await
+            .unwrap()
+            .check_tail()
+            .await
+            .unwrap();
+        assert_eq!(s1_tail.seq_num, 1);
         let s2_tail = backend
             .open_for_check_tail(&basin, &s2, OptionalStreamConfig::default())
             .await
@@ -1029,6 +1015,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s2_tail.seq_num, 0);
+
+        let rec = AppendRecord::try_from(AppendRecordParts {
+            timestamp: None,
+            record: Metered::from(
+                Record::try_from_parts(vec![], Bytes::from(big_payload)).unwrap(),
+            ),
+        })
+        .unwrap();
+        let follow_up = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .open_for_append(&basin, &s2, None, OptionalStreamConfig::default())
+                    .await
+                    .unwrap()
+                    .append(AppendInput {
+                        records: vec![rec].try_into().unwrap(),
+                        match_seq_num: None,
+                        fencing_token: None,
+                    })
+                    .await
+                    .expect("released permit allows follow-up append")
+            }
+        });
+        while !follow_up.is_finished() {
+            db.flush().await.expect("flush db");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(follow_up.await.unwrap().end.seq_num, 1);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1146,6 +1161,7 @@ mod tests {
         // S2S: returns 200 OK headers, then emits terminal frame 504 upstream_timeout at 2s.
         let started = Instant::now();
         let s2s_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -1172,6 +1188,26 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&term.body).unwrap()["code"],
             "upstream_timeout"
         );
+
+        // Unary long poll: middleware enforces the single `base + wait` (12s) budget, so a 3s
+        // storage scan succeeds instead of hitting a shorter nested 2s scan timeout.
+        store.config_mut(|cfg| {
+            cfg.wait_get_per_call = Duration::from_secs(3);
+        });
+        let unary_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/streams/s/records?seq_num=0&wait=10")
+                    .header("s2-basin", "catchup-timeout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unary_resp.status(), StatusCode::OK);
+        let unary_json = response_json(unary_resp).await;
+        assert_eq!(unary_json["records"].as_array().unwrap().len(), 1);
 
         store.config_mut(|cfg| {
             cfg.wait_get_per_call = Duration::ZERO;
