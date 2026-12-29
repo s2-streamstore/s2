@@ -3670,6 +3670,7 @@ dependencies = [
  "serde_json",
  "strum",
  "thiserror 2.0.24",
+ "tokio",
  "tokio-util",
  "zstd 0.14.6",
 ]

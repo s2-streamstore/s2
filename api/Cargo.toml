@@ -12,7 +12,7 @@ include = ["src/**/*", "build.rs", "Cargo.toml", "CHANGELOG.md", "specs/s2/v1/s2
 
 [features]
 default = ["gzip", "zstd"]
-axum = ["dep:axum", "dep:futures-util", "gzip", "s2-common/axum", "zstd"]
+axum = ["dep:axum", "dep:futures-util", "dep:tokio", "gzip", "s2-common/axum", "zstd"]
 codegen = ["dep:prost-build"]
 gzip = ["dep:flate2"]
 utoipa = ["dep:utoipa", "s2-common/utoipa"]
@@ -34,6 +34,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"], optional = true }
 tokio-util = { workspace = true, features = ["codec"] }
 utoipa = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
@@ -45,3 +46,4 @@ prost-build = { workspace = true, optional = true }
 futures = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }

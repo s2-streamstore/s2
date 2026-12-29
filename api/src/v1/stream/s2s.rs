@@ -616,6 +616,13 @@ impl ChunkFrameDecoder {
         self
     }
 
+    /// Number of bytes buffered for an incomplete frame.
+    ///
+    /// Returns `0` when the decoder is cleanly at a frame boundary.
+    pub fn buffered_len(&self) -> usize {
+        self.buffer.len()
+    }
+
     /// Validate that no incomplete trailing frame remains at end of stream.
     pub fn finish(self) -> std::io::Result<()> {
         if !self.buffer.is_empty() {
@@ -1685,9 +1692,10 @@ mod test {
         // Stalled 3-byte prefix claiming 2 MiB (intact or split 1 + 2) must not pre-allocate
         // beyond the 2x bound.
         let mut dec = ChunkFrameDecoder::new();
+        assert_eq!(dec.buffered_len(), 0);
         let mut stalled = Bytes::from_static(&[0x20, 0x00, 0x00]); // 2 MiB frame
         assert!(dec.decode_next(&mut stalled).unwrap().is_none());
-        assert_eq!(dec.buffer.len(), 3);
+        assert_eq!(dec.buffered_len(), 3);
         assert!(
             dec.buffer.capacity() <= 6,
             "unexpected pre-allocation on 3-byte prefix: {}",
@@ -1698,8 +1706,9 @@ mod test {
         let mut p1 = Bytes::from_static(&[0x20]);
         let mut p2 = Bytes::from_static(&[0x00, 0x00]);
         assert!(split_dec.decode_next(&mut p1).unwrap().is_none());
+        assert_eq!(split_dec.buffered_len(), 1);
         assert!(split_dec.decode_next(&mut p2).unwrap().is_none());
-        assert_eq!(split_dec.buffer.len(), 3);
+        assert_eq!(split_dec.buffered_len(), 3);
         assert!(
             split_dec.buffer.capacity() <= 6,
             "unexpected pre-allocation on 1+2 split prefix: {}",
