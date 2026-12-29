@@ -1172,9 +1172,11 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
 
     let listener = socket.listen()?;
     let server_handle = axum_server::Handle::new();
-    tokio::spawn(shutdown_signal(
+    let force_shutdown = tokio_util::sync::CancellationToken::new();
+    let shutdown_task = tokio::spawn(shutdown_signal(
         server_handle.clone(),
         args.timeouts.shutdown_timeout.get(),
+        force_shutdown.clone(),
     ));
     info!("{}", cli_hint);
     let tcp_config = tcp_config_acceptor();
@@ -1200,16 +1202,26 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
         }
     }
 
-    info!("http server stopped; closing SlateDB");
-    let close_started = Instant::now();
-    shutdown_backend
-        .close()
-        .await
-        .map_err(|error| eyre::eyre!("SlateDB close: {error}"))?;
-    info!(
-        elapsed_ms = close_started.elapsed().as_millis(),
-        "SlateDB closed"
-    );
+    if force_shutdown.is_cancelled() {
+        warn!("skipping SlateDB close due to forced shutdown");
+    } else {
+        info!("http server stopped; closing SlateDB");
+        let close_started = Instant::now();
+        tokio::select! {
+            biased;
+            _ = force_shutdown.cancelled() => {
+                warn!("interrupt received while closing SlateDB; exiting immediately");
+            }
+            res = shutdown_backend.close() => {
+                res.map_err(|error| eyre::eyre!("SlateDB close: {error}"))?;
+                info!(
+                    elapsed_ms = close_started.elapsed().as_millis(),
+                    "SlateDB closed"
+                );
+            }
+        }
+    }
+    shutdown_task.abort();
 
     Ok(())
 }
@@ -1662,6 +1674,7 @@ async fn wait_for_interrupt_signal() {
 async fn shutdown_signal(
     handle: axum_server::Handle<SocketAddr>,
     shutdown_timeout: Option<Duration>,
+    force_shutdown: tokio_util::sync::CancellationToken,
 ) {
     wait_for_interrupt_signal().await;
     info!(
@@ -1671,6 +1684,7 @@ async fn shutdown_signal(
     handle.graceful_shutdown(shutdown_timeout);
     wait_for_interrupt_signal().await;
     warn!("second interrupt received; forcing immediate shutdown");
+    force_shutdown.cancel();
     handle.shutdown();
 }
 
