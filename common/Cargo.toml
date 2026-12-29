@@ -19,7 +19,6 @@ axum = { workspace = true, optional = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 clap = { workspace = true, optional = true, features = ["derive"] }
-enumset = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true }
 rkyv = { workspace = true, optional = true, features = ["smol_str-0_3"] }

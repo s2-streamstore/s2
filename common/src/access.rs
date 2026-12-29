@@ -1,7 +1,7 @@
-use std::marker::PhantomData;
+use std::{fmt, marker::PhantomData};
 
-use enumset::{EnumSet, EnumSetType};
 use smol_str::SmolStr;
+use strum::VariantArray;
 
 use super::{
     ValidationError,
@@ -102,7 +102,8 @@ impl From<AccessTokenId> for AccessTokenIdStartAfter {
     }
 }
 
-#[derive(Debug, Hash, EnumSetType, strum::EnumCount)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumCount, strum::VariantArray)]
+#[repr(u8)]
 pub enum Operation {
     ListBasins = 1,
     CreateBasin = 2,
@@ -134,6 +135,64 @@ pub enum Operation {
     DeleteNetworkPolicy = 28,
     GetBasinExport = 29,
     ConfigureBasinExport = 30,
+}
+
+/// Set of [`Operation`]s.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct OperationSet(u64);
+
+impl OperationSet {
+    const ALL: Self = {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < Operation::VARIANTS.len() {
+            bits |= Self::only(Operation::VARIANTS[i]).0;
+            i += 1;
+        }
+        Self(bits)
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn all() -> Self {
+        Self::ALL
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn only(op: Operation) -> Self {
+        Self(1 << op as u64)
+    }
+
+    #[inline]
+    pub fn iter(self) -> impl Iterator<Item = Operation> {
+        Operation::VARIANTS
+            .iter()
+            .copied()
+            .filter(move |&op| self.0 & Self::only(op).0 != 0)
+    }
+}
+
+// Forces evaluation, which rejects discriminants that do not fit in the mask.
+const _: OperationSet = OperationSet::ALL;
+
+impl fmt::Debug for OperationSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl FromIterator<Operation> for OperationSet {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = Operation>>(iter: I) -> Self {
+        Self(iter.into_iter().fold(0, |bits, op| bits | Self::only(op).0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -171,7 +230,7 @@ pub struct AccessTokenScope {
     pub streams: StreamResourceSet,
     pub access_tokens: AccessTokenResourceSet,
     pub op_groups: PermittedOperationGroups,
-    pub ops: EnumSet<Operation>,
+    pub ops: OperationSet,
 }
 
 #[derive(Debug, Clone)]
@@ -198,11 +257,15 @@ pub type ListAccessTokensRequest = ListItemsRequest<AccessTokenIdPrefix, AccessT
 
 #[cfg(test)]
 mod test {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
     use rstest::rstest;
+    use strum::VariantArray;
 
     use super::{
         super::strings::{IdProps, PrefixProps, StartAfterProps},
-        AccessTokenIdStr,
+        AccessTokenIdStr, Operation, OperationSet,
     };
 
     #[rstest]
@@ -274,5 +337,35 @@ mod test {
         let decoded: super::AccessTokenId = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, from_str);
         assert!(serde_json::from_str::<super::AccessTokenId>(r#""""#).is_err());
+    }
+
+    #[test]
+    fn operation_set_constructors() {
+        assert_eq!(OperationSet::empty().iter().count(), 0);
+        assert_eq!(
+            OperationSet::all().iter().collect::<Vec<_>>(),
+            Operation::VARIANTS
+        );
+        for &op in Operation::VARIANTS {
+            assert_eq!(OperationSet::only(op).iter().collect::<Vec<_>>(), [op]);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn operation_set_matches_btreeset(
+            ops in prop::collection::vec(
+                prop::sample::select(Operation::VARIANTS),
+                0..=Operation::VARIANTS.len() * 2,
+            ),
+        ) {
+            let set: OperationSet = ops.iter().copied().collect();
+            let expected: BTreeSet<u8> = ops.iter().map(|&op| op as u8).collect();
+            prop_assert_eq!(
+                set.iter().map(|op| op as u8).collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+            prop_assert_eq!(set.iter().collect::<OperationSet>(), set);
+        }
     }
 }
