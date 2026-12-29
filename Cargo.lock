@@ -5170,7 +5170,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s2-api"
-version = "0.58.2"
+version = "0.59.0"
 dependencies = [
  "axum",
  "base64ct",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "s2-cli"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "assert_cmd",
  "async-stream",
@@ -5259,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "s2-common"
-version = "0.58.2"
+version = "0.59.0"
 dependencies = [
  "axum",
  "base64ct",
@@ -5281,7 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "s2-lite"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5335,7 +5335,7 @@ dependencies = [
 
 [[package]]
 name = "s2-resource-spec"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "humantime",
  "s2-common",
@@ -5346,7 +5346,7 @@ dependencies = [
 
 [[package]]
 name = "s2-sdk"
-version = "0.58.2"
+version = "0.59.0"
 dependencies = [
  "assert_matches",
  "async-trait",
@@ -5386,7 +5386,7 @@ dependencies = [
 
 [[package]]
 name = "s2-storage"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "aegis",
  "aes-gcm",
@@ -5403,7 +5403,7 @@ dependencies = [
 
 [[package]]
 name = "s2-testcontainers"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "s2-sdk",
  "testcontainers",
