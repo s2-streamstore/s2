@@ -14,11 +14,7 @@ pub mod timeout;
 
 const MAX_UNARY_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub fn router() -> axum::Router<Backend> {
-    router_with_timeouts(timeout::HandlerTimeouts::default())
-}
-
-pub fn router_with_timeouts(timeouts: timeout::HandlerTimeouts) -> axum::Router<Backend> {
+pub fn router(timeouts: timeout::HandlerTimeouts) -> axum::Router<Backend> {
     axum::Router::new()
         .merge(basins::router())
         .merge(streams::router())
@@ -63,7 +59,8 @@ mod tests {
             .build()
             .await
             .expect("create in-memory db");
-        handlers::router().with_state(Backend::new(db, ByteSize::mib(10)))
+        handlers::router(handlers::HandlerTimeouts::default())
+            .with_state(Backend::new(db, ByteSize::mib(10)))
     }
 
     /// Build a minimal valid RFC 8878 zstd frame with unknown content size, explicit `window_log`,

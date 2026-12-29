@@ -404,7 +404,8 @@ mod test {
             )
             .await
             .expect("create basin");
-        let app = handlers::router().with_state(backend.clone());
+        let app =
+            handlers::router(handlers::HandlerTimeouts::default()).with_state(backend.clone());
         (app, backend, basin)
     }
 

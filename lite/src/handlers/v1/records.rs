@@ -227,7 +227,7 @@ pub async fn read(
             let session = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read_with_timeout(start, end, request_timeout)
+                .read(start, end, request_timeout)
                 .await?;
             let batch = merge_read_session(session).await?;
             match response_mime {
@@ -252,7 +252,7 @@ pub async fn read(
             let session = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read_with_timeout(start, end, request_timeout)
+                .read(start, end, request_timeout)
                 .await?;
             let events = async_stream::stream! {
                 let mut processed = delivered;
@@ -317,7 +317,7 @@ pub async fn read(
             let s2s_stream = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read_with_timeout(start, end, request_timeout)
+                .read(start, end, request_timeout)
                 .await?
                 .map_ok(|msg| match msg {
                     ReadSessionOutput::Heartbeat(tail) => v1t::stream::proto::ReadBatch {
@@ -480,12 +480,10 @@ pub async fn append(
                 }
             };
 
-            let ack_stream = handle
-                .append_session_with_timeout(inputs, request_timeout)
-                .map(|res| {
-                    res.map(v1t::stream::proto::AppendAck::from)
-                        .map_err(ServiceError::from)
-                });
+            let ack_stream = handle.append_session(inputs, request_timeout).map(|res| {
+                res.map(v1t::stream::proto::AppendAck::from)
+                    .map_err(ServiceError::from)
+            });
 
             let input_err_stream = futures::stream::once(err_rx).filter_map(|res| async move {
                 match res {
@@ -612,7 +610,8 @@ mod tests {
             )
             .await
             .expect("create stream");
-        let app = handlers::router().with_state(backend.clone());
+        let app =
+            handlers::router(handlers::HandlerTimeouts::default()).with_state(backend.clone());
         (app, backend, basin, stream)
     }
 
@@ -633,7 +632,8 @@ mod tests {
             .await
             .expect("create basin");
         let stream: StreamName = format!("test-stream-{test_suffix}").parse().unwrap();
-        let app = handlers::router().with_state(backend.clone());
+        let app =
+            handlers::router(handlers::HandlerTimeouts::default()).with_state(backend.clone());
         (app, backend, basin, stream)
     }
 
@@ -960,6 +960,7 @@ mod tests {
                     until: ReadUntil::Unbounded,
                     wait: Some(Duration::ZERO),
                 },
+                None,
             )
             .await
             .expect("create read session")

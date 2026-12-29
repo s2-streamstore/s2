@@ -81,14 +81,6 @@ impl StreamHandle {
         self,
         start: ReadStart,
         end: ReadEnd,
-    ) -> Result<impl Stream<Item = Result<ReadSessionOutput, ReadError>> + 'static, ReadError> {
-        self.read_with_timeout(start, end, None).await
-    }
-
-    pub async fn read_with_timeout(
-        self,
-        start: ReadStart,
-        end: ReadEnd,
         batch_timeout: Option<Duration>,
     ) -> Result<impl Stream<Item = Result<ReadSessionOutput, ReadError>> + 'static, ReadError> {
         let session = read_session(self.db, self.client, start, end, batch_timeout).await?;
@@ -794,6 +786,7 @@ mod tests {
                     until: ReadUntil::Unbounded,
                     wait: None,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -847,7 +840,7 @@ mod tests {
             .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
             .await
             .unwrap()
-            .read(start, end)
+            .read(start, end, None)
             .await
             .unwrap();
         let mut session = Box::pin(session);
@@ -915,7 +908,7 @@ mod tests {
             .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
             .await
             .unwrap()
-            .read(start, end)
+            .read(start, end, None)
             .await
             .unwrap();
         let mut session = pin!(session);
@@ -1034,7 +1027,7 @@ mod tests {
             .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
             .await
             .unwrap()
-            .read(start, end)
+            .read(start, end, None)
             .await
             .unwrap();
         let mut session = pin!(session);
@@ -1162,6 +1155,7 @@ mod tests {
                     until: ReadUntil::Unbounded,
                     wait: Some(wait),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1222,6 +1216,7 @@ mod tests {
                     until: ReadUntil::Unbounded,
                     wait: Some(wait),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1291,7 +1286,7 @@ mod tests {
             .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
             .await
             .unwrap()
-            .read(start, end)
+            .read(start, end, None)
             .await
             .unwrap();
         let mut session = pin!(session);
@@ -1375,7 +1370,7 @@ mod tests {
             let session = backend
                 .open_for_read(basin, stream, None, OptionalStreamConfig::default())
                 .await?
-                .read(start, end)
+                .read(start, end, None)
                 .await?;
             session.collect::<Vec<_>>().await.into_iter().collect()
         }
@@ -1834,7 +1829,7 @@ mod tests {
                 .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
                 .await
                 .unwrap()
-                .read(read_from_seq(0), unbounded_wait_end(wait))
+                .read(read_from_seq(0), unbounded_wait_end(wait), None)
                 .await
                 .unwrap(),
         );
@@ -1904,7 +1899,7 @@ mod tests {
                 .open_for_read(&basin, &stream, None, OptionalStreamConfig::default())
                 .await
                 .unwrap()
-                .read(read_from_seq(0), unbounded_wait_end(wait))
+                .read(read_from_seq(0), unbounded_wait_end(wait), None)
                 .await
                 .unwrap(),
         );

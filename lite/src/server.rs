@@ -1108,7 +1108,7 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
         init::apply(&backend, spec).await?;
     }
 
-    let mut app = handlers::router_with_timeouts(args.timeouts.handler_timeouts());
+    let mut app = handlers::router(args.timeouts.handler_timeouts());
     if !args.no_dashboard {
         app = app.merge(dashboard::router(&server_info));
     }

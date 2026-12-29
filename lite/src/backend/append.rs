@@ -53,14 +53,7 @@ impl StreamHandle {
         Ok(ack)
     }
 
-    pub fn append_session<S>(self, inputs: S) -> impl Stream<Item = Result<AppendAck, AppendError>>
-    where
-        S: Stream<Item = AppendInput>,
-    {
-        self.append_session_with_timeout(inputs, None)
-    }
-
-    pub fn append_session_with_timeout<S>(
+    pub fn append_session<S>(
         self,
         inputs: S,
         ack_timeout: Option<Duration>,

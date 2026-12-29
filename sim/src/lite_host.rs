@@ -50,7 +50,7 @@ pub async fn serve() -> turmoil::Result {
     let backend = Backend::new(db, ByteSize::mib(128));
     s2_lite::backend::bgtasks::spawn(&backend);
 
-    let app = handlers::router().with_state(backend);
+    let app = handlers::router(handlers::HandlerTimeouts::default()).with_state(backend);
 
     info!(host = HOST, port = PORT, "s2-lite listening");
     crate::net::serve(PORT, app).await

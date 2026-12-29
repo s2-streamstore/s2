@@ -9,16 +9,12 @@ pub use v1::timeout::HandlerTimeouts;
 
 use crate::backend::Backend;
 
-pub fn router() -> axum::Router<Backend> {
-    router_with_timeouts(HandlerTimeouts::default())
-}
-
-pub fn router_with_timeouts(timeouts: HandlerTimeouts) -> axum::Router<Backend> {
+pub fn router(timeouts: HandlerTimeouts) -> axum::Router<Backend> {
     axum::Router::new()
         .route(/* bw compat */ "/ping", axum::routing::get(health))
         .route("/health", axum::routing::get(health))
         .route("/metrics", axum::routing::get(metrics))
-        .nest("/v1", v1::router_with_timeouts(timeouts))
+        .nest("/v1", v1::router(timeouts))
 }
 
 async fn health(State(backend): State<Backend>) -> Response {

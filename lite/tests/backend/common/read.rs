@@ -91,7 +91,7 @@ pub async fn try_open_read_session_with_encryption(
             OptionalStreamConfig::default(),
         )
         .await?
-        .read(start, end)
+        .read(start, end, None)
         .await?;
     Ok(Box::pin(read_session))
 }

@@ -293,7 +293,7 @@ mod tests {
             .await
             .expect("build db");
         let backend = Backend::new(db.clone(), append_inflight_bytes);
-        let app = crate::handlers::router_with_timeouts(timeouts).with_state(backend.clone());
+        let app = crate::handlers::router(timeouts).with_state(backend.clone());
         (app, backend, db)
     }
 
@@ -601,8 +601,7 @@ mod tests {
         }
 
         // Disabled request timeout lets a long-blocked request finish once storage flushes.
-        let disabled_app =
-            crate::handlers::router_with_timeouts(HandlerTimeouts::disabled()).with_state(backend);
+        let disabled_app = crate::handlers::router(HandlerTimeouts::disabled()).with_state(backend);
         let req = Request::builder()
             .method(Method::POST)
             .uri("/v1/basins")
@@ -1106,7 +1105,7 @@ mod tests {
             .unwrap();
         assert_eq!(tail.seq_num, 1);
 
-        let app = crate::handlers::router_with_timeouts(HandlerTimeouts {
+        let app = crate::handlers::router(HandlerTimeouts {
             request: Some(Duration::from_secs(2)),
             ..HandlerTimeouts::default()
         })
