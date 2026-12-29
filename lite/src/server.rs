@@ -23,7 +23,106 @@ use tower_http::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{backend::Backend, dashboard, handlers, init};
+use crate::{
+    backend::Backend,
+    dashboard,
+    handlers::{self, HandlerTimeouts},
+    init,
+};
+
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A positive timeout duration, or `None` when disabled with `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutDuration(Option<Duration>);
+
+impl TimeoutDuration {
+    pub const fn get(self) -> Option<Duration> {
+        self.0
+    }
+}
+
+impl std::str::FromStr for TimeoutDuration {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Ok(Self(None));
+        }
+        let duration = humantime::parse_duration(trimmed).map_err(|err| {
+            format!("invalid timeout `{raw}`: {err} (expected a duration like `10s` or `none`)")
+        })?;
+        if duration.is_zero() {
+            return Err(format!(
+                "invalid timeout `{raw}`: duration must be greater than zero (use `none` to disable)"
+            ));
+        }
+        Ok(Self(Some(duration)))
+    }
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct TimeoutConfig {
+    /// Maximum duration for API requests, streaming session setup, S2S append
+    /// batch acknowledgments, and streaming read storage catch-up batches.
+    ///
+    /// Unary long-poll reads automatically add `min(wait, 60s)` on top of this
+    /// timeout. Accepts a human-readable duration (e.g. `10s`, `500ms`) or
+    /// `none` to disable.
+    #[arg(
+        long,
+        env = "S2LITE_REQUEST_TIMEOUT",
+        value_name = "DURATION",
+        default_value = "10s"
+    )]
+    pub request_timeout: TimeoutDuration,
+
+    /// Maximum time allowed to finish receiving a partial S2S append frame once
+    /// its first byte has arrived.
+    ///
+    /// Accepts a human-readable duration (e.g. `10s`) or `none` to disable.
+    #[arg(
+        long,
+        env = "S2LITE_APPEND_SESSION_FRAME_TIMEOUT",
+        value_name = "DURATION",
+        default_value = "10s"
+    )]
+    pub append_session_frame_timeout: TimeoutDuration,
+
+    /// Maximum idle time allowed between frames on an S2S append session.
+    ///
+    /// Disabled by default (`none`). Accepts a human-readable duration
+    /// (e.g. `2m`, `90s`) or `none` to disable.
+    #[arg(
+        long,
+        env = "S2LITE_APPEND_SESSION_IDLE_TIMEOUT",
+        value_name = "DURATION",
+        default_value = "none"
+    )]
+    pub append_session_idle_timeout: TimeoutDuration,
+
+    /// Maximum time to wait for in-flight requests to drain on graceful shutdown.
+    ///
+    /// Accepts a human-readable duration (e.g. `10s`) or `none` to wait indefinitely.
+    #[arg(
+        long,
+        env = "S2LITE_SHUTDOWN_TIMEOUT",
+        value_name = "DURATION",
+        default_value = "10s"
+    )]
+    pub shutdown_timeout: TimeoutDuration,
+}
+
+impl TimeoutConfig {
+    pub const fn handler_timeouts(&self) -> HandlerTimeouts {
+        HandlerTimeouts {
+            request: self.request_timeout.get(),
+            append_session_frame: self.append_session_frame_timeout.get(),
+            append_session_idle: self.append_session_idle_timeout.get(),
+        }
+    }
+}
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct TlsConfig {
@@ -151,6 +250,10 @@ pub struct LiteArgs {
     /// Maximum in-flight append metered bytes across all streams before admission blocks.
     #[arg(long, default_value = "128MiB")]
     pub append_inflight_bytes: ByteSize,
+
+    /// Request, session, and shutdown timeout configuration.
+    #[command(flatten)]
+    pub timeouts: TimeoutConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -1005,7 +1108,7 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
         init::apply(&backend, spec).await?;
     }
 
-    let mut app = handlers::router();
+    let mut app = handlers::router_with_timeouts(args.timeouts.handler_timeouts());
     if !args.no_dashboard {
         app = app.merge(dashboard::router(&server_info));
     }
@@ -1069,12 +1172,17 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
 
     let listener = socket.listen()?;
     let server_handle = axum_server::Handle::new();
-    tokio::spawn(shutdown_signal(server_handle.clone()));
+    tokio::spawn(shutdown_signal(
+        server_handle.clone(),
+        args.timeouts.shutdown_timeout.get(),
+    ));
     info!("{}", cli_hint);
     let tcp_config = tcp_config_acceptor();
     match rustls_config {
         Some(rustls_config) => {
-            let acceptor = RustlsAcceptor::new(rustls_config).acceptor(tcp_config);
+            let acceptor = RustlsAcceptor::new(rustls_config)
+                .handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
+                .acceptor(tcp_config);
             configure_server(
                 axum_server::from_tcp(listener)?.acceptor(acceptor),
                 server_handle,
@@ -1435,6 +1543,7 @@ impl BoundSocket {
     }
 }
 
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 // Hyper also reuses `header_read_timeout` as the idle timeout between HTTP/1.1
 // keep-alive requests, so keep it generous enough for connection pooling.
@@ -1550,10 +1659,13 @@ async fn wait_for_interrupt_signal() {
     }
 }
 
-async fn shutdown_signal(handle: axum_server::Handle<SocketAddr>) {
+async fn shutdown_signal(
+    handle: axum_server::Handle<SocketAddr>,
+    shutdown_timeout: Option<Duration>,
+) {
     wait_for_interrupt_signal().await;
-    info!("starting graceful shutdown");
-    handle.graceful_shutdown(Some(Duration::from_secs(10)));
+    info!(?shutdown_timeout, "starting graceful shutdown");
+    handle.graceful_shutdown(shutdown_timeout);
 }
 
 async fn import_interrupt_signal(cancel: tokio_util::sync::CancellationToken) {
@@ -1647,10 +1759,11 @@ mod tests {
     };
 
     use super::{
-        BoundSocket, IMPORT_S3_OVERRIDE_PREFIX, LiteArgs, LiteCommand, S3Overrides, ServerProtocol,
-        StoreType, WAL_S3_OVERRIDE_PREFIX, apply_aws_config, cli_endpoint, cli_env_hint,
-        parse_s3_bucket_only, resolve_export_source,
+        BoundSocket, DEFAULT_SHUTDOWN_TIMEOUT, IMPORT_S3_OVERRIDE_PREFIX, LiteArgs, LiteCommand,
+        S3Overrides, ServerProtocol, StoreType, WAL_S3_OVERRIDE_PREFIX, apply_aws_config,
+        cli_endpoint, cli_env_hint, parse_s3_bucket_only, resolve_export_source,
     };
+    use crate::handlers::HandlerTimeouts;
 
     const ANY_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
@@ -1671,6 +1784,88 @@ mod tests {
     fn bind_address_is_unset_by_default() {
         let cli = TestCli::try_parse_from(["lite"]).unwrap();
         assert_eq!(cli.lite.bind_address, None);
+    }
+
+    #[test]
+    fn timeout_flags_default_to_handler_and_shutdown_defaults() {
+        let cli = TestCli::try_parse_from(["lite"]).unwrap();
+        assert_eq!(
+            cli.lite.timeouts.handler_timeouts(),
+            HandlerTimeouts::default()
+        );
+        assert_eq!(cli.lite.timeouts.append_session_idle_timeout.get(), None);
+        assert_eq!(
+            cli.lite.timeouts.shutdown_timeout.get(),
+            Some(DEFAULT_SHUTDOWN_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn timeout_flags_accept_durations_and_none() {
+        let custom = TestCli::try_parse_from([
+            "lite",
+            "--request-timeout",
+            "250ms",
+            "--append-session-frame-timeout",
+            "3s",
+            "--append-session-idle-timeout",
+            "5m",
+            "--shutdown-timeout",
+            "30s",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom.lite.timeouts.handler_timeouts(),
+            HandlerTimeouts {
+                request: Some(std::time::Duration::from_millis(250)),
+                append_session_frame: Some(std::time::Duration::from_secs(3)),
+                append_session_idle: Some(std::time::Duration::from_secs(300)),
+            }
+        );
+        assert_eq!(
+            custom.lite.timeouts.shutdown_timeout.get(),
+            Some(std::time::Duration::from_secs(30))
+        );
+
+        let disabled = TestCli::try_parse_from([
+            "lite",
+            "--request-timeout",
+            "none",
+            "--append-session-frame-timeout",
+            "NONE",
+            "--append-session-idle-timeout",
+            " None ",
+            "--shutdown-timeout",
+            "none",
+        ])
+        .unwrap();
+        assert_eq!(
+            disabled.lite.timeouts.handler_timeouts(),
+            HandlerTimeouts::disabled()
+        );
+        assert_eq!(disabled.lite.timeouts.shutdown_timeout.get(), None);
+    }
+
+    #[rstest]
+    #[case::zero_secs("0s")]
+    #[case::zero_millis("0ms")]
+    #[case::bare_zero("0")]
+    #[case::empty("")]
+    #[case::negative("-5s")]
+    #[case::missing_unit("10")]
+    #[case::garbage("abc")]
+    fn timeout_flags_reject_zero_and_invalid_values(#[case] raw: &str) {
+        for flag in [
+            "--request-timeout",
+            "--append-session-frame-timeout",
+            "--append-session-idle-timeout",
+            "--shutdown-timeout",
+        ] {
+            assert!(
+                TestCli::try_parse_from(["lite", flag, raw]).is_err(),
+                "{flag}={raw:?} should be rejected"
+            );
+        }
     }
 
     #[rstest]

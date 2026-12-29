@@ -2,9 +2,14 @@ use std::{
     collections::VecDeque,
     ops::{DerefMut as _, Range, RangeTo},
     sync::Arc,
+    time::Duration,
 };
 
-use futures::{Stream, StreamExt as _, future::OptionFuture, stream::FuturesOrdered};
+use futures::{
+    Stream, StreamExt as _,
+    future::{BoxFuture, OptionFuture},
+    stream::FuturesOrdered,
+};
 use s2_common::{
     basin::BasinName,
     config::OptionalStreamConfig,
@@ -13,7 +18,7 @@ use s2_common::{
     stream::{AppendAck, AppendInput, StreamName},
 };
 use s2_storage::record::encrypt_append_input;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
 use super::{Backend, StreamHandle, core::AutoCreateOn};
 use crate::backend::error::{AppendError, AppendErrorInternal, StorageError};
@@ -52,6 +57,17 @@ impl StreamHandle {
     where
         S: Stream<Item = AppendInput>,
     {
+        self.append_session_with_timeout(inputs, None)
+    }
+
+    pub fn append_session_with_timeout<S>(
+        self,
+        inputs: S,
+        ack_timeout: Option<Duration>,
+    ) -> impl Stream<Item = Result<AppendAck, AppendError>>
+    where
+        S: Stream<Item = AppendInput>,
+    {
         let StreamHandle {
             client,
             encryption,
@@ -61,33 +77,79 @@ impl StreamHandle {
         let session = SessionHandle::new();
         async_stream::stream! {
             tokio::pin!(inputs);
-            let mut permit_opt = None;
+            let mut inputs_done = false;
+            let mut permit_opt: Option<
+                BoxFuture<
+                    '_,
+                    Result<
+                        super::streamer::AppendPermit<'_>,
+                        super::error::StreamerMissingInActionError,
+                    >,
+                >,
+            > = None;
+            let mut permit_deadline: Option<Instant> = None;
             let mut append_futs = FuturesOrdered::new();
+            let mut inflight_deadlines: VecDeque<Instant> = VecDeque::new();
+            let mut ack_timer = std::pin::pin!(None::<tokio::time::Sleep>);
+            let mut armed_deadline: Option<Instant> = None;
             loop {
+                let next_deadline = inflight_deadlines.front().copied().or(permit_deadline);
+                if armed_deadline != next_deadline {
+                    match next_deadline {
+                        Some(deadline) => match ack_timer.as_mut().as_pin_mut() {
+                            Some(sleep) => sleep.reset(deadline),
+                            None => ack_timer.set(Some(tokio::time::sleep_until(deadline))),
+                        },
+                        None => ack_timer.set(None),
+                    }
+                    armed_deadline = next_deadline;
+                }
+
                 tokio::select! {
-                    Some(input) = inputs.next(), if permit_opt.is_none() => {
-                        permit_opt = Some(Box::pin(client.append_permit(
-                            encrypt_append_input(input, &encryption, &encryption_aad),
-                        )));
+                    biased;
+                    Some(res) = append_futs.next(), if !append_futs.is_empty() => {
+                        inflight_deadlines.pop_front();
+                        match res {
+                            Ok(ack) => {
+                                yield Ok(ack);
+                            }
+                            Err(e) => {
+                                yield Err(AppendError::from(e));
+                                break;
+                            }
+                        }
+                    }
+                    Some(()) = OptionFuture::from(ack_timer.as_mut().as_pin_mut()) => {
+                        yield Err(AppendError::Timeout);
+                        break;
                     }
                     Some(res) = OptionFuture::from(permit_opt.as_mut()) => {
                         permit_opt = None;
+                        let deadline = permit_deadline.take();
                         match res {
-                            Ok(permit) => append_futs.push_back(permit.submit_session(session.clone())),
+                            Ok(permit) => {
+                                append_futs.push_back(permit.submit_session(session.clone()));
+                                if let Some(deadline) = deadline {
+                                    inflight_deadlines.push_back(deadline);
+                                }
+                            }
                             Err(e) => {
                                 yield Err(e.into());
                                 break;
                             }
                         }
                     }
-                    Some(res) = append_futs.next(), if !append_futs.is_empty() => {
+                    res = inputs.next(), if !inputs_done && permit_opt.is_none() => {
                         match res {
-                            Ok(ack) => {
-                                yield Ok(ack);
+                            Some(input) => {
+                                permit_deadline =
+                                    ack_timeout.and_then(|d| Instant::now().checked_add(d));
+                                permit_opt = Some(Box::pin(client.append_permit(
+                                    encrypt_append_input(input, &encryption, &encryption_aad),
+                                )));
                             }
-                            Err(e) => {
-                                yield Err(e.into());
-                                break;
+                            None => {
+                                inputs_done = true;
                             }
                         }
                     }

@@ -10,10 +10,15 @@ pub mod network_policies;
 pub mod paths;
 pub mod records;
 pub mod streams;
+pub mod timeout;
 
 const MAX_UNARY_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn router() -> axum::Router<Backend> {
+    router_with_timeouts(timeout::HandlerTimeouts::default())
+}
+
+pub fn router_with_timeouts(timeouts: timeout::HandlerTimeouts) -> axum::Router<Backend> {
     axum::Router::new()
         .merge(basins::router())
         .merge(streams::router())
@@ -24,6 +29,7 @@ pub fn router() -> axum::Router<Backend> {
         .merge(network_policies::router())
         .merge(metrics::router())
         .route_layer((
+            axum::middleware::from_fn_with_state(timeouts, timeout::timeout_middleware),
             s2_api::compression::response_compression_layer(),
             s2_api::compression::request_decompression_layer(),
         ))

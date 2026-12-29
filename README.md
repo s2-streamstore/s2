@@ -202,6 +202,17 @@ s2 lite --bucket my-bucket --wal-local-root /data/wal
 s2 lite --bucket my-bucket --wal-bucket my-wal-bucket
 ```
 
+### Timeouts
+
+Server timeouts accept human-readable durations (e.g. `10s`, `2m`, `500ms`) or `none` to disable:
+
+| Flag | Environment variable | Default | Applies to |
+| --- | --- | --- | --- |
+| `--request-timeout` | `S2LITE_REQUEST_TIMEOUT` | `10s` | Unary `/v1` requests (unary long-poll reads automatically add `min(wait, 60s)`), streaming session setup, S2S append batch acks, and streaming read storage catch-up batches. |
+| `--append-session-frame-timeout` | `S2LITE_APPEND_SESSION_FRAME_TIMEOUT` | `10s` | Completing a partial S2S append frame once its first byte has arrived. |
+| `--append-session-idle-timeout` | `S2LITE_APPEND_SESSION_IDLE_TIMEOUT` | `none` | Idle time between frames on an S2S append session (disabled by default). |
+| `--shutdown-timeout` | `S2LITE_SHUTDOWN_TIMEOUT` | `10s` | Draining in-flight requests on graceful shutdown (`none` waits indefinitely). |
+
 ### Monitoring
 
 `/health` will return 200 on success for readiness and liveness checks

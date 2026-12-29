@@ -82,7 +82,16 @@ impl StreamHandle {
         start: ReadStart,
         end: ReadEnd,
     ) -> Result<impl Stream<Item = Result<ReadSessionOutput, ReadError>> + 'static, ReadError> {
-        let session = read_session(self.db, self.client, start, end).await?;
+        self.read_with_timeout(start, end, None).await
+    }
+
+    pub async fn read_with_timeout(
+        self,
+        start: ReadStart,
+        end: ReadEnd,
+        batch_timeout: Option<Duration>,
+    ) -> Result<impl Stream<Item = Result<ReadSessionOutput, ReadError>> + 'static, ReadError> {
+        let session = read_session(self.db, self.client, start, end, batch_timeout).await?;
         Ok(async_stream::stream! {
             tokio::pin!(session);
             while let Some(output) = session.next().await {
@@ -132,11 +141,28 @@ impl ReadStreamerClient for GuardedStreamerClient {
     }
 }
 
+async fn with_read_timeout<T, E>(
+    timeout: Option<Duration>,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, ReadError>
+where
+    ReadError: From<E>,
+{
+    match timeout {
+        Some(duration) => match tokio::time::timeout(duration, fut).await {
+            Ok(res) => res.map_err(ReadError::from),
+            Err(_) => Err(ReadError::Timeout),
+        },
+        None => fut.await.map_err(ReadError::from),
+    }
+}
+
 async fn read_session<C: ReadStreamerClient>(
     db: slatedb::Db,
     client: C,
     start: ReadStart,
     end: ReadEnd,
+    batch_timeout: Option<Duration>,
 ) -> Result<impl Stream<Item = Result<StoredReadSessionOutput, ReadError>> + 'static, ReadError> {
     // An exhausted limit completes even when the requested start is unwritten.
     if end.limit.remaining(0, 0) == EvaluatedReadLimit::Exhausted {
@@ -144,24 +170,32 @@ async fn read_session<C: ReadStreamerClient>(
     }
     let stream_id = client.stream_id();
     let tail = client.check_tail().await?;
-    let mut state = ReadSessionState::new(
-        read_start_seq_num(&db, stream_id, start, tail).await?,
-        tail,
-        end,
-    );
+    let start_seq_num = with_read_timeout(
+        batch_timeout,
+        read_start_seq_num(&db, stream_id, start, tail),
+    )
+    .await?;
+    let mut state = ReadSessionState::new(start_seq_num, tail, end);
 
     let session = async_stream::try_stream! {
         'session: loop {
             // 1. Catch up from DB through `state.tail`.
             let empty_scan = if state.start_seq_num < state.tail.seq_num {
                 let mut delivered = false;
-                let mut scan =
-                    DbScan::open(&db, stream_id, state.start_seq_num, state.tail.seq_num).await?;
+                let mut scan = with_read_timeout(
+                    batch_timeout,
+                    DbScan::open(&db, stream_id, state.start_seq_num, state.tail.seq_num),
+                )
+                .await?;
                 loop {
                     let EvaluatedReadLimit::Remaining(limit) = state.limit else {
                         break 'session;
                     };
-                    let (records, scan_end) = scan.next_batch(limit, state.until).await?;
+                    let (records, scan_end) = with_read_timeout(
+                        batch_timeout,
+                        scan.next_batch(limit, state.until),
+                    )
+                    .await?;
                     if !records.is_empty() {
                         delivered = true;
                         yield state.on_batch(StoredReadBatch { records, tail: None });
@@ -1695,6 +1729,7 @@ mod tests {
                 client.clone(),
                 read_from_seq(0),
                 unbounded_wait_end(Duration::from_millis(50)),
+                None,
             )
             .await
             .unwrap(),
@@ -1739,7 +1774,7 @@ mod tests {
         // resetting the wait budget each time so total catch-up time (60ms+) exceeds `wait` (30ms)
         // and the session still enters live follow with a fresh budget after the last batch.
         let mut session = Box::pin(
-            read_session(db, client, read_from_seq(0), unbounded_wait_end(wait))
+            read_session(db, client, read_from_seq(0), unbounded_wait_end(wait), None)
                 .await
                 .unwrap(),
         );
@@ -2006,6 +2041,7 @@ mod tests {
                 until: ReadUntil::Unbounded,
                 wait: None,
             },
+            None,
         )
         .await
         .unwrap()
