@@ -41,7 +41,6 @@ colored = "3.1"
 config = "0.15"
 dashmap = "6.2"
 dirs = "7.0"
-enumset = "1.1"
 eyre = "0.6"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 fs2 = "0.4"

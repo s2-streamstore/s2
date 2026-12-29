@@ -708,4 +708,22 @@ mod tests {
             assert!(parsed.expires_at.is_some());
         }
     }
+
+    #[rstest::rstest]
+    #[case::omitted(serde_json::json!({}), serde_json::json!([]))]
+    #[case::empty(serde_json::json!({"ops": []}), serde_json::json!([]))]
+    #[case::dedup_and_ordered(
+        serde_json::json!({"ops": ["read", "list-basins", "append", "read", "configure-basin-export"]}),
+        serde_json::json!(["list-basins", "append", "read", "configure-basin-export"]),
+    )]
+    fn access_token_scope_ops_roundtrip(
+        #[case] input: serde_json::Value,
+        #[case] expected_ops: serde_json::Value,
+    ) {
+        let wire: AccessTokenScope = serde_json::from_value(input).unwrap();
+        let internal = s2_common::access::AccessTokenScope::try_from(wire).unwrap();
+        let back = AccessTokenScope::from(internal);
+        let serialized = serde_json::to_value(back).unwrap();
+        assert_eq!(serialized["ops"], expected_ops);
+    }
 }

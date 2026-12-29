@@ -1,7 +1,7 @@
-use std::marker::PhantomData;
+use std::{fmt, marker::PhantomData};
 
-use enumset::{EnumSet, EnumSetType};
 use smol_str::SmolStr;
+use strum::{EnumCount, VariantArray};
 
 use super::{
     ValidationError,
@@ -102,7 +102,8 @@ impl From<AccessTokenId> for AccessTokenIdStartAfter {
     }
 }
 
-#[derive(Debug, Hash, EnumSetType, strum::EnumCount)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumCount, strum::VariantArray)]
+#[repr(u8)]
 pub enum Operation {
     ListBasins = 1,
     CreateBasin = 2,
@@ -135,6 +136,162 @@ pub enum Operation {
     GetBasinExport = 29,
     ConfigureBasinExport = 30,
 }
+
+/// Compact bitset of [`Operation`] values.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct OperationSet(u64);
+
+impl OperationSet {
+    const BY_BIT: [Option<Operation>; u64::BITS as usize] = {
+        assert!(Operation::COUNT <= u64::BITS as usize);
+        let mut table = [None; u64::BITS as usize];
+        let mut i = 0;
+        while i < Operation::VARIANTS.len() {
+            let op = Operation::VARIANTS[i];
+            let disc = op as u8;
+            assert!(
+                disc >= 1 && disc <= u64::BITS as u8,
+                "Operation discriminants must be in 1..=64 to fit in OperationSet(u64)"
+            );
+            table[(disc - 1) as usize] = Some(op);
+            i += 1;
+        }
+        table
+    };
+
+    const ALL_BITS: u64 = {
+        let mut bits = 0u64;
+        let mut i = 0;
+        while i < Self::BY_BIT.len() {
+            if Self::BY_BIT[i].is_some() {
+                bits |= 1u64 << i;
+            }
+            i += 1;
+        }
+        bits
+    };
+
+    #[inline]
+    const fn bit(op: Operation) -> u64 {
+        1u64 << ((op as u8) - 1)
+    }
+
+    /// Create an empty set.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Create a set containing every [`Operation`].
+    #[inline]
+    #[must_use]
+    pub const fn all() -> Self {
+        Self(Self::ALL_BITS)
+    }
+
+    /// Create a set containing only `op`.
+    #[inline]
+    #[must_use]
+    pub const fn only(op: Operation) -> Self {
+        Self(Self::bit(op))
+    }
+
+    /// Return `true` if the set contains no operations.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Return the number of operations in the set.
+    #[inline]
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Return `true` if `op` is in the set.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, op: Operation) -> bool {
+        (self.0 & Self::bit(op)) != 0
+    }
+
+    /// Add `op` to the set. Returns `true` if `op` was not previously present.
+    #[inline]
+    pub const fn insert(&mut self, op: Operation) -> bool {
+        let bit = Self::bit(op);
+        let inserted = (self.0 & bit) == 0;
+        self.0 |= bit;
+        inserted
+    }
+
+    /// Iterate over the operations in the set in ascending discriminant order.
+    #[inline]
+    #[must_use]
+    pub const fn iter(self) -> OperationSetIter {
+        OperationSetIter { bits: self.0 }
+    }
+}
+
+const _: () = {
+    assert!(OperationSet::ALL_BITS.count_ones() as usize == Operation::COUNT);
+};
+
+impl fmt::Debug for OperationSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl FromIterator<Operation> for OperationSet {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = Operation>>(iter: I) -> Self {
+        iter.into_iter()
+            .fold(Self::empty(), |acc, op| Self(acc.0 | Self::bit(op)))
+    }
+}
+
+impl IntoIterator for OperationSet {
+    type Item = Operation;
+    type IntoIter = OperationSetIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over the [`Operation`]s in an [`OperationSet`].
+#[derive(Clone)]
+pub struct OperationSetIter {
+    bits: u64,
+}
+
+impl Iterator for OperationSetIter {
+    type Item = Operation;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.bits == 0 {
+            return None;
+        }
+        let bit = self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        let op = OperationSet::BY_BIT[bit];
+        debug_assert!(op.is_some());
+        op
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.bits.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for OperationSetIter {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(
@@ -171,7 +328,7 @@ pub struct AccessTokenScope {
     pub streams: StreamResourceSet,
     pub access_tokens: AccessTokenResourceSet,
     pub op_groups: PermittedOperationGroups,
-    pub ops: EnumSet<Operation>,
+    pub ops: OperationSet,
 }
 
 #[derive(Debug, Clone)]
@@ -198,11 +355,15 @@ pub type ListAccessTokensRequest = ListItemsRequest<AccessTokenIdPrefix, AccessT
 
 #[cfg(test)]
 mod test {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
     use rstest::rstest;
+    use strum::{EnumCount, VariantArray};
 
     use super::{
         super::strings::{IdProps, PrefixProps, StartAfterProps},
-        AccessTokenIdStr,
+        AccessTokenIdStr, Operation, OperationSet,
     };
 
     #[rstest]
@@ -274,5 +435,75 @@ mod test {
         let decoded: super::AccessTokenId = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, from_str);
         assert!(serde_json::from_str::<super::AccessTokenId>(r#""""#).is_err());
+    }
+
+    #[test]
+    fn operation_set_all_and_singletons() {
+        let all = OperationSet::all();
+        assert_eq!(all.len(), Operation::COUNT);
+
+        let mut expected_all: Vec<Operation> = Operation::VARIANTS.to_vec();
+        expected_all.sort_by_key(|op| *op as u8);
+        assert_eq!(all.iter().collect::<Vec<_>>(), expected_all);
+
+        for &op in Operation::VARIANTS {
+            let single = OperationSet::only(op);
+            assert_eq!(single.len(), 1);
+            assert_eq!(single.iter().collect::<Vec<_>>(), vec![op]);
+            for &other in Operation::VARIANTS {
+                assert_eq!(single.contains(other), other == op);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::empty(&[], "{}")]
+    #[case::single(&[Operation::Read], "{Read}")]
+    #[case::dedup_and_ordered(
+        &[Operation::ConfigureBasinExport, Operation::ListBasins, Operation::ConfigureBasinExport],
+        "{ListBasins, ConfigureBasinExport}"
+    )]
+    fn operation_set_debug(#[case] ops: &[Operation], #[case] expected: &str) {
+        let set: OperationSet = ops.iter().copied().collect();
+        assert_eq!(format!("{set:?}"), expected);
+    }
+
+    proptest! {
+        #[test]
+        fn operation_set_matches_reference_set(
+            ops in prop::collection::vec(
+                prop::sample::select(Operation::VARIANTS),
+                0..=Operation::COUNT * 2,
+            ),
+        ) {
+            let mut set = OperationSet::empty();
+            let mut expected = BTreeMap::new();
+            for &op in &ops {
+                prop_assert_eq!(set.insert(op), expected.insert(op as u8, op).is_none());
+            }
+
+            let collected: OperationSet = ops.iter().copied().collect();
+            prop_assert_eq!(collected, set);
+            prop_assert_eq!(set.len(), expected.len());
+            prop_assert_eq!(set.is_empty(), expected.is_empty());
+
+            for &op in Operation::VARIANTS {
+                prop_assert_eq!(set.contains(op), expected.contains_key(&(op as u8)));
+            }
+
+            let expected_ops: Vec<Operation> = expected.values().copied().collect();
+            let mut iter = set.iter();
+            let mut yielded = Vec::with_capacity(expected_ops.len());
+            for remaining in (1..=expected_ops.len()).rev() {
+                prop_assert_eq!(iter.len(), remaining);
+                prop_assert_eq!(iter.size_hint(), (remaining, Some(remaining)));
+                yielded.push(iter.next().unwrap());
+            }
+            prop_assert_eq!(iter.len(), 0);
+            prop_assert_eq!(iter.next(), None);
+            prop_assert_eq!(yielded, expected_ops);
+
+            prop_assert_eq!(set.into_iter().collect::<OperationSet>(), set);
+        }
     }
 }
