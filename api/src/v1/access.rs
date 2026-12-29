@@ -452,11 +452,7 @@ impl From<s2_common::access::AccessTokenScope> for AccessTokenScope {
             streams: ResourceSet::to_opt(streams).map(Into::into),
             access_tokens: ResourceSet::to_opt(access_tokens).map(Into::into),
             op_groups: Some(op_groups.into()),
-            ops: Some(
-                ops.into_iter()
-                    .map(|op| Operation::from(op).into())
-                    .collect(),
-            ),
+            ops: Some(ops.iter().map(|op| Operation::from(op).into()).collect()),
         }
     }
 }
@@ -725,5 +721,32 @@ mod tests {
         let back = AccessTokenScope::from(internal);
         let serialized = serde_json::to_value(back).unwrap();
         assert_eq!(serialized["ops"], expected_ops);
+    }
+
+    #[test]
+    fn every_operation_roundtrips() {
+        use strum::VariantArray;
+
+        for &op in s2_common::access::Operation::VARIANTS {
+            let wire = AccessTokenScope::from(s2_common::access::AccessTokenScope {
+                ops: s2_common::access::OperationSet::only(op),
+                ..Default::default()
+            });
+            let json = serde_json::to_value(wire).unwrap();
+            let decoded: AccessTokenScope = serde_json::from_value(json).unwrap();
+            let roundtripped = s2_common::access::AccessTokenScope::try_from(decoded).unwrap();
+            assert_eq!(roundtripped.ops, s2_common::access::OperationSet::only(op));
+        }
+    }
+
+    #[test]
+    fn unknown_ops_are_rejected() {
+        let wire: AccessTokenScope =
+            serde_json::from_value(serde_json::json!({"ops": ["read", "some-future-op"]})).unwrap();
+        let err = s2_common::access::AccessTokenScope::try_from(wire).unwrap_err();
+        assert!(
+            err.to_string().contains("some-future-op"),
+            "unexpected error: {err}"
+        );
     }
 }
