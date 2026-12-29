@@ -345,26 +345,57 @@ impl ServiceError {
     }
 
     fn response_error(&self, error_response: &ErrorResponse) -> ResponseError {
-        match error_response {
-            ErrorResponse::Standard(err) => ResponseError {
-                code: err.info.code.as_str(),
-                message: err.info.message.clone(),
-            },
-            ErrorResponse::AppendConditionFailed(cond) => ResponseError {
-                code: match cond {
-                    v1t::stream::AppendConditionFailed::FencingTokenMismatch(_) => {
-                        "fencing_token_mismatch"
+        match self {
+            ServiceError::HeaderRejection(e) => ResponseError {
+                code: ErrorCode::BadHeader.as_str(),
+                message: match e {
+                    HeaderRejection::MissingHeader(name) => format!("missing header `{name}`"),
+                    HeaderRejection::NotVisibleAscii(name) => {
+                        format!("invalid header `{name}`: not visible ASCII")
                     }
-                    v1t::stream::AppendConditionFailed::SeqNumMismatch(_) => "seq_num_mismatch",
+                    HeaderRejection::InvalidHeaderValue(name, _) => {
+                        format!("invalid header `{name}`")
+                    }
                 },
-                message: self.to_string(),
             },
-            ErrorResponse::Unwritten(tail) => ResponseError {
-                code: "unwritten",
-                message: format!(
-                    "requested position is beyond tail (seq_num={}, timestamp={})",
-                    tail.tail.seq_num, tail.tail.timestamp
-                ),
+            ServiceError::JsonRejection(e) => ResponseError {
+                code: ErrorCode::BadJson.as_str(),
+                message: match e {
+                    JsonExtractionRejection::MissingContentType => {
+                        "missing or invalid Content-Type header (expected application/json)"
+                    }
+                    JsonExtractionRejection::SyntaxError { .. } => "invalid JSON syntax",
+                    JsonExtractionRejection::DataError { .. } => "invalid JSON payload",
+                    JsonExtractionRejection::Other { .. } => "failed to read JSON request body",
+                    _ => "invalid JSON request",
+                }
+                .to_owned(),
+            },
+            ServiceError::Append(AppendError::ConditionFailed(cond)) => match cond {
+                AppendConditionFailedError::FencingTokenMismatch { .. } => ResponseError {
+                    code: "fencing_token_mismatch",
+                    message: "fencing token mismatch".to_owned(),
+                },
+                AppendConditionFailedError::SeqNumMismatch { .. } => ResponseError {
+                    code: "seq_num_mismatch",
+                    message: cond.to_string(),
+                },
+            },
+            _ => match error_response {
+                ErrorResponse::Standard(err) => ResponseError {
+                    code: err.info.code.as_str(),
+                    message: err.info.message.clone(),
+                },
+                ErrorResponse::Unwritten(tail) => ResponseError {
+                    code: "unwritten",
+                    message: format!(
+                        "requested position is beyond tail (seq_num={}, timestamp={})",
+                        tail.tail.seq_num, tail.tail.timestamp
+                    ),
+                },
+                ErrorResponse::AppendConditionFailed(_) => {
+                    unreachable!("AppendConditionFailed handled above")
+                }
             },
         }
     }

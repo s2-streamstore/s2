@@ -1359,4 +1359,131 @@ mod tests {
 
         backend.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn error_logs_do_not_echo_json_payloads_fencing_tokens_or_header_values() {
+        let (app, backend, basin, stream) = setup_app(BasinConfig::default()).await;
+        let capture = LogCapture::default();
+
+        async {
+            // 1. JSON data error must not echo rejected request body text into logs, while
+            // preserving the wire response.
+            let secret_payload = "secret-record-body-in-timestamp";
+            let resp = send(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/streams/{stream}/records"))
+                    .header(BASIN_HEADER.as_str(), basin.as_ref())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"records":[{{"timestamp":"{secret_payload}","body":"x"}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let wire_body = body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                std::str::from_utf8(&wire_body)
+                    .unwrap()
+                    .contains(secret_payload),
+                "wire response should remain unchanged"
+            );
+            let info = capture.info_events();
+            assert_eq!(info.len(), 1);
+            assert_eq!(info[0].fields["error_code"], "bad_json");
+            assert_eq!(info[0].fields["error"], "invalid JSON payload");
+            assert!(
+                capture
+                    .events()
+                    .iter()
+                    .all(|e| !format!("{e:?}").contains(secret_payload))
+            );
+
+            // 2. Fencing token mismatch must not log expected or actual token values.
+            capture.clear();
+            let actual_token = "actual-fence-tok";
+            let wrong_token = "wrong-fence-tok";
+            let fence_resp = send(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/streams/{stream}/records"))
+                    .header(BASIN_HEADER.as_str(), basin.as_ref())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"records":[{{"headers":[["","fence"]],"body":"{actual_token}"}}]}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(fence_resp.status(), StatusCode::OK);
+
+            capture.clear();
+            let resp = send(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/streams/{stream}/records"))
+                    .header(BASIN_HEADER.as_str(), basin.as_ref())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"records":[{{"body":"x"}}],"fencing_token":"{wrong_token}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+            let wire_body = body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                std::str::from_utf8(&wire_body)
+                    .unwrap()
+                    .contains(actual_token),
+                "wire response should still return actual fencing token"
+            );
+            let info = capture.info_events();
+            assert_eq!(info.len(), 1);
+            assert_eq!(info[0].fields["error_code"], "fencing_token_mismatch");
+            assert_eq!(info[0].fields["error"], "fencing token mismatch");
+            for secret in [actual_token, wrong_token] {
+                assert!(
+                    capture
+                        .events()
+                        .iter()
+                        .all(|e| !format!("{e:?}").contains(secret))
+                );
+            }
+
+            // 3. Invalid header value logs the header name without echoing the raw value.
+            capture.clear();
+            let secret_header_val = "secret-bad-format-value";
+            let resp = send(
+                &app,
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/streams/{stream}/records?seq_num=0"))
+                    .header(BASIN_HEADER.as_str(), basin.as_ref())
+                    .header("s2-format", secret_header_val)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let info = capture.info_events();
+            assert_eq!(info.len(), 1);
+            assert_eq!(info[0].fields["error_code"], "bad_header");
+            assert_eq!(info[0].fields["error"], "invalid header `s2-format`");
+            assert!(
+                capture
+                    .events()
+                    .iter()
+                    .all(|e| !format!("{e:?}").contains(secret_header_val))
+            );
+        }
+        .with_subscriber(capture.subscriber())
+        .await;
+
+        backend.close().await.unwrap();
+    }
 }
