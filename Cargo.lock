@@ -2869,7 +2869,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
 ]
 
 [[package]]
@@ -5350,6 +5349,7 @@ version = "0.58.2"
 dependencies = [
  "assert_matches",
  "async-trait",
+ "atomic-waker",
  "base64ct",
  "bytes",
  "flate2",
@@ -5357,15 +5357,13 @@ dependencies = [
  "futures-util",
  "h2",
  "http",
- "hyper",
- "hyper-rustls",
- "hyper-util",
  "jiff 1.1.1",
  "pin-project-lite",
  "prost",
  "rand 0.10.5",
  "rstest",
  "rustls",
+ "rustls-native-certs",
  "s2-api",
  "s2-common",
  "secrecy",
@@ -5377,10 +5375,11 @@ dependencies = [
  "test-context",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-rustls",
  "tokio-shared-rt",
  "tokio-util",
- "tower-service",
  "tracing",
+ "webpki-roots",
  "zstd 0.14.6",
 ]
 

@@ -9,13 +9,12 @@ use std::{
         Arc, Mutex, RwLock as StdRwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use bytes::Bytes;
 use futures_core::Stream;
-use futures_util::StreamExt;
 use http::{
     HeaderMap, Method, StatusCode, Uri, Version,
     header::{
@@ -23,9 +22,6 @@ use http::{
         TRANSFER_ENCODING, UPGRADE,
     },
 };
-use hyper::rt::{Read as HyperRead, Write as HyperWrite};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use s2_api::compression;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -33,11 +29,10 @@ use tokio::{
     sync::{Notify, watch},
     time::{Instant, timeout, timeout_at},
 };
-use tower_service::Service;
 
 use crate::{
     cancel::CancellationToken,
-    types::{AppendTimer, Compression, Http2Config, RootCerts, TlsConfig},
+    types::{AppendTimer, Compression, Http2Config},
 };
 
 const APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
@@ -87,31 +82,6 @@ pub(crate) fn format_h2_error(err: &h2::Error) -> String {
         };
     }
     format_error_chain(err)
-}
-
-/// Connector bound for establishing raw HTTP/2 transports (TCP, TLS, or simulated streams).
-pub(crate) trait Connect:
-    Service<Uri, Response = Self::Io, Error = Self::Err, Future = Self::Fut>
-    + Clone
-    + Send
-    + Sync
-    + 'static
-{
-    type Io: HyperRead + HyperWrite + Unpin + Send + 'static;
-    type Err: Into<BoxError>;
-    type Fut: Future<Output = Result<Self::Io, Self::Err>> + Send + 'static;
-}
-
-impl<C> Connect for C
-where
-    C: Service<Uri> + Clone + Send + Sync + 'static,
-    C::Response: HyperRead + HyperWrite + Unpin + Send + 'static,
-    C::Error: Into<BoxError>,
-    C::Future: Send + 'static,
-{
-    type Io = C::Response;
-    type Err = C::Error;
-    type Fut = C::Future;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -519,34 +489,54 @@ impl H2SendStream {
     }
 }
 
-fn h2_data_stream(mut recv: h2::RecvStream) -> impl Stream<Item = Result<Bytes, h2::Error>> {
-    futures_util::stream::poll_fn(move |cx| match recv.poll_data(cx) {
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(None) => Poll::Ready(None),
-        Poll::Ready(Some(Ok(chunk))) => {
-            if !chunk.is_empty() {
-                let _ = recv.flow_control().release_capacity(chunk.len());
-            }
-            Poll::Ready(Some(Ok(chunk)))
+struct H2DataStream(h2::RecvStream);
+
+impl Stream for H2DataStream {
+    type Item = Result<Bytes, h2::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let recv = &mut self.get_mut().0;
+        let item = ready!(recv.poll_data(cx));
+        if let Some(Ok(chunk)) = &item
+            && !chunk.is_empty()
+        {
+            let _ = recv.flow_control().release_capacity(chunk.len());
         }
-        Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
-    })
+        Poll::Ready(item)
+    }
 }
 
-fn h2_recv_into_stream(
-    recv: h2::RecvStream,
-    permit: Arc<RequestPermit>,
+struct H2RecvStream {
+    // Declare `recv` before `_permit` so `h2::RecvStream` drops and resets the HTTP/2 stream
+    // before the pool slot is released (`T10`, `C13a`).
+    recv: H2DataStream,
     retire_handle: RetireHandle,
-) -> impl Stream<Item = Result<Bytes, HttpError>> {
-    h2_data_stream(recv).map(move |item| {
-        let _ = &permit;
-        item.map_err(|err| {
-            if is_dead_connection_h2_error(&err) {
-                retire_handle.retire();
-            }
-            HttpError::Transport(err)
-        })
-    })
+    _permit: Arc<RequestPermit>,
+}
+
+impl Stream for H2RecvStream {
+    type Item = Result<Bytes, HttpError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let item = ready!(Pin::new(&mut this.recv).poll_next(cx));
+        if let Some(Err(err)) = &item
+            && is_dead_connection_h2_error(err)
+        {
+            this.retire_handle.retire();
+        }
+        Poll::Ready(item.map(|res| res.map_err(HttpError::Transport)))
+    }
+}
+
+impl H2RecvStream {
+    fn new(recv: h2::RecvStream, permit: Arc<RequestPermit>, retire_handle: RetireHandle) -> Self {
+        Self {
+            recv: H2DataStream(recv),
+            retire_handle,
+            _permit: permit,
+        }
+    }
 }
 
 pub(crate) struct StreamingResponse {
@@ -640,7 +630,7 @@ impl StreamingResponse {
             ..
         } = self;
         drop(send);
-        let stream = h2_recv_into_stream(recv, permit, retire_handle.clone());
+        let stream = H2RecvStream::new(recv, permit, retire_handle.clone());
         (stream, retire_handle)
     }
 
@@ -659,7 +649,7 @@ impl StreamingResponse {
             ..
         } = self;
         let send_stream = send.expect("bidi streaming response must carry an H2SendStream");
-        let recv_stream = h2_recv_into_stream(recv, permit, retire_handle.clone());
+        let recv_stream = H2RecvStream::new(recv, permit, retire_handle.clone());
         (recv_stream, send_stream, retire_handle)
     }
 }
@@ -683,7 +673,8 @@ where
         let mut buf: Option<Vec<u8>> = None;
         let mut total: usize = 0;
 
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+        {
             let data = chunk.map_err(CollectBodyError::Transport)?;
             if data.is_empty() {
                 continue;
@@ -723,7 +714,7 @@ async fn collect_h2_recv_body(
     limit: usize,
     deadline: Option<Instant>,
 ) -> Result<Bytes, CollectBodyError<h2::Error>> {
-    collect_bounded_stream(h2_data_stream(recv), limit, deadline).await
+    collect_bounded_stream(H2DataStream(recv), limit, deadline).await
 }
 
 async fn collect_and_decompress_error_body(
@@ -830,210 +821,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
-    }
-}
-
-pub(crate) fn default_http_connector(connect_timeout: Option<Duration>) -> HttpConnector {
-    let mut connector = HttpConnector::new();
-    connector.enforce_http(true);
-    connector.set_nodelay(true);
-    if let Some(timeout) = connect_timeout {
-        connector.set_connect_timeout(Some(timeout));
-    }
-    connector
-}
-
-pub(crate) fn default_connector(
-    connect_timeout: Option<Duration>,
-    tls: &TlsConfig,
-) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
-    let mut connector = HttpConnector::new();
-    connector.enforce_http(false);
-    connector.set_nodelay(true);
-    if let Some(timeout) = connect_timeout {
-        connector.set_connect_timeout(Some(timeout));
-    }
-    let rustls_crypto_provider = resolve_rustls_crypto_provider(tls.crypto_provider.clone())?;
-
-    if tls.insecure_skip_cert_verification {
-        let builder = HttpsConnectorBuilder::new().with_tls_config(
-            rustls::ClientConfig::builder_with_provider(rustls_crypto_provider.clone())
-                .with_safe_default_protocol_versions()
-                .map_err(std::io::Error::other)?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerifier {
-                    rustls_crypto_provider,
-                }))
-                .with_no_client_auth(),
-        );
-        return Ok(builder
-            .https_only()
-            .enable_http2()
-            .wrap_connector(connector));
-    }
-
-    build_https_connector_with_roots(rustls_crypto_provider, &tls.root_certs, connector)
-}
-
-fn build_https_connector_with_roots(
-    rustls_crypto_provider: Arc<rustls::crypto::CryptoProvider>,
-    root_certs: &RootCerts,
-    connector: HttpConnector,
-) -> Result<HttpsConnector<HttpConnector>, std::io::Error> {
-    let builder = match root_certs {
-        RootCerts::Custom(store) => {
-            if store.is_empty() {
-                return Err(std::io::Error::other(
-                    "TLS root certificate store must not be empty",
-                ));
-            }
-            let tls_config = rustls::ClientConfig::builder_with_provider(rustls_crypto_provider)
-                .with_safe_default_protocol_versions()
-                .map_err(std::io::Error::other)?
-                .with_root_certificates(Arc::clone(store))
-                .with_no_client_auth();
-            HttpsConnectorBuilder::new().with_tls_config(tls_config)
-        }
-        #[cfg(feature = "rustls-native-roots")]
-        RootCerts::Native => {
-            HttpsConnectorBuilder::new().with_provider_and_native_roots(rustls_crypto_provider)?
-        }
-        #[cfg(feature = "rustls-webpki-roots")]
-        RootCerts::Webpki => HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(rustls_crypto_provider)
-            .map_err(std::io::Error::other)?,
-        RootCerts::Default => {
-            #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
-            {
-                match HttpsConnectorBuilder::new()
-                    .with_provider_and_native_roots(rustls_crypto_provider.clone())
-                {
-                    Ok(builder) => builder,
-                    Err(native_err) => {
-                        tracing::debug!(
-                            err = %native_err,
-                            "native root certificates unavailable; falling back to webpki-roots"
-                        );
-                        HttpsConnectorBuilder::new()
-                            .with_provider_and_webpki_roots(rustls_crypto_provider)
-                            .map_err(std::io::Error::other)?
-                    }
-                }
-            }
-            #[cfg(all(feature = "rustls-native-roots", not(feature = "rustls-webpki-roots")))]
-            {
-                HttpsConnectorBuilder::new()
-                    .with_provider_and_native_roots(rustls_crypto_provider)?
-            }
-            #[cfg(all(not(feature = "rustls-native-roots"), feature = "rustls-webpki-roots"))]
-            {
-                HttpsConnectorBuilder::new()
-                    .with_provider_and_webpki_roots(rustls_crypto_provider)
-                    .map_err(std::io::Error::other)?
-            }
-            #[cfg(all(
-                not(feature = "rustls-native-roots"),
-                not(feature = "rustls-webpki-roots")
-            ))]
-            {
-                let _ = (rustls_crypto_provider, connector);
-                return Err(std::io::Error::other(
-                    "no TLS root certificates configured; enable the `rustls-native-roots` or \
-                     `rustls-webpki-roots` feature on `s2-sdk`, or configure \
-                     `TlsConfig::with_root_cert_store(...)`",
-                ));
-            }
-        }
-    };
-
-    Ok(builder
-        .https_only()
-        .enable_http2()
-        .wrap_connector(connector))
-}
-
-#[cfg(feature = "rustls-aws-lc-rs")]
-fn feature_default_rustls_crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
-    Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-}
-
-#[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
-fn feature_default_rustls_crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
-    Some(Arc::new(rustls::crypto::ring::default_provider()))
-}
-
-#[cfg(all(not(feature = "rustls-aws-lc-rs"), not(feature = "rustls-ring")))]
-fn feature_default_rustls_crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
-    None
-}
-
-fn resolve_rustls_crypto_provider_with(
-    explicit: Option<Arc<rustls::crypto::CryptoProvider>>,
-    process_default: Option<Arc<rustls::crypto::CryptoProvider>>,
-    feature_default: Option<Arc<rustls::crypto::CryptoProvider>>,
-) -> Result<Arc<rustls::crypto::CryptoProvider>, std::io::Error> {
-    explicit
-        .or(process_default)
-        .or(feature_default)
-        .ok_or_else(|| {
-            std::io::Error::other(
-                "no rustls crypto provider configured; configure \
-                 TlsConfig::with_crypto_provider(...) or install a \
-                 process-global provider with \
-                 s2_sdk::types::CryptoProvider::install_default",
-            )
-        })
-}
-
-fn resolve_rustls_crypto_provider(
-    provider: Option<Arc<rustls::crypto::CryptoProvider>>,
-) -> Result<Arc<rustls::crypto::CryptoProvider>, std::io::Error> {
-    resolve_rustls_crypto_provider_with(
-        provider,
-        rustls::crypto::CryptoProvider::get_default().cloned(),
-        feature_default_rustls_crypto_provider(),
-    )
-}
-
-#[derive(Debug)]
-struct NoVerifier {
-    rustls_crypto_provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for NoVerifier {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.rustls_crypto_provider
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 
@@ -1424,7 +1211,7 @@ enum DialOutcome {
     Aborted,
 }
 
-enum DialError {
+enum H2DialError {
     Connect(String),
     Aborted,
 }
@@ -1521,15 +1308,18 @@ type DynIo = Box<dyn AsyncIo>;
 type BoxConnectFut = Pin<Box<dyn Future<Output = Result<DynIo, BoxError>> + Send>>;
 type BoxConnect = Arc<dyn Fn(Uri) -> BoxConnectFut + Send + Sync>;
 
-fn box_connector<C: Connect>(connector: C) -> BoxConnect {
+fn box_connector<F, Fut, Io, E>(connector: F) -> BoxConnect
+where
+    F: Fn(Uri) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Io, E>> + Send + 'static,
+    Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: Into<BoxError>,
+{
     Arc::new(move |uri: Uri| {
-        let mut connector = connector.clone();
+        let fut = connector(uri);
         Box::pin(async move {
-            futures_util::future::poll_fn(|cx| connector.poll_ready(cx))
-                .await
-                .map_err(Into::into)?;
-            let io = connector.call(uri).await.map_err(Into::into)?;
-            Ok(Box::new(TokioIo::new(io)) as DynIo)
+            let io = fut.await.map_err(Into::into)?;
+            Ok(Box::new(io) as DynIo)
         })
     })
 }
@@ -1712,11 +1502,11 @@ impl PoolInner {
             .await
             {
                 Ok(pair) => pair,
-                Err(DialError::Aborted) => {
+                Err(H2DialError::Aborted) => {
                     let _ = tx.send(DialOutcome::Aborted);
                     return;
                 }
-                Err(DialError::Connect(msg)) => {
+                Err(H2DialError::Connect(msg)) => {
                     tracing::debug!(
                         origin = %origin,
                         connection = id.0,
@@ -1904,12 +1694,12 @@ async fn dial_http2(
         H2SendRequest,
         h2::client::Connection<ActivityIo<DynIo>, Bytes>,
     ),
-    DialError,
+    H2DialError,
 > {
     let dial = async {
         let io = connector(origin_uri)
             .await
-            .map_err(|e| DialError::Connect(format_error_chain(e.as_ref())))?;
+            .map_err(|e| H2DialError::Connect(format_error_chain(e.as_ref())))?;
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
         let mut builder = h2::client::Builder::new();
         builder
@@ -1919,15 +1709,15 @@ async fn dial_http2(
         builder
             .handshake::<_, Bytes>(ActivityIo { io, shared })
             .await
-            .map_err(|e| DialError::Connect(format_h2_error(&e)))
+            .map_err(|e| H2DialError::Connect(format_h2_error(&e)))
     };
 
     tokio::select! {
         biased;
-        _ = shutdown.cancelled() => Err(DialError::Aborted),
+        _ = shutdown.cancelled() => Err(H2DialError::Aborted),
         res = timeout(connection_timeout, dial) => match res {
             Ok(res) => res,
-            Err(_) => Err(DialError::Connect("connection timed out".to_owned())),
+            Err(_) => Err(H2DialError::Connect("connection timed out".to_owned())),
         },
     }
 }
@@ -1973,13 +1763,19 @@ impl Drop for Pool {
 }
 
 impl Pool {
-    pub(crate) fn new<C: Connect>(
-        connector: C,
+    pub(crate) fn new<F, Fut, Io, E>(
+        connector: F,
         connection_timeout: Duration,
         http2: Http2Config,
         compression: Compression,
         shutdown: CancellationToken,
-    ) -> Self {
+    ) -> Self
+    where
+        F: Fn(Uri) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Io, E>> + Send + 'static,
+        Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        E: Into<BoxError>,
+    {
         Self {
             inner: Arc::new(PoolInner {
                 connection_timeout,
@@ -2396,15 +2192,8 @@ async fn init_streaming_on_stream(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::Pin,
-        sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Poll},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use hyper_util::rt::TokioIo;
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    use rustls::client::danger::ServerCertVerifier;
     use tokio::io::DuplexStream;
 
     use super::*;
@@ -2464,17 +2253,10 @@ mod tests {
         }
     }
 
-    impl Service<Uri> for DuplexH2Connector {
-        type Response = TokioIo<DuplexStream>;
-        type Error = std::io::Error;
-        type Future =
-            Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
-
-        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, _dst: Uri) -> Self::Future {
+    impl DuplexH2Connector {
+        fn connect(
+            &self,
+        ) -> impl Future<Output = Result<DuplexStream, std::io::Error>> + Send + use<> {
             let dials = self.dials.clone();
             let active_connections = self.active_connections.clone();
             let conn_closed = self.conn_closed.clone();
@@ -2482,7 +2264,7 @@ mod tests {
             let dial_delay = self.dial_delay;
             let stall_error_body = self.stall_error_body;
             let max_concurrent_streams = self.max_concurrent_streams;
-            Box::pin(async move {
+            async move {
                 dials.fetch_add(1, Ordering::SeqCst);
                 if !dial_delay.is_zero() {
                     tokio::time::sleep(dial_delay).await;
@@ -2542,14 +2324,14 @@ mod tests {
                     }
                 });
                 server_handles.lock().unwrap().push(task.abort_handle());
-                Ok(TokioIo::new(client_io))
-            })
+                Ok(client_io)
+            }
         }
     }
 
     fn test_pool_with(connector: DuplexH2Connector, http2: Http2Config) -> Pool {
         Pool::new(
-            connector,
+            move |_| connector.connect(),
             Duration::from_secs(3),
             http2,
             Compression::None,
@@ -2601,298 +2383,6 @@ mod tests {
         assert_eq!(values[1], "second");
         assert!(values[1].is_sensitive());
         assert_eq!(http.headers()[CONTENT_ENCODING], "gzip");
-    }
-
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    fn test_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-    }
-
-    #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
-    fn test_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
-    }
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    #[test]
-    fn default_connector_accepts_explicit_crypto_provider_for_insecure_tls() {
-        let tls = TlsConfig::new()
-            .with_insecure_skip_cert_verification(true)
-            .with_crypto_provider(test_rustls_crypto_provider());
-        let connector = default_connector(None, &tls);
-        assert!(connector.is_ok());
-    }
-
-    // Self-signed test root CAs (valid 2020-01-01..2099-01-01) and a server leaf certificate
-    // (SAN: IP:127.0.0.1, EKU: serverAuth) signed by TEST_CA_A_CERT_DER.
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    const TEST_CA_A_CERT_DER: &[u8] = &[
-        0x30, 0x82, 0x01, 0x3c, 0x30, 0x81, 0xe3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x10,
-        0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x14,
-        0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74,
-        0x2d, 0x63, 0x61, 0x5f, 0x61, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31,
-        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31,
-        0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10,
-        0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x63, 0x61, 0x5f,
-        0x61, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
-        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x5e, 0xf8,
-        0x85, 0x30, 0xca, 0xf4, 0x10, 0x9b, 0x0e, 0xb7, 0xd5, 0xf1, 0x44, 0x58, 0x0a, 0xbc, 0xa5,
-        0x6b, 0x37, 0xd9, 0x83, 0xed, 0xb0, 0xae, 0xdf, 0xc5, 0xee, 0xcd, 0x29, 0x7c, 0x9b, 0x20,
-        0x0c, 0x0d, 0xb3, 0x2a, 0x97, 0x7a, 0xe4, 0x86, 0xb6, 0x37, 0x8b, 0xaf, 0x95, 0xff, 0x7a,
-        0xae, 0x6e, 0x1e, 0x02, 0x6a, 0x92, 0x00, 0xd5, 0xf6, 0x33, 0x9e, 0xcf, 0xff, 0xc1, 0xf0,
-        0xb9, 0x8d, 0xa3, 0x23, 0x30, 0x21, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01,
-        0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
-        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
-        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x58, 0x4a,
-        0x11, 0x6e, 0xf2, 0x6e, 0x92, 0xd8, 0xf7, 0x7c, 0x45, 0x75, 0xcd, 0x2f, 0xde, 0xad, 0x6a,
-        0x7f, 0x4b, 0x33, 0xaf, 0x63, 0x02, 0x68, 0x3d, 0x24, 0x41, 0xab, 0xf8, 0x43, 0xe3, 0x84,
-        0x02, 0x21, 0x00, 0xe7, 0xf0, 0x02, 0x6e, 0x53, 0x73, 0x42, 0xbd, 0x20, 0x48, 0xf5, 0xb0,
-        0x75, 0x12, 0x68, 0xcc, 0x61, 0x07, 0x4c, 0x74, 0x71, 0x33, 0x1e, 0xf4, 0xe8, 0x34, 0x5e,
-        0xab, 0x4b, 0x42, 0xff, 0xc1,
-    ];
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    const TEST_CA_B_CERT_DER: &[u8] = &[
-        0x30, 0x82, 0x01, 0x3c, 0x30, 0x81, 0xe3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x10,
-        0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x14,
-        0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74,
-        0x2d, 0x63, 0x61, 0x5f, 0x62, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31,
-        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30, 0x31,
-        0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10,
-        0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x63, 0x61, 0x5f,
-        0x62, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
-        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xce, 0x14,
-        0x22, 0xd3, 0xc7, 0xc8, 0x91, 0x32, 0xde, 0x8c, 0x8a, 0xfb, 0xa3, 0xce, 0x2a, 0x3e, 0x56,
-        0x51, 0xf6, 0x8d, 0x5d, 0x86, 0xd8, 0x79, 0x78, 0x9d, 0x71, 0xd9, 0x7c, 0x8c, 0x3a, 0x6a,
-        0x76, 0x6a, 0xe5, 0xd6, 0x0f, 0x7c, 0x1e, 0x16, 0xff, 0x06, 0x95, 0x8f, 0xf0, 0x03, 0xb5,
-        0xbd, 0xd3, 0x19, 0xbb, 0xa4, 0x7a, 0xa4, 0xcb, 0x71, 0xe8, 0xa0, 0x2a, 0x94, 0x43, 0x2a,
-        0xb2, 0xc6, 0xa3, 0x23, 0x30, 0x21, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01,
-        0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f,
-        0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86,
-        0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20, 0x1d, 0xdc,
-        0x9d, 0x82, 0xf0, 0x64, 0xd3, 0xa3, 0x27, 0x5a, 0x17, 0x75, 0x46, 0xa6, 0x35, 0xdc, 0xbb,
-        0x2b, 0x40, 0xdd, 0x95, 0x95, 0x1d, 0x66, 0xb2, 0xa1, 0x61, 0xaf, 0x86, 0x95, 0x63, 0xf3,
-        0x02, 0x21, 0x00, 0xfd, 0xbe, 0xcd, 0xe9, 0x55, 0xe2, 0x94, 0xbd, 0x57, 0x8f, 0x8e, 0x82,
-        0x3b, 0xcd, 0x38, 0x2b, 0x29, 0xe8, 0x74, 0x1d, 0x92, 0x6f, 0x7b, 0x36, 0x62, 0x14, 0xbd,
-        0x35, 0x84, 0x62, 0xe7, 0x96,
-    ];
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    const TEST_SERVER_CERT_DER: &[u8] = &[
-        0x30, 0x82, 0x01, 0x5f, 0x30, 0x82, 0x01, 0x06, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02,
-        0x10, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
-        0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x74, 0x65, 0x73,
-        0x74, 0x2d, 0x63, 0x61, 0x5f, 0x61, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30,
-        0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x30, 0x39, 0x39, 0x30,
-        0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30,
-        0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x31, 0x32, 0x37, 0x2e, 0x30, 0x2e, 0x30,
-        0x2e, 0x31, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
-        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xb5,
-        0x0b, 0x31, 0xcf, 0xe6, 0x0c, 0x38, 0xf5, 0x88, 0xcd, 0x37, 0x2b, 0xf2, 0x80, 0x6b, 0x4a,
-        0xa1, 0x36, 0xe1, 0x58, 0x59, 0x9b, 0xc3, 0xd7, 0xcf, 0x03, 0x24, 0xe7, 0x3b, 0x3e, 0xe8,
-        0x15, 0x4f, 0xf6, 0xe1, 0xa9, 0x6a, 0x4d, 0x6a, 0x48, 0xe2, 0xc9, 0x66, 0x75, 0x71, 0xa9,
-        0x79, 0x43, 0xc8, 0x06, 0x7d, 0x6c, 0xbe, 0xfe, 0x18, 0xb8, 0x19, 0x6c, 0x8e, 0x65, 0xd3,
-        0xa2, 0xd7, 0x27, 0xa3, 0x46, 0x30, 0x44, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01,
-        0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01,
-        0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04,
-        0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30, 0x0f,
-        0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x08, 0x30, 0x06, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01,
-        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x47, 0x00,
-        0x30, 0x44, 0x02, 0x20, 0x60, 0x48, 0x2d, 0x77, 0x9f, 0x3a, 0xf2, 0x32, 0xe9, 0x28, 0xcf,
-        0x31, 0xc8, 0x0e, 0x68, 0x13, 0x08, 0xe6, 0xae, 0xf4, 0x46, 0x81, 0x55, 0xa3, 0x32, 0xa3,
-        0x1b, 0x8c, 0x6b, 0xde, 0x4d, 0x8a, 0x02, 0x20, 0x3b, 0x8e, 0x57, 0xc8, 0xc9, 0x7e, 0x42,
-        0x2d, 0xeb, 0x16, 0x05, 0x2f, 0xcd, 0x74, 0x95, 0x71, 0x2f, 0xff, 0x49, 0x36, 0xb9, 0xd0,
-        0x67, 0xb2, 0xf5, 0x7d, 0x39, 0x86, 0x6f, 0x24, 0xfc, 0x49,
-    ];
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    const TEST_SERVER_KEY_PKCS8_DER: &[u8] = &[
-        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
-        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
-        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0xe7, 0x42, 0xd1, 0x46, 0x2e, 0x6c, 0xea, 0x80, 0xe1,
-        0x04, 0x3e, 0x66, 0xf0, 0xd0, 0xea, 0x23, 0x4d, 0x20, 0x0a, 0x38, 0x25, 0x15, 0x4a, 0x46,
-        0xba, 0x73, 0x66, 0x6b, 0x8c, 0x7e, 0xc8, 0x89, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0xb5,
-        0x0b, 0x31, 0xcf, 0xe6, 0x0c, 0x38, 0xf5, 0x88, 0xcd, 0x37, 0x2b, 0xf2, 0x80, 0x6b, 0x4a,
-        0xa1, 0x36, 0xe1, 0x58, 0x59, 0x9b, 0xc3, 0xd7, 0xcf, 0x03, 0x24, 0xe7, 0x3b, 0x3e, 0xe8,
-        0x15, 0x4f, 0xf6, 0xe1, 0xa9, 0x6a, 0x4d, 0x6a, 0x48, 0xe2, 0xc9, 0x66, 0x75, 0x71, 0xa9,
-        0x79, 0x43, 0xc8, 0x06, 0x7d, 0x6c, 0xbe, 0xfe, 0x18, 0xb8, 0x19, 0x6c, 0x8e, 0x65, 0xd3,
-        0xa2, 0xd7, 0x27,
-    ];
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    fn spawn_test_tls_server(
-        provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-        let cert = rustls::pki_types::CertificateDer::from(TEST_SERVER_CERT_DER.to_vec());
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls::pki_types::PrivatePkcs8KeyDer::from(TEST_SERVER_KEY_PKCS8_DER.to_vec()),
-        );
-        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
-        server_config.alpn_protocols = vec![b"h2".to_vec()];
-        let server_config = Arc::new(server_config);
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let Ok((mut tcp, _)) = listener.accept() else {
-                return;
-            };
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let mut conn = rustls::ServerConnection::new(server_config).unwrap();
-            while conn.is_handshaking() {
-                if conn.complete_io(&mut tcp).is_err() {
-                    break;
-                }
-            }
-        });
-        (addr, handle)
-    }
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    #[tokio::test]
-    async fn default_connector_verifies_custom_root_cert_store_and_rejects_empty() {
-        let provider = test_rustls_crypto_provider();
-
-        let empty_tls = TlsConfig::new()
-            .with_crypto_provider(provider.clone())
-            .with_root_cert_store(rustls::RootCertStore::empty());
-        assert!(empty_tls.validate().is_err());
-        let err = default_connector(None, &empty_tls).err().unwrap();
-        assert!(
-            err.to_string().contains("must not be empty"),
-            "unexpected error: {err}"
-        );
-
-        let mut matching_store = rustls::RootCertStore::empty();
-        matching_store
-            .add(rustls::pki_types::CertificateDer::from(
-                TEST_CA_A_CERT_DER.to_vec(),
-            ))
-            .unwrap();
-        let matching_tls = TlsConfig::new()
-            .with_crypto_provider(provider.clone())
-            .with_root_cert_store(matching_store);
-        assert!(matching_tls.validate().is_ok());
-        assert_eq!(matching_tls.root_cert_store().unwrap().len(), 1);
-
-        let (addr, server) = spawn_test_tls_server(provider.clone());
-        let uri: Uri = format!("https://{addr}").parse().unwrap();
-        let mut connector = default_connector(Some(Duration::from_secs(5)), &matching_tls).unwrap();
-        std::future::poll_fn(|cx| connector.poll_ready(cx))
-            .await
-            .unwrap();
-        let io = connector
-            .call(uri)
-            .await
-            .expect("matching custom root CA should verify server certificate");
-        drop(io);
-        server.join().unwrap();
-
-        let mut wrong_store = rustls::RootCertStore::empty();
-        wrong_store
-            .add(rustls::pki_types::CertificateDer::from(
-                TEST_CA_B_CERT_DER.to_vec(),
-            ))
-            .unwrap();
-        let wrong_tls = TlsConfig::new()
-            .with_crypto_provider(provider.clone())
-            .with_root_cert_store(wrong_store);
-        assert!(wrong_tls.validate().is_ok());
-
-        let (addr, server) = spawn_test_tls_server(provider);
-        let uri: Uri = format!("https://{addr}").parse().unwrap();
-        let mut connector = default_connector(Some(Duration::from_secs(5)), &wrong_tls).unwrap();
-        std::future::poll_fn(|cx| connector.poll_ready(cx))
-            .await
-            .unwrap();
-        let Err(err) = connector.call(uri).await else {
-            panic!("unrelated custom root CA must reject server certificate");
-        };
-        let chain = format_error_chain(err.as_ref());
-        assert!(
-            chain.contains("UnknownIssuer") || chain.contains("certificate"),
-            "expected certificate verification failure, got: {chain}"
-        );
-        server.join().unwrap();
-    }
-
-    #[cfg(all(
-        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
-        feature = "rustls-webpki-roots",
-    ))]
-    #[test]
-    fn default_connector_builds_verified_tls_connector_with_webpki_roots() {
-        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
-        assert!(default_connector(None, &tls).is_ok());
-        assert!(default_connector(None, &tls.with_webpki_roots()).is_ok());
-    }
-
-    #[cfg(all(
-        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
-        feature = "rustls-native-roots",
-    ))]
-    #[test]
-    fn default_connector_builds_verified_tls_connector_with_native_roots() {
-        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
-        match default_connector(None, &tls.clone().with_native_roots()) {
-            Ok(_) => {
-                assert!(default_connector(None, &tls).is_ok());
-            }
-            Err(err) => {
-                assert_eq!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound,
-                    "unexpected native-roots error: {err}"
-                );
-                #[cfg(not(feature = "rustls-webpki-roots"))]
-                {
-                    let default_err = default_connector(None, &tls).err().unwrap();
-                    assert_eq!(
-                        default_err.kind(),
-                        std::io::ErrorKind::NotFound,
-                        "unexpected default native-roots error: {default_err}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(all(
-        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
-        not(feature = "rustls-native-roots"),
-        not(feature = "rustls-webpki-roots"),
-    ))]
-    #[test]
-    fn default_connector_errors_without_any_root_store_feature() {
-        let tls = TlsConfig::new().with_crypto_provider(test_rustls_crypto_provider());
-        let err = default_connector(None, &tls).err().unwrap();
-        assert!(
-            err.to_string()
-                .contains("no TLS root certificates configured"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    #[test]
-    fn no_verifier_uses_configured_provider_signature_schemes() {
-        let provider = test_rustls_crypto_provider();
-        let verifier = NoVerifier {
-            rustls_crypto_provider: provider.clone(),
-        };
-
-        assert_eq!(
-            verifier.supported_verify_schemes(),
-            provider
-                .signature_verification_algorithms
-                .supported_schemes()
-        );
     }
 
     // spec: r1 C13, C13a
@@ -3037,7 +2527,7 @@ mod tests {
         // connection_timeout (1s) > dial_delay (300ms) > request_timeout (100ms):
         // Phase 1 dial must NOT trigger request_timeout.
         let pool = Pool::new(
-            connector,
+            move |_| connector.connect(),
             Duration::from_secs(1),
             Http2Config::new(),
             Compression::None,
@@ -3055,7 +2545,7 @@ mod tests {
         let mut slow_connector = DuplexH2Connector::new();
         slow_connector.dial_delay = Duration::from_millis(500);
         let pool = Pool::new(
-            slow_connector,
+            move |_| slow_connector.connect(),
             Duration::from_millis(100),
             Http2Config::new(),
             Compression::None,
@@ -3148,12 +2638,6 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_pool_cancels_in_flight_dial() {
-        #[derive(Clone)]
-        struct HangingDialConnector {
-            started: Arc<Notify>,
-            dropped: Arc<Notify>,
-        }
-
         struct DropSignal(Arc<Notify>);
         impl Drop for DropSignal {
             fn drop(&mut self) {
@@ -3161,34 +2645,22 @@ mod tests {
             }
         }
 
-        impl tower_service::Service<Uri> for HangingDialConnector {
-            type Response = TokioIo<DuplexStream>;
-            type Error = std::io::Error;
-            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _uri: Uri) -> Self::Future {
-                let started = self.started.clone();
-                let dropped = self.dropped.clone();
-                Box::pin(async move {
-                    let _guard = DropSignal(dropped);
-                    started.notify_one();
-                    std::future::pending().await
-                })
-            }
-        }
-
         let started = Arc::new(Notify::new());
         let dropped = Arc::new(Notify::new());
-        let connector = HangingDialConnector {
-            started: started.clone(),
-            dropped: dropped.clone(),
-        };
         let pool = Pool::new(
-            connector,
+            {
+                let started = started.clone();
+                let dropped = dropped.clone();
+                move |_| {
+                    let started = started.clone();
+                    let dropped = dropped.clone();
+                    async move {
+                        let _guard = DropSignal(dropped);
+                        started.notify_one();
+                        std::future::pending::<Result<DuplexStream, std::io::Error>>().await
+                    }
+                }
+            },
             Duration::from_secs(30),
             Http2Config::new(),
             Compression::None,
@@ -3467,57 +2939,6 @@ mod tests {
             collect_bounded_stream(over_stream, 8, None).await,
             Err(CollectBodyError::TooLarge)
         ));
-    }
-
-    #[test]
-    fn resolve_rustls_crypto_provider_errors_when_all_sources_missing() {
-        let err = resolve_rustls_crypto_provider_with(None, None, None).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("no rustls crypto provider configured"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            crate::types::S2Config::new("test-token")
-                .tls()
-                .crypto_provider()
-                .is_none()
-        );
-    }
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
-    #[test]
-    fn resolve_rustls_crypto_provider_precedence_order() {
-        let explicit = test_rustls_crypto_provider();
-        let process = test_rustls_crypto_provider();
-        let feature = test_rustls_crypto_provider();
-
-        // 1. Explicit S2Config provider wins over process default and feature fallback.
-        let chosen = resolve_rustls_crypto_provider_with(
-            Some(explicit.clone()),
-            Some(process.clone()),
-            Some(feature.clone()),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&chosen, &explicit));
-
-        // 2. Process-global default wins over compile-time feature fallback.
-        let chosen =
-            resolve_rustls_crypto_provider_with(None, Some(process.clone()), Some(feature.clone()))
-                .unwrap();
-        assert!(Arc::ptr_eq(&chosen, &process));
-
-        // 3. Compile-time feature fallback is used when neither explicit nor process default is
-        //    set.
-        let chosen =
-            resolve_rustls_crypto_provider_with(None, None, Some(feature.clone())).unwrap();
-        assert!(Arc::ptr_eq(&chosen, &feature));
-
-        // S2Config::new leaves the explicit provider unset so process defaults are honored, while
-        // still resolving cleanly via the compile-time feature fallback.
-        let config = crate::types::S2Config::new("test-token");
-        assert!(config.tls().crypto_provider().is_none());
-        assert!(resolve_rustls_crypto_provider(config.tls().crypto_provider().cloned()).is_ok());
     }
 
     // spec: r1 C13d
@@ -3910,52 +3331,29 @@ mod tests {
     // spec: r1 C13b
     #[tokio::test(start_paused = true)]
     async fn keep_alive_window_starts_after_slow_dial() {
-        #[derive(Clone)]
-        struct SlowSilentConnector {
-            dial_delay: Duration,
-            dial_started: Arc<Notify>,
-            dial_finished: Arc<Notify>,
-            _held_server_ios: Arc<Mutex<Vec<DuplexStream>>>,
-        }
-
-        impl Service<Uri> for SlowSilentConnector {
-            type Response = TokioIo<DuplexStream>;
-            type Error = std::io::Error;
-            type Future =
-                Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
-
-            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _dst: Uri) -> Self::Future {
-                let dial_delay = self.dial_delay;
-                let dial_started = self.dial_started.clone();
-                let dial_finished = self.dial_finished.clone();
-                let held = self._held_server_ios.clone();
-                Box::pin(async move {
-                    dial_started.notify_one();
-                    tokio::time::sleep(dial_delay).await;
-                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-                    // Hold `server_io` open without sending any bytes (silent blackhole peer).
-                    held.lock().unwrap().push(server_io);
-                    dial_finished.notify_one();
-                    Ok(TokioIo::new(client_io))
-                })
-            }
-        }
-
         let dial_delay = KEEP_ALIVE_INTERVAL + Duration::from_secs(5);
         let dial_started = Arc::new(Notify::new());
         let dial_finished = Arc::new(Notify::new());
-        let connector = SlowSilentConnector {
-            dial_delay,
-            dial_started: dial_started.clone(),
-            dial_finished: dial_finished.clone(),
-            _held_server_ios: Arc::new(Mutex::new(Vec::new())),
-        };
+        let held_server_ios = Arc::new(Mutex::new(Vec::<DuplexStream>::new()));
         let pool = Pool::new(
-            connector,
+            {
+                let dial_started = dial_started.clone();
+                let dial_finished = dial_finished.clone();
+                move |_| {
+                    let dial_started = dial_started.clone();
+                    let dial_finished = dial_finished.clone();
+                    let held = held_server_ios.clone();
+                    async move {
+                        dial_started.notify_one();
+                        tokio::time::sleep(dial_delay).await;
+                        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                        // Hold `server_io` open without sending any bytes (silent blackhole peer).
+                        held.lock().unwrap().push(server_io);
+                        dial_finished.notify_one();
+                        Ok::<_, std::io::Error>(client_io)
+                    }
+                }
+            },
             dial_delay + Duration::from_secs(5),
             Http2Config::new(),
             Compression::None,
@@ -4025,65 +3423,6 @@ mod tests {
     // spec: r1 C13b
     #[tokio::test(start_paused = true)]
     async fn idle_to_active_reuse_does_not_postpone_keep_alive_ping() {
-        #[derive(Clone)]
-        struct FreezableH2Connector {
-            dials: Arc<AtomicUsize>,
-            freeze: Arc<Notify>,
-            frozen: Arc<Notify>,
-            shutdown: CancellationToken,
-        }
-
-        impl Service<Uri> for FreezableH2Connector {
-            type Response = TokioIo<DuplexStream>;
-            type Error = std::io::Error;
-            type Future =
-                Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
-
-            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _dst: Uri) -> Self::Future {
-                self.dials.fetch_add(1, Ordering::SeqCst);
-                let freeze = self.freeze.clone();
-                let frozen = self.frozen.clone();
-                let shutdown = self.shutdown.clone();
-                Box::pin(async move {
-                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-                    tokio::spawn(async move {
-                        let Ok(mut conn) = h2::server::handshake(server_io).await else {
-                            return;
-                        };
-                        let freeze_notified = freeze.notified();
-                        tokio::pin!(freeze_notified);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = shutdown.cancelled() => break,
-                                _ = &mut freeze_notified => {
-                                    // Hold `conn` (and its `DuplexStream`) open without polling
-                                    // so the peer acts as a silent blackhole (no EOF, no PONG).
-                                    frozen.notify_one();
-                                    shutdown.cancelled().await;
-                                    break;
-                                }
-                                next = conn.accept() => {
-                                    let Some(Ok((_req, mut respond))) = next else {
-                                        break;
-                                    };
-                                    let _ = respond.send_response(
-                                        http::Response::builder().status(200).body(()).unwrap(),
-                                        true,
-                                    );
-                                }
-                            }
-                        }
-                    });
-                    Ok(TokioIo::new(client_io))
-                })
-            }
-        }
-
         // Test both idle-to-active cases:
         // 1. Reused after 15 s idle (< 20 s): PING fires 5 s later (20 s after last read), timing
         //    out 10 s after that (15 s after reuse).
@@ -4097,14 +3436,56 @@ mod tests {
             let freeze = Arc::new(Notify::new());
             let frozen = Arc::new(Notify::new());
             let server_shutdown = CancellationToken::new();
-            let connector = FreezableH2Connector {
-                dials: dials.clone(),
-                freeze: freeze.clone(),
-                frozen: frozen.clone(),
-                shutdown: server_shutdown.clone(),
-            };
             let pool = Arc::new(Pool::new(
-                connector,
+                {
+                    let dials = dials.clone();
+                    let freeze = freeze.clone();
+                    let frozen = frozen.clone();
+                    let shutdown = server_shutdown.clone();
+                    move |_| {
+                        dials.fetch_add(1, Ordering::SeqCst);
+                        let freeze = freeze.clone();
+                        let frozen = frozen.clone();
+                        let shutdown = shutdown.clone();
+                        async move {
+                            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                            tokio::spawn(async move {
+                                let Ok(mut conn) = h2::server::handshake(server_io).await else {
+                                    return;
+                                };
+                                let freeze_notified = freeze.notified();
+                                tokio::pin!(freeze_notified);
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = shutdown.cancelled() => break,
+                                        _ = &mut freeze_notified => {
+                                            // Hold `conn` (and its `DuplexStream`) open without
+                                            // polling so the peer acts as a silent blackhole (no
+                                            // EOF, no PONG).
+                                            frozen.notify_one();
+                                            shutdown.cancelled().await;
+                                            break;
+                                        }
+                                        next = conn.accept() => {
+                                            let Some(Ok((_req, mut respond))) = next else {
+                                                break;
+                                            };
+                                            let _ = respond.send_response(
+                                                http::Response::builder()
+                                                    .status(200)
+                                                    .body(())
+                                                    .unwrap(),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                            Ok::<_, std::io::Error>(client_io)
+                        }
+                    }
+                },
                 Duration::from_secs(5),
                 Http2Config::new(),
                 Compression::None,

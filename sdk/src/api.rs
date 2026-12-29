@@ -30,6 +30,7 @@ use tracing::{Instrument, debug, debug_span};
 use crate::{
     cancel::CancellationToken,
     client::{self, StreamingResponse, UnaryResponse},
+    dial,
     error::{
         AbortedError, AppendError, ClientClosedError, ConnectionLostError, ErrorCode, ErrorContext,
         OpScope, ProtocolError, ReadError, TransportError, ValidationError,
@@ -83,6 +84,10 @@ impl<R, E> Streaming<R, E> {
 
     pub(crate) fn chunks_received(&self) -> u64 {
         self.chunks_received.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<Result<S2sFrame<R>, E>> {
+        std::future::poll_fn(|cx| self.stream.as_mut().poll_next(cx)).await
     }
 
     #[cfg(test)]
@@ -372,37 +377,42 @@ impl BaseClient {
         // masked by missing TLS providers or native CA errors.
         let (default_headers, auth) = Self::prepare(config)?;
         let shutdown = CancellationToken::new();
+        let connection_timeout = config.connection_timeout;
+        // `Pool` bounds the full DNS + TCP + TLS + HTTP/2 handshake with
+        // `config.connection_timeout`; `dial` only uses `connection_timeout` to pace Happy
+        // Eyeballs stagger delays so secondary addresses are still tried under short timeouts.
         if config.endpoints.scheme == http::uri::Scheme::HTTP {
-            let connector = client::default_http_connector(Some(config.connection_timeout));
             Ok(Self::from_parts(
                 config,
                 default_headers,
                 auth,
-                connector,
+                move |uri| dial::http(uri, connection_timeout),
                 shutdown,
             ))
         } else {
-            let connector = client::default_connector(Some(config.connection_timeout), &config.tls)
-                .map_err(|e| {
-                    ValidationError::new(format!("failed to initialize TLS connector: {e}"))
-                })?;
+            let tls = dial::tls_connector(&config.tls).map_err(|e| {
+                ValidationError::new(format!("failed to initialize TLS connector: {e}"))
+            })?;
             Ok(Self::from_parts(
                 config,
                 default_headers,
                 auth,
-                connector,
+                move |uri| dial::https(tls.clone(), uri, connection_timeout),
                 shutdown,
             ))
         }
     }
 
     #[cfg(feature = "_hidden")]
-    pub(crate) fn init_with_connector<C>(
+    pub(crate) fn init_with_connector<F, Fut, Io, E>(
         config: &S2Config,
-        connector: C,
+        connector: F,
     ) -> Result<Self, ValidationError>
     where
-        C: client::Connect,
+        F: Fn(Uri) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Io, E>> + Send + 'static,
+        Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        E: Into<client::BoxError>,
     {
         let (default_headers, auth) = Self::prepare(config)?;
         Ok(Self::from_parts(
@@ -434,13 +444,19 @@ impl BaseClient {
         Ok((default_headers, auth))
     }
 
-    fn from_parts<C: client::Connect>(
+    fn from_parts<F, Fut, Io, E>(
         config: &S2Config,
         default_headers: HeaderMap,
         auth: Auth,
-        connector: C,
+        connector: F,
         shutdown: CancellationToken,
-    ) -> Self {
+    ) -> Self
+    where
+        F: Fn(Uri) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Io, E>> + Send + 'static,
+        Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        E: Into<client::BoxError>,
+    {
         let pool = client::Pool::new(
             connector,
             config.connection_timeout,
@@ -1405,9 +1421,6 @@ mod tests {
 
     #[cfg(feature = "_hidden")]
     use async_trait::async_trait;
-    use futures_util::StreamExt;
-    #[cfg(feature = "_hidden")]
-    use hyper_util::client::legacy::connect::HttpConnector;
 
     use super::*;
     #[cfg(any(
@@ -1639,7 +1652,10 @@ mod tests {
                     http::header::ACCEPT_ENCODING,
                     HeaderValue::from_static("gzip, zstd"),
                 )]));
-            let client = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
+            let client = BaseClient::init_with_connector(&config, |uri| {
+                dial::http(uri, Duration::from_secs(3))
+            })
+            .unwrap();
             // Below 1 KiB stays uncompressed (`Content-Encoding` omitted) while `Accept-Encoding`
             // still advertises only the configured encoding (`C6`).
             let mut small = client
@@ -1791,7 +1807,9 @@ mod tests {
             .with_access_token_provider(RotatingTokenProvider {
                 generation: AtomicUsize::new(1),
             });
-        let client = BaseClient::init_with_connector(&config, HttpConnector::new()).unwrap();
+        let client =
+            BaseClient::init_with_connector(&config, |uri| dial::http(uri, Duration::from_secs(3)))
+                .unwrap();
         let uri = "http://example.test/v1/basins".parse().unwrap();
         let mut request = client.get(uri).build().unwrap();
         assert!(request.headers_mut().get(AUTHORIZATION).is_none());

@@ -8,14 +8,11 @@ use std::{
 
 use futures_core::{FusedStream, Stream};
 use s2_api::v1::stream::{self as api_stream, proto};
-use tokio::{
-    task::{JoinError, JoinHandle},
-    time::Instant,
-};
+use tokio::time::Instant;
 use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
-    SyncCell,
+    AbortOnDropHandle, SyncCell,
     api::{BasinClient, SessionOpenError, Streaming},
     cancel::{CancellationToken, ShutdownWait},
     error::{
@@ -122,22 +119,6 @@ impl ActiveAttempt {
             self.last_chunks_received = chunks_now;
             self.heartbeat_deadline = None;
         }
-    }
-}
-
-struct AbortOnDropHandle<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDropHandle<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> Future for AbortOnDropHandle<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
     }
 }
 
