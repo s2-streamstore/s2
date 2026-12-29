@@ -302,14 +302,15 @@ fn attempt_delay(remaining_timeout: Duration, addr_count: usize) -> Duration {
 
 async fn dial_addrs<T, F, Fut>(
     addrs: Vec<SocketAddr>,
-    deadline: Instant,
+    started: Instant,
+    connection_timeout: Duration,
     dial: F,
 ) -> Result<T, DialError>
 where
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T, DialError>>,
 {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let remaining = connection_timeout.saturating_sub(started.elapsed());
     let delay = attempt_delay(remaining, addrs.len());
     race_connect(addrs, delay, dial).await
 }
@@ -324,9 +325,9 @@ where
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T, DialError>>,
 {
-    let deadline = Instant::now() + connection_timeout;
+    let started = Instant::now();
     let addrs = resolve_host(host, port).await?;
-    dial_addrs(addrs, deadline, dial).await
+    dial_addrs(addrs, started, connection_timeout, dial).await
 }
 
 fn build_tls_client_config(tls: &TlsConfig) -> io::Result<rustls::ClientConfig> {
@@ -1048,7 +1049,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delayed_dns_paces_stagger_from_remaining_timeout() {
         for (timeout_ms, dns_ms, n) in [(500, 200, 3u8), (100, 60, 2), (3000, 1800, 6)] {
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let started = Instant::now();
+            let timeout = Duration::from_millis(timeout_ms);
             // Simulate DNS lookup consuming part of `connection_timeout`.
             tokio::time::sleep(Duration::from_millis(dns_ms)).await;
 
@@ -1057,8 +1059,8 @@ mod tests {
                 .collect();
             let live = *addrs.last().unwrap();
             let winner = tokio::time::timeout_at(
-                deadline,
-                dial_addrs(addrs, deadline, move |addr| async move {
+                started + timeout,
+                dial_addrs(addrs, started, timeout, move |addr| async move {
                     if addr != live {
                         std::future::pending::<()>().await;
                     }
@@ -1070,6 +1072,17 @@ mod tests {
             .unwrap();
             assert_eq!(winner, live);
         }
+
+        // `Duration::MAX` passes `S2Config` validation and must not overflow `Instant` arithmetic.
+        let addr = dial_host(
+            "127.0.0.1",
+            443,
+            Duration::MAX,
+            |addr| async move { Ok(addr) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(addr, SocketAddr::from((Ipv4Addr::LOCALHOST, 443)));
     }
 
     #[tokio::test(start_paused = true)]
