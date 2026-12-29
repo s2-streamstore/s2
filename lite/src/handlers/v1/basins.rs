@@ -11,7 +11,10 @@ use s2_common::{
     resources::{PROVISION_RESULT_HEADER, Page, ProvisionMode, ProvisionResult, RequestToken},
 };
 
-use crate::{backend::Backend, handlers::v1::error::ServiceError};
+use crate::{
+    backend::Backend,
+    handlers::v1::{error::ServiceError, timeout::RequestBody},
+};
 
 pub fn router() -> axum::Router<Backend> {
     use axum::routing::{delete, get, patch, post, put};
@@ -66,8 +69,7 @@ pub async fn list_basins(
 #[from_request(rejection(ServiceError))]
 pub struct CreateArgs {
     request_token: HeaderOpt<RequestToken>,
-    #[from_request(via(Json))]
-    request: v1t::basin::CreateBasinRequest,
+    request: RequestBody<Json<v1t::basin::CreateBasinRequest>>,
 }
 
 /// Create a basin.
@@ -100,7 +102,7 @@ pub async fn create_basin(
     State(backend): State<Backend>,
     CreateArgs {
         request_token: HeaderOpt(request_token),
-        request,
+        request: RequestBody(Json(request)),
     }: CreateArgs,
 ) -> Result<
     (
@@ -176,7 +178,7 @@ pub async fn get_basin_config(
 pub struct EnsureArgs {
     #[from_request(via(Path))]
     basin: BasinName,
-    request: JsonOpt<v1t::basin::EnsureBasinRequest>,
+    request: RequestBody<JsonOpt<v1t::basin::EnsureBasinRequest>>,
 }
 
 /// Ensure a basin.
@@ -216,7 +218,7 @@ pub async fn ensure_basin(
     State(backend): State<Backend>,
     EnsureArgs {
         basin,
-        request: JsonOpt(request),
+        request: RequestBody(JsonOpt(request)),
     }: EnsureArgs,
 ) -> Result<
     (
@@ -290,8 +292,7 @@ pub async fn delete_basin(
 pub struct ReconfigureArgs {
     #[from_request(via(Path))]
     basin: BasinName,
-    #[from_request(via(Json))]
-    reconfiguration: v1t::config::BasinReconfiguration,
+    reconfiguration: RequestBody<Json<v1t::config::BasinReconfiguration>>,
 }
 
 /// Reconfigure a basin.
@@ -320,7 +321,7 @@ pub async fn reconfigure_basin(
     State(backend): State<Backend>,
     ReconfigureArgs {
         basin,
-        reconfiguration,
+        reconfiguration: RequestBody(Json(reconfiguration)),
     }: ReconfigureArgs,
 ) -> Result<Json<v1t::config::BasinConfig>, ServiceError> {
     let reconfiguration: BasinReconfiguration = reconfiguration.try_into()?;

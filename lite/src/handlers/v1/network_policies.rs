@@ -3,7 +3,10 @@ use http::StatusCode;
 use s2_api::{data::Json, v1 as v1t};
 use s2_common::network_policy::NetworkPolicySelector;
 
-use crate::{backend::Backend, handlers::v1::error::ServiceError};
+use crate::{
+    backend::Backend,
+    handlers::v1::{error::ServiceError, timeout::RequestBody},
+};
 
 pub fn router() -> axum::Router<Backend> {
     use axum::routing::{delete, get, post};
@@ -59,8 +62,7 @@ pub async fn list_network_policies(
 #[derive(FromRequest)]
 #[from_request(rejection(ServiceError))]
 pub struct CreateArgs {
-    #[from_request(via(Json))]
-    _request: v1t::network_policy::CreateNetworkPolicyRequest,
+    _request: RequestBody<Json<v1t::network_policy::CreateNetworkPolicyRequest>>,
 }
 
 /// Create a network policy.

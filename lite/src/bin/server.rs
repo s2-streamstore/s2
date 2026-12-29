@@ -52,6 +52,11 @@ async fn main() -> eyre::Result<()> {
             }
             Ok(())
         }
-        None => s2_lite::server::run(args).await,
+        None => match s2_lite::server::run(args).await? {
+            s2_lite::server::ShutdownOutcome::Graceful => Ok(()),
+            s2_lite::server::ShutdownOutcome::Forced { exit_code } => {
+                std::process::exit(exit_code);
+            }
+        },
     }
 }

@@ -66,6 +66,12 @@ pub enum ServiceError {
     NotImplemented,
 }
 
+impl From<std::convert::Infallible> for ServiceError {
+    fn from(value: std::convert::Infallible) -> Self {
+        match value {}
+    }
+}
+
 impl From<AppendRequestRejection> for ServiceError {
     fn from(value: AppendRequestRejection) -> Self {
         match value {
@@ -284,6 +290,7 @@ impl ServiceError {
                 }),
                 AppendError::TimestampMissing(e) => standard(ErrorCode::Invalid, e.to_string()),
                 AppendError::MaxSeqNum(e) => standard(ErrorCode::Invalid, e.to_string()),
+                AppendError::Timeout => standard(ErrorCode::UpstreamTimeout, e.to_string()),
             },
             ServiceError::Read(e) => match e {
                 ReadError::Storage(e) => standard(ErrorCode::Storage, e.to_string()),
@@ -319,6 +326,7 @@ impl ServiceError {
                 ReadError::Unwritten(tail) => ErrorResponse::Unwritten(v1t::stream::TailResponse {
                     tail: tail.0.into(),
                 }),
+                ReadError::Timeout => standard(ErrorCode::UpstreamTimeout, e.to_string()),
             },
             ServiceError::NotImplemented => {
                 standard(ErrorCode::NotImplemented, "Not implemented".to_string())

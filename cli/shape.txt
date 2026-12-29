@@ -322,6 +322,8 @@ s2 list-streams --prefix,-p action=Set
 s2 list-streams --start-after,-s action=Set
 s2 lite
 s2 lite --append-inflight-bytes action=Set default=["128MiB"]
+s2 lite --append-session-frame-timeout action=Set default=["10s"] env=S2LITE_APPEND_SESSION_FRAME_TIMEOUT
+s2 lite --append-session-idle-timeout action=Set default=["none"] env=S2LITE_APPEND_SESSION_IDLE_TIMEOUT
 s2 lite --bind-address action=Set
 s2 lite --bucket action=Set conflicts=local_root global
 s2 lite --init-file action=Set env=S2LITE_INIT_FILE
@@ -330,6 +332,8 @@ s2 lite --no-cors action=SetTrue
 s2 lite --no-dashboard action=SetTrue env=S2LITE_NO_DASHBOARD
 s2 lite --path action=Set default=[""] global
 s2 lite --port action=Set
+s2 lite --request-timeout action=Set default=["10s"] env=S2LITE_REQUEST_TIMEOUT
+s2 lite --shutdown-timeout action=Set default=["10s"] env=S2LITE_SHUTDOWN_TIMEOUT
 s2 lite --tls-cert action=Set requires=[(IsPresent,"tls_key")]
 s2 lite --tls-key action=Set requires=[(IsPresent,"tls_cert")]
 s2 lite --tls-self action=SetTrue conflicts=tls_cert,tls_key

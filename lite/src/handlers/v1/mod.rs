@@ -10,10 +10,11 @@ pub mod network_policies;
 pub mod paths;
 pub mod records;
 pub mod streams;
+pub mod timeout;
 
 const MAX_UNARY_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub fn router() -> axum::Router<Backend> {
+pub fn router(timeouts: timeout::HandlerTimeouts) -> axum::Router<Backend> {
     axum::Router::new()
         .merge(basins::router())
         .merge(streams::router())
@@ -24,6 +25,7 @@ pub fn router() -> axum::Router<Backend> {
         .merge(network_policies::router())
         .merge(metrics::router())
         .route_layer((
+            axum::middleware::from_fn_with_state(timeouts, timeout::timeout_middleware),
             s2_api::compression::response_compression_layer(),
             s2_api::compression::request_decompression_layer(),
         ))
@@ -57,7 +59,8 @@ mod tests {
             .build()
             .await
             .expect("create in-memory db");
-        handlers::router().with_state(Backend::new(db, ByteSize::mib(10)))
+        handlers::router(handlers::HandlerTimeouts::default())
+            .with_state(Backend::new(db, ByteSize::mib(10)))
     }
 
     /// Build a minimal valid RFC 8878 zstd frame with unknown content size, explicit `window_log`,

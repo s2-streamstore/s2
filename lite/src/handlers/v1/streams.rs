@@ -12,7 +12,10 @@ use s2_common::{
     stream::{ListStreamsRequest, StreamName},
 };
 
-use crate::{backend::Backend, handlers::v1::error::ServiceError};
+use crate::{
+    backend::Backend,
+    handlers::v1::{error::ServiceError, timeout::RequestBody},
+};
 
 pub fn router() -> axum::Router<Backend> {
     use axum::routing::{delete, get, patch, post, put};
@@ -77,8 +80,7 @@ pub struct CreateArgs {
     request_token: HeaderOpt<RequestToken>,
     #[from_request(via(Header))]
     basin: BasinName,
-    #[from_request(via(Json))]
-    request: v1t::stream::CreateStreamRequest,
+    request: RequestBody<Json<v1t::stream::CreateStreamRequest>>,
 }
 
 /// Create a stream.
@@ -114,7 +116,7 @@ pub async fn create_stream(
     CreateArgs {
         request_token: HeaderOpt(request_token),
         basin,
-        request,
+        request: RequestBody(Json(request)),
     }: CreateArgs,
 ) -> Result<
     (
@@ -195,7 +197,7 @@ pub struct EnsureArgs {
     basin: BasinName,
     #[from_request(via(Path))]
     stream: StreamName,
-    config: JsonOpt<v1t::config::StreamConfig>,
+    config: RequestBody<JsonOpt<v1t::config::StreamConfig>>,
 }
 
 /// Ensure a stream.
@@ -238,7 +240,7 @@ pub async fn ensure_stream(
     EnsureArgs {
         basin,
         stream,
-        config: JsonOpt(config),
+        config: RequestBody(JsonOpt(config)),
     }: EnsureArgs,
 ) -> Result<
     (
@@ -316,8 +318,7 @@ pub struct ReconfigureArgs {
     basin: BasinName,
     #[from_request(via(Path))]
     stream: StreamName,
-    #[from_request(via(Json))]
-    reconfiguration: v1t::config::StreamReconfiguration,
+    reconfiguration: RequestBody<Json<v1t::config::StreamReconfiguration>>,
 }
 
 /// Reconfigure a stream.
@@ -348,7 +349,7 @@ pub async fn reconfigure_stream(
     ReconfigureArgs {
         basin,
         stream,
-        reconfiguration,
+        reconfiguration: RequestBody(Json(reconfiguration)),
     }: ReconfigureArgs,
 ) -> Result<Json<v1t::config::StreamConfig>, ServiceError> {
     let reconfiguration: StreamReconfiguration = reconfiguration.try_into()?;
@@ -403,7 +404,8 @@ mod test {
             )
             .await
             .expect("create basin");
-        let app = handlers::router().with_state(backend.clone());
+        let app =
+            handlers::router(handlers::HandlerTimeouts::default()).with_state(backend.clone());
         (app, backend, basin)
     }
 

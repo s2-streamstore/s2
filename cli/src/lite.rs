@@ -6,7 +6,7 @@ use std::{
 pub use s2_lite::server::LiteArgs;
 use s2_lite::{
     backend::import::{ImportProgress, ImportReport, InspectReport, StreamOutcome},
-    server::{ImportCommandReport, InspectArgs},
+    server::{ImportCommandReport, InspectArgs, ShutdownOutcome},
 };
 
 use crate::error::CliError;
@@ -42,7 +42,11 @@ pub async fn run(mut args: LiteArgs) -> Result<(), CliError> {
                 Err(e) => Err(e),
             }
         }
-        None => s2_lite::server::run(args).await,
+        None => match s2_lite::server::run(args).await {
+            Ok(ShutdownOutcome::Graceful) => Ok(()),
+            Ok(ShutdownOutcome::Forced { exit_code }) => std::process::exit(exit_code),
+            Err(e) => Err(e),
+        },
     };
     result.map_err(|e| CliError::LiteServer(e.to_string()))
 }

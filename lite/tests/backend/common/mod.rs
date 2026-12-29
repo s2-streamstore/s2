@@ -56,7 +56,7 @@ where
             OptionalStreamConfig::default(),
         )
         .await?
-        .append_session(inputs);
+        .append_session(inputs, None);
     Ok(Box::pin(session))
 }
 

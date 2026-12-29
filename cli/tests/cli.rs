@@ -1007,7 +1007,7 @@ fn shared_in_process_lite_endpoint() -> &'static str {
                     .expect("in-process s2-lite runtime");
                 rt.block_on(async move {
                     let msg = match s2_lite::server::run(parsed.args).await {
-                        Ok(()) => "server exited unexpectedly".to_owned(),
+                        Ok(_) => "server exited unexpectedly".to_owned(),
                         Err(err) => format!("{err:#}"),
                     };
                     let _ = failed_tx.send(msg);

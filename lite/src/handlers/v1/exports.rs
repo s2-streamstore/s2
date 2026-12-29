@@ -3,7 +3,10 @@ use http::StatusCode;
 use s2_api::{data::Json, v1 as v1t};
 use s2_common::{basin::BasinName, export::ExportName};
 
-use crate::{backend::Backend, handlers::v1::error::ServiceError};
+use crate::{
+    backend::Backend,
+    handlers::v1::{error::ServiceError, timeout::RequestBody},
+};
 
 pub fn router() -> axum::Router<Backend> {
     use axum::routing::{delete, get, put};
@@ -115,8 +118,7 @@ pub async fn get_export(
 pub struct ConfigureArgs {
     #[from_request(via(Path))]
     _path: (BasinName, ExportName),
-    #[from_request(via(Json))]
-    _request: v1t::export::ConfigureExportRequest,
+    _request: RequestBody<Json<v1t::export::ConfigureExportRequest>>,
 }
 
 /// Export the basin to a destination, change the destination, or replace its role.

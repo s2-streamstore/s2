@@ -206,6 +206,8 @@ pub enum AppendError {
     MaxSeqNum(#[from] MaxSeqNumError),
     #[error(transparent)]
     Validation(#[from] s2_common::ValidationError),
+    #[error("append timed out")]
+    Timeout,
 }
 
 impl From<AppendErrorInternal> for AppendError {
@@ -293,6 +295,8 @@ pub enum ReadError {
     Unwritten(#[from] UnwrittenError),
     #[error(transparent)]
     Validation(#[from] s2_common::ValidationError),
+    #[error("read timed out")]
+    Timeout,
 }
 
 impl From<StreamerError> for ReadError {

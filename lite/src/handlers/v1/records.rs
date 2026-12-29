@@ -22,7 +22,10 @@ use s2_common::{
 
 use crate::{
     backend::{Backend, error::ReadError},
-    handlers::v1::error::ServiceError,
+    handlers::v1::{
+        error::ServiceError,
+        timeout::{RequestBody, RequestTimeout},
+    },
 };
 
 pub fn router() -> axum::Router<Backend> {
@@ -155,6 +158,7 @@ pub struct ReadArgs {
     start: v1t::stream::ReadStart,
     #[from_request(via(Query))]
     end: v1t::stream::ReadEnd,
+    request_timeout: RequestTimeout,
     request: v1t::stream::ReadRequest,
 }
 
@@ -206,6 +210,7 @@ pub async fn read(
         stream,
         start,
         end,
+        request_timeout: RequestTimeout(request_timeout),
         request,
     }: ReadArgs,
 ) -> Result<Response, ServiceError> {
@@ -222,7 +227,7 @@ pub async fn read(
             let session = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read(start, end)
+                .read(start, end, None)
                 .await?;
             let batch = merge_read_session(session).await?;
             match response_mime {
@@ -247,7 +252,7 @@ pub async fn read(
             let session = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read(start, end)
+                .read(start, end, request_timeout)
                 .await?;
             let events = async_stream::stream! {
                 let mut processed = delivered;
@@ -312,7 +317,7 @@ pub async fn read(
             let s2s_stream = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
-                .read(start, end)
+                .read(start, end, request_timeout)
                 .await?
                 .map_ok(|msg| match msg {
                     ReadSessionOutput::Heartbeat(tail) => v1t::stream::proto::ReadBatch {
@@ -377,7 +382,8 @@ pub struct AppendArgs {
     basin: BasinName,
     #[from_request(via(Path))]
     stream: StreamName,
-    request: v1t::stream::AppendRequest,
+    request_timeout: RequestTimeout,
+    request: RequestBody<v1t::stream::AppendRequest>,
 }
 
 /// Append records.
@@ -421,7 +427,8 @@ pub async fn append(
     AppendArgs {
         basin,
         stream,
-        request,
+        request_timeout: RequestTimeout(request_timeout),
+        request: RequestBody(request),
     }: AppendArgs,
 ) -> Result<Response, ServiceError> {
     match request {
@@ -473,7 +480,7 @@ pub async fn append(
                 }
             };
 
-            let ack_stream = handle.append_session(inputs).map(|res| {
+            let ack_stream = handle.append_session(inputs, request_timeout).map(|res| {
                 res.map(v1t::stream::proto::AppendAck::from)
                     .map_err(ServiceError::from)
             });
@@ -603,7 +610,8 @@ mod tests {
             )
             .await
             .expect("create stream");
-        let app = handlers::router().with_state(backend.clone());
+        let app =
+            handlers::router(handlers::HandlerTimeouts::default()).with_state(backend.clone());
         (app, backend, basin, stream)
     }
 
@@ -624,7 +632,8 @@ mod tests {
             .await
             .expect("create basin");
         let stream: StreamName = format!("test-stream-{test_suffix}").parse().unwrap();
-        let app = handlers::router().with_state(backend.clone());
+        let app =
+            handlers::router(handlers::HandlerTimeouts::default()).with_state(backend.clone());
         (app, backend, basin, stream)
     }
 
@@ -951,6 +960,7 @@ mod tests {
                     until: ReadUntil::Unbounded,
                     wait: Some(Duration::ZERO),
                 },
+                None,
             )
             .await
             .expect("create read session")

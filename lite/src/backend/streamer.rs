@@ -31,7 +31,7 @@ use slatedb::{
     config::{PutOptions, ScanOptions, Ttl},
 };
 use tokio::{
-    sync::{Semaphore, SemaphorePermit, broadcast, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot},
     time::Instant,
 };
 use tracing::debug;
@@ -74,6 +74,7 @@ impl StreamerGenerationId {
 struct InFlightAppend {
     db_seq: u64,
     records: Vec<Metered<StoredSequencedRecord>>,
+    _sema_permit: Option<OwnedSemaphorePermit>,
 }
 
 struct DbSubmitAppendOptions {
@@ -409,6 +410,7 @@ impl Streamer {
         session: Option<append::SessionHandle>,
         reply_tx: oneshot::Sender<Result<AppendAck, AppendErrorInternal>>,
         append_type: AppendType,
+        sema_permit: Option<OwnedSemaphorePermit>,
     ) {
         let Some(ticket) = append::admit(reply_tx, session) else {
             return;
@@ -449,8 +451,14 @@ impl Streamer {
                         .then_some(self.trim_point.state),
                 };
                 self.db_writes_pending.push_back(
-                    db_submit_append(self.db.clone(), self.stream_id, sequenced_records, opts)
-                        .boxed(),
+                    db_submit_append(
+                        self.db.clone(),
+                        self.stream_id,
+                        sequenced_records,
+                        opts,
+                        sema_permit,
+                    )
+                    .boxed(),
                 );
                 self.pending_appends.accept(ticket, first_pos..next_pos);
                 self.last_tail_write_timestamp = TimestampSecs::now();
@@ -579,6 +587,7 @@ impl Streamer {
             None,
             append_reply_tx,
             AppendType::Terminal,
+            None,
         );
         tokio::spawn(async move {
             let result = match append_reply_rx.await {
@@ -688,8 +697,9 @@ impl Streamer {
                             session,
                             reply_tx,
                             append_type,
+                            sema_permit,
                         } => {
-                            self.handle_append(input, session, reply_tx, append_type);
+                            self.handle_append(input, session, reply_tx, append_type, sema_permit);
                         }
                         Message::TerminalTrim {
                             condition,
@@ -769,6 +779,7 @@ enum Message {
         session: Option<append::SessionHandle>,
         reply_tx: oneshot::Sender<Result<AppendAck, AppendErrorInternal>>,
         append_type: AppendType,
+        sema_permit: Option<OwnedSemaphorePermit>,
     },
     TerminalTrim {
         condition: TerminalTrimCondition,
@@ -877,7 +888,7 @@ impl StreamerClient {
         let num_permits =
             u32::try_from(metered_size.max(1)).expect("append batch size fits in u32");
         let sema_permit = tokio::select! {
-            res = self.append_inflight_bytes.acquire_many(num_permits) => {
+            res = self.append_inflight_bytes.clone().acquire_many_owned(num_permits) => {
                 res.map_err(|_| StreamerMissingInActionError)
             }
             _ = self.msg_tx.closed() => {
@@ -940,29 +951,30 @@ fn terminal_trim_input() -> StoredAppendInput {
 
 #[derive(Debug)]
 pub struct AppendPermit<'a> {
-    sema_permit: SemaphorePermit<'a>,
+    sema_permit: OwnedSemaphorePermit,
     msg_tx: &'a mpsc::UnboundedSender<Message>,
     input: StoredAppendInput,
 }
 
 impl AppendPermit<'_> {
-    pub async fn submit(self) -> Result<AppendAck, AppendErrorInternal> {
-        self.submit_internal(None, AppendType::Regular).await
+    pub fn submit(
+        self,
+    ) -> impl Future<Output = Result<AppendAck, AppendErrorInternal>> + Send + 'static {
+        self.submit_internal(None, AppendType::Regular)
     }
 
-    pub async fn submit_session(
+    pub fn submit_session(
         self,
         session: append::SessionHandle,
-    ) -> Result<AppendAck, AppendErrorInternal> {
+    ) -> impl Future<Output = Result<AppendAck, AppendErrorInternal>> + Send + 'static {
         self.submit_internal(Some(session), AppendType::Regular)
-            .await
     }
 
-    async fn submit_internal(
+    fn submit_internal(
         self,
         session: Option<append::SessionHandle>,
         append_type: AppendType,
-    ) -> Result<AppendAck, AppendErrorInternal> {
+    ) -> impl Future<Output = Result<AppendAck, AppendErrorInternal>> + Send + 'static {
         let start = Instant::now();
         let AppendPermit {
             sema_permit,
@@ -970,18 +982,24 @@ impl AppendPermit<'_> {
             input,
         } = self;
         let (reply_tx, reply_rx) = oneshot::channel();
-        msg_tx
+        // Send eagerly so pipelined appends start immediately and transfer the
+        // admission permit to the streamer so cancelling/timing out the caller
+        // does not release in-flight byte capacity before durability completes.
+        let sent = msg_tx
             .send(Message::Append {
                 input,
                 session,
                 reply_tx,
                 append_type,
+                sema_permit: Some(sema_permit),
             })
-            .map_err(|_| StreamerMissingInActionError)?;
-        let ack = reply_rx.await.map_err(|_| RequestDroppedError)??;
-        drop(sema_permit);
-        metrics::observe_append_ack_latency(start.elapsed());
-        Ok(ack)
+            .map_err(|_| AppendErrorInternal::from(StreamerMissingInActionError));
+        async move {
+            sent?;
+            let ack = reply_rx.await.map_err(|_| RequestDroppedError)??;
+            metrics::observe_append_ack_latency(start.elapsed());
+            Ok(ack)
+        }
     }
 }
 
@@ -1090,6 +1108,7 @@ async fn db_submit_append(
         fencing_token,
         trim_point,
     }: DbSubmitAppendOptions,
+    sema_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<InFlightAppend, slatedb::Error> {
     let ttl = match retention {
         RetentionPolicy::Age(age) => Ttl::ExpireAfterMillis(age.as_millis() as u64),
@@ -1130,6 +1149,7 @@ async fn db_submit_append(
     Ok(InFlightAppend {
         db_seq: write_handle.seqnum(),
         records,
+        _sema_permit: sema_permit,
     })
 }
 
@@ -1563,6 +1583,7 @@ mod tests {
                 session: None,
                 reply_tx,
                 append_type: AppendType::Regular,
+                sema_permit: None,
             })
             .unwrap();
         let ack = tokio::time::timeout(Duration::from_secs(5), reply_rx)
@@ -1651,7 +1672,7 @@ mod tests {
         replies.push(rx);
 
         let (tx, mut append_reply) = oneshot::channel();
-        streamer.handle_append(append_input(b"late"), None, tx, AppendType::Regular);
+        streamer.handle_append(append_input(b"late"), None, tx, AppendType::Regular, None);
         assert_eq!(streamer.db_writes_pending.len(), 1);
         tokio::task::yield_now().await;
         assert!(matches!(
@@ -1722,6 +1743,7 @@ mod tests {
             None,
             seed_tx,
             AppendType::Regular,
+            None,
         );
         make_pending_append_durable(&mut streamer).await;
         seed_rx.await.unwrap().unwrap();
@@ -1737,6 +1759,7 @@ mod tests {
                 None,
                 append_tx.take().unwrap(),
                 AppendType::Regular,
+                None,
             );
         }
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1762,6 +1785,7 @@ mod tests {
                 None,
                 append_tx.take().unwrap(),
                 AppendType::Regular,
+                None,
             );
         }
         if durable {
@@ -1810,6 +1834,7 @@ mod tests {
                 None,
                 append_tx.take().unwrap(),
                 AppendType::Regular,
+                None,
             );
         }
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1836,6 +1861,7 @@ mod tests {
                 None,
                 append_tx.take().unwrap(),
                 AppendType::Regular,
+                None,
             );
         }
         if durable {
@@ -1934,13 +1960,13 @@ mod tests {
         let mut follow_rx = streamer.follow_tx.subscribe();
 
         let (tx1, mut rx1) = oneshot::channel();
-        streamer.handle_append(append_input(b"p0"), None, tx1, AppendType::Regular);
+        streamer.handle_append(append_input(b"p0"), None, tx1, AppendType::Regular, None);
 
         let (tx2, mut rx2) = oneshot::channel();
-        streamer.handle_append(append_input(b"p1"), None, tx2, AppendType::Regular);
+        streamer.handle_append(append_input(b"p1"), None, tx2, AppendType::Regular, None);
 
         let (tx3, mut rx3) = oneshot::channel();
-        streamer.handle_append(append_input(b"p2"), None, tx3, AppendType::Regular);
+        streamer.handle_append(append_input(b"p2"), None, tx3, AppendType::Regular, None);
 
         let mut db_seqs = Vec::new();
         while let Some(fut) = streamer.db_writes_pending.pop_front() {
@@ -2029,6 +2055,7 @@ mod tests {
                 None,
                 tx,
                 AppendType::Regular,
+                None,
             );
         }
 
@@ -2076,6 +2103,7 @@ mod tests {
             None,
             reply_tx,
             AppendType::Regular,
+            None,
         );
         let task = tokio::spawn(streamer.run(msg_rx));
         tokio::time::timeout(Duration::from_secs(5), async {
