@@ -378,7 +378,7 @@ impl Backend {
         .expect("stream config commit task panicked")
     }
 
-    #[instrument(ret, err, skip(self))]
+    #[instrument(level = "debug", skip(self))]
     pub async fn delete_stream(
         &self,
         basin: BasinName,

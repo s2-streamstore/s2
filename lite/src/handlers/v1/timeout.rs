@@ -18,6 +18,7 @@ use s2_api::v1::{
 };
 
 use super::MAX_UNARY_READ_WAIT;
+use crate::http_trace::ResponseError;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_APPEND_SESSION_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,14 +223,24 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 }
 
 fn timeout_response(code: ErrorCode) -> Response {
-    ErrorResponse::Standard(StandardError {
+    let mut response = ErrorResponse::Standard(StandardError {
         status: code.status(),
         info: ErrorInfo {
             code,
             message: "Request timed out".to_owned(),
         },
     })
-    .into_response()
+    .into_response();
+    let log_message = match code {
+        ErrorCode::RequestTimeout => "client request body timed out",
+        ErrorCode::UpstreamTimeout => "upstream request timed out",
+        _ => "request timed out",
+    };
+    response.extensions_mut().insert(ResponseError {
+        code: code.as_str(),
+        message: log_message.to_owned(),
+    });
+    response
 }
 
 #[cfg(test)]

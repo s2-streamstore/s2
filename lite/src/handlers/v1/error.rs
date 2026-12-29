@@ -13,11 +13,14 @@ use s2_api::{
 use s2_common::{ValidationError, http::extract::HeaderRejection};
 use s2_storage::record::RecordDecryptionError;
 
-use crate::backend::error::{
-    AppendConditionFailedError, AppendError, CheckTailError, DeleteBasinError, DeleteStreamError,
-    GetBasinConfigError, GetStreamConfigError, ListBasinsError, ListStreamsError,
-    ProvisionBasinError, ProvisionStreamError, ReadError, ReconfigureBasinError,
-    ReconfigureStreamError,
+use crate::{
+    backend::error::{
+        AppendConditionFailedError, AppendError, CheckTailError, DeleteBasinError,
+        DeleteStreamError, GetBasinConfigError, GetStreamConfigError, ListBasinsError,
+        ListStreamsError, ProvisionBasinError, ProvisionStreamError, ReadError,
+        ReconfigureBasinError, ReconfigureStreamError,
+    },
+    http_trace::ResponseError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -333,11 +336,78 @@ impl ServiceError {
             }
         }
     }
+
+    pub(crate) fn log_info(&self) -> (http::StatusCode, ResponseError) {
+        let error_response = self.to_response();
+        let status = error_response.status();
+        let info = self.response_error(&error_response);
+        (status, info)
+    }
+
+    fn response_error(&self, error_response: &ErrorResponse) -> ResponseError {
+        match self {
+            ServiceError::HeaderRejection(e) => ResponseError {
+                code: ErrorCode::BadHeader.as_str(),
+                message: match e {
+                    HeaderRejection::MissingHeader(name) => format!("missing header `{name}`"),
+                    HeaderRejection::NotVisibleAscii(name) => {
+                        format!("invalid header `{name}`: not visible ASCII")
+                    }
+                    HeaderRejection::InvalidHeaderValue(name, _) => {
+                        format!("invalid header `{name}`")
+                    }
+                },
+            },
+            ServiceError::JsonRejection(e) => ResponseError {
+                code: ErrorCode::BadJson.as_str(),
+                message: match e {
+                    JsonExtractionRejection::MissingContentType => {
+                        "missing or invalid Content-Type header (expected application/json)"
+                    }
+                    JsonExtractionRejection::SyntaxError { .. } => "invalid JSON syntax",
+                    JsonExtractionRejection::DataError { .. } => "invalid JSON payload",
+                    JsonExtractionRejection::Other { .. } => "failed to read JSON request body",
+                    _ => "invalid JSON request",
+                }
+                .to_owned(),
+            },
+            ServiceError::Append(AppendError::ConditionFailed(cond)) => match cond {
+                AppendConditionFailedError::FencingTokenMismatch { .. } => ResponseError {
+                    code: "fencing_token_mismatch",
+                    message: "fencing token mismatch".to_owned(),
+                },
+                AppendConditionFailedError::SeqNumMismatch { .. } => ResponseError {
+                    code: "seq_num_mismatch",
+                    message: cond.to_string(),
+                },
+            },
+            _ => match error_response {
+                ErrorResponse::Standard(err) => ResponseError {
+                    code: err.info.code.as_str(),
+                    message: err.info.message.clone(),
+                },
+                ErrorResponse::Unwritten(tail) => ResponseError {
+                    code: "unwritten",
+                    message: format!(
+                        "requested position is beyond tail (seq_num={}, timestamp={})",
+                        tail.tail.seq_num, tail.tail.timestamp
+                    ),
+                },
+                ErrorResponse::AppendConditionFailed(_) => {
+                    unreachable!("AppendConditionFailed handled above")
+                }
+            },
+        }
+    }
 }
 
 impl IntoResponse for ServiceError {
     fn into_response(self) -> Response {
-        self.to_response().into_response()
+        let error_response = self.to_response();
+        let log_info = self.response_error(&error_response);
+        let mut response = error_response.into_response();
+        response.extensions_mut().insert(log_info);
+        response
     }
 }
 

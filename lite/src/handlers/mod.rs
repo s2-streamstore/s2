@@ -7,7 +7,7 @@ use axum::{
 };
 pub use v1::timeout::HandlerTimeouts;
 
-use crate::backend::Backend;
+use crate::{backend::Backend, http_trace::ResponseError};
 
 pub fn router(timeouts: HandlerTimeouts) -> axum::Router<Backend> {
     axum::Router::new()
@@ -20,7 +20,15 @@ pub fn router(timeouts: HandlerTimeouts) -> axum::Router<Backend> {
 async fn health(State(backend): State<Backend>) -> Response {
     match backend.db_status() {
         Ok(()) => "OK".into_response(),
-        Err(err) => (StatusCode::SERVICE_UNAVAILABLE, format!("{err:?}")).into_response(),
+        Err(err) => {
+            let message = format!("{err:?}");
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, message.clone()).into_response();
+            response.extensions_mut().insert(ResponseError {
+                code: "unhealthy",
+                message,
+            });
+            response
+        }
     }
 }
 
@@ -34,6 +42,13 @@ async fn metrics(State(_backend): State<Backend>) -> Response {
             body,
         )
             .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(err) => {
+            let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            response.extensions_mut().insert(ResponseError {
+                code: "metrics",
+                message: err.to_string(),
+            });
+            response
+        }
     }
 }

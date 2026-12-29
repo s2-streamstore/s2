@@ -254,6 +254,7 @@ pub async fn read(
                 .await?
                 .read(start, end, request_timeout)
                 .await?;
+            let session_started = tokio::time::Instant::now();
             let events = async_stream::stream! {
                 let mut processed = delivered;
                 tokio::pin!(session);
@@ -280,8 +281,10 @@ pub async fn read(
                             yield v1t::stream::sse::read_batch_event(format, &batch, id);
                         },
                         Err(err) => {
+                            let err = ServiceError::from(err);
+                            crate::http_trace::log_session_error(&err, session_started.elapsed());
                             let error = v1t::stream::sse::ErrorEventData::try_from(
-                                ServiceError::from(err).to_response(),
+                                err.to_response(),
                             )
                             .unwrap_or_else(|other| {
                                 unreachable!(
@@ -314,11 +317,13 @@ pub async fn read(
             response_compression,
         } => {
             let (start, end) = prepare_read(start, end, ReadMode::Streaming)?;
-            let s2s_stream = backend
+            let read_stream = backend
                 .open_for_read(&basin, &stream, encryption_key, create_stream_config_patch)
                 .await?
                 .read(start, end, request_timeout)
-                .await?
+                .await?;
+            let session_started = tokio::time::Instant::now();
+            let s2s_stream = read_stream
                 .map_ok(|msg| match msg {
                     ReadSessionOutput::Heartbeat(tail) => v1t::stream::proto::ReadBatch {
                         records: vec![],
@@ -326,7 +331,10 @@ pub async fn read(
                     },
                     ReadSessionOutput::Batch(batch) => v1t::stream::proto::ReadBatch::from(batch),
                 })
-                .map_err(ServiceError::from);
+                .map_err(ServiceError::from)
+                .inspect_err(move |err| {
+                    crate::http_trace::log_session_error(err, session_started.elapsed());
+                });
             let response_stream =
                 s2s::FramedMessageStream::<_>::new(response_compression, Box::pin(s2s_stream));
             Ok(Response::builder()
@@ -492,10 +500,13 @@ pub async fn append(
                 }
             });
 
-            let response_stream = s2s::FramedMessageStream::<_>::new(
-                response_compression,
-                Box::pin(ack_stream.chain(input_err_stream)),
-            );
+            let session_started = tokio::time::Instant::now();
+            let session_stream = ack_stream.chain(input_err_stream).inspect_err(move |err| {
+                crate::http_trace::log_session_error(err, session_started.elapsed());
+            });
+
+            let response_stream =
+                s2s::FramedMessageStream::<_>::new(response_compression, Box::pin(session_stream));
 
             Ok(Response::builder()
                 .status(StatusCode::OK)

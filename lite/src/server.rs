@@ -16,11 +16,7 @@ use s2_common::encryption::S2_ENCRYPTION_KEY_HEADER;
 use slatedb::object_store;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::time::Instant;
-use tower_http::{
-    cors::CorsLayer,
-    sensitive_headers::SetSensitiveRequestHeadersLayer,
-    trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer},
-};
+use tower_http::{cors::CorsLayer, sensitive_headers::SetSensitiveRequestHeadersLayer};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -1126,12 +1122,7 @@ pub async fn run(args: LiteArgs) -> eyre::Result<ShutdownOutcome> {
     }
     let mut app = app
         .with_state(backend)
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
-                .on_request(DefaultOnRequest::new().level(tracing::Level::DEBUG))
-                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
-        )
+        .layer(axum::middleware::from_fn(crate::http_trace::trace_request))
         .layer(SetSensitiveRequestHeadersLayer::new([
             AUTHORIZATION,
             S2_ENCRYPTION_KEY_HEADER.clone(),
