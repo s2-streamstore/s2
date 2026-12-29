@@ -2647,11 +2647,12 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), response_bytes(response, "s2s body"))
                 .await
                 .expect("timed out partial frame should terminate response");
-        let frames = decode_all_frames(body);
-        assert_eq!(frames.len(), 2, "expected ack frame + terminal timeout");
-
-        let SessionMessage::Regular(ack) = frames[0].clone() else {
-            panic!("expected regular ack frame");
+        let [SessionMessage::Regular(ack), SessionMessage::Terminal(term)]: [_; 2] =
+            decode_all_frames(body)
+                .try_into()
+                .expect("expected ack frame + terminal timeout")
+        else {
+            panic!("expected regular ack frame followed by terminal timeout");
         };
         let ack = ack
             .try_into_proto::<proto::AppendAck>()
@@ -2659,9 +2660,6 @@ mod tests {
         assert_eq!(ack.start.as_ref().map(|pos| pos.seq_num), Some(0));
         assert_eq!(ack.end.as_ref().map(|pos| pos.seq_num), Some(1));
 
-        let SessionMessage::Terminal(term) = frames[1].clone() else {
-            panic!("expected terminal timeout frame");
-        };
         assert_eq!(term.status, StatusCode::REQUEST_TIMEOUT.as_u16());
         let info: serde_json::Value =
             serde_json::from_slice(&term.body).expect("parse terminal error body");
@@ -2695,11 +2693,11 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), response_bytes(response, "s2s body"))
                 .await
                 .expect("truncated EOF should terminate response");
-        let frames = decode_all_frames(body);
-        assert_eq!(frames.len(), 1, "expected terminal bad_frame");
-
-        let SessionMessage::Terminal(term) = frames[0].clone() else {
-            panic!("expected terminal frame");
+        let [SessionMessage::Terminal(term)]: [_; 1] = decode_all_frames(body)
+            .try_into()
+            .expect("expected single terminal frame")
+        else {
+            panic!("expected terminal bad_frame");
         };
         assert_eq!(term.status, StatusCode::BAD_REQUEST.as_u16());
         let info: serde_json::Value =
