@@ -1171,57 +1171,43 @@ pub async fn run(args: LiteArgs) -> eyre::Result<()> {
     };
 
     let listener = socket.listen()?;
+    let server = axum_server::from_tcp(listener)?;
     let server_handle = axum_server::Handle::new();
-    let force_shutdown = tokio_util::sync::CancellationToken::new();
     let shutdown_task = tokio::spawn(shutdown_signal(
         server_handle.clone(),
         args.timeouts.shutdown_timeout.get(),
-        force_shutdown.clone(),
     ));
     info!("{}", cli_hint);
     let tcp_config = tcp_config_acceptor();
-    match rustls_config {
+    let serve_result = match rustls_config {
         Some(rustls_config) => {
             let acceptor = RustlsAcceptor::new(rustls_config)
                 .handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
                 .acceptor(tcp_config);
-            configure_server(
-                axum_server::from_tcp(listener)?.acceptor(acceptor),
-                server_handle,
-            )
-            .serve(app.into_make_service())
-            .await?;
+            configure_server(server.acceptor(acceptor), server_handle)
+                .serve(app.into_make_service())
+                .await
         }
         None => {
-            configure_server(
-                axum_server::from_tcp(listener)?.acceptor(tcp_config),
-                server_handle,
-            )
-            .serve(app.into_make_service())
-            .await?;
+            configure_server(server.acceptor(tcp_config), server_handle)
+                .serve(app.into_make_service())
+                .await
         }
+    };
+    if let Err(err) = serve_result {
+        shutdown_task.abort();
+        return Err(err.into());
     }
 
-    if force_shutdown.is_cancelled() {
-        warn!("skipping SlateDB close due to forced shutdown");
-    } else {
-        info!("http server stopped; closing SlateDB");
-        let close_started = Instant::now();
-        tokio::select! {
-            biased;
-            _ = force_shutdown.cancelled() => {
-                warn!("interrupt received while closing SlateDB; exiting immediately");
-            }
-            res = shutdown_backend.close() => {
-                res.map_err(|error| eyre::eyre!("SlateDB close: {error}"))?;
-                info!(
-                    elapsed_ms = close_started.elapsed().as_millis(),
-                    "SlateDB closed"
-                );
-            }
-        }
-    }
+    info!("http server stopped; closing SlateDB");
+    let close_started = Instant::now();
+    let close_result = shutdown_backend.close().await;
     shutdown_task.abort();
+    close_result.map_err(|error| eyre::eyre!("SlateDB close: {error}"))?;
+    info!(
+        elapsed_ms = close_started.elapsed().as_millis(),
+        "SlateDB closed"
+    );
 
     Ok(())
 }
@@ -1645,61 +1631,99 @@ fn listen_error(addr: SocketAddr, error: io::Error) -> eyre::Report {
     eyre::eyre!("failed to listen on {addr}: {error}")
 }
 
-async fn wait_for_interrupt_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c().await.expect("ctrl-c");
-    };
-
+#[derive(Clone, Copy)]
+enum InterruptKind {
+    CtrlC,
     #[cfg(unix)]
-    let term = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM")
-            .recv()
-            .await;
-    };
+    Terminate,
+}
 
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
+impl InterruptKind {
+    const fn exit_code(self) -> i32 {
+        match self {
+            Self::CtrlC => 130,
+            #[cfg(unix)]
+            Self::Terminate => 143,
+        }
+    }
+}
 
-    tokio::select! {
-        _ = ctrl_c => {
+struct InterruptSignals {
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl InterruptSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .expect("SIGINT"),
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) -> InterruptKind {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => {
+                    info!("received Ctrl+C");
+                    InterruptKind::CtrlC
+                }
+                _ = self.sigterm.recv() => {
+                    info!("received SIGTERM");
+                    InterruptKind::Terminate
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.expect("ctrl-c");
             info!("received Ctrl+C");
-        },
-        _ = term => {
-            info!("received SIGTERM");
-        },
+            InterruptKind::CtrlC
+        }
     }
 }
 
 async fn shutdown_signal(
     handle: axum_server::Handle<SocketAddr>,
     shutdown_timeout: Option<Duration>,
-    force_shutdown: tokio_util::sync::CancellationToken,
 ) {
-    wait_for_interrupt_signal().await;
+    let mut signals = InterruptSignals::new();
+    signals.recv().await;
     info!(
         ?shutdown_timeout,
         "starting graceful shutdown (send another interrupt to force)"
     );
     handle.graceful_shutdown(shutdown_timeout);
-    wait_for_interrupt_signal().await;
-    warn!("second interrupt received; forcing immediate shutdown");
-    force_shutdown.cancel();
-    handle.shutdown();
+    let second = signals.recv().await;
+    warn!("second interrupt received; exiting immediately");
+    std::process::exit(second.exit_code());
 }
 
 async fn import_interrupt_signal(cancel: tokio_util::sync::CancellationToken) {
-    wait_for_interrupt_signal().await;
+    let mut signals = InterruptSignals::new();
+    signals.recv().await;
     tracing::warn!(
         "interrupt received; rolling back incomplete import (press Ctrl+C again to exit immediately)"
     );
     cancel.cancel();
-    wait_for_interrupt_signal().await;
+    let second = signals.recv().await;
     tracing::warn!(
         "second interrupt received; exiting immediately (clean up with `s2 lite import --abort` \
          or by re-running import)"
     );
-    std::process::exit(130);
+    std::process::exit(second.exit_code());
 }
 
 #[derive(Debug)]
