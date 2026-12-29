@@ -81,10 +81,10 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-native-certs = "0.8"
 s2-api = { path = "api", version = "0.59.0" }
 s2-common = { path = "common", version = "0.59.0" }
-s2-lite = { path = "lite", version = "0.61.0" }
-s2-resource-spec = { path = "resource-spec", version = "0.61.0" }
+s2-lite = { path = "lite", version = "0.62.0" }
+s2-resource-spec = { path = "resource-spec", version = "0.62.0" }
 s2-sdk = { path = "sdk", version = "0.59.0" }
-s2-storage = { path = "storage", version = "0.61.0" }
+s2-storage = { path = "storage", version = "0.62.0" }
 schemars = "1.2"
 secrecy = "0.10.3"
 self-replace = "1.5"
