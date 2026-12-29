@@ -2,8 +2,8 @@ apiVersion: v2
 name: s2-lite-helm
 description: Self-hostable S2 streaming datastore using SlateDB on object storage
 type: application
-version: 0.1.100
-appVersion: "0.61.0"
+version: 0.1.101
+appVersion: "0.62.0"
 keywords:
   - s2
   - streaming
