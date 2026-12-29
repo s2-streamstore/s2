@@ -13,11 +13,14 @@ use s2_api::{
 use s2_common::{ValidationError, http::extract::HeaderRejection};
 use s2_storage::record::RecordDecryptionError;
 
-use crate::backend::error::{
-    AppendConditionFailedError, AppendError, CheckTailError, DeleteBasinError, DeleteStreamError,
-    GetBasinConfigError, GetStreamConfigError, ListBasinsError, ListStreamsError,
-    ProvisionBasinError, ProvisionStreamError, ReadError, ReconfigureBasinError,
-    ReconfigureStreamError,
+use crate::{
+    backend::error::{
+        AppendConditionFailedError, AppendError, CheckTailError, DeleteBasinError,
+        DeleteStreamError, GetBasinConfigError, GetStreamConfigError, ListBasinsError,
+        ListStreamsError, ProvisionBasinError, ProvisionStreamError, ReadError,
+        ReconfigureBasinError, ReconfigureStreamError,
+    },
+    http_trace::ResponseError,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -333,11 +336,47 @@ impl ServiceError {
             }
         }
     }
+
+    pub(crate) fn log_info(&self) -> (http::StatusCode, ResponseError) {
+        let error_response = self.to_response();
+        let status = error_response.status();
+        let info = self.response_error(&error_response);
+        (status, info)
+    }
+
+    fn response_error(&self, error_response: &ErrorResponse) -> ResponseError {
+        match error_response {
+            ErrorResponse::Standard(err) => ResponseError {
+                code: err.info.code.as_str(),
+                message: err.info.message.clone(),
+            },
+            ErrorResponse::AppendConditionFailed(cond) => ResponseError {
+                code: match cond {
+                    v1t::stream::AppendConditionFailed::FencingTokenMismatch(_) => {
+                        "fencing_token_mismatch"
+                    }
+                    v1t::stream::AppendConditionFailed::SeqNumMismatch(_) => "seq_num_mismatch",
+                },
+                message: self.to_string(),
+            },
+            ErrorResponse::Unwritten(tail) => ResponseError {
+                code: "unwritten",
+                message: format!(
+                    "requested position is beyond tail (seq_num={}, timestamp={})",
+                    tail.tail.seq_num, tail.tail.timestamp
+                ),
+            },
+        }
+    }
 }
 
 impl IntoResponse for ServiceError {
     fn into_response(self) -> Response {
-        self.to_response().into_response()
+        let error_response = self.to_response();
+        let log_info = self.response_error(&error_response);
+        let mut response = error_response.into_response();
+        response.extensions_mut().insert(log_info);
+        response
     }
 }
 
