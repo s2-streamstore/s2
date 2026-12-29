@@ -12,7 +12,6 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "Accept zvariant maintenance advisory for the existing transitive Linux keyring stack." },
     { id = "RUSTSEC-2026-0371", reason = "Accept zbus_names maintenance advisory for the existing transitive Linux keyring stack." },
     { id = "RUSTSEC-2026-0372", reason = "Accept zvariant_derive maintenance advisory for the existing transitive Linux keyring stack." },
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19 D-Bus disconnect DoS (fixed in zbus >=6.9.0); transitive via keyring 4.2 (latest stable), and s2-cli only makes short-lived session-bus client calls on Linux." },
 
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, with no patched version; required by object_store, and used by s2-cli and s2-resource-spec." },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, with no patched version; required by slatedb and object_store." },

@@ -228,5 +228,5 @@ where
 }
 
 pub(crate) fn request_token() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+    format!("{:032x}", rand::random::<u128>())
 }

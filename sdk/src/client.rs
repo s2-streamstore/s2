@@ -3795,7 +3795,7 @@ mod tests {
         assert_eq!(
             uri_with_path(
                 &"https://example.com".parse().unwrap(),
-                format!("v1/access-tokens/{}", urlencoding::encode("a/b?c d")),
+                crate::api::token_path(&"a/b?c d".parse().unwrap()),
             ),
             "https://example.com/v1/access-tokens/a%2Fb%3Fc%20d"
         );
