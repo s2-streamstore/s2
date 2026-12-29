@@ -18,7 +18,7 @@ use s2_common::{
     encryption::EncryptionKey,
     http::{ParseableHeader, extract::HeaderRejection},
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Sleep;
 
 use super::{AppendInput, AppendInputStreamError, AppendRequest, ReadRequest, proto, s2s};
 use crate::{
@@ -30,27 +30,65 @@ use crate::{
     v1::{config::StreamConfigHeader, stream::sse::LastEventId},
 };
 
-/// Maximum time allowed to complete a partial S2S append frame while waiting for more body chunks.
+/// Server-side timeouts for decoding an S2S append request stream.
 ///
 /// Insert into Axum request extensions (for example via [`axum::Extension`]) to override the
-/// default `5s` timeout for [`AppendRequest`]. Idle sessions waiting at a frame boundary are not
-/// timed out.
+/// defaults for [`AppendRequest`].
+///
+/// - `frame` (default `Some(30s)`): maximum total time allowed to complete a partial S2S frame once
+///   its bytes are buffered and the extractor waits for more body chunks. Trickle and empty chunks
+///   do not reset this deadline. `None` disables the frame timeout.
+/// - `idle` (default `None`): maximum time allowed while waiting at a frame boundary with no
+///   buffered partial bytes (before the first frame or between complete frames). Empty chunks do
+///   not reset this deadline. `None` leaves idle sessions unbounded.
+///
+/// Ready body chunks, EOF, and transport errors take precedence over an expired deadline.
+/// `Some(Duration::ZERO)` times out immediately whenever reading the body would block
+/// (`Poll::Pending`); overflowing durations saturate at Tokio's maximum sleep duration.
+///
+/// Arming either timeout requires a Tokio runtime with the time driver enabled (at a frame
+/// boundary when `idle` is `Some`, or mid-frame when `frame` is `Some`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct S2sFrameReadTimeout(Duration);
+pub struct S2sAppendTimeouts {
+    frame: Option<Duration>,
+    idle: Option<Duration>,
+}
 
-impl S2sFrameReadTimeout {
-    pub const fn new(timeout: Duration) -> Self {
-        Self(timeout)
+impl S2sAppendTimeouts {
+    /// Create timeouts with the defaults (`frame: Some(30s)`, `idle: None`).
+    pub const fn new() -> Self {
+        Self {
+            frame: Some(Duration::from_secs(30)),
+            idle: None,
+        }
     }
 
-    pub const fn get(self) -> Duration {
-        self.0
+    /// Set the maximum time allowed to complete a partial S2S frame (`None` disables).
+    pub const fn with_frame(mut self, frame: Option<Duration>) -> Self {
+        self.frame = frame;
+        self
+    }
+
+    /// Set the maximum time allowed while idle at a frame boundary (`None` disables).
+    pub const fn with_idle(mut self, idle: Option<Duration>) -> Self {
+        self.idle = idle;
+        self
+    }
+
+    /// Maximum time allowed to complete a partial S2S frame, if enabled.
+    pub const fn frame(self) -> Option<Duration> {
+        self.frame
+    }
+
+    /// Maximum time allowed while idle at a frame boundary, if enabled.
+    pub const fn idle(self) -> Option<Duration> {
+        self.idle
     }
 }
 
-impl Default for S2sFrameReadTimeout {
+impl Default for S2sAppendTimeouts {
     fn default() -> Self {
-        Self(Duration::from_secs(5))
+        Self::new()
     }
 }
 
@@ -95,15 +133,13 @@ where
         if content_type.as_ref().is_some_and(crate::mime::is_s2s_proto) {
             let response_compression =
                 s2s::CompressionAlgorithm::from_accept_encoding(req.headers());
-            let frame_timeout = req
+            let timeouts = req
                 .extensions()
-                .get::<S2sFrameReadTimeout>()
+                .get::<S2sAppendTimeouts>()
                 .copied()
-                .unwrap_or_default()
-                .get();
+                .unwrap_or_default();
 
-            let inputs =
-                decode_s2s_append_inputs(req.into_body().into_data_stream(), frame_timeout);
+            let inputs = decode_s2s_append_inputs(req.into_body().into_data_stream(), timeouts);
 
             return Ok(Self::S2s {
                 encryption_key,
@@ -207,14 +243,22 @@ where
     }
 }
 
+const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeadlinePhase {
+    Idle,
+    Frame,
+}
+
 fn decode_s2s_append_inputs(
     body_stream: BodyDataStream,
-    frame_timeout: Duration,
+    timeouts: S2sAppendTimeouts,
 ) -> impl Stream<Item = Result<s2_common::stream::AppendInput, AppendInputStreamError>> {
     futures_util::stream::try_unfold(
         (body_stream, s2s::ChunkFrameDecoder::new(), Bytes::new()),
         move |(mut body_stream, mut decoder, mut chunk)| async move {
-            let mut deadline_armed = false;
+            let mut phase: Option<DeadlinePhase> = None;
             let mut deadline = std::pin::pin!(None::<Sleep>);
 
             let data = loop {
@@ -227,28 +271,61 @@ fn decode_s2s_append_inputs(
                         )));
                     }
                     None => {
-                        // Arm the completion deadline once partial frame bytes are buffered;
-                        // idle waits at a frame boundary stay unbounded, and trailing bytes
-                        // from an earlier chunk only start timing when reading the next frame.
-                        if !deadline_armed && decoder.buffered_len() > 0 {
-                            deadline_armed = true;
-                            if let Some(at) = Instant::now().checked_add(frame_timeout) {
-                                deadline.set(Some(tokio::time::sleep_until(at)));
-                            }
+                        // Arm the idle deadline at a frame boundary and replace it with the frame
+                        // deadline once partial bytes are buffered. Trailing bytes from an earlier
+                        // chunk enter `Frame` only once reading the next frame begins.
+                        let next_phase = if decoder.buffered_len() > 0 {
+                            DeadlinePhase::Frame
+                        } else {
+                            DeadlinePhase::Idle
+                        };
+                        if phase != Some(next_phase) {
+                            phase = Some(next_phase);
+                            let duration = match next_phase {
+                                DeadlinePhase::Idle => timeouts.idle,
+                                DeadlinePhase::Frame => timeouts.frame,
+                            };
+                            deadline.set(duration.map(tokio::time::sleep));
                         }
 
+                        let timeout_error = |buffered_bytes| match next_phase {
+                            DeadlinePhase::Idle => AppendInputStreamError::IdleTimeout,
+                            DeadlinePhase::Frame => {
+                                AppendInputStreamError::FrameTimeout { buffered_bytes }
+                            }
+                        };
+
                         let next = future::poll_fn(|cx| {
-                            if let Poll::Ready(item) = Pin::new(&mut body_stream).poll_next(cx) {
-                                return Poll::Ready(Ok(item));
+                            let mut empty_chunks = 0;
+                            loop {
+                                match Pin::new(&mut body_stream).poll_next(cx) {
+                                    Poll::Ready(Some(Ok(next_chunk))) if next_chunk.is_empty() => {
+                                        if let Some(sleep) = deadline.as_mut().as_pin_mut()
+                                            && sleep.poll(cx).is_ready()
+                                        {
+                                            return Poll::Ready(Err(timeout_error(
+                                                decoder.buffered_len(),
+                                            )));
+                                        }
+                                        empty_chunks += 1;
+                                        if empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                                            cx.waker().wake_by_ref();
+                                            return Poll::Pending;
+                                        }
+                                    }
+                                    Poll::Ready(item) => return Poll::Ready(Ok(item)),
+                                    Poll::Pending => {
+                                        if let Some(sleep) = deadline.as_mut().as_pin_mut()
+                                            && sleep.poll(cx).is_ready()
+                                        {
+                                            return Poll::Ready(Err(timeout_error(
+                                                decoder.buffered_len(),
+                                            )));
+                                        }
+                                        return Poll::Pending;
+                                    }
+                                }
                             }
-                            if let Some(sleep) = deadline.as_mut().as_pin_mut()
-                                && sleep.poll(cx).is_ready()
-                            {
-                                return Poll::Ready(Err(AppendInputStreamError::FrameTimeout {
-                                    buffered_bytes: decoder.buffered_len(),
-                                }));
-                            }
-                            Poll::Pending
                         })
                         .await?;
 
@@ -276,6 +353,7 @@ mod tests {
     use axum::body::Body;
     use futures::channel::mpsc;
     use futures_util::{StreamExt as _, stream};
+    use tokio::time::Instant;
 
     use super::*;
 
@@ -296,7 +374,7 @@ mod tests {
 
     async fn s2s_append_stream_from<S>(
         body_stream: S,
-        timeout: Option<S2sFrameReadTimeout>,
+        timeouts: Option<S2sAppendTimeouts>,
     ) -> futures_core::stream::BoxStream<
         'static,
         Result<s2_common::stream::AppendInput, AppendInputStreamError>,
@@ -308,8 +386,8 @@ mod tests {
             .method("POST")
             .uri("/v1/streams/test/records")
             .header(http::header::CONTENT_TYPE, "s2s/proto");
-        if let Some(timeout) = timeout {
-            builder = builder.extension(timeout);
+        if let Some(timeouts) = timeouts {
+            builder = builder.extension(timeouts);
         }
         let req = builder.body(Body::from_stream(body_stream)).unwrap();
         let AppendRequest::S2s { inputs, .. } =
@@ -346,15 +424,18 @@ mod tests {
         out
     }
 
-    async fn assert_pending<F: std::future::Future + Unpin>(fut: &mut F)
-    where
-        F::Output: std::fmt::Debug,
-    {
-        tokio::select! {
-            biased;
-            result = fut => panic!("expected pending, got: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
+    fn assert_wraps_axum_error(err: AppendInputStreamError) {
+        let AppendInputStreamError::FrameDecode(io_err) = err else {
+            panic!("expected FrameDecode, got {err:?}");
+        };
+        assert_eq!(io_err.kind(), io::ErrorKind::Other);
+        assert!(
+            io_err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<axum::Error>())
+                .is_some(),
+            "expected FrameDecode error to wrap axum::Error"
+        );
     }
 
     #[tokio::test]
@@ -419,20 +500,6 @@ mod tests {
 
     #[tokio::test]
     async fn s2s_append_extractor_preserves_axum_transport_error() {
-        let assert_wraps_axum_error = |err: AppendInputStreamError| {
-            let AppendInputStreamError::FrameDecode(io_err) = err else {
-                panic!("expected FrameDecode, got {err:?}");
-            };
-            assert_eq!(io_err.kind(), io::ErrorKind::Other);
-            assert!(
-                io_err
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<axum::Error>())
-                    .is_some(),
-                "expected FrameDecode error to wrap axum::Error"
-            );
-        };
-
         // Idle (no deadline armed) and mid-frame (deadline armed) both preserve `axum::Error`.
         for chunks in [
             vec![Err(io::Error::new(
@@ -486,25 +553,93 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn s2s_append_extractor_does_not_timeout_while_idle() {
+    async fn s2s_append_extractor_idle_unbounded_by_default_and_honors_idle_timeout() {
+        // Default (`idle: None`): unbounded before the first frame and between complete frames.
         let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
         let mut inputs = s2s_append_stream_from(rx, None).await;
 
-        // Idle before any bytes arrive (including empty chunks) and idle between complete frames.
         for payload in [&b"after-initial-idle"[..], &b"after-between-frame-idle"[..]] {
-            let mut next = Box::pin(inputs.next());
-            assert_pending(&mut next).await;
-
+            assert!(futures::poll!(inputs.next()).is_pending());
             tx.unbounded_send(Ok(Bytes::new())).unwrap();
-            assert_pending(&mut next).await;
+            assert!(futures::poll!(inputs.next()).is_pending());
 
             tokio::time::advance(Duration::from_secs(40)).await;
-            assert_pending(&mut next).await;
+            assert!(futures::poll!(inputs.next()).is_pending());
 
             tx.unbounded_send(Ok(make_append_frame(payload))).unwrap();
-            let frame = next.await.expect("item").expect("frame");
+            let Poll::Ready(Some(Ok(frame))) = futures::poll!(inputs.next()) else {
+                panic!("expected decoded frame");
+            };
             assert_eq!(single_record_body(frame), payload);
         }
+
+        // Configured `idle`: times out before the first frame without resetting on empty chunks.
+        let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
+        let mut inputs = s2s_append_stream_from(
+            rx,
+            Some(S2sAppendTimeouts::new().with_idle(Some(Duration::from_secs(2)))),
+        )
+        .await;
+
+        let armed_at = Instant::now();
+        assert!(futures::poll!(inputs.next()).is_pending());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tx.unbounded_send(Ok(Bytes::new())).unwrap();
+        assert!(futures::poll!(inputs.next()).is_pending());
+
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let Poll::Ready(Some(Err(err))) = futures::poll!(inputs.next()) else {
+            panic!("expected immediate idle timeout without clock auto-advance");
+        };
+        assert_eq!(armed_at.elapsed(), Duration::from_secs(2));
+        assert!(matches!(err, AppendInputStreamError::IdleTimeout));
+        assert_eq!(err.to_string(), "S2S append session timed out while idle");
+
+        // `Idle -> Frame` transition replaces the idle timer with `frame` (including `None`),
+        // then arms a fresh `Idle` timer after the frame completes.
+        let frame = make_append_frame(b"mid-frame");
+        let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
+        let mut inputs = s2s_append_stream_from(
+            rx,
+            Some(
+                S2sAppendTimeouts::new()
+                    .with_idle(Some(Duration::from_secs(2)))
+                    .with_frame(None),
+            ),
+        )
+        .await;
+
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tx.unbounded_send(Ok(frame.slice(..3))).unwrap();
+        assert!(futures::poll!(inputs.next()).is_pending());
+
+        // Exceeding the 2s idle budget while mid-frame with `frame: None` must NOT fire
+        // IdleTimeout.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
+
+        tx.unbounded_send(Ok(frame.slice(3..))).unwrap();
+        let Poll::Ready(Some(Ok(decoded))) = futures::poll!(inputs.next()) else {
+            panic!("expected completed frame");
+        };
+        assert_eq!(single_record_body(decoded), b"mid-frame");
+
+        // Fresh idle wait after completion expires at exact 2s.
+        let armed_at = Instant::now();
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::IdleTimeout)))
+        ));
+        assert_eq!(armed_at.elapsed(), Duration::from_secs(2));
     }
 
     #[tokio::test(start_paused = true)]
@@ -512,30 +647,33 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
         let mut inputs = s2s_append_stream_from(rx, None).await;
 
-        let mut next = Box::pin(inputs.next());
-        assert_pending(&mut next).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        // Trickle partial bytes and empty chunks; none may reset the 5s default deadline.
+        // Trickle partial bytes and empty chunks; none may reset the 30s default deadline.
+        let armed_at = Instant::now();
         tx.unbounded_send(Ok(Bytes::from_static(&[0]))).unwrap();
-        assert_pending(&mut next).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
         tx.unbounded_send(Ok(Bytes::new())).unwrap();
-        assert_pending(&mut next).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
         tx.unbounded_send(Ok(Bytes::from_static(&[0, 10]))).unwrap();
-        assert_pending(&mut next).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
         tx.unbounded_send(Ok(Bytes::from_static(&[0, 1]))).unwrap();
-        assert_pending(&mut next).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        tokio::time::advance(Duration::from_millis(999)).await;
-        assert_pending(&mut next).await;
+        tokio::time::advance(Duration::from_millis(4_999)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
         tokio::time::advance(Duration::from_millis(1)).await;
-        let err = next.await.expect("stream item").expect_err("timeout");
+        let Poll::Ready(Some(Err(err))) = futures::poll!(inputs.next()) else {
+            panic!("expected immediate frame timeout at 30s without clock auto-advance");
+        };
+        assert_eq!(armed_at.elapsed(), Duration::from_secs(30));
         assert!(matches!(
             err,
             AppendInputStreamError::FrameTimeout { buffered_bytes: 5 }
@@ -547,48 +685,178 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn s2s_append_extractor_respects_timeout_extension() {
-        // Custom short timeout overrides the 5s default.
+    async fn s2s_append_extractor_always_ready_empty_chunks_cannot_starve_deadlines() {
+        // Idle phase with an always-ready stream of empty chunks.
+        let idle_body = stream::repeat_with(|| Ok::<_, io::Error>(Bytes::new()));
+        let mut inputs = s2s_append_stream_from(
+            idle_body,
+            Some(S2sAppendTimeouts::new().with_idle(Some(Duration::from_secs(2)))),
+        )
+        .await;
+
+        let armed_at = Instant::now();
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::IdleTimeout)))
+        ));
+        assert_eq!(armed_at.elapsed(), Duration::from_secs(2));
+
+        // Frame phase with a partial prefix followed by always-ready empty chunks.
+        let frame_body = stream::once(async { Ok::<_, io::Error>(Bytes::from_static(&[0, 0, 5])) })
+            .chain(stream::repeat_with(|| Ok::<_, io::Error>(Bytes::new())));
+        let mut inputs = s2s_append_stream_from(frame_body, None).await;
+
+        let armed_at = Instant::now();
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(29_999)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::FrameTimeout {
+                buffered_bytes: 3
+            })))
+        ));
+        assert_eq!(armed_at.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn s2s_append_extractor_respects_timeout_overrides_and_edge_durations() {
+        // Custom short frame timeout overrides the 30s default at its exact upper bound.
         let body = stream::once(async { Ok::<_, io::Error>(Bytes::from_static(&[0, 0])) })
             .chain(stream::pending());
         let mut inputs = s2s_append_stream_from(
             body,
-            Some(S2sFrameReadTimeout::new(Duration::from_millis(250))),
+            Some(S2sAppendTimeouts::new().with_frame(Some(Duration::from_millis(250)))),
         )
         .await;
 
-        let mut next = Box::pin(inputs.next());
-        assert_pending(&mut next).await;
-
+        let armed_at = Instant::now();
+        assert!(futures::poll!(inputs.next()).is_pending());
         tokio::time::advance(Duration::from_millis(249)).await;
-        assert_pending(&mut next).await;
-
+        assert!(futures::poll!(inputs.next()).is_pending());
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(matches!(
-            next.await,
-            Some(Err(AppendInputStreamError::FrameTimeout {
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::FrameTimeout {
                 buffered_bytes: 2
-            }))
+            })))
+        ));
+        assert_eq!(armed_at.elapsed(), Duration::from_millis(250));
+
+        // Both `None` and `Some(Duration::MAX)` allow long stalled frames without panicking.
+        for frame_timeout in [None, Some(Duration::MAX)] {
+            let frame = make_append_frame(b"unbounded");
+            let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
+            let mut inputs = s2s_append_stream_from(
+                rx,
+                Some(S2sAppendTimeouts::new().with_frame(frame_timeout)),
+            )
+            .await;
+
+            tx.unbounded_send(Ok(frame.slice(..3))).unwrap();
+            assert!(futures::poll!(inputs.next()).is_pending());
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(futures::poll!(inputs.next()).is_pending());
+
+            tx.unbounded_send(Ok(frame.slice(3..))).unwrap();
+            let Poll::Ready(Some(Ok(decoded))) = futures::poll!(inputs.next()) else {
+                panic!("expected decoded frame");
+            };
+            assert_eq!(single_record_body(decoded), b"unbounded");
+        }
+
+        // `Some(Duration::ZERO)`: immediate timeout on `Pending`, but queued data / EOF / errors
+        // win.
+        let zero = S2sAppendTimeouts::new()
+            .with_frame(Some(Duration::ZERO))
+            .with_idle(Some(Duration::ZERO));
+
+        let mut inputs =
+            s2s_append_stream_from(stream::pending::<Result<Bytes, io::Error>>(), Some(zero)).await;
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::IdleTimeout)))
         ));
 
-        // Overflowing duration (`Duration::MAX`) must not panic and allows completion.
-        let frame = make_append_frame(b"max-timeout");
+        let stalled_partial =
+            stream::once(async { Ok::<_, io::Error>(Bytes::from_static(&[0, 0, 5])) })
+                .chain(stream::pending());
+        let mut inputs = s2s_append_stream_from(stalled_partial, Some(zero)).await;
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::FrameTimeout {
+                buffered_bytes: 3
+            })))
+        ));
+
+        let frame = make_append_frame(b"zero-queued");
+        let queued_chunks = stream::iter(vec![Ok(frame.slice(..3)), Ok(frame.slice(3..))]);
+        let mut inputs = s2s_append_stream_from(queued_chunks, Some(zero)).await;
+        let Poll::Ready(Some(Ok(decoded))) = futures::poll!(inputs.next()) else {
+            panic!("queued fragmented frame must succeed under zero timeout");
+        };
+        assert_eq!(single_record_body(decoded), b"zero-queued");
+        assert!(matches!(futures::poll!(inputs.next()), Poll::Ready(None)));
+
+        let queued_eof = stream::iter(vec![Ok(Bytes::from_static(&[0, 0, 5]))]);
+        let mut inputs = s2s_append_stream_from(queued_eof, Some(zero)).await;
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::FrameDecode(ref e))))
+                if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
+        let queued_err = stream::iter(vec![
+            Ok(Bytes::from_static(&[0, 0, 5])),
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+        ]);
+        let mut inputs = s2s_append_stream_from(queued_err, Some(zero)).await;
+        let Poll::Ready(Some(Err(err))) = futures::poll!(inputs.next()) else {
+            panic!("queued transport error must beat zero timeout");
+        };
+        assert_wraps_axum_error(err);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn s2s_append_extractor_body_ready_takes_precedence_over_expired_deadline() {
+        // Multi-chunk remainder queued after deadline elapses while consumer isn't polling.
+        let frame = make_append_frame(b"queued-after-expiry");
         let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
-        let mut inputs =
-            s2s_append_stream_from(rx, Some(S2sFrameReadTimeout::new(Duration::MAX))).await;
+        let mut inputs = s2s_append_stream_from(rx, None).await;
 
-        let mut next = Box::pin(inputs.next());
-        tx.unbounded_send(Ok(Bytes::copy_from_slice(&frame[..3])))
+        tx.unbounded_send(Ok(frame.slice(..3))).unwrap();
+        assert!(futures::poll!(inputs.next()).is_pending());
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for piece in frame[3..].chunks(4) {
+            tx.unbounded_send(Ok(Bytes::copy_from_slice(piece)))
+                .unwrap();
+        }
+        let Poll::Ready(Some(Ok(decoded))) = futures::poll!(inputs.next()) else {
+            panic!("already-queued remainder must beat expired frame deadline");
+        };
+        assert_eq!(single_record_body(decoded), b"queued-after-expiry");
+
+        // Queued truncated EOF after deadline elapses still yields UnexpectedEof, not FrameTimeout.
+        let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
+        let mut inputs = s2s_append_stream_from(rx, None).await;
+
+        tx.unbounded_send(Ok(Bytes::from_static(&[0, 0, 5])))
             .unwrap();
-        assert_pending(&mut next).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert_pending(&mut next).await;
-
-        tx.unbounded_send(Ok(Bytes::copy_from_slice(&frame[3..])))
-            .unwrap();
-        let decoded = next.await.expect("item").expect("frame");
-        assert_eq!(single_record_body(decoded), b"max-timeout");
+        tokio::time::advance(Duration::from_secs(31)).await;
+        drop(tx);
+        assert!(matches!(
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::FrameDecode(ref e))))
+                if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -598,54 +866,52 @@ mod tests {
         let (tx, rx) = mpsc::unbounded::<Result<Bytes, io::Error>>();
         let mut inputs = s2s_append_stream_from(rx, None).await;
 
-        // Frame 0 takes 4s to complete, and its final chunk carries a trailing prefix of Frame 1.
-        {
-            let mut next = Box::pin(inputs.next());
-            tx.unbounded_send(Ok(Bytes::copy_from_slice(&f0[..3])))
-                .unwrap();
-            assert_pending(&mut next).await;
+        // Frame 0 takes 20s to complete, and its final chunk carries a trailing prefix of Frame 1.
+        tx.unbounded_send(Ok(f0.slice(..3))).unwrap();
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-            tokio::time::advance(Duration::from_secs(4)).await;
-            let mut rest_and_prefix = Vec::from(&f0[3..]);
-            rest_and_prefix.extend_from_slice(&f1[..3]);
-            tx.unbounded_send(Ok(Bytes::from(rest_and_prefix))).unwrap();
-            let first = next.await.expect("first item").expect("first frame");
-            assert_eq!(single_record_body(first), b"first");
-        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let mut rest_and_prefix = Vec::from(&f0[3..]);
+        rest_and_prefix.extend_from_slice(&f1[..3]);
+        tx.unbounded_send(Ok(Bytes::from(rest_and_prefix))).unwrap();
+        let Poll::Ready(Some(Ok(first))) = futures::poll!(inputs.next()) else {
+            panic!("expected first frame");
+        };
+        assert_eq!(single_record_body(first), b"first");
 
-        // Consumer backpressure (> 5s pause) before polling Frame 1 must not expire its budget;
-        // once polled, Frame 1 gets a fresh 5s window (completing after 4s) and carries a stalled
+        // Consumer backpressure (> 30s pause) before polling Frame 1 must not expire its budget;
+        // once polled, Frame 1 gets a fresh 30s window (completing after 20s) and carries a stalled
         // trailing prefix of Frame 2.
-        tokio::time::advance(Duration::from_secs(10)).await;
-        {
-            let mut next = Box::pin(inputs.next());
-            assert_pending(&mut next).await;
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-            tokio::time::advance(Duration::from_secs(4)).await;
-            assert_pending(&mut next).await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-            let mut rest_and_stalled = Vec::from(&f1[3..]);
-            rest_and_stalled.extend_from_slice(&[0, 0, 2]);
-            tx.unbounded_send(Ok(Bytes::from(rest_and_stalled)))
-                .unwrap();
-            let second = next.await.expect("second item").expect("second frame");
-            assert_eq!(single_record_body(second), b"second");
-        }
+        let mut rest_and_stalled = Vec::from(&f1[3..]);
+        rest_and_stalled.extend_from_slice(&[0, 0, 2]);
+        tx.unbounded_send(Ok(Bytes::from(rest_and_stalled)))
+            .unwrap();
+        let Poll::Ready(Some(Ok(second))) = futures::poll!(inputs.next()) else {
+            panic!("expected second frame");
+        };
+        assert_eq!(single_record_body(second), b"second");
 
-        // Stalled trailing prefix of Frame 2 times out 5s after the consumer begins reading it.
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let mut next = Box::pin(inputs.next());
-        assert_pending(&mut next).await;
+        // Stalled trailing prefix of Frame 2 times out at exact 30s after polling begins.
+        tokio::time::advance(Duration::from_secs(40)).await;
+        let armed_at = Instant::now();
+        assert!(futures::poll!(inputs.next()).is_pending());
 
-        tokio::time::advance(Duration::from_millis(4_999)).await;
-        assert_pending(&mut next).await;
+        tokio::time::advance(Duration::from_millis(29_999)).await;
+        assert!(futures::poll!(inputs.next()).is_pending());
 
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(matches!(
-            next.await,
-            Some(Err(AppendInputStreamError::FrameTimeout {
+            futures::poll!(inputs.next()),
+            Poll::Ready(Some(Err(AppendInputStreamError::FrameTimeout {
                 buffered_bytes: 3
-            }))
+            })))
         ));
+        assert_eq!(armed_at.elapsed(), Duration::from_secs(30));
     }
 }

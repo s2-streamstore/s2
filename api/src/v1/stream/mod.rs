@@ -311,6 +311,8 @@ pub enum AppendInputStreamError {
     FrameDecode(#[from] std::io::Error),
     #[error("S2S frame read timed out with {buffered_bytes} buffered bytes")]
     FrameTimeout { buffered_bytes: usize },
+    #[error("S2S append session timed out while idle")]
+    IdleTimeout,
     #[error(transparent)]
     Validation(#[from] s2_common::ValidationError),
 }

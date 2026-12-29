@@ -2634,9 +2634,10 @@ mod tests {
             &app,
             request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
                 .header(header::CONTENT_TYPE, "s2s/proto")
-                .extension(s2_api::v1::stream::extract::S2sFrameReadTimeout::new(
-                    Duration::from_millis(50),
-                ))
+                .extension(
+                    s2_api::v1::stream::extract::S2sAppendTimeouts::new()
+                        .with_frame(Some(Duration::from_millis(50))),
+                )
                 .body(Body::from_stream(body_stream))
                 .unwrap(),
         )
@@ -2668,6 +2669,60 @@ mod tests {
             info["message"],
             "S2S frame read timed out with 4 buffered bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn s2s_append_session_times_out_idle_session_with_request_timeout() {
+        let (app, _backend, basin, stream) = setup_app_with_config(
+            "append-s2s-idle-timeout",
+            BasinConfig::default(),
+            OptionalStreamConfig::default(),
+        )
+        .await;
+
+        let first_frame =
+            SessionMessage::regular(s2s::CompressionAlgorithm::None, &append_record_input(b"ok"))
+                .expect("encode frame")
+                .encode();
+        let body_stream = futures::stream::iter([Ok::<_, std::io::Error>(first_frame)])
+            .chain(futures::stream::pending());
+
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "s2s/proto")
+                .extension(
+                    s2_api::v1::stream::extract::S2sAppendTimeouts::new()
+                        .with_idle(Some(Duration::from_millis(50))),
+                )
+                .body(Body::from_stream(body_stream))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            tokio::time::timeout(Duration::from_secs(5), response_bytes(response, "s2s body"))
+                .await
+                .expect("idle timeout should terminate response");
+        let [SessionMessage::Regular(ack), SessionMessage::Terminal(term)]: [_; 2] =
+            decode_all_frames(body)
+                .try_into()
+                .expect("expected ack frame + terminal idle timeout")
+        else {
+            panic!("expected regular ack frame followed by terminal idle timeout");
+        };
+        let ack = ack
+            .try_into_proto::<proto::AppendAck>()
+            .expect("decode append ack");
+        assert_eq!(ack.start.as_ref().map(|pos| pos.seq_num), Some(0));
+        assert_eq!(ack.end.as_ref().map(|pos| pos.seq_num), Some(1));
+
+        assert_eq!(term.status, StatusCode::REQUEST_TIMEOUT.as_u16());
+        let info: serde_json::Value =
+            serde_json::from_slice(&term.body).expect("parse terminal error body");
+        assert_eq!(info["code"], "request_timeout");
+        assert_eq!(info["message"], "S2S append session timed out while idle");
     }
 
     #[tokio::test]
