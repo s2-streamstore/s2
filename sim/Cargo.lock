@@ -57,6 +57,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -129,7 +130,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -140,7 +141,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1428,7 +1429,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2683,7 +2684,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3265,7 +3266,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3560,7 +3561,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3618,7 +3619,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3653,7 +3654,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s2-api"
-version = "0.58.2"
+version = "0.59.0"
 dependencies = [
  "axum",
  "base64ct",
@@ -3677,7 +3678,7 @@ dependencies = [
 
 [[package]]
 name = "s2-common"
-version = "0.58.2"
+version = "0.59.0"
 dependencies = [
  "axum",
  "base64ct",
@@ -3694,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "s2-lite"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3743,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "s2-resource-spec"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "humantime",
  "s2-common",
@@ -3754,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "s2-sdk"
-version = "0.58.2"
+version = "0.59.0"
 dependencies = [
  "async-trait",
  "atomic-waker",
@@ -3817,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "s2-storage"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "aegis",
  "aes-gcm",
@@ -5204,7 +5205,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
