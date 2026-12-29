@@ -1614,3 +1614,33 @@ fn retry_event_fixture_constructors_populate_fields_and_debug() {
     assert!(full_dbg.contains("my-basin"));
     assert!(full_dbg.contains("my-stream"));
 }
+
+#[tokio::test]
+async fn listing_drops_inner_stream_on_eof() {
+    use std::sync::Arc;
+
+    use futures_core::FusedStream;
+
+    let guard = Arc::new(());
+    let held = Arc::clone(&guard);
+    let mut yielded = false;
+    let mut listing = Listing::new(futures_util::stream::poll_fn(move |_cx| {
+        let _keep = &held;
+        if !yielded {
+            yielded = true;
+            std::task::Poll::Ready(Some(Ok(1u32)))
+        } else {
+            std::task::Poll::Ready(None)
+        }
+    }));
+
+    assert!(!listing.is_terminated());
+    assert_eq!(Arc::strong_count(&guard), 2);
+    assert_eq!(listing.next().await.unwrap().unwrap(), 1);
+    assert!(!listing.is_terminated());
+    assert_eq!(Arc::strong_count(&guard), 2);
+    assert!(listing.next().await.is_none());
+    assert!(listing.is_terminated());
+    assert_eq!(Arc::strong_count(&guard), 1);
+    assert!(listing.next().await.is_none());
+}

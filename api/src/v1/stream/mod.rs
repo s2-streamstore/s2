@@ -9,7 +9,6 @@ pub mod sse;
 use std::time::Duration;
 
 use futures_core::stream::BoxStream;
-use itertools::Itertools as _;
 use jiff::Timestamp;
 use s2_common::{
     config::OptionalStreamConfig,
@@ -386,7 +385,7 @@ impl AppendRecord {
                     value: format.decode(value)?,
                 })
             })
-            .try_collect()?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         let body = format.decode(self.body)?;
 
@@ -423,11 +422,11 @@ impl AppendInput {
         self,
         format: Format,
     ) -> Result<s2_common::stream::AppendInput, s2_common::ValidationError> {
-        let records: Vec<s2_common::stream::AppendRecord> = self
+        let records = self
             .records
             .into_iter()
             .map(|record| record.decode(format))
-            .try_collect()?;
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(s2_common::stream::AppendInput {
             records: s2_common::stream::AppendRecordBatch::try_from(records)?,

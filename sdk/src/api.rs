@@ -1,5 +1,6 @@
 use std::{
-    pin::{Pin, pin},
+    marker::PhantomData,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -8,14 +9,13 @@ use std::{
     time::Duration,
 };
 
-use async_stream::try_stream;
 use bytes::Bytes;
 use futures_core::Stream;
-use futures_util::StreamExt;
 use http::{
     HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
+use pin_project_lite::pin_project;
 use prost::Message;
 use s2_api::v1::stream::{
     ReadEnd, ReadStart,
@@ -109,8 +109,121 @@ impl<R, E> Stream for Streaming<R, E> {
     }
 }
 
+struct S2sDecodeState {
+    decoder: ChunkFrameDecoder,
+    pending_chunk: Bytes,
+}
+
+pin_project! {
+    struct S2sDecodeStream<T, E, S> {
+        #[pin]
+        bytes_stream: S,
+        state: Option<S2sDecodeState>,
+        client: BaseClient,
+        retire_handle: client::RetireHandle,
+        chunks_received: Arc<AtomicU64>,
+        access_token: Option<String>,
+        ctx: ErrorContext,
+        _marker: PhantomData<fn() -> (T, E)>,
+    }
+}
+
+impl<T, E, S> Stream for S2sDecodeStream<T, E, S>
+where
+    T: Message + Default,
+    E: TransportError,
+    S: Stream<Item = Result<Bytes, client::HttpError>>,
+{
+    type Item = Result<S2sFrame<T>, E>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+
+        loop {
+            let Some(state) = this.state.as_mut() else {
+                return Poll::Ready(None);
+            };
+
+            if !state.pending_chunk.is_empty() {
+                match state.decoder.decode_next(&mut state.pending_chunk) {
+                    Ok(Some(msg)) => {
+                        let res = this.client.handle_s2s_message::<T, E>(
+                            msg,
+                            this.retire_handle,
+                            this.access_token.as_deref(),
+                            this.ctx,
+                        );
+                        if res.is_err() {
+                            *this.state = None;
+                        }
+                        return Poll::Ready(Some(res));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        *this.state = None;
+                        return Poll::Ready(Some(Err(E::from(ProtocolError::new_with_context(
+                            format!("s2s frame decode: {err}"),
+                            this.ctx.clone(),
+                        )))));
+                    }
+                }
+            }
+
+            match this.bytes_stream.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    this.chunks_received.fetch_add(1, Ordering::Relaxed);
+                    state.pending_chunk = chunk;
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    *this.state = None;
+                    return Poll::Ready(Some(Err(E::from_http(err, this.ctx.clone()))));
+                }
+                Poll::Ready(None) => {
+                    let state = this.state.take().expect("checked above");
+                    return match state.decoder.finish() {
+                        Ok(()) => Poll::Ready(None),
+                        Err(err) => {
+                            Poll::Ready(Some(Err(E::from(ConnectionLostError::new_with_context(
+                                err.to_string(),
+                                this.ctx.clone(),
+                            )))))
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+struct PercentEncoded<'a>(&'a str);
+
+impl std::fmt::Display for PercentEncoded<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0.as_bytes();
+        let mut flush_from = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                continue;
+            }
+            if flush_from < i {
+                f.write_str(&self.0[flush_from..i])?;
+            }
+            write!(f, "%{b:02X}")?;
+            flush_from = i + 1;
+        }
+        if flush_from < bytes.len() {
+            f.write_str(&self.0[flush_from..])?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn basin_path(name: &BasinName) -> String {
-    format!("/v1/basins/{}", urlencoding::encode(name))
+    format!("/v1/basins/{}", PercentEncoded(name))
 }
 
 #[cfg(feature = "_hidden")]
@@ -125,45 +238,41 @@ pub(crate) fn basin_exports_path(name: &BasinName) -> String {
 
 #[cfg(feature = "_hidden")]
 pub(crate) fn basin_export_path(basin: &BasinName, name: &s2_common::export::ExportName) -> String {
-    format!(
-        "{}/exports/{}",
-        basin_path(basin),
-        urlencoding::encode(name)
-    )
+    format!("{}/exports/{}", basin_path(basin), PercentEncoded(name))
 }
 
 pub(crate) fn stream_path(name: &StreamName) -> String {
-    format!("/v1/streams/{}", urlencoding::encode(name))
+    format!("/v1/streams/{}", PercentEncoded(name))
 }
 
 pub(crate) fn stream_records_path(name: &StreamName) -> String {
-    format!("/v1/streams/{}/records", urlencoding::encode(name))
+    format!("/v1/streams/{}/records", PercentEncoded(name))
 }
 
 pub(crate) fn stream_tail_path(name: &StreamName) -> String {
-    format!("/v1/streams/{}/records/tail", urlencoding::encode(name))
+    format!("/v1/streams/{}/records/tail", PercentEncoded(name))
 }
 
 pub(crate) fn token_path(id: &AccessTokenId) -> String {
-    format!("/v1/access-tokens/{}", urlencoding::encode(id))
+    format!("/v1/access-tokens/{}", PercentEncoded(id))
 }
 
 pub(crate) fn network_policy_path(selector: &NetworkPolicySelector) -> String {
     format!(
         "/v1/network-policies/{}",
-        urlencoding::encode(&selector.to_string())
+        PercentEncoded(&selector.to_string())
     )
 }
 
 pub(crate) fn metrics_basin_path(basin: &BasinName) -> String {
-    format!("/v1/metrics/{}", urlencoding::encode(basin))
+    format!("/v1/metrics/{}", PercentEncoded(basin))
 }
 
 pub(crate) fn metrics_stream_path(basin: &BasinName, stream: &StreamName) -> String {
     format!(
         "/v1/metrics/{}/{}",
-        urlencoding::encode(basin),
-        urlencoding::encode(stream)
+        PercentEncoded(basin),
+        PercentEncoded(stream)
     )
 }
 
@@ -594,41 +703,18 @@ impl BaseClient {
         S: Stream<Item = Result<Bytes, client::HttpError>> + Send + 'static,
     {
         let chunks_received = Arc::new(AtomicU64::new(0));
-        let stream_retire = retire_handle.clone();
-        let stream_chunks = chunks_received.clone();
-        let client = self.clone();
-        let stream = Box::pin(try_stream! {
-            let mut bytes_stream = pin!(bytes_stream);
-            let mut decoder = ChunkFrameDecoder::new().with_pre_reserve(true);
-
-            let frame_decode_err = |err| {
-                E::from(ProtocolError::new_with_context(
-                    format!("s2s frame decode: {err}"),
-                    ctx.clone(),
-                ))
-            };
-            while let Some(chunk) = bytes_stream.next().await {
-                let mut chunk = chunk.map_err(|e| E::from_http(e, ctx.clone()))?;
-                if chunk.is_empty() {
-                    continue;
-                }
-                stream_chunks.fetch_add(1, Ordering::Relaxed);
-
-                while let Some(msg) = decoder.decode_next(&mut chunk).map_err(frame_decode_err)? {
-                    yield client.handle_s2s_message::<T, E>(
-                        msg,
-                        &stream_retire,
-                        access_token.as_deref(),
-                        &ctx,
-                    )?;
-                }
-            }
-            decoder.finish().map_err(|err| {
-                E::from(ConnectionLostError::new_with_context(
-                    err.to_string(),
-                    ctx.clone(),
-                ))
-            })?;
+        let stream = Box::pin(S2sDecodeStream {
+            bytes_stream,
+            state: Some(S2sDecodeState {
+                decoder: ChunkFrameDecoder::new().with_pre_reserve(true),
+                pending_chunk: Bytes::new(),
+            }),
+            client: self.clone(),
+            retire_handle: retire_handle.clone(),
+            chunks_received: chunks_received.clone(),
+            access_token,
+            ctx,
+            _marker: PhantomData,
         });
         Streaming {
             stream,
@@ -1319,6 +1405,7 @@ mod tests {
 
     #[cfg(feature = "_hidden")]
     use async_trait::async_trait;
+    use futures_util::StreamExt;
     #[cfg(feature = "_hidden")]
     use hyper_util::client::legacy::connect::HttpConnector;
 
@@ -1862,6 +1949,21 @@ mod tests {
         );
     }
 
+    // spec: r1 C9
+    #[test]
+    fn percent_encoded_encodes_non_unreserved_bytes() {
+        assert_eq!(PercentEncoded("").to_string(), "");
+        assert_eq!(PercentEncoded("azAZ09-_.~").to_string(), "azAZ09-_.~");
+        assert_eq!(
+            PercentEncoded("a/b?c#d%e+f g").to_string(),
+            "a%2Fb%3Fc%23d%25e%2Bf%20g"
+        );
+        assert_eq!(
+            PercentEncoded("café/🚀").to_string(),
+            "caf%C3%A9%2F%F0%9F%9A%80"
+        );
+    }
+
     // spec: r1 T3, L2
     #[test]
     fn parse_retry_after_ms_handles_header_map_edge_cases() {
@@ -2227,6 +2329,47 @@ mod tests {
             matches!(err, ReadError::ConnectionLost(ref c) if c.message.contains(&format!("{} bytes remaining", f2.len() - 3))),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn decode_s2s_stream_terminates_after_first_error_without_polling_upstream() {
+        let b0 = make_read_batch(0, b"before-error");
+        let b1 = make_read_batch(1, b"after-error");
+        let f0 = encode_read_batch(&b0);
+        let f1 = encode_read_batch(&b1);
+
+        // Regular uncompressed frame (flags = 0x00) with a truncated 1-byte varint payload (0xFF).
+        let malformed = [0x00, 0x00, 0x02, 0x00, 0xFF];
+        let mut combined = Vec::with_capacity(f0.len() + malformed.len() + f1.len());
+        combined.extend_from_slice(&f0);
+        combined.extend_from_slice(&malformed);
+        combined.extend_from_slice(&f1);
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_in_stream = Arc::clone(&polls);
+        let mut chunks = [Ok(Bytes::from(combined)), Ok(f1)].into_iter();
+        let upstream = futures_util::stream::poll_fn(move |_cx| {
+            polls_in_stream.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(chunks.next())
+        });
+
+        let client = test_base_client();
+        let basin: BasinName = "test-basin".parse().unwrap();
+        let stream_name: StreamName = "test-stream".parse().unwrap();
+        let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
+        let mut stream = client.decode_s2s_stream::<ReadBatch, ReadError, _>(
+            upstream,
+            client::RetireHandle::noop(),
+            None,
+            ctx,
+        );
+
+        assert_eq!(stream.next().await.unwrap().unwrap().msg, b0);
+        let err = stream.next().await.unwrap().err().unwrap();
+        assert!(matches!(err, ReadError::Protocol(_)), "{err:?}");
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(feature = "_hidden")]

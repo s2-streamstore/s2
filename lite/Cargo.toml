@@ -41,7 +41,6 @@ http = { workspace = true }
 humantime = { workspace = true }
 include_dir = { workspace = true }
 indexmap = { workspace = true }
-itertools = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
 parking_lot = { workspace = true, features = ["arc_lock"] }
 parquet = { workspace = true, features = ["arrow", "zstd"] }
@@ -49,7 +48,7 @@ prometheus = { workspace = true, features = ["process"] }
 prost = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
 s2-api = { workspace = true, features = ["axum"] }
 s2-common = { workspace = true, features = ["clap"] }
 s2-resource-spec = { workspace = true }
@@ -63,7 +62,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true }
 tower-http = { workspace = true, features = ["cors", "trace", "sensitive-headers"] }
-tracing = { workspace = true }
+tracing = { workspace = true, features = ["attributes"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 utoipa = { workspace = true, optional = true }
 

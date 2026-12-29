@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use assert_matches::assert_matches;
-use common::{s2, unique_basin_name, uuid};
+use common::{random_hex_id, s2, unique_basin_name};
 use s2_sdk::{
     error::{RequestError, ServerError},
     types::*,
@@ -161,8 +161,8 @@ async fn ensure_basin_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn list_basins_filters() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = s2();
-    let prefix_1 = uuid();
-    let prefix_2 = uuid();
+    let prefix_1 = random_hex_id();
+    let prefix_2 = random_hex_id();
     let basin_1a: BasinName = format!("{prefix_1}-a").parse().expect("valid basin name");
     let basin_1b: BasinName = format!("{prefix_1}-b").parse().expect("valid basin name");
     let basin_2a: BasinName = format!("{prefix_2}-a").parse().expect("valid basin name");
@@ -209,7 +209,7 @@ async fn list_basins_filters() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn issue_list_and_revoke_access_token() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = s2();
-    let token_id: AccessTokenId = uuid().parse().expect("valid token id");
+    let token_id: AccessTokenId = random_hex_id().parse().expect("valid token id");
     let expires_at = Timestamp::now() + Duration::from_secs(3600);
 
     let token = s2
@@ -249,10 +249,12 @@ async fn issue_list_and_revoke_access_token() -> Result<(), Box<dyn std::error::
 #[tokio::test]
 async fn list_access_tokens_with_prefix_and_limit() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = s2();
-    let prefix = uuid();
+    let prefix = random_hex_id();
     let token_id_1: AccessTokenId = format!("{prefix}-a").parse().expect("valid token id");
     let token_id_2: AccessTokenId = format!("{prefix}-b").parse().expect("valid token id");
-    let token_id_3: AccessTokenId = format!("{}-c", uuid()).parse().expect("valid token id");
+    let token_id_3: AccessTokenId = format!("{}-c", random_hex_id())
+        .parse()
+        .expect("valid token id");
 
     let scope = AccessTokenScope::from_op_groups(OperationGroupPermissions::all_read_write());
     for id in [&token_id_1, &token_id_2, &token_id_3] {
@@ -286,7 +288,7 @@ async fn list_access_tokens_with_prefix_and_limit() -> Result<(), Box<dyn std::e
 #[tokio::test]
 async fn issue_access_token_validation_errors() -> Result<(), Box<dyn std::error::Error>> {
     let s2 = s2();
-    let token_id: AccessTokenId = uuid().parse().expect("valid token id");
+    let token_id: AccessTokenId = random_hex_id().parse().expect("valid token id");
 
     let err = s2
         .issue_access_token(

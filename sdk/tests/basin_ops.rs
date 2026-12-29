@@ -1,7 +1,7 @@
 mod common;
 
 use assert_matches::assert_matches;
-use common::{S2Basin, SharedS2Basin, unique_stream_name, uuid};
+use common::{S2Basin, SharedS2Basin, random_hex_id, unique_stream_name};
 use s2_sdk::{
     error::{RequestError, ServerError},
     types::*,
@@ -98,7 +98,7 @@ async fn ensure_stream_lifecycle(basin: &SharedS2Basin) -> Result<(), RequestErr
 async fn list_streams_pagination_and_filters(
     basin: &SharedS2Basin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = format!("list-{}", uuid());
+    let root = format!("list-{}", random_hex_id());
     let ca_names: Vec<StreamName> = (1..=3)
         .map(|i| {
             format!("{root}/ca/{i:04}")

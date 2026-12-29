@@ -1,9 +1,18 @@
-use std::{fmt, future::Future, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
+use futures_core::Stream;
 use http::{
     HeaderValue, Uri,
     header::{ACCEPT, CONTENT_TYPE},
 };
+use pin_project_lite::pin_project;
 use s2_api::v1 as api;
 use s2_common::resources::REQUEST_TOKEN_HEADER;
 use tokio::time::Instant;
@@ -68,8 +77,106 @@ fn validate_list_page<T>(
     Ok((page, attempts))
 }
 
+pin_project! {
+    #[project = PaginateStateProj]
+    enum PaginateState<Fut> {
+        Idle,
+        Fetching { #[pin] fut: Fut },
+        Done,
+    }
+}
+
+pin_project! {
+    struct PaginateStream<Item, Cursor, Fetch, Fut, Keep> {
+        cursor: Cursor,
+        context: ErrorContext,
+        fetch: Fetch,
+        start_after: fn(&Cursor) -> &str,
+        set_start_after: fn(&mut Cursor, String),
+        item_key: fn(&Item) -> &str,
+        keep: Keep,
+        pending: std::vec::IntoIter<Item>,
+        #[pin]
+        state: PaginateState<Fut>,
+    }
+}
+
+impl<Item, Cursor, Fetch, Fut, Keep> Stream for PaginateStream<Item, Cursor, Fetch, Fut, Keep>
+where
+    Cursor: Clone,
+    Fetch: Fn(Cursor) -> Fut,
+    Fut: Future<Output = Result<(Page<Item>, u32), RequestError>>,
+    Keep: Fn(&Item) -> bool,
+{
+    type Item = Result<Item, RequestError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+        loop {
+            if let Some(item) = this.pending.find(|item| (this.keep)(item)) {
+                return Poll::Ready(Some(Ok(item)));
+            }
+
+            let result = match this.state.as_mut().project() {
+                PaginateStateProj::Done => return Poll::Ready(None),
+                PaginateStateProj::Idle => {
+                    let fut = (this.fetch)(this.cursor.clone());
+                    this.state.set(PaginateState::Fetching { fut });
+                    continue;
+                }
+                PaginateStateProj::Fetching { fut } => match fut.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => {
+                        this.state.set(PaginateState::Done);
+                        result
+                    }
+                },
+            };
+
+            let (page, attempts) = match result {
+                Ok(ok) => ok,
+                Err(err) => return Poll::Ready(Some(Err(err))),
+            };
+
+            let last_key = page.values.last().map(*this.item_key);
+            if let Some(last_key) = last_key {
+                if page.has_more && last_key.is_empty() {
+                    return Poll::Ready(Some(Err(RequestError::Protocol(
+                        ProtocolError::new_with_context(
+                            "list page has_more is true with empty last key",
+                            this.context.clone().with_attempts(attempts),
+                        )
+                        .into_read_only(),
+                    ))));
+                }
+                let sent_start_after = (*this.start_after)(this.cursor);
+                if !sent_start_after.is_empty() && last_key <= sent_start_after {
+                    return Poll::Ready(Some(Err(RequestError::Protocol(
+                        ProtocolError::new_with_context(
+                            format!(
+                                "list page did not advance past start_after {sent_start_after:?} \
+                                 (last key {last_key:?})"
+                            ),
+                            this.context.clone().with_attempts(attempts),
+                        )
+                        .into_read_only(),
+                    ))));
+                }
+            }
+
+            if page.has_more
+                && let Some(next) = last_key.map(str::to_owned)
+            {
+                (*this.set_start_after)(this.cursor, next);
+                this.state.set(PaginateState::Idle);
+            }
+            *this.pending = page.values.into_iter();
+        }
+    }
+}
+
 fn paginate_list<Item, Cursor, Fetch, Fut, Keep>(
-    mut cursor: Cursor,
+    cursor: Cursor,
     context: ErrorContext,
     fetch: Fetch,
     start_after: fn(&Cursor) -> &str,
@@ -84,54 +191,16 @@ where
     Fut: Future<Output = Result<(Page<Item>, u32), RequestError>> + Send + 'static,
     Keep: Fn(&Item) -> bool + Send + 'static,
 {
-    Listing::new(async_stream::try_stream! {
-        loop {
-            let (page, attempts) = fetch(cursor.clone()).await?;
-            let last_key = page.values.last().map(item_key);
-            if let Some(last_key) = last_key {
-                if page.has_more && last_key.is_empty() {
-                    Err(RequestError::Protocol(
-                        ProtocolError::new_with_context(
-                            "list page has_more is true with empty last key",
-                            context.clone().with_attempts(attempts),
-                        )
-                        .into_read_only(),
-                    ))?;
-                }
-                let sent_start_after = start_after(&cursor);
-                if !sent_start_after.is_empty() && last_key <= sent_start_after {
-                    Err(RequestError::Protocol(
-                        ProtocolError::new_with_context(
-                            format!(
-                                "list page did not advance past start_after {sent_start_after:?} \
-                                 (last key {last_key:?})"
-                            ),
-                            context.clone().with_attempts(attempts),
-                        )
-                        .into_read_only(),
-                    ))?;
-                }
-            }
-
-            let continue_paging = if page.has_more
-                && let Some(next) = last_key.map(str::to_owned)
-            {
-                set_start_after(&mut cursor, next);
-                true
-            } else {
-                false
-            };
-
-            for item in page.values {
-                if keep(&item) {
-                    yield item;
-                }
-            }
-
-            if !continue_paging {
-                break;
-            }
-        }
+    Listing::new(PaginateStream {
+        cursor,
+        context,
+        fetch,
+        start_after,
+        set_start_after,
+        item_key,
+        keep,
+        pending: Vec::new().into_iter(),
+        state: PaginateState::Idle,
     })
 }
 

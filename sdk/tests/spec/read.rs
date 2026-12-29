@@ -2744,3 +2744,37 @@ async fn spec_r6d_read_session_event_iteration_heartbeats_interleaving_and_error
     assert!(matches!(abort_err, ReadError::Aborted(_)), "{abort_err:?}");
     assert!(rs_cancel.next_event().await.is_none());
 }
+
+// spec: r1 R9b, T10
+#[tokio::test]
+async fn dropping_read_session_while_opening_resets_request() {
+    let req_seen = Arc::new(tokio::sync::Notify::new());
+    let (reset_tx, mut reset_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = MockH2Server::start({
+        let req_seen = req_seen.clone();
+        move |_conn_id, _req, mut respond| {
+            let (req_seen, reset_tx) = (req_seen.clone(), reset_tx.clone());
+            async move {
+                req_seen.notify_one();
+                let reason = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
+                let _ = reset_tx.send(reason.unwrap());
+            }
+        }
+    })
+    .await;
+
+    let stream = server.stream(no_retry_config());
+    let mut session = stream
+        .read_session(ReadInput::new(ReadStart::SeqNum(0)))
+        .unwrap();
+    tokio::select! {
+        res = session.next() => panic!("unexpected result before headers: {res:?}"),
+        _ = req_seen.notified() => {}
+    }
+    drop(session);
+    let reason = tokio::time::timeout(Duration::from_secs(2), reset_rx.recv())
+        .await
+        .expect("T10: dropping an opening session must reset its request")
+        .unwrap();
+    assert_eq!(reason, h2::Reason::CANCEL);
+}

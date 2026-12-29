@@ -1,5 +1,11 @@
 [[exception]]
-crate = "tokio"
-version = "1.55.0"
-advisory = "https://github.com/tokio-rs/tokio/releases/tag/tokio-1.55.0"
-reason = "Required by s2-verification (upgrades tokio's parking_lot feature to parking_lot 0.13.0, tokio-rs/tokio#8745)"
+crate = "zbus"
+version = "5.19.1"
+advisory = "RUSTSEC-2026-0724"
+reason = "Backports fix for D-Bus unknown header field/flag disconnect DoS to the zbus 5.x series"
+
+[[exception]]
+crate = "zbus_macros"
+version = "5.19.1"
+advisory = "RUSTSEC-2026-0724"
+reason = "Companion proc-macro crate required by zbus 5.19.1"

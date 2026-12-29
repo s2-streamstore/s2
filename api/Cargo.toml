@@ -26,7 +26,6 @@ flate2 = { workspace = true, optional = true }
 futures-core = { workspace = true }
 futures-util = { workspace = true, optional = true }
 http = { workspace = true }
-itertools = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
 mime = { workspace = true }
 prost = { workspace = true }

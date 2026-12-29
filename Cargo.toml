@@ -46,7 +46,7 @@ flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", 
 fs2 = "0.4"
 futures = "0.3"
 futures-core = "0.3"
-futures-util = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 h2 = "0.4.21"
 http = "1"
 http-body-util = "0.1"
@@ -57,7 +57,6 @@ hyper-util = "0.1.21"
 include_dir = "0.7.4"
 indexmap = "2.14"
 indicatif = "0.18"
-itertools = "0.15"
 jiff = { version = "1.0", default-features = false, features = ["std"] }
 json_to_table = "0.14"
 keyring = "4.2"
@@ -76,9 +75,9 @@ rand = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rkyv = "0.8"
-rpassword = "7.5"
+rpassword = "8.0"
 rstest = "0.29"
-rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 s2-api = { path = "api", version = "0.58.2" }
 s2-common = { path = "common", version = "0.58.2" }
 s2-lite = { path = "lite", version = "0.60.2" }
@@ -114,9 +113,8 @@ toml = "1.1"
 tower = "0.5"
 tower-http = "0.7"
 tower-service = "0.3.3"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = "0.3"
-urlencoding = "2"
 utoipa = "=5.4"
 uuid = "1.26"
 xxhash-rust = "0.8"

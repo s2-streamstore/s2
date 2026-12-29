@@ -8,8 +8,10 @@ use std::{
 
 use futures_core::{FusedStream, Stream};
 use s2_api::v1::stream::{self as api_stream, proto};
-use tokio::time::Instant;
-use tokio_util::task::AbortOnDropHandle;
+use tokio::{
+    task::{JoinError, JoinHandle},
+    time::Instant,
+};
 use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
@@ -120,6 +122,22 @@ impl ActiveAttempt {
             self.last_chunks_received = chunks_now;
             self.heartbeat_deadline = None;
         }
+    }
+}
+
+struct AbortOnDropHandle<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for AbortOnDropHandle<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
     }
 }
 
@@ -431,7 +449,7 @@ impl ReadSessionCore {
         // and `request_timeout` until `200` headers or full non-2xx error body) settle in real time
         // even if the caller parks while `Opening`, while keeping body decoding, heartbeats, and
         // retries on-demand (`R6b`) and aborting immediately if the session drops.
-        active.phase = DriverPhase::Opening(AbortOnDropHandle::new(tokio::spawn(fut)));
+        active.phase = DriverPhase::Opening(AbortOnDropHandle(tokio::spawn(fut)));
     }
 
     /// Schedule retry backoff on `err`, or lock in and return the terminal close reason.

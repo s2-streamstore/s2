@@ -32,7 +32,6 @@ rustls-webpki-roots = ["hyper-rustls/webpki-tokio"]
 zstd = ["s2-api/zstd"]
 
 [dependencies]
-async-stream = { workspace = true }
 async-trait = { workspace = true, optional = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
@@ -40,7 +39,7 @@ futures-core = { workspace = true }
 futures-util = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
-hyper = { workspace = true, features = ["client", "http2"] }
+hyper = { workspace = true }
 hyper-rustls = { workspace = true, features = ["http2", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 jiff = { workspace = true }
@@ -56,16 +55,15 @@ serde_json = { workspace = true }
 serde_urlencoded = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time", "macros", "sync"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
-urlencoding = { workspace = true }
-uuid = { workspace = true, features = ["v4", "fast-rng"] }
 
 [dev-dependencies]
 assert_matches = { workspace = true }
 flate2 = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 rstest = { workspace = true }
 sha2 = { workspace = true }
 test-context = { workspace = true }

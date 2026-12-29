@@ -83,8 +83,7 @@ type BoxedListing<T> = Pin<Box<dyn Send + Stream<Item = Result<T, RequestError>>
 /// iterating without importing `StreamExt`.
 #[must_use = "streams do nothing unless polled"]
 pub struct Listing<T> {
-    inner: SyncCell<BoxedListing<T>>,
-    terminated: bool,
+    inner: Option<SyncCell<BoxedListing<T>>>,
 }
 
 impl<T> Listing<T> {
@@ -92,8 +91,7 @@ impl<T> Listing<T> {
         stream: impl Stream<Item = Result<T, RequestError>> + Send + 'static,
     ) -> Self {
         Self {
-            inner: SyncCell::new(Box::pin(stream)),
-            terminated: false,
+            inner: Some(SyncCell::new(Box::pin(stream))),
         }
     }
 
@@ -110,7 +108,7 @@ impl<T> Listing<T> {
 impl<T> fmt::Debug for Listing<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Listing")
-            .field("terminated", &self.terminated)
+            .field("terminated", &self.inner.is_none())
             .finish_non_exhaustive()
     }
 }
@@ -119,12 +117,12 @@ impl<T> Stream for Listing<T> {
     type Item = Result<T, RequestError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.terminated {
+        let Some(inner) = self.inner.as_mut() else {
             return Poll::Ready(None);
-        }
-        let poll = self.inner.get_mut().as_mut().poll_next(cx);
+        };
+        let poll = inner.get_mut().as_mut().poll_next(cx);
         if matches!(poll, Poll::Ready(None)) {
-            self.terminated = true;
+            self.inner = None;
         }
         poll
     }
@@ -132,7 +130,7 @@ impl<T> Stream for Listing<T> {
 
 impl<T> FusedStream for Listing<T> {
     fn is_terminated(&self) -> bool {
-        self.terminated
+        self.inner.is_none()
     }
 }
 
