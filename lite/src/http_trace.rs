@@ -11,6 +11,7 @@
 //!   (`/dashboard*`) at `debug` while still escalating `5xx` responses to `error`.
 
 use std::{
+    fmt,
     pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
@@ -142,6 +143,22 @@ fn classify_request_mode(method: &Method, path: &str, headers: &HeaderMap) -> Op
         // Axum routes `HEAD` to `get(read)` and strips the response body, so no live session runs.
         Method::HEAD => Some(RequestMode::Unary),
         _ => None,
+    }
+}
+
+struct LogToken<'a>(&'a str);
+
+impl fmt::Display for LogToken<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self
+            .0
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+        {
+            write!(f, "{:?}", self.0)
+        } else {
+            f.write_str(self.0)
+        }
     }
 }
 
@@ -300,7 +317,7 @@ pub(crate) async fn trace_request(request: Request<Body>, next: Next) -> Respons
             method = %request.method(),
             uri = field::display(uri),
             version = ?request.version(),
-            basin,
+            basin = basin.map(|b| field::display(LogToken(b))),
             mode = mode.map(|m| field::display(m.as_str())),
             protocol = mode
                 .and_then(RequestMode::protocol)
@@ -1326,7 +1343,7 @@ mod tests {
             Arc::new(InMemory::new()),
         )
         .with_settings(Settings {
-            flush_interval: Some(Duration::from_millis(5)),
+            flush_interval: None,
             ..Default::default()
         })
         .build()
@@ -1342,6 +1359,7 @@ mod tests {
         let capture = LogCapture::default();
 
         async {
+            // Stalled client body -> 408 request_timeout (INFO).
             let stalled_body = Body::from_stream(stream::pending::<Result<Bytes, io::Error>>());
             let resp = send(
                 &app,
@@ -1354,18 +1372,59 @@ mod tests {
             )
             .await;
             assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+            let wire = body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                std::str::from_utf8(&wire)
+                    .unwrap()
+                    .contains("Request timed out")
+            );
 
             let info = capture.info_events();
             assert_eq!(info.len(), 1);
             assert_eq!(info[0].message, "request failed");
             assert_eq!(info[0].fields["status"], "408");
             assert_eq!(info[0].fields["error_code"], "request_timeout");
-            assert_eq!(info[0].fields["error"], "Request timed out");
+            assert_eq!(info[0].fields["error"], "client request body timed out");
+
+            // Stalled backend flush -> 504 upstream_timeout (ERROR).
+            capture.clear();
+            let resp = send(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/basins")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"basin":"timeout-basin"}"#))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+            let wire = body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                std::str::from_utf8(&wire)
+                    .unwrap()
+                    .contains("Request timed out")
+            );
+
+            let non_debug = capture.non_debug_events();
+            assert_eq!(non_debug.len(), 1);
+            assert_eq!(non_debug[0].level, Level::ERROR);
+            assert_eq!(non_debug[0].message, "request failed");
+            assert_eq!(non_debug[0].fields["status"], "504");
+            assert_eq!(non_debug[0].fields["error_code"], "upstream_timeout");
+            assert_eq!(non_debug[0].fields["error"], "upstream request timed out");
         }
         .with_subscriber(capture.subscriber())
         .await;
 
         backend.close().await.unwrap();
+    }
+
+    #[test]
+    fn log_token_omits_quotes_for_clean_tokens_and_quotes_special_chars() {
+        assert_eq!(LogToken("my-basin").to_string(), "my-basin");
+        assert_eq!(LogToken("bad basin").to_string(), r#""bad basin""#);
+        assert_eq!(LogToken("bad\"basin").to_string(), r#""bad\"basin""#);
     }
 
     #[tokio::test]

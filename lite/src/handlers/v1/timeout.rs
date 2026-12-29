@@ -223,18 +223,22 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 }
 
 fn timeout_response(code: ErrorCode) -> Response {
-    const MESSAGE: &str = "Request timed out";
     let mut response = ErrorResponse::Standard(StandardError {
         status: code.status(),
         info: ErrorInfo {
             code,
-            message: MESSAGE.to_owned(),
+            message: "Request timed out".to_owned(),
         },
     })
     .into_response();
+    let log_message = match code {
+        ErrorCode::RequestTimeout => "client request body timed out",
+        ErrorCode::UpstreamTimeout => "upstream request timed out",
+        _ => "request timed out",
+    };
     response.extensions_mut().insert(ResponseError {
         code: code.as_str(),
-        message: MESSAGE.to_owned(),
+        message: log_message.to_owned(),
     });
     response
 }
