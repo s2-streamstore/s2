@@ -18,9 +18,11 @@ use crate::{
 
 /// RFC 8305 §5 recommended Connection Attempt Delay between staggered address attempts.
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
-/// RFC 8305 §5 minimum Connection Attempt Delay floor when scaling for short timeouts.
+/// RFC 8305 §5 minimum Connection Attempt Delay floor.
 const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
-const MAX_CONNECT_ADDRS: usize = 32;
+/// Maximum concurrent in-flight connection attempts; remaining candidates stay queued until a slot
+/// frees up so reachable addresses beyond the concurrency cap are never dropped.
+const MAX_CONCURRENT_CONNECTS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DialError {
@@ -40,7 +42,7 @@ pub(crate) enum DialError {
 
 pub(crate) async fn http(uri: Uri, connection_timeout: Duration) -> Result<TcpStream, DialError> {
     let (host, port) = parse_uri_host_port(&uri, &Scheme::HTTP)?;
-    connect_tcp(host, port, connection_timeout).await
+    dial_host(host, port, connection_timeout, connect_tcp_addr).await
 }
 
 pub(crate) fn tls_connector(tls: &TlsConfig) -> io::Result<tokio_rustls::TlsConnector> {
@@ -57,10 +59,35 @@ pub(crate) async fn https(
     let server_name = rustls::pki_types::ServerName::try_from(host)
         .map_err(DialError::InvalidServerName)?
         .to_owned();
-    let tcp = connect_tcp(host, port, connection_timeout).await?;
+    // Race TCP + TLS together so a fast-TCP-accepting peer that stalls in TLS cannot discard a
+    // slower healthy HTTPS candidate.
+    dial_host(host, port, connection_timeout, move |addr| {
+        connect_https_addr(tls.clone(), server_name.clone(), addr)
+    })
+    .await
+}
+
+async fn connect_tcp_addr(addr: SocketAddr) -> Result<TcpStream, DialError> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .inspect_err(|err| tracing::debug!(%addr, %err, "tcp connect attempt failed"))
+        .map_err(DialError::TcpConnect)?;
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::debug!(%err, "failed to set TCP_NODELAY");
+    }
+    Ok(stream)
+}
+
+async fn connect_https_addr(
+    tls: tokio_rustls::TlsConnector,
+    server_name: rustls::pki_types::ServerName<'static>,
+    addr: SocketAddr,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, DialError> {
+    let tcp = connect_tcp_addr(addr).await?;
     let stream = tls
         .connect(server_name, tcp)
         .await
+        .inspect_err(|err| tracing::debug!(%addr, %err, "tls handshake attempt failed"))
         .map_err(DialError::TlsHandshake)?;
     // RFC 9113 §3.3 requires HTTP/2 over TLS to be negotiated via ALPN (`h2`). Checking here
     // rejects non-ALPN peers as a definite pre-send connect error instead of letting `h2` send
@@ -150,12 +177,14 @@ fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-async fn next_ready<Fut: Future>(in_flight: &mut Vec<Pin<Box<Fut>>>) -> Fut::Output {
+async fn next_ready<Fut: Future>(
+    in_flight: &mut Vec<(usize, Pin<Box<Fut>>)>,
+) -> (usize, Fut::Output) {
     std::future::poll_fn(|cx| {
         for i in 0..in_flight.len() {
-            if let Poll::Ready(res) = in_flight[i].as_mut().poll(cx) {
-                in_flight.swap_remove(i);
-                return Poll::Ready(res);
+            if let Poll::Ready(res) = in_flight[i].1.as_mut().poll(cx) {
+                let (id, _) = in_flight.swap_remove(i);
+                return Poll::Ready((id, res));
             }
         }
         Poll::Pending
@@ -163,87 +192,141 @@ async fn next_ready<Fut: Future>(in_flight: &mut Vec<Pin<Box<Fut>>>) -> Fut::Out
     .await
 }
 
-/// Race TCP connection attempts using RFC 8305 Happy Eyeballs staggering.
+trait ConnectError: Sized {
+    /// Returns `true` when `self` represents a deeper dial-stage failure than `other` (e.g. a TLS
+    /// handshake error on a reachable IP should supersede an earlier TCP refusal on another
+    /// family).
+    fn supersedes(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+impl ConnectError for DialError {
+    fn supersedes(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::TlsHandshake(_), Self::TcpConnect(_)))
+    }
+}
+
+#[cfg(test)]
+impl ConnectError for io::Error {}
+
+/// Race connection attempts using RFC 8305 Happy Eyeballs staggering.
 ///
-/// Launches the first address immediately, starts the next interleaved address either immediately
-/// upon a failure or after `stagger_delay`, returns the first established stream, and drops all
-/// remaining in-flight attempts.
-async fn race_connect<T, F, Fut>(
+/// Launches the first interleaved address immediately, caps concurrent in-flight attempts at
+/// [`MAX_CONCURRENT_CONNECTS`], advances after `stagger_delay` (or earlier when `in_flight` empties
+/// or the most recently launched attempt fails, honoring [`MIN_ATTEMPT_DELAY`] while older attempts
+/// remain pending), returns the first established stream, and drops all remaining in-flight
+/// attempts.
+async fn race_connect<T, E, F, Fut>(
     addrs: Vec<SocketAddr>,
     stagger_delay: Duration,
     mut dial: F,
-) -> Result<T, io::Error>
+) -> Result<T, E>
 where
+    E: ConnectError,
     F: FnMut(SocketAddr) -> Fut,
-    Fut: Future<Output = Result<T, io::Error>>,
+    Fut: Future<Output = Result<T, E>>,
 {
-    let mut addrs = interleave_addrs(addrs);
-    addrs.truncate(MAX_CONNECT_ADDRS);
-    let mut addrs = addrs.into_iter();
-    let Some(first_addr) = addrs.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no addresses to connect to",
-        ));
-    };
+    let mut addrs = interleave_addrs(addrs).into_iter();
+    let first_addr = addrs
+        .next()
+        .expect("race_connect requires at least one address");
 
     if addrs.len() == 0 {
         return dial(first_addr).await;
     }
 
-    let mut in_flight: Vec<Pin<Box<Fut>>> = Vec::with_capacity(2);
-    in_flight.push(Box::pin(dial(first_addr)));
+    let min_gap = stagger_delay.min(MIN_ATTEMPT_DELAY);
+    let mut in_flight: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(2);
+    let mut next_id = 1usize;
+    let mut latest_id = 0usize;
+    let mut last_started = Instant::now();
+    in_flight.push((0, Box::pin(dial(first_addr))));
 
-    let mut first_err: Option<io::Error> = None;
-    let mut stagger = pin!(tokio::time::sleep(stagger_delay));
+    let mut best_err: Option<E> = None;
+    let mut stagger = pin!(tokio::time::sleep_until(last_started + stagger_delay));
 
     loop {
-        tokio::select! {
+        let can_launch = addrs.len() > 0 && in_flight.len() < MAX_CONCURRENT_CONNECTS;
+        let launch_now = tokio::select! {
             biased;
-            res = next_ready(&mut in_flight) => match res {
+            (id, res) = next_ready(&mut in_flight) => match res {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
-                    first_err.get_or_insert(err);
+                    match &mut best_err {
+                        None => best_err = Some(err),
+                        Some(prev) if err.supersedes(prev) => *prev = err,
+                        Some(_) => {}
+                    }
+                    if addrs.len() == 0 {
+                        if in_flight.is_empty() {
+                            return Err(best_err.expect("at least one connect attempt failed"));
+                        }
+                        false
+                    } else if in_flight.is_empty() {
+                        true
+                    } else if id == latest_id {
+                        let earliest = last_started + min_gap;
+                        if Instant::now() >= earliest {
+                            true
+                        } else {
+                            stagger.as_mut().reset(earliest);
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 }
             },
-            () = &mut stagger, if addrs.len() > 0 => {}
-        }
+            () = &mut stagger, if can_launch => true,
+        };
 
-        if let Some(next_addr) = addrs.next() {
-            in_flight.push(Box::pin(dial(next_addr)));
+        if launch_now && let Some(next_addr) = addrs.next() {
+            let id = next_id;
+            next_id += 1;
+            latest_id = id;
+            last_started = Instant::now();
+            in_flight.push((id, Box::pin(dial(next_addr))));
             if addrs.len() > 0 {
-                stagger.as_mut().reset(Instant::now() + stagger_delay);
+                stagger.as_mut().reset(last_started + stagger_delay);
             }
-        } else if in_flight.is_empty() {
-            return Err(first_err.expect("at least one connect attempt failed"));
         }
     }
 }
 
-/// Pace staggered attempts so even the last candidate address is tried within `connection_timeout`.
-fn attempt_delay(connection_timeout: Duration, addr_count: usize) -> Duration {
-    (connection_timeout / addr_count.clamp(1, MAX_CONNECT_ADDRS) as u32)
+/// Pace staggered attempts from the remaining connection timeout budget after DNS resolution.
+fn attempt_delay(remaining_timeout: Duration, addr_count: usize) -> Duration {
+    (remaining_timeout / addr_count.clamp(1, u32::MAX as usize) as u32)
         .clamp(MIN_ATTEMPT_DELAY, HAPPY_EYEBALLS_DELAY)
 }
 
-async fn connect_tcp(
+async fn dial_addrs<T, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    deadline: Instant,
+    dial: F,
+) -> Result<T, DialError>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, DialError>>,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let delay = attempt_delay(remaining, addrs.len());
+    race_connect(addrs, delay, dial).await
+}
+
+async fn dial_host<T, F, Fut>(
     host: &str,
     port: u16,
     connection_timeout: Duration,
-) -> Result<TcpStream, DialError> {
+    dial: F,
+) -> Result<T, DialError>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, DialError>>,
+{
+    let deadline = Instant::now() + connection_timeout;
     let addrs = resolve_host(host, port).await?;
-    let delay = attempt_delay(connection_timeout, addrs.len());
-    let stream = race_connect(addrs, delay, |addr| async move {
-        TcpStream::connect(addr)
-            .await
-            .inspect_err(|err| tracing::debug!(%addr, %err, "tcp connect attempt failed"))
-    })
-    .await
-    .map_err(DialError::TcpConnect)?;
-    if let Err(err) = stream.set_nodelay(true) {
-        tracing::debug!(%err, "failed to set TCP_NODELAY");
-    }
-    Ok(stream)
+    dial_addrs(addrs, deadline, dial).await
 }
 
 fn build_tls_client_config(tls: &TlsConfig) -> io::Result<rustls::ClientConfig> {
@@ -720,26 +803,27 @@ mod tests {
             }
         }
 
-        let winner = race_connect(vec![v6_1, v6_2, v4], HAPPY_EYEBALLS_DELAY, {
-            let started = started.clone();
-            let v6_dropped = v6_dropped.clone();
-            move |addr| {
-                started.lock().unwrap().push((addr, Instant::now()));
+        let winner =
+            race_connect::<_, io::Error, _, _>(vec![v6_1, v6_2, v4], HAPPY_EYEBALLS_DELAY, {
+                let started = started.clone();
                 let v6_dropped = v6_dropped.clone();
-                async move {
-                    if addr.is_ipv6() {
-                        let _drop_guard = DropFlag(v6_dropped);
-                        std::future::pending::<()>().await;
-                        unreachable!()
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        Ok(addr)
+                move |addr| {
+                    started.lock().unwrap().push((addr, Instant::now()));
+                    let v6_dropped = v6_dropped.clone();
+                    async move {
+                        if addr.is_ipv6() {
+                            let _drop_guard = DropFlag(v6_dropped);
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            Ok(addr)
+                        }
                     }
                 }
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
 
         assert_eq!(winner, v4);
         assert!(
@@ -788,11 +872,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn race_connect_returns_first_error_and_caps_attempts() {
+    async fn race_connect_returns_first_error_and_caps_concurrency_without_dropping_addrs() {
         let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
 
-        let err = race_connect::<SocketAddr, _, _>(
+        let err = race_connect::<SocketAddr, io::Error, _, _>(
             vec![v6, v4],
             HAPPY_EYEBALLS_DELAY,
             |addr| async move {
@@ -814,21 +898,178 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert!(err.to_string().contains("first failure"));
 
-        let addrs: Vec<SocketAddr> = (0..MAX_CONNECT_ADDRS + 4)
+        // 1. Reachable address beyond MAX_CONCURRENT_CONNECTS is still reached when earlier
+        //    addresses fail.
+        let addrs: Vec<SocketAddr> = (0..MAX_CONCURRENT_CONNECTS + 8)
             .map(|i| SocketAddr::from((Ipv4Addr::new(10, 0, 0, i as u8), 443)))
             .collect();
+        let last_addr = *addrs.last().unwrap();
         let attempted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let err = race_connect::<SocketAddr, _, _>(addrs, HAPPY_EYEBALLS_DELAY, {
-            let attempted = attempted.clone();
-            move |_| {
-                attempted.fetch_add(1, Ordering::SeqCst);
-                async { Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")) }
+        let winner =
+            race_connect::<SocketAddr, io::Error, _, _>(addrs.clone(), HAPPY_EYEBALLS_DELAY, {
+                let attempted = attempted.clone();
+                move |addr| {
+                    attempted.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if addr == last_addr {
+                            Ok(addr)
+                        } else {
+                            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(winner, last_addr);
+        assert_eq!(
+            attempted.load(Ordering::SeqCst),
+            MAX_CONCURRENT_CONNECTS + 8
+        );
+
+        // 2. Concurrent in-flight attempts never exceed MAX_CONCURRENT_CONNECTS, and freeing a slot
+        //    admits the queued 33rd candidate.
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let first_addr = addrs[0];
+        let queued_addr = addrs[MAX_CONCURRENT_CONNECTS];
+        let winner = race_connect::<SocketAddr, io::Error, _, _>(addrs, HAPPY_EYEBALLS_DELAY, {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            move |addr| {
+                let active = active.clone();
+                let max_active = max_active.clone();
+                async move {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(cur, Ordering::SeqCst);
+                    let _guard = ActiveGuard(active);
+                    if addr == first_addr {
+                        tokio::time::sleep(
+                            HAPPY_EYEBALLS_DELAY * (MAX_CONCURRENT_CONNECTS as u32 + 2),
+                        )
+                        .await;
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "slot freed"))
+                    } else if addr == queued_addr {
+                        Ok(addr)
+                    } else {
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                }
             }
         })
         .await
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
-        assert_eq!(attempted.load(Ordering::SeqCst), MAX_CONNECT_ADDRS);
+        .unwrap();
+        assert_eq!(winner, queued_addr);
+        assert_eq!(max_active.load(Ordering::SeqCst), MAX_CONCURRENT_CONNECTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_connect_preserves_stagger_on_older_failure_and_min_delay_on_latest_failure() {
+        let a = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 443));
+        let b = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 443));
+        let c = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 3), 443));
+
+        // 1. Older attempt A (0 ms) fails at 251 ms right after B started at 250 ms; C must wait
+        //    for B's 250 ms stagger window (500 ms) rather than launching 1 ms after B.
+        let started = Arc::new(Mutex::new(Vec::<(SocketAddr, Instant)>::new()));
+        let t0 = Instant::now();
+        let winner =
+            race_connect::<SocketAddr, io::Error, _, _>(vec![a, b, c], HAPPY_EYEBALLS_DELAY, {
+                let started = started.clone();
+                move |addr| {
+                    started.lock().unwrap().push((addr, Instant::now()));
+                    async move {
+                        if addr == a {
+                            tokio::time::sleep(Duration::from_millis(251)).await;
+                            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "late A"))
+                        } else if addr == b {
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        } else {
+                            Ok(addr)
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(winner, c);
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec![
+                (a, t0),
+                (b, t0 + HAPPY_EYEBALLS_DELAY),
+                (c, t0 + HAPPY_EYEBALLS_DELAY * 2),
+            ]
+        );
+
+        // 2. Latest attempt B (250 ms) fails at 251 ms while older A is stalled; C launches after
+        //    MIN_ATTEMPT_DELAY (260 ms), respecting RFC 8305's 10 ms floor without waiting 250 ms.
+        let started = Arc::new(Mutex::new(Vec::<(SocketAddr, Instant)>::new()));
+        let t0 = Instant::now();
+        let winner =
+            race_connect::<SocketAddr, io::Error, _, _>(vec![a, b, c], HAPPY_EYEBALLS_DELAY, {
+                let started = started.clone();
+                move |addr| {
+                    started.lock().unwrap().push((addr, Instant::now()));
+                    async move {
+                        if addr == a {
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        } else if addr == b {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "fast B"))
+                        } else {
+                            Ok(addr)
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(winner, c);
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec![
+                (a, t0),
+                (b, t0 + HAPPY_EYEBALLS_DELAY),
+                (c, t0 + HAPPY_EYEBALLS_DELAY + MIN_ATTEMPT_DELAY),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_dns_paces_stagger_from_remaining_timeout() {
+        for (timeout_ms, dns_ms, n) in [(500, 200, 3u8), (100, 60, 2), (3000, 1800, 6)] {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            // Simulate DNS lookup consuming part of `connection_timeout`.
+            tokio::time::sleep(Duration::from_millis(dns_ms)).await;
+
+            let addrs: Vec<_> = (1..=n)
+                .map(|i| SocketAddr::from((Ipv4Addr::new(10, 0, 0, i), 443)))
+                .collect();
+            let live = *addrs.last().unwrap();
+            let winner = tokio::time::timeout_at(
+                deadline,
+                dial_addrs(addrs, deadline, move |addr| async move {
+                    if addr != live {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(addr)
+                }),
+            )
+            .await
+            .expect("last candidate must start before overall connection_timeout deadline")
+            .unwrap();
+            assert_eq!(winner, live);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -847,7 +1088,7 @@ mod tests {
                 .collect();
             let live = *addrs.last().unwrap();
             let delay = attempt_delay(timeout, addrs.len());
-            let dial = race_connect(addrs, delay, move |addr| async move {
+            let dial = race_connect::<_, io::Error, _, _>(addrs, delay, move |addr| async move {
                 if addr != live {
                     std::future::pending::<()>().await;
                 }
@@ -1211,6 +1452,90 @@ mod tests {
         assert!(!page.has_more);
         s2.close();
         server.await.unwrap();
+    }
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[tokio::test]
+    async fn dial_https_races_tls_so_hung_tls_peer_cannot_starve_healthy_peer() {
+        let provider = test_rustls_crypto_provider();
+        let server_config = test_tls_server_config(provider.clone(), vec![b"h2".to_vec()]);
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let mut store = rustls::RootCertStore::empty();
+        store
+            .add(rustls::pki_types::CertificateDer::from(
+                TEST_CA_A_CERT_DER.to_vec(),
+            ))
+            .unwrap();
+        let tls = tls_connector(
+            &TlsConfig::new()
+                .with_crypto_provider(provider)
+                .with_root_cert_store(store),
+        )
+        .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1")
+            .unwrap()
+            .to_owned();
+
+        // 1. Primary accepts TCP immediately then hangs in TLS; staggered healthy secondary wins.
+        let hung_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_addr = hung_listener.local_addr().unwrap();
+        let hung_task = tokio::spawn(async move {
+            let (_tcp, _) = hung_listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let healthy_task = tokio::spawn({
+            let acceptor = acceptor.clone();
+            async move {
+                let (tcp, _) = healthy_listener.accept().await.unwrap();
+                let _tls = acceptor.accept(tcp).await.unwrap();
+            }
+        });
+
+        let stream = race_connect(vec![hung_addr, healthy_addr], Duration::from_millis(20), {
+            let tls = tls.clone();
+            let server_name = server_name.clone();
+            move |addr| connect_https_addr(tls.clone(), server_name.clone(), addr)
+        })
+        .await
+        .expect("healthy secondary must win when primary stalls in TLS");
+        assert_eq!(stream.get_ref().0.peer_addr().unwrap(), healthy_addr);
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        drop(stream);
+        healthy_task.await.unwrap();
+        hung_task.abort();
+
+        // 2. Slower healthy primary (completes TLS after stagger) is NOT discarded when a secondary
+        //    accepts TCP faster at 20 ms and then stalls in TLS.
+        let slow_healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_healthy_addr = slow_healthy_listener.local_addr().unwrap();
+        let slow_healthy_task = tokio::spawn(async move {
+            let (tcp, _) = slow_healthy_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _tls = acceptor.accept(tcp).await.unwrap();
+        });
+
+        let hung_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_addr = hung_listener.local_addr().unwrap();
+        let hung_task = tokio::spawn(async move {
+            let (_tcp, _) = hung_listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let stream = race_connect(
+            vec![slow_healthy_addr, hung_addr],
+            Duration::from_millis(20),
+            move |addr| connect_https_addr(tls.clone(), server_name.clone(), addr),
+        )
+        .await
+        .expect("slow healthy primary must survive a fast-TCP / hung-TLS secondary");
+        assert_eq!(stream.get_ref().0.peer_addr().unwrap(), slow_healthy_addr);
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        drop(stream);
+        slow_healthy_task.await.unwrap();
+        hung_task.abort();
     }
 
     #[cfg(all(
