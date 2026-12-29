@@ -290,11 +290,15 @@ pub(crate) async fn trace_request(request: Request<Body>, next: Next) -> Respons
         } else {
             (None, None, None)
         };
+        let uri = request
+            .uri()
+            .path_and_query()
+            .map_or_else(|| request.uri().path(), http::uri::PathAndQuery::as_str);
         let span = tracing::info_span!(
             "request",
             id = request_id,
             method = %request.method(),
-            uri = %request.uri(),
+            uri = field::display(uri),
             version = ?request.version(),
             basin,
             mode = mode.map(|m| field::display(m.as_str())),
@@ -862,7 +866,7 @@ mod tests {
                 &app,
                 Request::builder()
                     .method("POST")
-                    .uri(format!("/v1/streams/{stream}/records"))
+                    .uri(format!("http://127.0.0.1:8080/v1/streams/{stream}/records"))
                     .header(BASIN_HEADER.as_str(), basin.as_ref())
                     .header(header::CONTENT_TYPE, "s2s/proto")
                     .body(Body::from_stream(rx))
@@ -876,6 +880,10 @@ mod tests {
             assert_eq!(info.len(), 1);
             assert_eq!(info[0].message, "session started");
             assert_eq!(info[0].fields["status"], "200");
+            assert_eq!(
+                info[0].span_fields["uri"],
+                format!("/v1/streams/{stream}/records")
+            );
             assert_eq!(info[0].span_fields["basin"], basin.as_ref());
             assert_eq!(info[0].span_fields["mode"], "session");
             assert_eq!(info[0].span_fields["protocol"], "s2s");
