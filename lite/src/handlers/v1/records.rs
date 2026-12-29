@@ -512,7 +512,7 @@ mod tests {
     };
     use bytes::{Bytes, BytesMut};
     use bytesize::ByteSize;
-    use futures::TryStreamExt as _;
+    use futures::{StreamExt as _, TryStreamExt as _};
     use prost::Message as _;
     use s2_api::v1::{
         config::STREAM_CONFIG_HEADER,
@@ -2608,5 +2608,102 @@ mod tests {
             .collect();
         assert_eq!(seq_nums, vec![0, 1]);
         assert_eq!(merged.tail, emit_trailing_heartbeat.then_some(final_tail));
+    }
+
+    #[tokio::test]
+    async fn s2s_append_session_times_out_incomplete_frame_with_request_timeout() {
+        let (app, _backend, basin, stream) = setup_app_with_config(
+            "append-s2s-frame-timeout",
+            BasinConfig::default(),
+            OptionalStreamConfig::default(),
+        )
+        .await;
+
+        let first_frame =
+            SessionMessage::regular(s2s::CompressionAlgorithm::None, &append_record_input(b"ok"))
+                .expect("encode frame")
+                .encode();
+
+        let body_stream = futures::stream::iter([
+            Ok::<_, std::io::Error>(first_frame),
+            Ok(Bytes::from_static(&[0, 0, 5, 0])),
+        ])
+        .chain(futures::stream::pending());
+
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "s2s/proto")
+                .extension(s2_api::v1::stream::extract::S2sFrameReadTimeout::new(
+                    Duration::from_millis(50),
+                ))
+                .body(Body::from_stream(body_stream))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            tokio::time::timeout(Duration::from_secs(5), response_bytes(response, "s2s body"))
+                .await
+                .expect("timed out partial frame should terminate response");
+        let frames = decode_all_frames(body);
+        assert_eq!(frames.len(), 2, "expected ack frame + terminal timeout");
+
+        let SessionMessage::Regular(ack) = frames[0].clone() else {
+            panic!("expected regular ack frame");
+        };
+        let ack = ack
+            .try_into_proto::<proto::AppendAck>()
+            .expect("decode append ack");
+        assert_eq!(ack.start.as_ref().map(|pos| pos.seq_num), Some(0));
+        assert_eq!(ack.end.as_ref().map(|pos| pos.seq_num), Some(1));
+
+        let SessionMessage::Terminal(term) = frames[1].clone() else {
+            panic!("expected terminal timeout frame");
+        };
+        assert_eq!(term.status, StatusCode::REQUEST_TIMEOUT.as_u16());
+        let info: serde_json::Value =
+            serde_json::from_slice(&term.body).expect("parse terminal error body");
+        assert_eq!(info["code"], "request_timeout");
+        assert_eq!(
+            info["message"],
+            "S2S frame read timed out with 4 buffered bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2s_append_session_truncated_eof_returns_bad_frame() {
+        let (app, _backend, basin, stream) = setup_app_with_config(
+            "append-s2s-truncated-eof",
+            BasinConfig::default(),
+            OptionalStreamConfig::default(),
+        )
+        .await;
+
+        let response = send(
+            &app,
+            request_builder("POST", format!("/v1/streams/{stream}/records"), &basin)
+                .header(header::CONTENT_TYPE, "s2s/proto")
+                .body(Body::from(Bytes::from_static(&[0, 0, 5, 0])))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            tokio::time::timeout(Duration::from_secs(5), response_bytes(response, "s2s body"))
+                .await
+                .expect("truncated EOF should terminate response");
+        let frames = decode_all_frames(body);
+        assert_eq!(frames.len(), 1, "expected terminal bad_frame");
+
+        let SessionMessage::Terminal(term) = frames[0].clone() else {
+            panic!("expected terminal frame");
+        };
+        assert_eq!(term.status, StatusCode::BAD_REQUEST.as_u16());
+        let info: serde_json::Value =
+            serde_json::from_slice(&term.body).expect("parse terminal error body");
+        assert_eq!(info["code"], "bad_frame");
     }
 }
