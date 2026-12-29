@@ -1074,6 +1074,17 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
         }
 
         Command::Bench(args) => {
+            // Validate combined benchmark deadlines before printing or creating a temporary stream.
+            let now = tokio::time::Instant::now();
+            let warmup_end = now.checked_add(*args.warmup).ok_or_else(|| {
+                CliError::InvalidArgs(miette::miette!("--warmup duration is too large"))
+            })?;
+            if warmup_end.checked_add(*args.duration).is_none() {
+                return Err(CliError::InvalidArgs(miette::miette!(
+                    "--warmup + --duration is too large"
+                )));
+            }
+
             let basin_name = args.basin.0.clone();
             let stream_name: StreamName = format!("bench/{}", uuid::Uuid::new_v4())
                 .parse()
@@ -1089,11 +1100,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
             let mut stream_config = SdkStreamConfig::new()
                 .with_retention_policy(RetentionPolicy::AgeSecs(3600))
                 .with_delete_on_empty(DeleteOnEmptyConfig::new().with_min_age_secs(60))
-                .with_timestamping(
-                    TimestampingConfig::new()
-                        .with_mode(TimestampingMode::ClientRequire)
-                        .with_uncapped(true),
-                );
+                .with_timestamping(TimestampingConfig::new().with_mode(TimestampingMode::Arrival));
             if let Some(storage_class) = args.storage_class {
                 stream_config = stream_config.with_storage_class(storage_class);
             }
@@ -1116,13 +1123,24 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 || bench::default_linger(args.target_mibps, args.record_size),
                 Into::into,
             );
-            eprintln!(
-                "Running for {} targeting {} MiB/s with {} byte records and {} linger, Ctrl+C to end early",
-                args.duration,
-                args.target_mibps,
-                args.record_size,
-                humantime::format_duration(linger),
-            );
+            if args.warmup.is_zero() {
+                eprintln!(
+                    "Running for {} targeting {} MiB/s with {} byte records and {} linger, Ctrl+C to end early",
+                    args.duration,
+                    args.target_mibps,
+                    args.record_size,
+                    humantime::format_duration(linger),
+                );
+            } else {
+                eprintln!(
+                    "Running for {} (+ {} warmup) targeting {} MiB/s with {} byte records and {} linger, Ctrl+C to end early",
+                    args.duration,
+                    args.warmup,
+                    args.target_mibps,
+                    args.record_size,
+                    humantime::format_duration(linger),
+                );
+            }
 
             let bench_result = bench::run(
                 basin.stream(stream_name.clone()),
@@ -1130,6 +1148,7 @@ async fn run(cli: Cli) -> Result<RunOutcome, CliError> {
                 args.target_mibps,
                 linger,
                 *args.duration,
+                *args.warmup,
                 *args.catchup_delay,
             )
             .await;
@@ -1486,10 +1505,10 @@ type PlatformInterrupt = tokio::signal::windows::CtrlC;
 
 /// Persistent Ctrl+C / SIGINT listener that does not drop pending signals across `select!` polls
 /// and supports distinguishing the first (graceful) interrupt from a second (forced) interrupt.
-struct InterruptSignal(Option<PlatformInterrupt>);
+pub(crate) struct InterruptSignal(Option<PlatformInterrupt>);
 
 impl InterruptSignal {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         #[cfg(unix)]
         let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
         #[cfg(windows)]
@@ -1497,7 +1516,7 @@ impl InterruptSignal {
         Self(signal)
     }
 
-    async fn recv(&mut self) {
+    pub(crate) async fn recv(&mut self) {
         if let Some(signal) = self.0.as_mut()
             && signal.recv().await.is_some()
         {

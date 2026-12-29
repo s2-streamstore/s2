@@ -1399,13 +1399,21 @@ pub struct BenchArgs {
     #[arg(short = 'd', long, default_value = "60s")]
     pub duration: humantime::Duration,
 
+    /// Initial warmup duration before recording latency statistics (runs in addition to
+    /// `--duration`; throughput reflects the full run).
+    #[arg(long, default_value = "0s")]
+    pub warmup: humantime::Duration,
+
     /// Delay before starting the catchup read.
     #[arg(short = 'w', long, default_value = "20s")]
     pub catchup_delay: humantime::Duration,
 
-    /// How long to wait for more records before sending a batch. Ack and end-to-end latencies
-    /// include it. Defaults to none when the target is at most 200 records per second, and
-    /// otherwise to 5ms, since S2 throttles a stream past 200 batches per second.
+    /// How long to wait for more records before sending a batch. Total ack and end-to-end
+    /// latencies measure from record submission (excluding permit-reserve backpressure) and
+    /// include linger; wire latencies measure from the winning transport send to acknowledgement
+    /// or read delivery (including server durability, excluding earlier retries). Defaults to none
+    /// when the target is at most 200 records per second, and otherwise to 5ms, since S2 throttles
+    /// a stream past 200 batches per second.
     #[arg(long)]
     pub linger: Option<humantime::Duration>,
 }

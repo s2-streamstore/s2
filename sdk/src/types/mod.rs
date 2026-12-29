@@ -9,6 +9,7 @@ mod records;
 mod resources;
 #[cfg(test)]
 mod tests;
+mod timing;
 
 /// Contiguous byte buffer.
 pub use bytes::Bytes;
@@ -63,9 +64,30 @@ pub use s2_common::network_policy::VpcEndpointId;
 /// `"."` or `".."`, and must not contain NUL bytes.
 pub use s2_common::stream::StreamName;
 
-pub(crate) use self::config::AccessToken;
-pub use self::{access::*, config::*, metrics::*, network_policy::*, records::*, resources::*};
+pub use self::{
+    access::*, config::*, metrics::*, network_policy::*, records::*, resources::*, timing::*,
+};
+pub(crate) use self::{
+    config::AccessToken,
+    timing::{AppendTimer, OnReadCallback, invoke_on_read},
+};
 use crate::error::ValidationError;
+
+/// Run a user callback and isolate both unwinding panics and panic payloads whose `Drop` itself
+/// panics (`T11`, `A10`, `R11`). Returns `true` if the callback panicked.
+pub(crate) fn run_callback_isolated(f: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => false,
+        Err(payload) => {
+            if let Err(nested) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(nested);
+            }
+            true
+        }
+    }
+}
 
 /// Record count and metered byte limits for a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

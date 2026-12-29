@@ -137,6 +137,7 @@ s2 bench --linger action=Set
 s2 bench --record-size,-b action=Set default=["8192"]
 s2 bench --storage-class,-c action=Set
 s2 bench --target-mibps,-t action=Set default=["1"]
+s2 bench --warmup action=Set default=["0s"]
 s2 check-tail
 s2 check-tail <uri> index=1 action=Set required
 s2 config subcommand-required

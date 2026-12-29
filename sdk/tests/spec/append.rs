@@ -1801,7 +1801,7 @@ async fn spec_e2_early_unary_error_during_partial_upload_preserves_error_body() 
     assert_eq!(server.connection_count(), 1);
 }
 
-// spec: r1 E2, E4e, T10
+// spec: r1 A1, E2, E4e, T10
 #[tokio::test]
 async fn spec_t10_early_complete_unary_resets_unfinished_upload() {
     for is_error in [true, false] {
@@ -1823,9 +1823,11 @@ async fn spec_t10_early_complete_unary_resets_unfinished_upload() {
                 "{err:?}"
             );
         } else {
+            // A1: an early 200 before any body DATA was handed off fails with ProtocolError, and
+            // T10 must still reset the unfinished upload stream so no DATA leaks.
             send_proto(req.respond, proto_append_ack(0, 1));
-            let ack = post_task.await.unwrap().unwrap();
-            assert_eq!((ack.start.seq_num, ack.end.seq_num), (0, 1));
+            let err = post_task.await.unwrap().unwrap_err();
+            assert!(matches!(err, AppendError::Protocol(_)), "{err:?}");
         }
 
         let leaked = drain_until_cancel(
@@ -1838,6 +1840,34 @@ async fn spec_t10_early_complete_unary_resets_unfinished_upload() {
             "is_error={is_error}: no DATA may leak after return"
         );
     }
+
+    // Partial-upload early 200 (first chunk handed off, rest still flow-controlled): succeeds
+    // under A1 while T10 still resets the unfinished remainder.
+    let mut srv = ScriptedServer::with_initial_window(128).await;
+    let stream = srv.stream(no_retry_config());
+    stream.check_tail().await.unwrap();
+
+    let post_task = tokio::spawn({
+        let stream = stream.clone();
+        async move { stream.append(sized_append_input(1024)).await }
+    });
+    let mut req = srv.next_request().await;
+    let first = req
+        .body
+        .data()
+        .await
+        .expect("initial flow-controlled chunk")
+        .expect("valid data frame");
+    assert!(!first.is_empty() && first.len() <= 128);
+    send_proto(req.respond, proto_append_ack(0, 1));
+    let ack = post_task.await.unwrap().unwrap();
+    assert_eq!((ack.start.seq_num, ack.end.seq_num), (0, 1));
+    let leaked = drain_until_cancel(
+        &mut req.body,
+        "T10: partial-upload early 200 must reset unfinished remainder",
+    )
+    .await;
+    assert_eq!(leaked, 0, "no further DATA may leak after early 200 return");
 }
 
 // spec: r1 T6a, T10

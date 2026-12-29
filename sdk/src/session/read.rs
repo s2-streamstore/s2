@@ -25,7 +25,8 @@ use crate::{
     session::StreamHeaders,
     timer::ReusableSleep,
     types::{
-        BasinName, ReadBatch, ReadInput, RetryEvent, SequencedRecord, StreamName, StreamPosition,
+        BasinName, OnReadCallback, ReadBatch, ReadInput, ReadTimingEvent, RetryEvent,
+        SequencedRecord, StreamName, StreamPosition, invoke_on_read,
     },
 };
 
@@ -148,6 +149,9 @@ struct DecodedBatch {
     /// Whether remaining `count` or `bytes` reached `0` (`R10c`), locking in clean close (`R9a`)
     /// once the batch's final record is delivered.
     close_clean: bool,
+    /// Present only when `on_read` timing is enabled on the session (`R11`). Boxed to keep
+    /// `DecodedMessage` / `BatchPoll` compact on the disabled path.
+    timing: Option<Box<(OnReadCallback, ReadTimingEvent)>>,
 }
 
 enum DecodedMessage {
@@ -512,9 +516,22 @@ impl ReadSessionCore {
             }
         };
 
+        // Capture attempt number BEFORE `T5a` resets the retry budget (`R11`).
+        let delivery_attempt = self.retry_backoff.attempt_number();
+        let has_records = matches!(validated, ValidatedMessage::Records { .. });
+        let on_read = if has_records {
+            self.active_mut()
+                .client
+                .base()
+                .timing_config()
+                .on_read_callback()
+        } else {
+            None
+        };
+        let received_at = on_read.as_ref().map(|_| Instant::now());
+
         // T5a: every valid message is a non-empty batch or a heartbeat carrying a tail, so it
         // counts as progress and resets the retry budget.
-        let has_records = matches!(validated, ValidatedMessage::Records { .. });
         if let DriverPhase::Active(attempt) = &mut self.active_mut().phase {
             attempt.heartbeat_deadline = None;
             attempt.made_progress = true;
@@ -545,9 +562,25 @@ impl ReadSessionCore {
                 if let Some(count) = self.end.count.as_mut() {
                     *count = count.saturating_sub(batch.records.len() as u64);
                 }
+                let metered_bytes = (self.end.bytes.is_some() || received_at.is_some())
+                    .then(|| batch.metered_bytes());
                 if let Some(bytes) = self.end.bytes.as_mut() {
-                    *bytes = bytes.saturating_sub(batch.metered_bytes() as u64);
+                    *bytes = bytes.saturating_sub(metered_bytes.expect("computed above") as u64);
                 }
+                let timing = on_read.zip(received_at).map(|(callback, received_at)| {
+                    Box::new((
+                        callback,
+                        ReadTimingEvent::from_batch(
+                            self.op_name,
+                            self.basin.clone(),
+                            self.stream.clone(),
+                            &batch,
+                            metered_bytes.expect("computed above"),
+                            delivery_attempt,
+                            received_at,
+                        ),
+                    ))
+                });
                 let close_clean = read_limits_exhausted(&self.end);
                 if close_clean {
                     // R10c / T10: stop condition met; end the underlying request (dropping
@@ -562,6 +595,7 @@ impl ReadSessionCore {
                     batch,
                     last_seq_num,
                     close_clean,
+                    timing,
                 }))
             }
         }
@@ -1064,8 +1098,8 @@ impl ReadSession {
             return Poll::Ready(None);
         }
 
-        let (mut buffered, fresh_tail) = match self.buffered.take() {
-            Some(buffered) => (buffered, None),
+        let (mut buffered, fresh_tail, timing) = match self.buffered.take() {
+            Some(buffered) => (buffered, None, None),
             None => match self.core.poll_next_batch(cx, heartbeats) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(BatchPoll::CaughtUp) => return Poll::Ready(None),
@@ -1081,6 +1115,7 @@ impl ReadSession {
                         close_clean: decoded.close_clean,
                     },
                     Some(decoded.batch.tail),
+                    decoded.timing,
                 ),
             },
         };
@@ -1097,6 +1132,10 @@ impl ReadSession {
         }
         if !buffered.is_empty() {
             self.buffered = Some(buffered);
+        }
+        if let Some(timing) = timing {
+            let (callback, event) = *timing;
+            invoke_on_read(&callback, &event);
         }
         Poll::Ready(Some(Ok(ReadEvent::Record(record))))
     }
@@ -1302,6 +1341,10 @@ impl ReadBatchSession {
                     state.on_message(decoded.batch.tail, decoded.last_seq_num + 1);
                 }) {
                     return Poll::Ready(closed.into_stream_item());
+                }
+                if let Some(timing) = decoded.timing {
+                    let (callback, event) = *timing;
+                    invoke_on_read(&callback, &event);
                 }
                 Poll::Ready(Some(Ok(ReadBatchEvent::Batch(decoded.batch))))
             }

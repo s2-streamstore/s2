@@ -53,6 +53,11 @@ HTTP/2 connection pool:
   [`RetryConfig::with_on_retry`](types::RetryConfig::with_on_retry) for structured retry
   notifications) while sharing the parent client's HTTP/2 connection pool and [`S2::close`]
   lifecycle.
+* Use `with_timing` on [`S2::with_timing`], [`S2Basin::with_timing`], or
+  [`S2Stream::with_timing`] (or [`S2Config::with_timing`]) to register opt-in monotonic timing
+  callbacks ([`TimingConfig`](types::TimingConfig),
+  [`AppendTimingEvent`](types::AppendTimingEvent), [`ReadTimingEvent`](types::ReadTimingEvent))
+  while sharing the parent client's HTTP/2 connection pool and [`S2::close`] lifecycle.
 * Use `with_access_token` on [`S2::with_access_token`], [`S2Basin::with_access_token`], or
   [`S2Stream::with_access_token`] to derive a handle authenticating with a different access
   token while sharing the parent client's HTTP/2 connection pool and [`S2::close`] lifecycle.
