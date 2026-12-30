@@ -608,6 +608,22 @@ fn account_metrics_query_repeats_token_id() {
 }
 
 #[test]
+fn export_status_query_repeats_basin() {
+    let request = api::export::ExportStatusRequest {
+        basins: vec![
+            "alpha-basin".parse().unwrap(),
+            "beta-basin".parse().unwrap(),
+        ],
+    };
+
+    let query = serde_urlencoded::to_string(&request).unwrap();
+    assert_eq!(query, "basin=alpha-basin&basin=beta-basin");
+
+    let parsed: api::export::ExportStatusRequest = serde_urlencoded::from_str(&query).unwrap();
+    assert_eq!(parsed, request);
+}
+
+#[test]
 fn config_and_encryption_key_debug_redact_secrets() {
     let config = S2Config::new("super-secret-token");
     let debug = format!("{config:?}");
@@ -1286,11 +1302,18 @@ fn open_string_enums_wire_identity_eq_hash_ord_and_canonical_parsing() {
         "week",
     );
     assert_open_enum(
+        MetricUnit::Seconds,
+        MetricUnit::Unknown("seconds".to_owned()),
+        "seconds",
+        MetricUnit::Unknown("milliseconds".to_owned()),
+        "milliseconds",
+    );
+    assert_open_enum(
         MetricUnit::Usd,
         MetricUnit::Unknown("usd".to_owned()),
         "usd",
-        MetricUnit::Unknown("seconds".to_owned()),
-        "seconds",
+        MetricUnit::Unknown("milliseconds".to_owned()),
+        "milliseconds",
     );
 }
 
@@ -1360,7 +1383,9 @@ fn non_exhaustive_request_enums_are_closed_internally() {
             | BasinMetricSet::ReadOps(_, _)
             | BasinMetricSet::ReadThroughput(_, _)
             | BasinMetricSet::AppendThroughput(_, _)
-            | BasinMetricSet::BasinOps(_, _) => {}
+            | BasinMetricSet::BasinOps(_, _)
+            | BasinMetricSet::ExportThroughput(_, _)
+            | BasinMetricSet::ExportLag(_, _) => {}
         }
         match sm {
             StreamMetricSet::Storage(_) => {}

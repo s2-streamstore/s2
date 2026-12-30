@@ -1887,7 +1887,9 @@ async fn spec_f2_f3_open_enums_tagged_unions_and_closed_request_enums() {
             | BasinMetricSet::ReadOps(_, _)
             | BasinMetricSet::ReadThroughput(_, _)
             | BasinMetricSet::AppendThroughput(_, _)
-            | BasinMetricSet::BasinOps(_, _) => {}
+            | BasinMetricSet::BasinOps(_, _)
+            | BasinMetricSet::ExportThroughput(_, _)
+            | BasinMetricSet::ExportLag(_, _) => {}
             _ => {}
         }
         if let StreamMetricSet::Storage(_) = sm {}

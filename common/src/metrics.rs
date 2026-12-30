@@ -6,6 +6,7 @@ use crate::access::AccessTokenId;
 pub enum MetricUnit {
     Bytes,
     Operations,
+    Seconds,
     Usd,
 }
 
@@ -85,6 +86,10 @@ pub enum BasinMetricSet {
     ReadOps,
     ReadThroughput,
     AppendThroughput,
+    #[doc(hidden)]
+    ExportThroughput,
+    #[doc(hidden)]
+    ExportLag,
 }
 
 pub struct BasinMetricsRequest {

@@ -246,6 +246,11 @@ pub(crate) fn basin_export_path(basin: &BasinName, name: &s2_common::export::Exp
     format!("{}/exports/{}", basin_path(basin), PercentEncoded(name))
 }
 
+#[cfg(feature = "_hidden")]
+pub(crate) fn exports_status_path() -> &'static str {
+    "/v1/exports/status"
+}
+
 pub(crate) fn stream_path(name: &StreamName) -> String {
     format!("/v1/streams/{}", PercentEncoded(name))
 }

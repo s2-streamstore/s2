@@ -193,6 +193,20 @@ pub enum BasinMetricSet {
     ///
     /// The interval defaults to [`TimeseriesInterval::Hour`] when `None`.
     BasinOps(Range<Timestamp>, Option<TimeseriesInterval>),
+    /// Returns an [`AccumulationMetric`] representing a timeseries of bytes delivered
+    /// to export destinations across the basin, with one accumulated value per interval
+    /// over the requested time range.
+    ///
+    /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
+    #[doc(hidden)]
+    ExportThroughput(Range<Timestamp>, Option<TimeseriesInterval>),
+    /// Returns [`GaugeMetric`]s representing export lag percentiles (`p50`, `p90`, `max`) in
+    /// seconds across active streams in the basin, with one observed value per interval
+    /// over the requested time range.
+    ///
+    /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
+    #[doc(hidden)]
+    ExportLag(Range<Timestamp>, Option<TimeseriesInterval>),
 }
 
 impl BasinMetricSet {
@@ -219,6 +233,14 @@ impl BasinMetricSet {
             ),
             Self::BasinOps(range, interval) => {
                 (api::metrics::BasinMetricSet::BasinOps, range, interval)
+            }
+            Self::ExportThroughput(range, interval) => (
+                api::metrics::BasinMetricSet::ExportThroughput,
+                range,
+                interval,
+            ),
+            Self::ExportLag(range, interval) => {
+                (api::metrics::BasinMetricSet::ExportLag, range, interval)
             }
         };
         let (start, end) = validate_time_range(range)?;
@@ -270,6 +292,8 @@ pub enum MetricUnit {
     Bytes,
     /// Number of operations.
     Operations,
+    /// Duration in seconds.
+    Seconds,
     /// US dollars.
     Usd,
     /// A unit this version of the SDK does not recognize, by its wire name.
@@ -283,6 +307,7 @@ impl MetricUnit {
         match self {
             Self::Bytes => "bytes",
             Self::Operations => "operations",
+            Self::Seconds => "seconds",
             Self::Usd => "usd",
             Self::Unknown(name) => name,
         }
@@ -292,6 +317,7 @@ impl MetricUnit {
         match s {
             "bytes" => Some(Self::Bytes),
             "operations" => Some(Self::Operations),
+            "seconds" => Some(Self::Seconds),
             "usd" => Some(Self::Usd),
             _ => None,
         }
@@ -305,6 +331,7 @@ impl MetricUnit {
         match value {
             api::metrics::MetricUnit::Bytes => Self::Bytes,
             api::metrics::MetricUnit::Operations => Self::Operations,
+            api::metrics::MetricUnit::Seconds => Self::Seconds,
             api::metrics::MetricUnit::Usd => Self::Usd,
         }
     }

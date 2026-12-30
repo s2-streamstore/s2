@@ -12,6 +12,10 @@ pub const MAX_ACCESS_TOKEN_ID_LEN: usize = 96;
 /// Most access tokens a single `token-activity` metrics request may look up.
 pub const MAX_TOKEN_ACTIVITY_LOOKUPS: usize = 50;
 
+/// Most basins a single export status request may query.
+#[doc(hidden)]
+pub const MAX_EXPORT_STATUS_BASINS: usize = 50;
+
 /// Record count and metered byte limits for a single batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BatchLimits {

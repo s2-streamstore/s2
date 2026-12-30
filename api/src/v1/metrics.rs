@@ -228,6 +228,10 @@ impl TryFrom<BasinMetricSetRequest> for s2_common::metrics::BasinMetricsRequest 
                     s2_common::metrics::BasinMetricSet::ReadThroughput
                 }
                 BasinMetricSet::Storage => s2_common::metrics::BasinMetricSet::Storage,
+                BasinMetricSet::ExportThroughput => {
+                    s2_common::metrics::BasinMetricSet::ExportThroughput
+                }
+                BasinMetricSet::ExportLag => s2_common::metrics::BasinMetricSet::ExportLag,
             },
             start: value.start,
             end: value.end,
@@ -242,7 +246,6 @@ impl TryFrom<BasinMetricSetRequest> for s2_common::metrics::BasinMetricsRequest 
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum BasinMetricSet {
     /// Amount of stored data, per hour, aggregated over all streams in a basin.
@@ -257,7 +260,53 @@ pub enum BasinMetricSet {
     AppendThroughput,
     /// Count of basin RPC operations, per interval.
     BasinOps,
+    /// Bytes delivered to export destinations across the basin, per interval.
+    #[doc(hidden)]
+    ExportThroughput,
+    /// Export lag percentiles (`p50`, `p90`, `max`) in seconds across active streams in the basin, per interval.
+    #[doc(hidden)]
+    ExportLag,
 }
+
+#[cfg(feature = "utoipa")]
+const _: () = {
+    // Keep pre-GA hidden metric sets out of the generated OpenAPI schema while `#[doc(hidden)]`
+    // alone does not exclude enum variants from `#[derive(utoipa::ToSchema)]`.
+    #[derive(Serialize, utoipa::ToSchema)]
+    #[serde(rename_all = "kebab-case")]
+    #[allow(dead_code)]
+    enum BasinMetricSetSchema {
+        /// Amount of stored data, per hour, aggregated over all streams in a basin.
+        Storage,
+        /// Append operations, per interval.
+        AppendOps,
+        /// Read operations, per interval.
+        ReadOps,
+        /// Read bytes, per interval.
+        ReadThroughput,
+        /// Appended bytes, per interval.
+        AppendThroughput,
+        /// Count of basin RPC operations, per interval.
+        BasinOps,
+    }
+
+    impl utoipa::PartialSchema for BasinMetricSet {
+        fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+            <BasinMetricSetSchema as utoipa::PartialSchema>::schema()
+        }
+    }
+
+    impl utoipa::ToSchema for BasinMetricSet {
+        fn schemas(
+            schemas: &mut Vec<(
+                String,
+                utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+            )>,
+        ) {
+            <BasinMetricSetSchema as utoipa::ToSchema>::schemas(schemas);
+        }
+    }
+};
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +359,7 @@ pub enum StreamMetricSet {
 pub enum MetricUnit {
     Bytes,
     Operations,
+    Seconds,
     /// US dollars, without currency conversion.
     Usd,
 }
@@ -319,6 +369,7 @@ impl From<s2_common::metrics::MetricUnit> for MetricUnit {
         match value {
             s2_common::metrics::MetricUnit::Bytes => MetricUnit::Bytes,
             s2_common::metrics::MetricUnit::Operations => MetricUnit::Operations,
+            s2_common::metrics::MetricUnit::Seconds => MetricUnit::Seconds,
             s2_common::metrics::MetricUnit::Usd => MetricUnit::Usd,
         }
     }

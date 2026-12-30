@@ -1,7 +1,7 @@
 //! Export of a basin's records to object storage owned by the customer.
 
 use jiff::Timestamp;
-pub use s2_common::export::ExportName;
+pub use s2_common::{basin::BasinName, export::ExportName};
 use serde::{Deserialize, Serialize};
 
 pub use super::MaybeKnown;
@@ -162,4 +162,218 @@ pub struct ListExportsResponse {
     pub exports: Vec<ExportInfo>,
     /// Indicates that there are more exports that match the criteria.
     pub has_more: bool,
+}
+
+/// Query parameters for batch export status across basins.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[cfg_attr(feature = "utoipa", into_params(parameter_in = Query))]
+pub struct ExportStatusRequest {
+    /// Basin names, as a repeated parameter. Between 1 and 50 basins are required.
+    #[cfg_attr(feature = "utoipa", param(rename = "basin", value_type = Vec<String>, min_items = 1, max_items = 50))]
+    pub basins: Vec<BasinName>,
+}
+
+// Hand-written because `basin` repeats, which derived query (de)serialization rejects.
+impl Serialize for ExportStatusRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(None)?;
+        for basin in &self.basins {
+            map.serialize_entry("basin", basin)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ExportStatusRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Basin,
+            #[serde(other)]
+            Other,
+        }
+
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = ExportStatusRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("export status parameters")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut basins = Vec::new();
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        Field::Basin => basins.push(map.next_value()?),
+                        Field::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ExportStatusRequest { basins })
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor)
+    }
+}
+
+/// Classification of an active export delivery error.
+#[rustfmt::skip]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportDeliveryErrorKind {
+    /// The destination refused the request (for example, invalid permissions or missing bucket).
+    Destination,
+    /// A temporary destination or network error; delivery will be retried automatically.
+    Transient,
+    /// An internal service error; delivery will be retried automatically.
+    Internal,
+}
+
+/// Active delivery error holding back export delivery for a generation.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExportDeliveryError {
+    /// Broad error classification.
+    #[cfg_attr(feature = "utoipa", schema(value_type = ExportDeliveryErrorKind))]
+    pub kind: MaybeKnown<ExportDeliveryErrorKind>,
+    /// Destination error code when `kind` is `destination`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Summary of the failure and how to resolve it.
+    pub message: String,
+    /// Earliest observed failure timestamp in the current failure window, in RFC 3339 format.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub failing_since: Timestamp,
+    /// Scheduled time of the next retry attempt, in RFC 3339 format.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub retry_at: Timestamp,
+    /// Consecutive failure count recorded for the current retry streak.
+    pub consecutive_failures: u32,
+}
+
+/// Delivery state of an export generation toward its destination.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExportDeliveryStatus {
+    /// Most recent time data was delivered to the destination, in RFC 3339 format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+    pub last_delivered_at: Option<Timestamp>,
+    /// Creation time of the oldest pending undelivered data, in RFC 3339 format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+    pub oldest_pending_at: Option<Timestamp>,
+    /// Bytes currently queued for delivery to the destination.
+    pub pending_bytes: u64,
+    /// Active delivery error, if delivery is currently failing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExportDeliveryError>,
+}
+
+/// Estimated initial historical backfill progress for an export generation.
+///
+/// Reflects historical capture progress (exact on small basins, estimated from a sample on large
+/// basins); delivery of recently captured data to the destination may still be completing.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExportBackfillStatus {
+    /// Whether initial historical backfill is estimated to be complete.
+    pub complete: bool,
+    /// Estimated fraction of eligible streams whose historical data has been captured (`0.0..=1.0`).
+    /// Always finite (`1.0` when `complete` is `true` with no eligible streams; otherwise `backfill`
+    /// is omitted when no eligible streams could be evaluated).
+    pub streams_complete_ratio: f64,
+}
+
+/// Recent sampled export lag across active streams of a capturing generation.
+///
+/// `p50_seconds` and `p90_seconds` summarize recently active streams (and are `0` when
+/// `active_streams_sampled` is `0`). `max_seconds` also incorporates pending undelivered data even
+/// after stream write activity pauses, and may conservatively bound lag during partial delivery
+/// stalls.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExportLagStatus {
+    /// Time the lag sample was recorded, in RFC 3339 format.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub sampled_at: Timestamp,
+    /// Median sampled export lag in seconds.
+    pub p50_seconds: u32,
+    /// 90th-percentile sampled export lag in seconds.
+    pub p90_seconds: u32,
+    /// Maximum sampled export lag in seconds.
+    pub max_seconds: u32,
+    /// Number of active streams included in the sample.
+    pub active_streams_sampled: u32,
+    /// Whether the sample covers every stream in the basin (`true`) or a sampled subset (`false`).
+    pub exact: bool,
+}
+
+/// Operational status of one export generation on a basin.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExportGenerationStatus {
+    /// Basin name.
+    pub basin: BasinName,
+    /// Customer-chosen export name.
+    pub export: ExportName,
+    /// Generation identifier.
+    pub generation: u64,
+    /// How far the generation has come.
+    #[cfg_attr(feature = "utoipa", schema(value_type = ExportGenerationState))]
+    pub state: MaybeKnown<ExportGenerationState>,
+    /// Whether S2 could write to the generation's destination.
+    #[cfg_attr(feature = "utoipa", schema(value_type = ExportDestinationState))]
+    pub destination_state: MaybeKnown<ExportDestinationState>,
+    /// Why the destination refused S2, when `destination_state` is `rejected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+    /// Creation time in RFC 3339 format.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub created_at: Timestamp,
+    /// Completion time in RFC 3339 format, once the generation has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+    pub finished_at: Option<Timestamp>,
+    /// Delivery state, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<ExportDeliveryStatus>,
+    /// Initial backfill progress for capturing generations, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<ExportBackfillStatus>,
+    /// Recent sampled lag across active streams for capturing generations, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag: Option<ExportLagStatus>,
+}
+
+/// Export statuses across requested basins.
+///
+/// Includes all active or stopping generations plus the most recent ended generation per export
+/// (within the 90-day retention window). Requested basins that do not exist or have no exports are
+/// omitted; any requested basin outside the caller's authorization scope causes the request to fail
+/// with `403`. Duplicate basin names count toward the 50-basin request limit and are deduplicated
+/// in the response.
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExportStatusResponse {
+    /// Statuses of matching generations, ordered by basin, export name, and generation.
+    pub generations: Vec<ExportGenerationStatus>,
 }
