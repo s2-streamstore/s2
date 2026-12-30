@@ -1,11 +1,23 @@
 [[exception]]
 crate = "zbus"
-version = "5.19.1"
-advisory = "RUSTSEC-2026-0724"
-reason = "Backports fix for D-Bus unknown header field/flag disconnect DoS to the zbus 5.x series"
+version = "5.19.2"
+advisory = "RUSTSEC-2026-0740"
+reason = "Backports fixes for D-Bus message memory exhaustion, disconnect, and panic vulnerabilities to zbus 5.x"
 
 [[exception]]
 crate = "zbus_macros"
-version = "5.19.1"
-advisory = "RUSTSEC-2026-0724"
-reason = "Companion proc-macro crate required by zbus 5.19.1"
+version = "5.19.2"
+advisory = "RUSTSEC-2026-0740"
+reason = "Companion proc-macro crate required by zbus 5.19.2"
+
+[[exception]]
+crate = "zvariant"
+version = "5.15.2"
+advisory = "RUSTSEC-2026-0741"
+reason = "Backports fixes for untrusted D-Bus container signature memory exhaustion and structure conversion panics to zvariant 5.x"
+
+[[exception]]
+crate = "zvariant_utils"
+version = "4.2.1"
+advisory = "RUSTSEC-2026-0741"
+reason = "Companion utility crate required by zvariant 5.15.2 and zbus 5.19.2"
