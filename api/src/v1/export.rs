@@ -294,8 +294,8 @@ pub struct ExportDeliveryStatus {
 
 /// Initial historical backfill progress for an export generation.
 ///
-/// Reflects historical capture progress (exact on small basins, estimated from a sample on large
-/// basins); delivery of recently captured data to the destination may still be completing.
+/// Reflects historical capture progress (exact on small basins, estimated from a subset of streams
+/// on large basins); delivery of recently captured data to the destination may still be completing.
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -303,16 +303,19 @@ pub struct ExportBackfillStatus {
     /// Time backfill progress was sampled, in RFC 3339 format.
     #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub sampled_at: Timestamp,
-    /// Whether initial historical backfill is complete (or estimated complete on large basins).
-    /// May be `false` even when `streams_complete == streams_sampled` if stream discovery is still
-    /// finishing or another observed stream still has historical data remaining.
+    /// Whether initial historical backfill is complete (when `estimated` is `true`, `complete:
+    /// true` means no unfinished streams were found in the checked subset). May be `false` even
+    /// when `streams_complete == streams_checked` if stream discovery is still finishing or
+    /// another observed stream still has historical data remaining.
     pub complete: bool,
-    /// Number of sampled eligible streams whose historical data has been captured.
+    /// Number of checked eligible streams whose historical data has been captured.
     pub streams_complete: u32,
-    /// Total eligible streams evaluated in this backfill sample.
-    pub streams_sampled: u32,
-    /// Whether the sample covers every stream in the basin (`true`) or a sampled subset (`false`).
-    pub exact: bool,
+    /// Total eligible streams checked in this backfill snapshot.
+    pub streams_checked: u32,
+    /// Whether progress is estimated from a subset of streams, as on large basins. When `false`,
+    /// every eligible stream in the basin was checked; when `true`, the counts describe only the
+    /// checked subset and `complete: true` means no unfinished streams were found.
+    pub estimated: bool,
 }
 
 /// Approximate end-to-end export lag from record ingestion to destination delivery across recently
@@ -335,16 +338,14 @@ pub struct ExportLagStatus {
     /// Omitted when `active_streams_sampled` is `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p90_seconds: Option<u32>,
-    /// Maximum sampled export lag in seconds, incorporating pending undelivered data even after
-    /// stream write activity pauses. May be omitted on large basins when complete coverage was
-    /// unavailable and no positive lag was observed.
+    /// Highest export lag observed, in seconds, incorporating pending undelivered data even after
+    /// stream write activity pauses. On large basins not every stream is checked, so the true
+    /// maximum may be higher. Omitted when no lag was observed and coverage was insufficient to
+    /// report `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_seconds: Option<u32>,
     /// Number of recently active backfilled streams included in the percentile sample.
     pub active_streams_sampled: u32,
-    /// Whether the sample covers every stream in the basin (`true`) or a sampled subset (`false`).
-    /// Describes stream coverage rather than exact per-stream delivery precision.
-    pub exact: bool,
 }
 
 /// Operational status of one export generation on a basin.
