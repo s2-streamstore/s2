@@ -51,5 +51,5 @@ Starting in `0.50.0`, `s2-sdk` was aligned with Revision 1 of the [S2 SDK Specif
 
 ## `s2-testcontainers`
 
-- Upgraded to `testcontainers 0.28`. Workspaces that also depend directly on `testcontainers 0.27` must bump to `0.28` in lockstep due to `bollard-stubs` exact-version pinning.
+- Upgraded to `testcontainers 0.29`. Workspaces that also depend directly on `testcontainers 0.28` must bump to `0.29` in lockstep — `s2-testcontainers` exposes `testcontainers` types in its public API, and `bollard-stubs` is exact-version pinned.
 - Starting in `0.55.0+`, `S2Lite::client(&self) -> S2` and `S2Lite::config(&self, access_token) -> S2Config` are infallible (no longer return `Result`).
