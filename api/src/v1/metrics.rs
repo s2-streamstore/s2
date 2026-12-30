@@ -228,6 +228,10 @@ impl TryFrom<BasinMetricSetRequest> for s2_common::metrics::BasinMetricsRequest 
                     s2_common::metrics::BasinMetricSet::ReadThroughput
                 }
                 BasinMetricSet::Storage => s2_common::metrics::BasinMetricSet::Storage,
+                BasinMetricSet::ExportThroughput => {
+                    s2_common::metrics::BasinMetricSet::ExportThroughput
+                }
+                BasinMetricSet::ExportLag => s2_common::metrics::BasinMetricSet::ExportLag,
             },
             start: value.start,
             end: value.end,
@@ -241,8 +245,7 @@ impl TryFrom<BasinMetricSetRequest> for s2_common::metrics::BasinMetricsRequest 
 }
 
 #[rustfmt::skip]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BasinMetricSet {
     /// Amount of stored data, per hour, aggregated over all streams in a basin.
@@ -257,7 +260,114 @@ pub enum BasinMetricSet {
     AppendThroughput,
     /// Count of basin RPC operations, per interval.
     BasinOps,
+    /// Delivered export data object bytes across the basin, per interval.
+    #[doc(hidden)]
+    ExportThroughput,
+    /// Export lag percentiles (`p50`, `p90`, `max`) in seconds pooled across capturing exports in
+    /// the basin, per interval (timestamped at interval start; intervals without valid samples are
+    /// omitted).
+    #[doc(hidden)]
+    ExportLag,
 }
+
+// Hand-written so unknown-variant errors advertise only public metric sets, not hidden pre-GA sets.
+impl<'de> Deserialize<'de> for BasinMetricSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, Visitor};
+
+        const PUBLIC_VARIANTS: &[&str] = &[
+            "storage",
+            "append-ops",
+            "read-ops",
+            "read-throughput",
+            "append-throughput",
+            "basin-ops",
+        ];
+
+        struct BasinMetricSetVisitor;
+
+        impl Visitor<'_> for BasinMetricSetVisitor {
+            type Value = BasinMetricSet;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a basin metric set name")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "storage" => Ok(BasinMetricSet::Storage),
+                    "append-ops" => Ok(BasinMetricSet::AppendOps),
+                    "read-ops" => Ok(BasinMetricSet::ReadOps),
+                    "read-throughput" => Ok(BasinMetricSet::ReadThroughput),
+                    "append-throughput" => Ok(BasinMetricSet::AppendThroughput),
+                    "basin-ops" => Ok(BasinMetricSet::BasinOps),
+                    "export-throughput" => Ok(BasinMetricSet::ExportThroughput),
+                    "export-lag" => Ok(BasinMetricSet::ExportLag),
+                    other => Err(E::unknown_variant(other, PUBLIC_VARIANTS)),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(BasinMetricSetVisitor)
+    }
+}
+
+#[cfg(feature = "utoipa")]
+const _: () = {
+    // Keep pre-GA hidden metric sets out of the generated OpenAPI schema while `#[doc(hidden)]`
+    // alone does not exclude enum variants from `#[derive(utoipa::ToSchema)]`.
+    #[derive(Serialize, utoipa::ToSchema)]
+    #[serde(rename_all = "kebab-case")]
+    #[allow(dead_code)]
+    enum BasinMetricSetSchema {
+        /// Amount of stored data, per hour, aggregated over all streams in a basin.
+        Storage,
+        /// Append operations, per interval.
+        AppendOps,
+        /// Read operations, per interval.
+        ReadOps,
+        /// Read bytes, per interval.
+        ReadThroughput,
+        /// Appended bytes, per interval.
+        AppendThroughput,
+        /// Count of basin RPC operations, per interval.
+        BasinOps,
+    }
+
+    // Compile-time check so newly added public `BasinMetricSet` variants cannot silently vanish
+    // from `BasinMetricSetSchema`.
+    #[allow(dead_code)]
+    const fn assert_schema_covers_all_variants(
+        set: BasinMetricSet,
+    ) -> Option<BasinMetricSetSchema> {
+        match set {
+            BasinMetricSet::Storage => Some(BasinMetricSetSchema::Storage),
+            BasinMetricSet::AppendOps => Some(BasinMetricSetSchema::AppendOps),
+            BasinMetricSet::ReadOps => Some(BasinMetricSetSchema::ReadOps),
+            BasinMetricSet::ReadThroughput => Some(BasinMetricSetSchema::ReadThroughput),
+            BasinMetricSet::AppendThroughput => Some(BasinMetricSetSchema::AppendThroughput),
+            BasinMetricSet::BasinOps => Some(BasinMetricSetSchema::BasinOps),
+            BasinMetricSet::ExportThroughput | BasinMetricSet::ExportLag => None,
+        }
+    }
+
+    impl utoipa::PartialSchema for BasinMetricSet {
+        fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+            <BasinMetricSetSchema as utoipa::PartialSchema>::schema()
+        }
+    }
+
+    impl utoipa::ToSchema for BasinMetricSet {
+        fn schemas(
+            schemas: &mut Vec<(
+                String,
+                utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+            )>,
+        ) {
+            <BasinMetricSetSchema as utoipa::ToSchema>::schemas(schemas);
+        }
+    }
+};
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,20 +415,65 @@ pub enum StreamMetricSet {
 
 #[rustfmt::skip]
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+// `Seconds` is a real pre-GA variant, not a manual `#[non_exhaustive]` sentinel.
+#[allow(clippy::manual_non_exhaustive)]
 #[serde(rename_all = "kebab-case")]
 pub enum MetricUnit {
     Bytes,
     Operations,
+    #[doc(hidden)]
+    Seconds,
     /// US dollars, without currency conversion.
     Usd,
 }
+
+#[cfg(feature = "utoipa")]
+const _: () = {
+    // Keep pre-GA `Seconds` out of the generated OpenAPI schema until export metrics launch.
+    #[derive(Serialize, utoipa::ToSchema)]
+    #[serde(rename_all = "kebab-case")]
+    #[allow(dead_code)]
+    enum MetricUnitSchema {
+        Bytes,
+        Operations,
+        /// US dollars, without currency conversion.
+        Usd,
+    }
+
+    #[allow(dead_code)]
+    const fn assert_schema_covers_all_variants(unit: MetricUnit) -> Option<MetricUnitSchema> {
+        match unit {
+            MetricUnit::Bytes => Some(MetricUnitSchema::Bytes),
+            MetricUnit::Operations => Some(MetricUnitSchema::Operations),
+            MetricUnit::Seconds => None,
+            MetricUnit::Usd => Some(MetricUnitSchema::Usd),
+        }
+    }
+
+    impl utoipa::PartialSchema for MetricUnit {
+        fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+            <MetricUnitSchema as utoipa::PartialSchema>::schema()
+        }
+    }
+
+    impl utoipa::ToSchema for MetricUnit {
+        fn schemas(
+            schemas: &mut Vec<(
+                String,
+                utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+            )>,
+        ) {
+            <MetricUnitSchema as utoipa::ToSchema>::schemas(schemas);
+        }
+    }
+};
 
 impl From<s2_common::metrics::MetricUnit> for MetricUnit {
     fn from(value: s2_common::metrics::MetricUnit) -> Self {
         match value {
             s2_common::metrics::MetricUnit::Bytes => MetricUnit::Bytes,
             s2_common::metrics::MetricUnit::Operations => MetricUnit::Operations,
+            s2_common::metrics::MetricUnit::Seconds => MetricUnit::Seconds,
             s2_common::metrics::MetricUnit::Usd => MetricUnit::Usd,
         }
     }

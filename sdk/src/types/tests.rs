@@ -608,6 +608,68 @@ fn account_metrics_query_repeats_token_id() {
 }
 
 #[test]
+fn export_status_query_repeats_basin() {
+    let request = api::export::ExportStatusRequest {
+        basins: vec![
+            "alpha-basin".parse().unwrap(),
+            "beta-basin".parse().unwrap(),
+        ],
+    };
+
+    let query = serde_urlencoded::to_string(&request).unwrap();
+    assert_eq!(query, "basin=alpha-basin&basin=beta-basin");
+
+    let parsed: api::export::ExportStatusRequest = serde_urlencoded::from_str(&query).unwrap();
+    assert_eq!(parsed, request);
+}
+
+#[test]
+fn basin_metric_set_deserializer_hides_pre_ga_variants_in_errors() {
+    let throughput: api::metrics::BasinMetricSet =
+        serde_json::from_str("\"export-throughput\"").unwrap();
+    assert_eq!(throughput, api::metrics::BasinMetricSet::ExportThroughput);
+
+    let lag: api::metrics::BasinMetricSet = serde_json::from_str("\"export-lag\"").unwrap();
+    assert_eq!(lag, api::metrics::BasinMetricSet::ExportLag);
+
+    let json_err = serde_json::from_str::<api::metrics::BasinMetricSet>("\"bogus\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !json_err.contains("export-throughput"),
+        "leaked hidden set in JSON error: {json_err}"
+    );
+    assert!(
+        !json_err.contains("export-lag"),
+        "leaked hidden set in JSON error: {json_err}"
+    );
+    assert!(
+        json_err.contains("storage"),
+        "expected public sets in JSON error: {json_err}"
+    );
+
+    let parsed_query: api::metrics::BasinMetricSetRequest =
+        serde_urlencoded::from_str("set=export-lag&start=100&end=200").unwrap();
+    assert_eq!(parsed_query.set, api::metrics::BasinMetricSet::ExportLag);
+
+    let query_err = serde_urlencoded::from_str::<api::metrics::BasinMetricSetRequest>("set=bogus")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !query_err.contains("export-throughput"),
+        "leaked hidden set in query error: {query_err}"
+    );
+    assert!(
+        !query_err.contains("export-lag"),
+        "leaked hidden set in query error: {query_err}"
+    );
+    assert!(
+        query_err.contains("storage"),
+        "expected public sets in query error: {query_err}"
+    );
+}
+
+#[test]
 fn config_and_encryption_key_debug_redact_secrets() {
     let config = S2Config::new("super-secret-token");
     let debug = format!("{config:?}");
@@ -1286,11 +1348,18 @@ fn open_string_enums_wire_identity_eq_hash_ord_and_canonical_parsing() {
         "week",
     );
     assert_open_enum(
+        MetricUnit::Seconds,
+        MetricUnit::Unknown("seconds".to_owned()),
+        "seconds",
+        MetricUnit::Unknown("milliseconds".to_owned()),
+        "milliseconds",
+    );
+    assert_open_enum(
         MetricUnit::Usd,
         MetricUnit::Unknown("usd".to_owned()),
         "usd",
-        MetricUnit::Unknown("seconds".to_owned()),
-        "seconds",
+        MetricUnit::Unknown("milliseconds".to_owned()),
+        "milliseconds",
     );
 }
 
@@ -1360,7 +1429,9 @@ fn non_exhaustive_request_enums_are_closed_internally() {
             | BasinMetricSet::ReadOps(_, _)
             | BasinMetricSet::ReadThroughput(_, _)
             | BasinMetricSet::AppendThroughput(_, _)
-            | BasinMetricSet::BasinOps(_, _) => {}
+            | BasinMetricSet::BasinOps(_, _)
+            | BasinMetricSet::ExportThroughput(_, _)
+            | BasinMetricSet::ExportLag(_, _) => {}
         }
         match sm {
             StreamMetricSet::Storage(_) => {}

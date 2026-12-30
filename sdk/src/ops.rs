@@ -638,6 +638,32 @@ impl S2 {
             .await
     }
 
+    /// Get operational status for exports across the requested basins.
+    #[doc(hidden)]
+    #[cfg(feature = "_hidden")]
+    pub async fn get_exports_status(
+        &self,
+        basins: impl IntoIterator<Item = BasinName>,
+    ) -> Result<api::export::ExportStatusResponse, RequestError> {
+        let scope = OpScope::account("get_exports_status", true);
+        let basins: Vec<BasinName> = basins.into_iter().collect();
+        if basins.is_empty() {
+            return Err(scope
+                .validation(ValidationError::new("at least one basin is required"))
+                .into());
+        }
+        let query = api::export::ExportStatusRequest { basins };
+        self.base
+            .unary(
+                self.get(crate::api::exports_status_path())
+                    .query(&query)
+                    .build(),
+                scope,
+            )
+            .send_json()
+            .await
+    }
+
     /// List a page of access tokens.
     ///
     /// See [`list_all_access_tokens`](Self::list_all_access_tokens) for automatic pagination.
