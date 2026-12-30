@@ -193,16 +193,16 @@ pub enum BasinMetricSet {
     ///
     /// The interval defaults to [`TimeseriesInterval::Hour`] when `None`.
     BasinOps(Range<Timestamp>, Option<TimeseriesInterval>),
-    /// Returns an [`AccumulationMetric`] representing a timeseries of bytes delivered
-    /// to export destinations across the basin, with one accumulated value per interval
-    /// over the requested time range.
+    /// Returns an [`AccumulationMetric`] representing a timeseries of delivered export data object
+    /// bytes across the basin, with one accumulated value per interval over the requested time
+    /// range.
     ///
     /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
     #[doc(hidden)]
     ExportThroughput(Range<Timestamp>, Option<TimeseriesInterval>),
     /// Returns [`GaugeMetric`]s representing export lag percentiles (`p50`, `p90`, `max`) in
-    /// seconds across active streams in the basin, with one observed value per interval
-    /// over the requested time range.
+    /// seconds pooled across capturing exports in the basin, with one summary value per interval
+    /// (timestamped at interval start; intervals without valid samples are omitted).
     ///
     /// The interval defaults to [`TimeseriesInterval::Minute`] when `None`.
     #[doc(hidden)]
@@ -293,6 +293,7 @@ pub enum MetricUnit {
     /// Number of operations.
     Operations,
     /// Duration in seconds.
+    #[doc(hidden)]
     Seconds,
     /// US dollars.
     Usd,

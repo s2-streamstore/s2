@@ -233,7 +233,8 @@ impl<'de> Deserialize<'de> for ExportStatusRequest {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum ExportDeliveryErrorKind {
-    /// The destination refused the request (for example, invalid permissions or missing bucket).
+    /// The destination refused the request (for example, invalid permissions or missing bucket);
+    /// delivery will be retried automatically while the error persists.
     Destination,
     /// A temporary destination or network error; delivery will be retried automatically.
     Transient,
@@ -254,10 +255,11 @@ pub struct ExportDeliveryError {
     pub code: Option<String>,
     /// Summary of the failure and how to resolve it.
     pub message: String,
-    /// Earliest observed failure timestamp in the current failure window, in RFC 3339 format.
+    /// Most recent delivery failure timestamp in the current retry streak, in RFC 3339 format.
     #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
-    pub failing_since: Timestamp,
-    /// Scheduled time of the next retry attempt, in RFC 3339 format.
+    pub last_failed_at: Timestamp,
+    /// Earliest eligible time for the next retry attempt, in RFC 3339 format; may be in the past
+    /// while a retry is in progress.
     #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub retry_at: Timestamp,
     /// Consecutive failure count recorded for the current retry streak.
@@ -269,43 +271,55 @@ pub struct ExportDeliveryError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExportDeliveryStatus {
-    /// Most recent time data was delivered to the destination, in RFC 3339 format.
+    /// Time pending delivery state was sampled, in RFC 3339 format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
+    pub sampled_at: Option<Timestamp>,
+    /// Most recent time data was delivered to the destination, in RFC 3339 format, when observed
+    /// recently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
     pub last_delivered_at: Option<Timestamp>,
-    /// Creation time of the oldest pending undelivered data, in RFC 3339 format.
+    /// Time when the oldest pending undelivered export data was captured for delivery, in RFC 3339
+    /// format. When omitted, no data was pending if `sampled_at` is present, or pending state is
+    /// unknown if `sampled_at` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = DateTime))]
     pub oldest_pending_at: Option<Timestamp>,
-    /// Bytes currently queued for delivery to the destination.
-    pub pending_bytes: u64,
-    /// Active delivery error, if delivery is currently failing.
+    /// Active delivery error, if delivery is currently failing. May coexist with
+    /// `destination_state: validated`, which reflects the last configuration check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ExportDeliveryError>,
 }
 
-/// Estimated initial historical backfill progress for an export generation.
+/// Initial historical backfill progress for an export generation.
 ///
 /// Reflects historical capture progress (exact on small basins, estimated from a sample on large
 /// basins); delivery of recently captured data to the destination may still be completing.
 #[rustfmt::skip]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExportBackfillStatus {
-    /// Whether initial historical backfill is estimated to be complete.
+    /// Time backfill progress was sampled, in RFC 3339 format.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub sampled_at: Timestamp,
+    /// Whether initial historical backfill is complete (or estimated complete on large basins).
+    /// May be `false` even when `streams_complete == streams_sampled` if stream discovery is still
+    /// finishing or another observed stream still has historical data remaining.
     pub complete: bool,
-    /// Estimated fraction of eligible streams whose historical data has been captured (`0.0..=1.0`).
-    /// Always finite (`1.0` when `complete` is `true` with no eligible streams; otherwise `backfill`
-    /// is omitted when no eligible streams could be evaluated).
-    pub streams_complete_ratio: f64,
+    /// Number of sampled eligible streams whose historical data has been captured.
+    pub streams_complete: u32,
+    /// Total eligible streams evaluated in this backfill sample.
+    pub streams_sampled: u32,
+    /// Whether the sample covers every stream in the basin (`true`) or a sampled subset (`false`).
+    pub exact: bool,
 }
 
-/// Recent sampled export lag across active streams of a capturing generation.
+/// Approximate end-to-end export lag from record ingestion to destination delivery across recently
+/// active streams of a capturing generation whose per-stream initial backfill is complete.
 ///
-/// `p50_seconds` and `p90_seconds` summarize recently active streams (and are `0` when
-/// `active_streams_sampled` is `0`). `max_seconds` also incorporates pending undelivered data even
-/// after stream write activity pauses, and may conservatively bound lag during partial delivery
-/// stalls.
+/// Streams still completing initial historical backfill are excluded. Omitted while all observed
+/// active streams are still backfilling or when lag sampling is unavailable.
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -313,21 +327,29 @@ pub struct ExportLagStatus {
     /// Time the lag sample was recorded, in RFC 3339 format.
     #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub sampled_at: Timestamp,
-    /// Median sampled export lag in seconds.
-    pub p50_seconds: u32,
-    /// 90th-percentile sampled export lag in seconds.
-    pub p90_seconds: u32,
-    /// Maximum sampled export lag in seconds.
-    pub max_seconds: u32,
-    /// Number of active streams included in the sample.
+    /// Median sampled export lag in seconds across recently active backfilled streams. Omitted
+    /// when `active_streams_sampled` is `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_seconds: Option<u32>,
+    /// 90th-percentile sampled export lag in seconds across recently active backfilled streams.
+    /// Omitted when `active_streams_sampled` is `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_seconds: Option<u32>,
+    /// Maximum sampled export lag in seconds, incorporating pending undelivered data even after
+    /// stream write activity pauses. May be omitted on large basins when complete coverage was
+    /// unavailable and no positive lag was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u32>,
+    /// Number of recently active backfilled streams included in the percentile sample.
     pub active_streams_sampled: u32,
     /// Whether the sample covers every stream in the basin (`true`) or a sampled subset (`false`).
+    /// Describes stream coverage rather than exact per-stream delivery precision.
     pub exact: bool,
 }
 
 /// Operational status of one export generation on a basin.
 #[rustfmt::skip]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExportGenerationStatus {
     /// Basin name.
@@ -371,7 +393,7 @@ pub struct ExportGenerationStatus {
 /// with `403`. Duplicate basin names count toward the 50-basin request limit and are deduplicated
 /// in the response.
 #[rustfmt::skip]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExportStatusResponse {
     /// Statuses of matching generations, ordered by basin, export name, and generation.

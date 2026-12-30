@@ -624,6 +624,52 @@ fn export_status_query_repeats_basin() {
 }
 
 #[test]
+fn basin_metric_set_deserializer_hides_pre_ga_variants_in_errors() {
+    let throughput: api::metrics::BasinMetricSet =
+        serde_json::from_str("\"export-throughput\"").unwrap();
+    assert_eq!(throughput, api::metrics::BasinMetricSet::ExportThroughput);
+
+    let lag: api::metrics::BasinMetricSet = serde_json::from_str("\"export-lag\"").unwrap();
+    assert_eq!(lag, api::metrics::BasinMetricSet::ExportLag);
+
+    let json_err = serde_json::from_str::<api::metrics::BasinMetricSet>("\"bogus\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !json_err.contains("export-throughput"),
+        "leaked hidden set in JSON error: {json_err}"
+    );
+    assert!(
+        !json_err.contains("export-lag"),
+        "leaked hidden set in JSON error: {json_err}"
+    );
+    assert!(
+        json_err.contains("storage"),
+        "expected public sets in JSON error: {json_err}"
+    );
+
+    let parsed_query: api::metrics::BasinMetricSetRequest =
+        serde_urlencoded::from_str("set=export-lag&start=100&end=200").unwrap();
+    assert_eq!(parsed_query.set, api::metrics::BasinMetricSet::ExportLag);
+
+    let query_err = serde_urlencoded::from_str::<api::metrics::BasinMetricSetRequest>("set=bogus")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !query_err.contains("export-throughput"),
+        "leaked hidden set in query error: {query_err}"
+    );
+    assert!(
+        !query_err.contains("export-lag"),
+        "leaked hidden set in query error: {query_err}"
+    );
+    assert!(
+        query_err.contains("storage"),
+        "expected public sets in query error: {query_err}"
+    );
+}
+
+#[test]
 fn config_and_encryption_key_debug_redact_secrets() {
     let config = S2Config::new("super-secret-token");
     let debug = format!("{config:?}");

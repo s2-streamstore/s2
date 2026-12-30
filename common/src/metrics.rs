@@ -3,9 +3,12 @@ use std::collections::BTreeMap;
 use crate::access::AccessTokenId;
 
 #[derive(Clone, Copy, Debug)]
+// `Seconds` is a real pre-GA variant, not a manual `#[non_exhaustive]` sentinel.
+#[allow(clippy::manual_non_exhaustive)]
 pub enum MetricUnit {
     Bytes,
     Operations,
+    #[doc(hidden)]
     Seconds,
     Usd,
 }
