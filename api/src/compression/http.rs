@@ -1,4 +1,6 @@
-//! HTTP request-body decompression and unary response-body compression (`gzip` and `zstd`).
+//! HTTP request-body decompression and response-body compression (`gzip` and `zstd`).
+
+mod sse;
 
 use std::{
     future::{Ready, ready},
@@ -20,7 +22,7 @@ use futures_util::{
 use http::{HeaderValue, Method, StatusCode, header, request::Parts};
 
 use super::{
-    Encoding, THRESHOLD_BYTES, ZstdDecoder, check_zstd_frame_start, negotiate_accept_encoding,
+    Encoding, THRESHOLD_BYTES, ZstdDecoder, accepted_encodings, check_zstd_frame_start,
     trim_excess_capacity,
 };
 
@@ -299,7 +301,11 @@ impl IntoResponse for NotAcceptable {
 /// service.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResponseCompressionRequest(Option<Encoding>);
+pub struct ResponseCompressionRequest {
+    unary: Option<Encoding>,
+    sse_enabled: bool,
+    sse_gzip: bool,
+}
 
 fn is_event_stream_request(headers: &http::HeaderMap) -> bool {
     crate::mime::accept(headers)
@@ -307,14 +313,18 @@ fn is_event_stream_request(headers: &http::HeaderMap) -> bool {
         .is_some_and(crate::mime::is_event_stream)
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for ResponseCompressionRequest {
+impl FromRequestParts<bool> for ResponseCompressionRequest {
     type Rejection = NotAcceptable;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let encoding = match negotiate_accept_encoding(&parts.headers) {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        &sse_enabled: &bool,
+    ) -> Result<Self, Self::Rejection> {
+        let accepted = accepted_encodings(&parts.headers);
+        let encoding = match accepted.preferred() {
             Ok(encoding) => encoding,
-            // `s2s/proto` negotiates per-frame compression and `text/event-stream` is never
-            // HTTP-compressed, so do not reject them with HTTP-level 406.
+            // Preserve the existing 406 bypass for S2S and SSE clients, including
+            // SSE clients that exclude identity without offering gzip.
             Err(())
                 if is_s2s_request(&parts.headers) || is_event_stream_request(&parts.headers) =>
             {
@@ -324,11 +334,12 @@ impl<S: Send + Sync> FromRequestParts<S> for ResponseCompressionRequest {
         };
         // `HEAD` skips response-body compression while still setting `Vary: accept-encoding` on
         // otherwise-eligible responses to match `GET` (RFC 9110 §9.3.2).
-        Ok(Self(if parts.method == Method::HEAD {
-            None
-        } else {
-            encoding
-        }))
+        let head = parts.method == Method::HEAD;
+        Ok(Self {
+            unary: if head { None } else { encoding },
+            sse_enabled,
+            sse_gzip: !head && accepted.gzip,
+        })
     }
 }
 
@@ -338,7 +349,7 @@ pub type ResponseCompressionLayer = axum::middleware::MapResponseLayer<
         ResponseCompressionRequest,
         Response,
     ) -> Either<Ready<Response>, BoxFuture<'static, Response>>,
-    (),
+    bool,
     (ResponseCompressionRequest,),
 >;
 
@@ -347,12 +358,14 @@ pub type ResponseCompressionLayer = axum::middleware::MapResponseLayer<
 /// `zstd > gzip > identity` for explicitly advertised acceptable (`q > 0`) codings (wildcard `*`
 /// defaults to `identity` rather than guessing an unadvertised decoder).
 ///
-/// - Only responses whose `body.size_hint().exact()` is within `[THRESHOLD_BYTES, 8 MiB]` are
+/// - Successful SSE responses stream as a single gzip member when gzip is explicitly accepted. Each
+///   event is flushed independently, including small events.
+/// - Only unary responses whose `body.size_hint().exact()` is within `[THRESHOLD_BYTES, 8 MiB]` are
 ///   buffered and compressed; unknown-size streaming bodies and oversized responses pass through
 ///   untouched without buffering. HTTP trailers on buffered responses are not forwarded.
 /// - Skips compressing `HEAD` requests (still appending `Vary: accept-encoding` when otherwise
 ///   eligible), bodyless statuses (`1xx`, `204`, `205`, `304`), responses that already carry
-///   `Content-Encoding` or `Content-Range`, and `text/event-stream` / `s2s/proto` responses.
+///   `Content-Encoding` or `Content-Range`, and `s2s/proto` responses.
 /// - Sets `Vary: accept-encoding` (appending without duplicating case-insensitively) on every
 ///   compression-eligible response, including `identity` and incompressible fallbacks.
 /// - Rejects unsatisfiable `Accept-Encoding` (e.g. `identity;q=0` or `*;q=0`) with `406 Not
@@ -363,13 +376,13 @@ pub type ResponseCompressionLayer = axum::middleware::MapResponseLayer<
 ///   `Response<axum::body::Body>` with `Error = Infallible`, so outer layers observe `406`
 ///   responses and `size_hint().exact()` reaches this layer intact.
 pub fn response_compression_layer() -> ResponseCompressionLayer {
-    axum::middleware::map_response(compress_response_layer_fn as _)
+    response_compression_layer_with_sse(true)
 }
 
-fn is_streaming_content_type(headers: &http::HeaderMap) -> bool {
-    crate::mime::content_type(headers)
-        .as_ref()
-        .is_some_and(|mime| crate::mime::is_event_stream(mime) || crate::mime::is_s2s_proto(mime))
+/// Like [`response_compression_layer`], with an opt-out for SSE compression.
+/// When disabled, event streams pass through without modifying headers or bodies.
+pub fn response_compression_layer_with_sse(enabled: bool) -> ResponseCompressionLayer {
+    axum::middleware::map_response_with_state(enabled, compress_response_layer_fn as _)
 }
 
 fn status_has_no_body(status: StatusCode) -> bool {
@@ -391,33 +404,38 @@ fn append_vary_accept_encoding(headers: &mut http::HeaderMap) {
     }
 }
 
-fn response_exact_compressible_len(res: &Response) -> Option<usize> {
+fn compress_response_layer_fn(
+    req: ResponseCompressionRequest,
+    res: Response,
+) -> Either<Ready<Response>, BoxFuture<'static, Response>> {
     if status_has_no_body(res.status())
         || res.headers().contains_key(header::CONTENT_ENCODING)
         || res.headers().contains_key(header::CONTENT_RANGE)
-        || is_streaming_content_type(res.headers())
     {
-        return None;
+        return Either::Left(ready(res));
     }
-    res.body()
+    if let Some(mime) = crate::mime::content_type(res.headers()) {
+        if crate::mime::is_s2s_proto(&mime) {
+            return Either::Left(ready(res));
+        }
+        if crate::mime::is_event_stream(&mime) {
+            return Either::Left(ready(sse::response(req, res)));
+        }
+    }
+    let Some(exact_len) = res
+        .body()
         .size_hint()
         .exact()
         .and_then(|len| usize::try_from(len).ok())
         .filter(|len| (THRESHOLD_BYTES..=MAX_BUFFERED_RESPONSE_BYTES).contains(len))
-}
-
-fn compress_response_layer_fn(
-    ResponseCompressionRequest(encoding): ResponseCompressionRequest,
-    res: Response,
-) -> Either<Ready<Response>, BoxFuture<'static, Response>> {
-    let Some(exact_len) = response_exact_compressible_len(&res) else {
+    else {
         return Either::Left(ready(res));
     };
 
     let (mut parts, body) = res.into_parts();
     append_vary_accept_encoding(&mut parts.headers);
 
-    let Some(encoding) = encoding else {
+    let Some(encoding) = req.unary else {
         return Either::Left(ready(Response::from_parts(parts, body)));
     };
 
@@ -950,7 +968,7 @@ mod tests {
         res: Response,
     ) -> Result<Response, NotAcceptable> {
         let (mut parts, _body) = req.into_parts();
-        let ctx = ResponseCompressionRequest::from_request_parts(&mut parts, &()).await?;
+        let ctx = ResponseCompressionRequest::from_request_parts(&mut parts, &true).await?;
         Ok(compress_response_layer_fn(ctx, res).await)
     }
 
@@ -1024,7 +1042,10 @@ mod tests {
             .expect("streaming request should not be rejected with 406");
             assert_eq!(resp.status(), StatusCode::OK);
             assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
-            assert!(!resp.headers().contains_key(header::VARY));
+            assert_eq!(
+                resp.headers().contains_key(header::VARY),
+                resp_content_type == "text/event-stream"
+            );
         });
     }
 
@@ -1266,7 +1287,7 @@ mod tests {
     #[case("TEXT/EVENT-STREAM")]
     #[case("s2s/proto")]
     #[case("S2S/PROTO")]
-    fn response_compression_skips_streaming_content_types(#[case] ct: &str) {
+    fn response_compression_never_uses_zstd_for_streams(#[case] ct: &str) {
         futures::executor::block_on(async {
             let payload = vec![b'a'; 2048];
             let res = Response::builder()
@@ -1277,7 +1298,10 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!out.headers().contains_key(header::CONTENT_ENCODING));
-            assert!(!out.headers().contains_key(header::VARY));
+            assert_eq!(
+                out.headers().contains_key(header::VARY),
+                !ct.eq_ignore_ascii_case("s2s/proto")
+            );
             assert_eq!(read_response_body(out).await.as_ref(), payload.as_slice());
         });
     }
