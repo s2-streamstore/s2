@@ -550,34 +550,74 @@ mod tests {
         assert_eq!(batch.records[0].body, incompressible);
     }
 
-    #[rstest]
-    #[case("zstd")]
-    #[case("identity;q=0")]
     #[tokio::test]
-    async fn v1_router_skips_http_compression_for_sse(#[case] accept_encoding: &str) {
-        let app = setup_app().await;
+    async fn v1_router_negotiates_streaming_gzip_for_sse() {
+        let app = setup_app()
+            .await
+            .layer(tower_http::cors::CorsLayer::very_permissive());
         let payload = bytes::Bytes::from(vec![b'z'; 4096]);
         create_basin_and_stream_with_record(&app, "stream-comp", "s", payload).await;
 
-        let resp = send(
-            &app,
+        let request = |method: &str, encoding: &str, seq: u64| {
             Request::builder()
-                .method("GET")
-                .uri("/v1/streams/s/records?seq_num=0&wait=0")
+                .method(method)
+                .uri(format!("/v1/streams/s/records?seq_num={seq}&wait=0"))
                 .header("s2-basin", "stream-comp")
+                .header(header::ORIGIN, "https://example.com")
                 .header(header::ACCEPT, "text/event-stream")
-                .header(header::ACCEPT_ENCODING, accept_encoding)
+                .header(header::ACCEPT_ENCODING, encoding)
                 .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+                .unwrap()
+        };
+        for (encoding, gzip) in [
+            ("gzip", true),
+            ("gzip, deflate, br, zstd", true),
+            ("x-gzip, identity;q=0", true),
+            ("zstd", false),
+            ("identity", false),
+            ("gzip;q=0, zstd", false),
+            ("identity;q=0", false),
+            ("zstd, identity;q=0", false),
+            ("*;q=0", false),
+        ] {
+            let resp = send(&app, request("GET", encoding, 0)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let headers = resp.headers();
+            assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-cache, no-transform");
+            assert_eq!(headers["x-accel-buffering"], "no");
+            let vary: Vec<_> = headers
+                .get_all(header::VARY)
+                .iter()
+                .flat_map(|v| v.to_str().unwrap().split(',').map(str::trim))
+                .collect();
+            assert!(vary.contains(&"origin") && vary.contains(&"accept-encoding"));
+            let body = if gzip {
+                assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+                assert!(!headers.contains_key(header::CONTENT_LENGTH));
+                let compressed = body_bytes(resp).await;
+                assert!(compressed.len() < 4096);
+                decode_http_response_body("gzip", compressed).await
+            } else {
+                assert!(!headers.contains_key(header::CONTENT_ENCODING));
+                body_bytes(resp).await
+            };
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(text.contains("event: batch"));
+            assert!(text.contains(&"z".repeat(4096)));
+            assert!(text.ends_with("data: [DONE]\n\n"));
+        }
+        let resp = send(&app, request("HEAD", "gzip", 0)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
-        assert!(!resp.headers().contains_key(header::VARY));
-        let body = body_bytes(resp).await;
-        let text = std::str::from_utf8(&body).unwrap();
-        assert!(text.contains("event: batch"));
-        assert!(text.contains("[DONE]"));
+        assert_eq!(resp.headers()[header::VARY], "accept-encoding");
+        assert!(body_bytes(resp).await.is_empty());
+
+        let resp = send(&app, request("GET", "gzip", 2)).await;
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+        let error: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(error["tail"]["seq_num"], 1);
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ pub use self::http::ResponseCompressionRequest;
 pub use self::http::{
     NotAcceptable, RequestDecompressionLayer, ResponseCompressionLayer, UnsupportedContentEncoding,
     decompress_request, request_decompression_layer, response_compression_layer,
+    response_compression_layer_with_sse,
 };
 
 /// Minimum uncompressed payload length (1 KiB) required before attempting compression (`C6`).
@@ -91,6 +92,30 @@ fn parse_qvalue_accepted(param: &str) -> Option<bool> {
 pub(crate) fn negotiate_accept_encoding(
     headers: &::http::HeaderMap,
 ) -> Result<Option<Encoding>, ()> {
+    accepted_encodings(headers).preferred()
+}
+
+struct AcceptedEncodings {
+    zstd: bool,
+    gzip: bool,
+    identity: bool,
+}
+
+impl AcceptedEncodings {
+    fn preferred(&self) -> Result<Option<Encoding>, ()> {
+        if self.zstd {
+            Ok(Some(Encoding::Zstd))
+        } else if self.gzip {
+            Ok(Some(Encoding::Gzip))
+        } else if self.identity {
+            Ok(None)
+        } else {
+            Err(())
+        }
+    }
+}
+
+fn accepted_encodings(headers: &::http::HeaderMap) -> AcceptedEncodings {
     let mut zstd = false;
     let mut gzip = false;
     let mut identity: Option<bool> = None;
@@ -122,14 +147,10 @@ pub(crate) fn negotiate_accept_encoding(
         }
     }
 
-    if zstd {
-        Ok(Some(Encoding::Zstd))
-    } else if gzip {
-        Ok(Some(Encoding::Gzip))
-    } else if identity.or(wildcard) == Some(false) {
-        Err(())
-    } else {
-        Ok(None)
+    AcceptedEncodings {
+        zstd,
+        gzip,
+        identity: identity.or(wildcard).unwrap_or(true),
     }
 }
 
