@@ -6,7 +6,7 @@
 //! - Body: raw payload bytes (zero-copy slice of the encoded batch)
 
 use bytes::{Buf, Bytes, BytesMut};
-use s2_sdk::types::{AppendRecord, Header, SequencedRecord};
+use s2_sdk::types::{AppendRecord, Command, Header, SequencedRecord};
 
 pub(crate) const HEADER_WRITER: &[u8] = b"w";
 pub(crate) const HEADER_PART: &[u8] = b"p";
@@ -14,15 +14,15 @@ pub(crate) const HEADER_PART: &[u8] = b"p";
 const WRITER_HEADER_LEN: usize = 16;
 const PART_HEADER_LEN: usize = 4;
 
-/// Maximum metered byte overhead per physical S2 record:
-/// `8 (base) + (2 + 1 + 16) ("w" header) + (2 + 1 + 4) ("p" header) = 34`.
+/// Maximum metered overhead per physical S2 record:
+/// `8 (base) + (2 + 1 + 16) ("w") + (2 + 1 + 4) ("p") = 34`.
 pub(crate) const MAX_RECORD_FRAMING_OVERHEAD_BYTES: usize =
     8 + (2 + HEADER_WRITER.len() + WRITER_HEADER_LEN) + (2 + HEADER_PART.len() + PART_HEADER_LEN);
 
 /// Packed split-record part index and final-part marker (same layout as TSF).
 ///
-/// Bit 31 (`0x8000_0000`) marks the final physical part; bits 0..=30 carry the zero-based part
-/// index. An unsplit logical record is index `0` with the final bit set (`0x8000_0000`).
+/// Bit 31 (`0x8000_0000`) marks the final part; bits 0..=30 carry the zero-based part index.
+/// An unsplit record is index `0` with the final bit set (`0x8000_0000`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PartHeader(u32);
 
@@ -59,13 +59,14 @@ impl PartHeader {
     }
 }
 
-/// Errors produced by WAL record framing or split-record reassembly.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum FramingError {
     #[error("split record part index {0} exceeds 31-bit maximum")]
     PartIndexTooLarge(u32),
     #[error("missing required WAL writer header")]
     MissingWriterHeader,
+    #[error("duplicate WAL framing header {0:?}")]
+    DuplicateHeader(&'static str),
     #[error("invalid WAL writer header length {0} (expected 16)")]
     InvalidWriterHeaderLength(usize),
     #[error("invalid WAL part header length {0} (expected 4)")]
@@ -131,7 +132,6 @@ pub(crate) fn build_s2_record(
     AppendRecord::new(body).with_headers(headers)
 }
 
-/// Parsed framing headers of a physical S2 WAL data record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ParsedHeaders {
     pub(crate) writer_epoch: u64,
@@ -139,16 +139,19 @@ pub(crate) struct ParsedHeaders {
     pub(crate) part: PartHeader,
 }
 
-/// Parses `"w"` and optional `"p"` headers from a non-command S2 [`SequencedRecord`].
 pub(crate) fn parse_s2_headers(record: &SequencedRecord) -> Result<ParsedHeaders, FramingError> {
     let mut writer_val: Option<&[u8]> = None;
     let mut part_val: Option<&[u8]> = None;
 
     for header in &record.headers {
         if header.name.as_ref() == HEADER_WRITER {
-            writer_val = Some(header.value.as_ref());
-        } else if header.name.as_ref() == HEADER_PART {
-            part_val = Some(header.value.as_ref());
+            if writer_val.replace(header.value.as_ref()).is_some() {
+                return Err(FramingError::DuplicateHeader("w"));
+            }
+        } else if header.name.as_ref() == HEADER_PART
+            && part_val.replace(header.value.as_ref()).is_some()
+        {
+            return Err(FramingError::DuplicateHeader("p"));
         }
     }
 
@@ -197,7 +200,6 @@ impl ChunkedBytes {
         }
     }
 
-    /// Takes the next `len` bytes as a [`LogicalPayload`], advancing `self` by `len`.
     fn take_prefix(&mut self, mut len: usize) -> LogicalPayload {
         assert!(len <= self.remaining, "prefix exceeds remaining bytes");
         if len == 0 {
@@ -221,6 +223,12 @@ impl ChunkedBytes {
             len -= take;
         }
         LogicalPayload::Chunked(ChunkedBytes::new(out, total))
+    }
+
+    fn into_chunks(self) -> Vec<Bytes> {
+        debug_assert_eq!(self.index, 0);
+        debug_assert_eq!(self.offset, 0);
+        self.chunks
     }
 }
 
@@ -275,7 +283,7 @@ impl Buf for ChunkedBytes {
     }
 }
 
-/// Logical batch payload ready for decoding.
+/// Complete logical batch payload ready for decoding or zero-copy re-framing.
 #[derive(Clone, Debug)]
 pub(crate) enum LogicalPayload {
     Single(Bytes),
@@ -287,6 +295,25 @@ impl LogicalPayload {
         match self {
             Self::Single(bytes) => Self::Single(bytes.split_to(len)),
             Self::Chunked(chunked) => chunked.take_prefix(len),
+        }
+    }
+
+    /// Consumes this unconsumed payload into its underlying zero-copy physical parts.
+    pub(crate) fn into_parts(self) -> Result<Vec<(PartHeader, Bytes)>, FramingError> {
+        match self {
+            Self::Single(bytes) => Ok(vec![(PartHeader::unsplit(), bytes)]),
+            Self::Chunked(chunked) => {
+                let chunks = chunked.into_chunks();
+                let count = chunks.len();
+                chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, chunk)| {
+                        let header = PartHeader::new(idx as u32, idx + 1 == count)?;
+                        Ok((header, chunk))
+                    })
+                    .collect()
+            }
         }
     }
 }
@@ -321,14 +348,12 @@ impl Buf for LogicalPayload {
     }
 }
 
-/// Outcome of pushing one S2 record into [`WalRecordAssembler`].
 pub(crate) enum AssembleOutcome {
-    /// Physical record buffered (intermediate part, or interleaved trim/duplicate while mid-split).
+    /// Physical record buffered (intermediate part, or interleaved trim/duplicate mid-split).
     Buffered,
-    /// Record contained no user rows (command record or suppressed duplicate outside a split),
-    /// and the caller may advance `last_consumed_wal_file_id`.
+    /// Record carried no user rows outside a split; caller may advance `last_consumed_wal_file_id`.
     EmptyAdvance,
-    /// Complete logical write batch ready to decode.
+    /// Complete logical write batch ready to decode or clone.
     Complete {
         writer_epoch: u64,
         payload: LogicalPayload,
@@ -360,11 +385,23 @@ impl WalRecordAssembler {
         }
     }
 
-    /// Handles an S2 `fence` command record.
-    ///
-    /// Discards any incomplete split batch from a crashed prior writer and resets epoch tracking
-    /// across the fence boundary (also allowing cloned WALs whose copied epochs exceed the clone's
-    /// initial epoch `1`).
+    /// Dispatches any S2 record (command or data) into the reassembler.
+    pub(crate) fn push(
+        &mut self,
+        record: SequencedRecord,
+    ) -> Result<AssembleOutcome, FramingError> {
+        if record.is_command() {
+            Ok(match record.command() {
+                Some(Command::Fence { .. }) => self.on_fence(),
+                _ => self.on_trim_or_other_command(),
+            })
+        } else {
+            self.on_data(record)
+        }
+    }
+
+    /// Handles an S2 `fence` command: discards any incomplete split from a crashed writer and
+    /// resets epoch tracking across the fence boundary.
     pub(crate) fn on_fence(&mut self) -> AssembleOutcome {
         self.pending = None;
         self.current_epoch = None;
@@ -372,10 +409,7 @@ impl WalRecordAssembler {
         AssembleOutcome::EmptyAdvance
     }
 
-    /// Handles an S2 `trim` (or unrecognized) command record.
-    ///
-    /// Preserves any in-progress split batch because `WalGc` may append a `trim` concurrently
-    /// between parts of a live writer's split batch.
+    /// Handles an S2 `trim` (or unrecognized) command while preserving any active split batch.
     pub(crate) fn on_trim_or_other_command(&self) -> AssembleOutcome {
         if self.pending.is_some() {
             AssembleOutcome::Buffered
@@ -384,7 +418,6 @@ impl WalRecordAssembler {
         }
     }
 
-    /// Processes a non-command S2 data record.
     pub(crate) fn on_data(
         &mut self,
         record: SequencedRecord,
@@ -399,8 +432,6 @@ impl WalRecordAssembler {
                 });
             }
             Some(cur) if headers.writer_epoch > cur => {
-                // Newer writer took over without an explicit fence record in this slice:
-                // discard any incomplete split left behind by the older epoch.
                 self.pending = None;
                 self.current_epoch = Some(headers.writer_epoch);
                 self.highest_writer_seq = None;
@@ -456,6 +487,7 @@ impl WalRecordAssembler {
                     max: self.max_reassembly_bytes,
                 });
             }
+            let len = record.body.len();
             let mut chunks = Vec::new();
             if !record.body.is_empty() {
                 chunks.push(record.body);
@@ -463,7 +495,7 @@ impl WalRecordAssembler {
             self.pending = Some(PendingSplit {
                 start_writer_seq,
                 next_part_index: 1,
-                len: chunks.iter().map(Bytes::len).sum(),
+                len,
                 chunks,
             });
             return Ok(AssembleOutcome::Buffered);
@@ -515,7 +547,6 @@ impl WalRecordAssembler {
         Ok(AssembleOutcome::Buffered)
     }
 
-    /// Discards any incomplete trailing split batch at the end of a bounded replay range.
     pub(crate) fn discard_trailing_incomplete(&mut self) {
         self.pending = None;
     }
@@ -542,25 +573,22 @@ mod tests {
 
         let mut asm = WalRecordAssembler::new(1024);
 
-        // Part 0 (wseq 0)
         let r0 = to_sequenced(0, build_s2_record(1, 0, parts[0].0, parts[0].1.clone()));
         assert!(matches!(asm.on_data(r0), Ok(AssembleOutcome::Buffered)));
 
-        // Retry duplicate of part 0 (wseq 0) must be suppressed without breaking pending state.
+        // Physical retry duplicate of part 0 must be suppressed without disturbing pending state.
         let r0_dup = to_sequenced(1, build_s2_record(1, 0, parts[0].0, parts[0].1.clone()));
         assert!(matches!(asm.on_data(r0_dup), Ok(AssembleOutcome::Buffered)));
 
-        // Interleaved GC trim record must not disturb pending split.
+        // Interleaved GC trim record must not disturb the active split batch.
         assert!(matches!(
             asm.on_trim_or_other_command(),
             AssembleOutcome::Buffered
         ));
 
-        // Part 1 (wseq 1)
         let r1 = to_sequenced(3, build_s2_record(1, 1, parts[1].0, parts[1].1.clone()));
         assert!(matches!(asm.on_data(r1), Ok(AssembleOutcome::Buffered)));
 
-        // Part 2 final (wseq 2)
         let r2 = to_sequenced(4, build_s2_record(1, 2, parts[2].0, parts[2].1.clone()));
         match asm.on_data(r2).expect("final part") {
             AssembleOutcome::Complete {
@@ -575,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn fence_discards_incomplete_split_and_allows_lower_clone_epoch() {
+    fn fence_discards_incomplete_split_and_resets_epoch_boundary() {
         let mut asm = WalRecordAssembler::new(1024);
         let p0 = to_sequenced(
             0,
@@ -587,10 +615,8 @@ mod tests {
             ),
         );
         assert!(matches!(asm.on_data(p0), Ok(AssembleOutcome::Buffered)));
-
         assert!(matches!(asm.on_fence(), AssembleOutcome::EmptyAdvance));
 
-        // After fence (e.g. cloned stream), epoch 1 is accepted cleanly.
         let next = to_sequenced(
             2,
             build_s2_record(1, 0, PartHeader::unsplit(), Bytes::from_static(b"fresh")),
@@ -621,7 +647,6 @@ mod tests {
         );
         assert!(matches!(asm.on_data(p0), Ok(AssembleOutcome::Buffered)));
 
-        // Exceeding max_reassembly_bytes returns error.
         let p1 = to_sequenced(
             1,
             build_s2_record(
@@ -636,7 +661,6 @@ mod tests {
             Err(FramingError::ReassemblyLimitExceeded { actual: 9, max: 8 })
         ));
 
-        // Starting another split then interrupting with unsplit in same epoch errors.
         let p0b = to_sequenced(
             2,
             build_s2_record(

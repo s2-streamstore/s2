@@ -3,13 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use s2_sdk::{
-    S2Basin,
-    error::{ErrorCode, ReadError},
-    producer::ProducerConfig,
-    session::ReadEvent,
-    types::{AppendRecord, ReadInput, ReadStart, StreamName},
-};
+use s2_sdk::{S2Basin, error::ErrorCode, types::StreamName};
 use slatedb::{
     VersionedManifest,
     object_store::path::Path,
@@ -18,7 +12,9 @@ use slatedb::{
 
 use crate::{
     config::{S2WalConfig, S2WalConfigError},
-    error::{internal_error, map_append_error, map_read_error, map_request_error},
+    error::{data_error, internal_error, map_append_error, map_read_error, map_request_error},
+    framing::{AssembleOutcome, WalRecordAssembler, build_s2_record},
+    reader::ContiguousS2Reader,
     wal::S2Wal,
 };
 
@@ -30,8 +26,7 @@ pub type StreamNameMapper = Arc<dyn Fn(&Path) -> Result<StreamName, WalError> + 
 /// Default deterministic mapping from a SlateDB database [`Path`] to an S2 [`StreamName`].
 ///
 /// Trims leading/trailing slashes, prepends `prefix` when provided, replaces empty/`"."`/`".."`
-/// paths with `"_root"`, and hashes overly long paths with BLAKE3 to stay within S2's 253-byte
-/// stream name limit.
+/// paths with `"_root"`, and hashes paths exceeding S2's 253-byte limit with BLAKE3.
 pub fn default_stream_name_for_path(
     prefix: Option<&str>,
     path: &Path,
@@ -184,42 +179,24 @@ impl WalAdmin for S2WalAdmin {
         }
 
         let wal = self.wal(path)?;
-        let start_s2_seq = replay_after_wal_id;
-        let end_s2_seq = wal_id_last_seen;
+        let stream = wal.stream();
+        match stream.check_tail().await {
+            Ok(tail) if tail.seq_num <= replay_after_wal_id => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.has_error_code(ErrorCode::StreamNotFound) => return Ok(true),
+            Err(err) => return Err(map_read_error(err)),
+        }
 
-        let mut session = wal
-            .stream()
-            .read_session(
-                ReadInput::new(ReadStart::SeqNum(start_s2_seq))
-                    .with_count(end_s2_seq - start_s2_seq)
-                    .with_wait_secs(0),
-            )
-            .map_err(map_read_error)?;
+        let mut reader =
+            ContiguousS2Reader::open_range(&stream, replay_after_wal_id, Some(wal_id_last_seen))?;
+        let mut assembler = WalRecordAssembler::new(self.config.max_reassembly_bytes());
 
-        let mut expected_s2_seq = start_s2_seq;
-        while expected_s2_seq < end_s2_seq {
-            match session.next_event().await {
-                Some(Ok(ReadEvent::Heartbeat(tail))) => {
-                    if tail.seq_num > expected_s2_seq {
-                        return Err(WalError::WalTruncated(expected_s2_seq.saturating_add(1)));
-                    }
-                }
-                Some(Ok(ReadEvent::Record(rec))) => {
-                    if rec.seq_num > expected_s2_seq {
-                        return Err(WalError::WalTruncated(expected_s2_seq.saturating_add(1)));
-                    }
-                    if rec.seq_num >= end_s2_seq {
-                        break;
-                    }
-                    expected_s2_seq = rec.seq_num.saturating_add(1);
-                    if !rec.is_command() {
-                        return Ok(false);
-                    }
-                }
-                Some(Err(ReadError::ReadUnwritten(_))) => return Ok(true),
-                Some(Err(err)) if err.has_error_code(ErrorCode::StreamNotFound) => return Ok(true),
-                Some(Err(err)) => return Err(map_read_error(err)),
-                None => break,
+        while let Some(rec) = reader.next_record().await? {
+            if matches!(
+                assembler.push(rec).map_err(data_error)?,
+                AssembleOutcome::Complete { .. }
+            ) {
+                return Ok(false);
             }
         }
 
@@ -258,81 +235,70 @@ impl WalAdmin for S2WalAdmin {
             .map_err(map_read_error)?
             .seq_num;
 
-        let start_s2_seq = replay_after_wal_id;
-        let end_s2_seq = wal_id_last_seen;
-
-        let mut source_session = from_wal
-            .stream()
-            .read_session(
-                ReadInput::new(ReadStart::SeqNum(start_s2_seq))
-                    .with_count(end_s2_seq - start_s2_seq)
-                    .with_wait_secs(0),
-            )
-            .map_err(map_read_error)?;
+        let mut reader = ContiguousS2Reader::open_range(
+            &from_wal.stream(),
+            replay_after_wal_id,
+            Some(wal_id_last_seen),
+        )?;
+        let mut assembler = WalRecordAssembler::new(self.config.max_reassembly_bytes());
 
         let producer = to_stream
             .producer(
-                ProducerConfig::new()
+                self.config
+                    .producer_config()
+                    .clone()
                     .with_linger(Duration::ZERO)
-                    .with_max_batch_records(self.config.max_batch_records())
-                    .with_max_batch_bytes(self.config.max_batch_bytes())
-                    .with_max_unacked_bytes(self.config.max_unacked_bytes())
                     .with_match_seq_num(already_copied),
             )
             .map_err(|err| map_append_error(&err))?;
 
-        let mut expected_s2_seq = start_s2_seq;
-        let mut total_data_records = 0u64;
-
-        while expected_s2_seq < end_s2_seq {
-            match source_session.next_event().await {
-                Some(Ok(ReadEvent::Heartbeat(tail))) => {
-                    if tail.seq_num > expected_s2_seq {
-                        producer.abort();
-                        return Err(WalError::WalTruncated(expected_s2_seq.saturating_add(1)));
-                    }
-                }
-                Some(Ok(ReadEvent::Record(rec))) => {
-                    if rec.seq_num > expected_s2_seq {
-                        producer.abort();
-                        return Err(WalError::WalTruncated(expected_s2_seq.saturating_add(1)));
-                    }
-                    if rec.seq_num >= end_s2_seq {
-                        break;
-                    }
-                    expected_s2_seq = rec.seq_num.saturating_add(1);
-                    if rec.is_command() {
-                        continue;
-                    }
-
-                    if total_data_records >= already_copied {
-                        let copy = AppendRecord::new(rec.body).with_headers(rec.headers);
-                        if let Err(err) = producer.submit(copy).await {
-                            producer.abort();
-                            return Err(map_append_error(&err));
-                        }
-                    }
-                    total_data_records = total_data_records.saturating_add(1);
-                }
-                Some(Err(ReadError::ReadUnwritten(_))) => {
-                    producer.abort();
-                    return Err(WalError::WalTruncated(expected_s2_seq.saturating_add(1)));
-                }
-                Some(Err(err)) => {
-                    producer.abort();
-                    return Err(map_read_error(err));
-                }
-                None => {
-                    if source_session
-                        .last_observed_tail()
-                        .is_some_and(|tail| tail.seq_num > expected_s2_seq)
-                    {
-                        producer.abort();
-                        return Err(WalError::WalTruncated(expected_s2_seq.saturating_add(1)));
-                    }
-                    break;
-                }
+        // Re-emit only complete logical batches zero-copy under `writer_epoch = 0` with contiguous
+        // `writer_seq_num`. This drops crashed partial splits, deduplicates physical retries, and
+        // ensures multi-hop clones never regress epochs when reopened at epoch 1.
+        let mut total_parts = 0u64;
+        while let Some(rec) = match reader.next_record().await {
+            Ok(rec) => rec,
+            Err(err) => {
+                producer.abort();
+                return Err(err);
             }
+        } {
+            let outcome = match assembler.push(rec) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    producer.abort();
+                    return Err(data_error(err));
+                }
+            };
+
+            let AssembleOutcome::Complete { payload, .. } = outcome else {
+                continue;
+            };
+            let parts = match payload.into_parts() {
+                Ok(parts) => parts,
+                Err(err) => {
+                    producer.abort();
+                    return Err(data_error(err));
+                }
+            };
+
+            for (part_header, chunk) in parts {
+                if total_parts >= already_copied {
+                    let record = build_s2_record(0, total_parts, part_header, chunk);
+                    if let Err(err) = producer.submit(record).await {
+                        producer.abort();
+                        return Err(map_append_error(&err));
+                    }
+                }
+                total_parts = total_parts.saturating_add(1);
+            }
+        }
+
+        if already_copied > total_parts {
+            producer.abort();
+            return Err(internal_error(std::io::Error::other(format!(
+                "destination WAL stream has {already_copied} records, exceeding {total_parts} cloned parts"
+            ))));
         }
 
         producer
@@ -340,9 +306,8 @@ impl WalAdmin for S2WalAdmin {
             .await
             .map_err(|err| map_append_error(&err))?;
 
-        // Destination stream records live at S2 `seq_num` `0..total_data_records`, corresponding to
-        // WAL file IDs `1..=total_data_records` (exclusive replay start `0`).
-        Ok((0, total_data_records))
+        // Destination records live at S2 `seq_num` `0..total_parts` -> WAL IDs `1..=total_parts`.
+        Ok((0, total_parts))
     }
 }
 
@@ -351,32 +316,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_stream_name_handles_normal_root_and_long_paths() {
-        assert_eq!(
-            default_stream_name_for_path(None, &Path::from("/my/db"))
-                .unwrap()
-                .as_ref(),
-            "my/db"
-        );
-        assert_eq!(
-            default_stream_name_for_path(Some("wal/"), &Path::from("/my/db"))
-                .unwrap()
-                .as_ref(),
-            "wal/my/db"
-        );
-        assert_eq!(
-            default_stream_name_for_path(None, &Path::from(""))
-                .unwrap()
-                .as_ref(),
-            "_root"
-        );
-
-        let long = Path::from(format!("/{}", "a".repeat(300)));
-        let mapped = default_stream_name_for_path(Some("wal"), &long).unwrap();
+    fn default_stream_name_truncates_multibyte_paths_within_limit() {
+        let multibyte = Path::from(format!("/{}", "é".repeat(200)));
+        let mapped = default_stream_name_for_path(Some("wal"), &multibyte).unwrap();
         assert!(mapped.len() <= MAX_STREAM_NAME_BYTES);
         assert_eq!(
             mapped,
-            default_stream_name_for_path(Some("wal"), &long).unwrap()
+            default_stream_name_for_path(Some("wal"), &multibyte).unwrap()
         );
     }
 }

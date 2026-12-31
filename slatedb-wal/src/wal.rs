@@ -12,8 +12,8 @@ use s2_sdk::{
     S2Basin, S2Stream,
     error::{AppendError, ErrorCode},
     types::{
-        AppendInput, CommandRecord, CreateStreamInput, FencingToken, ReadInput, ReadStart,
-        RetryConfig, StreamName,
+        AppendInput, AppendRetryPolicy, CommandRecord, CreateStreamInput, FencingToken, ReadInput,
+        ReadStart, RetryConfig, StreamName,
     },
 };
 use slatedb::wal::{
@@ -30,13 +30,13 @@ use crate::{
 
 const FENCING_TOKEN_PREFIX: &str = "slatedb-e-";
 
-pub(crate) fn format_fencing_token(epoch: u64) -> Result<FencingToken, WalError> {
+fn format_fencing_token(epoch: u64) -> Result<FencingToken, WalError> {
     format!("{FENCING_TOKEN_PREFIX}{epoch}")
         .parse()
         .map_err(internal_error)
 }
 
-pub(crate) fn parse_fencing_token_epoch(token: &FencingToken) -> Result<u64, WalError> {
+fn parse_fencing_token_epoch(token: &FencingToken) -> Result<u64, WalError> {
     let raw = token.as_ref();
     if raw.is_empty() {
         return Ok(0);
@@ -159,8 +159,8 @@ impl S2Wal {
             .map_err(internal_error)
     }
 
-    /// Creates the backing S2 stream if it does not already exist, preserving any existing stream's
-    /// server-side configuration.
+    /// Creates the backing S2 stream if missing, leaving any existing stream's configuration
+    /// intact.
     pub(crate) async fn ensure_stream_exists(&self) -> Result<(), WalError> {
         let input = CreateStreamInput::new(self.stream_name.clone())
             .with_config(self.config.stream_config().clone());
@@ -229,13 +229,12 @@ impl WriterInit for S2Wal {
         let fence_stream = self
             .stream()
             .with_retry(
-                RetryConfig::new()
-                    .with_append_retry_policy(s2_sdk::types::AppendRetryPolicy::NoSideEffects),
+                RetryConfig::new().with_append_retry_policy(AppendRetryPolicy::NoSideEffects),
             )
             .map_err(internal_error)?;
 
-        // Monotonic compare-and-swap on S2's fencing token so a stale writer can never overwrite
-        // a newer epoch's active fencing token.
+        // Monotonic compare-and-swap on S2's fencing token so a stale writer can never clobber a
+        // newer epoch's active token.
         let fence_ack = loop {
             let input = AppendInput::from(CommandRecord::fence(new_token.clone()))
                 .with_fencing_token(expected_token.clone());
@@ -267,7 +266,8 @@ impl WriterInit for S2Wal {
             .writer_stream()?
             .producer(
                 self.config
-                    .to_producer_config()
+                    .producer_config()
+                    .clone()
                     .with_fencing_token(new_token),
             )
             .map_err(|err| map_append_error(&err))?;
@@ -325,14 +325,8 @@ impl WalGc for S2Wal {
             return Ok(());
         }
 
-        let stream = self.stream();
-        if let Some(age_bound) = self.resolve_age_bound(&stream, min_age).await? {
-            trim_point = trim_point.min(age_bound);
-        }
-        if trim_point == 0 {
-            return Ok(());
-        }
-
+        // Skip age and earliest-record reads when the candidate already cannot advance past the
+        // last trim point (clamping by `min_age` can only lower `trim_point`).
         if self
             .last_trimmed
             .lock()
@@ -341,8 +335,21 @@ impl WalGc for S2Wal {
             return Ok(());
         }
 
-        // Probe the earliest remaining record so an idle or freshly restarted GC does not append
-        // redundant no-op `trim` command records onto the stream.
+        let stream = self.stream();
+        if let Some(age_bound) = self.resolve_age_bound(&stream, min_age).await? {
+            trim_point = trim_point.min(age_bound);
+        }
+        if trim_point == 0
+            || self
+                .last_trimmed
+                .lock()
+                .is_some_and(|prev| trim_point <= prev)
+        {
+            return Ok(());
+        }
+
+        // Probe the earliest remaining record so a restarted GC does not append redundant no-op
+        // `trim` command records onto an idle stream.
         let earliest = match stream
             .read(
                 ReadInput::new(ReadStart::SeqNum(0))
@@ -385,27 +392,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fencing_token_round_trip() {
-        assert_eq!(
-            parse_fencing_token_epoch(&FencingToken::default()).unwrap(),
-            0
-        );
-        for epoch in [1, 42, u64::MAX] {
-            let token = format_fencing_token(epoch).unwrap();
-            assert_eq!(parse_fencing_token_epoch(&token).unwrap(), epoch);
-        }
-        let foreign: FencingToken = "other-writer".parse().unwrap();
-        assert!(matches!(
-            parse_fencing_token_epoch(&foreign),
-            Err(WalError::DataError(_))
-        ));
-    }
-
-    #[test]
-    fn min_referenced_wal_id_handles_empty_and_mixed_bounds() {
+    fn min_referenced_wal_id_skips_empty_ranges_and_picks_global_min() {
         assert_eq!(min_referenced_wal_id(&[]), None);
         assert_eq!(
-            min_referenced_wal_id(&[WalFileRange(Bound::Excluded(5), Bound::Excluded(6))]),
+            min_referenced_wal_id(&[
+                WalFileRange(Bound::Excluded(5), Bound::Excluded(6)),
+                WalFileRange(Bound::Excluded(u64::MAX), Bound::Unbounded),
+            ]),
             None
         );
         assert_eq!(

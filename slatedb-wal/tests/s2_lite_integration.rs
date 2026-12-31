@@ -12,6 +12,7 @@ use bytes::Bytes;
 use clap::Parser as _;
 use s2_sdk::{
     S2, S2Basin, S2Config, S2Endpoints,
+    producer::ProducerConfig,
     types::{AppendRecord, BasinName, Header, StreamName},
 };
 use s2_slatedb_wal::{S2Wal, S2WalAdmin, S2WalConfig};
@@ -116,7 +117,7 @@ async fn test_basin(prefix: &str) -> (S2, S2Basin) {
 }
 
 fn fast_config() -> S2WalConfig {
-    S2WalConfig::new().with_linger(Duration::ZERO)
+    S2WalConfig::new().with_producer_config(ProducerConfig::new().with_linger(Duration::ZERO))
 }
 
 fn test_db_settings() -> Settings {
@@ -640,7 +641,41 @@ async fn admin_clone_is_empty_and_delete_wal() {
         .await_durable()
         .await
         .unwrap();
+    let clone_cp = clone_db
+        .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
+        .await
+        .unwrap();
     close_without_memtable_flush(&clone_db).await;
+
+    // Clone the clone (multi-hop) to verify normalized epoch=0 copying across generations.
+    let grandchild_path = Path::from("/clone/grandchild");
+    Admin::builder(grandchild_path.clone(), Arc::clone(&object_store))
+        .with_wal_admin(Arc::new(wal_admin.clone()))
+        .build()
+        .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint(
+            clone_path.clone(),
+            clone_cp.id,
+        ))
+        .build()
+        .await
+        .expect("create second-generation clone with S2 WAL");
+
+    let grandchild_wal = wal_admin.wal(&grandchild_path).unwrap();
+    let grandchild_db = open_db(
+        grandchild_path.clone(),
+        Arc::clone(&object_store),
+        grandchild_wal,
+    )
+    .await;
+    assert_eq!(
+        grandchild_db.get(b"cp-k1").await.unwrap().as_deref(),
+        Some(&b"cp-v1"[..])
+    );
+    assert_eq!(
+        grandchild_db.get(b"clone-only").await.unwrap().as_deref(),
+        Some(&b"hello"[..])
+    );
+    close_without_memtable_flush(&grandchild_db).await;
 
     let clone_reopened = open_db(clone_path.clone(), object_store, clone_wal).await;
     assert_eq!(
@@ -665,7 +700,8 @@ async fn request_flush_cuts_long_linger_and_advances_durable_seq() {
     let wal = S2Wal::new(
         basin,
         stream_name,
-        S2WalConfig::new().with_linger(Duration::from_secs(60)),
+        S2WalConfig::new()
+            .with_producer_config(ProducerConfig::new().with_linger(Duration::from_secs(60))),
     )
     .unwrap();
 

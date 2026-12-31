@@ -1,7 +1,5 @@
 //! Configuration for [`crate::S2Wal`] and [`crate::S2WalAdmin`].
 
-use std::time::Duration;
-
 use s2_sdk::{
     producer::ProducerConfig,
     types::{AppendRetryPolicy, EncryptionKey, RetentionPolicy, StreamConfig},
@@ -9,29 +7,16 @@ use s2_sdk::{
 
 use crate::framing::MAX_RECORD_FRAMING_OVERHEAD_BYTES;
 
-/// One mebibyte in bytes.
-pub const ONE_MIB: usize = 1024 * 1024;
+pub(crate) const ONE_MIB: usize = 1024 * 1024;
 
 /// Default maximum payload bytes per physical S2 record (`1 MiB - 64 B`).
 ///
-/// S2 limits each record to `1 MiB` metered bytes, and our split-record headers add at most
-/// `34` metered bytes of framing overhead.
+/// S2 caps each record at `1 MiB` metered bytes, and split-record headers add at most `34` bytes
+/// of overhead.
 pub const DEFAULT_MAX_PART_BYTES: usize = ONE_MIB - 64;
 
-/// Default maximum reassembled logical batch size (`64 MiB`).
+/// Default maximum reassembled logical write-batch size (`64 MiB`).
 pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 64 * ONE_MIB;
-
-/// Default maximum unacknowledged metered bytes buffered by the S2 producer (`5 MiB`).
-pub const DEFAULT_MAX_UNACKED_BYTES: usize = 5 * ONE_MIB;
-
-/// Default linger duration for batching appends in the S2 producer (`5 ms`).
-pub const DEFAULT_LINGER: Duration = Duration::from_millis(5);
-
-/// Default maximum records per S2 append batch (`1000`).
-pub const DEFAULT_MAX_BATCH_RECORDS: usize = 1_000;
-
-/// Default maximum metered bytes per S2 append batch (`1 MiB`).
-pub const DEFAULT_MAX_BATCH_BYTES: usize = ONE_MIB;
 
 /// Validation error for [`S2WalConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -47,10 +32,7 @@ impl S2WalConfigError {
 /// Configuration for [`crate::S2Wal`] and [`crate::S2WalAdmin`].
 #[derive(Clone)]
 pub struct S2WalConfig {
-    linger: Duration,
-    max_batch_records: usize,
-    max_batch_bytes: usize,
-    max_unacked_bytes: usize,
+    producer_config: ProducerConfig,
     max_part_bytes: usize,
     max_reassembly_bytes: usize,
     max_wal_files_before_l0_flush: Option<u64>,
@@ -62,10 +44,7 @@ pub struct S2WalConfig {
 impl std::fmt::Debug for S2WalConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S2WalConfig")
-            .field("linger", &self.linger)
-            .field("max_batch_records", &self.max_batch_records)
-            .field("max_batch_bytes", &self.max_batch_bytes)
-            .field("max_unacked_bytes", &self.max_unacked_bytes)
+            .field("producer_config", &self.producer_config)
             .field("max_part_bytes", &self.max_part_bytes)
             .field("max_reassembly_bytes", &self.max_reassembly_bytes)
             .field(
@@ -85,10 +64,7 @@ impl std::fmt::Debug for S2WalConfig {
 impl Default for S2WalConfig {
     fn default() -> Self {
         Self {
-            linger: DEFAULT_LINGER,
-            max_batch_records: DEFAULT_MAX_BATCH_RECORDS,
-            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
-            max_unacked_bytes: DEFAULT_MAX_UNACKED_BYTES,
+            producer_config: ProducerConfig::default(),
             max_part_bytes: DEFAULT_MAX_PART_BYTES,
             max_reassembly_bytes: DEFAULT_MAX_REASSEMBLY_BYTES,
             max_wal_files_before_l0_flush: None,
@@ -100,50 +76,29 @@ impl Default for S2WalConfig {
 }
 
 impl S2WalConfig {
-    /// Creates a new configuration with defaults suitable for a SlateDB WAL:
+    /// Creates a configuration with WAL-safe defaults:
     /// - `RetentionPolicy::Infinite` on created streams (GC trims explicitly)
-    /// - `AppendRetryPolicy::NoSideEffects` (avoids duplicate records on ambiguous failures)
-    /// - `5 ms` linger, `5 MiB` unacked buffer, `1 MiB - 64 B` max part size, `64 MiB` max
-    ///   reassembly size.
+    /// - `AppendRetryPolicy::NoSideEffects` (prevents duplicate records on ambiguous failures)
+    /// - Default [`ProducerConfig`] (`5 ms` linger, `5 MiB` unacked buffer, `1 MiB` batch)
+    /// - `1 MiB - 64 B` max physical part payload and `64 MiB` max reassembled batch size.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets how long the S2 producer waits to batch records before sending.
-    #[must_use]
-    pub fn with_linger(mut self, linger: Duration) -> Self {
-        self.linger = linger;
-        self
-    }
-
-    /// Sets the maximum number of physical S2 records per append batch (`1..=1000`).
-    #[must_use]
-    pub fn with_max_batch_records(mut self, max_batch_records: usize) -> Self {
-        self.max_batch_records = max_batch_records;
-        self
-    }
-
-    /// Sets the maximum metered bytes per S2 append batch (up to `1 MiB`).
-    #[must_use]
-    pub fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
-        self.max_batch_bytes = max_batch_bytes;
-        self
-    }
-
-    /// Sets the maximum unacknowledged metered bytes held in memory by the S2 producer.
+    /// Sets the S2 [`ProducerConfig`] controlling linger, batch sizing, and unacked backpressure.
     ///
-    /// Must be at least `max(1 MiB, 2 * max_batch_bytes)`.
+    /// Do not set `fencing_token` or `match_seq_num` on the producer config: [`crate::S2Wal`]
+    /// assigns the fencing token per writer epoch and omits `match_seq_num` so concurrent `WalGc`
+    /// trims do not conflict with active writers.
     #[must_use]
-    pub fn with_max_unacked_bytes(mut self, max_unacked_bytes: usize) -> Self {
-        self.max_unacked_bytes = max_unacked_bytes;
+    pub fn with_producer_config(mut self, producer_config: ProducerConfig) -> Self {
+        self.producer_config = producer_config;
         self
     }
 
-    /// Sets the maximum payload bytes placed in a single physical S2 record before splitting a
-    /// large SlateDB write batch into multiple parts.
-    ///
-    /// Must be at least `1` and at most `max_batch_bytes - 34`.
+    /// Sets the maximum payload bytes per physical S2 record before splitting a write batch into
+    /// multiple parts (`1..=producer_config.max_batch_bytes() - 34`).
     #[must_use]
     pub fn with_max_part_bytes(mut self, max_part_bytes: usize) -> Self {
         self.max_part_bytes = max_part_bytes;
@@ -191,28 +146,10 @@ impl S2WalConfig {
         self
     }
 
-    /// Returns the configured linger duration.
+    /// Returns the configured S2 [`ProducerConfig`].
     #[must_use]
-    pub fn linger(&self) -> Duration {
-        self.linger
-    }
-
-    /// Returns the configured maximum records per S2 append batch.
-    #[must_use]
-    pub fn max_batch_records(&self) -> usize {
-        self.max_batch_records
-    }
-
-    /// Returns the configured maximum metered bytes per S2 append batch.
-    #[must_use]
-    pub fn max_batch_bytes(&self) -> usize {
-        self.max_batch_bytes
-    }
-
-    /// Returns the configured maximum unacknowledged metered bytes.
-    #[must_use]
-    pub fn max_unacked_bytes(&self) -> usize {
-        self.max_unacked_bytes
+    pub fn producer_config(&self) -> &ProducerConfig {
+        &self.producer_config
     }
 
     /// Returns the configured maximum payload bytes per physical S2 record.
@@ -257,20 +194,30 @@ impl S2WalConfig {
     ///
     /// Returns [`S2WalConfigError`] if any producer, part-size, or reassembly bound is invalid.
     pub fn validate(&self) -> Result<(), S2WalConfigError> {
-        self.to_producer_config()
+        self.producer_config
             .validate()
             .map_err(|e| S2WalConfigError::new(e.to_string()))?;
 
-        let max_allowed_part = self
-            .max_batch_bytes
-            .saturating_sub(MAX_RECORD_FRAMING_OVERHEAD_BYTES);
+        if self.producer_config.fencing_token().is_some() {
+            return Err(S2WalConfigError::new(
+                "producer_config.fencing_token must not be set; S2Wal manages fencing tokens per epoch",
+            ));
+        }
+        if self.producer_config.match_seq_num().is_some() {
+            return Err(S2WalConfigError::new(
+                "producer_config.match_seq_num must not be set; concurrent WalGc trims advance stream sequence numbers",
+            ));
+        }
+
+        let max_batch_bytes = self.producer_config.max_batch_bytes();
+        let max_allowed_part = max_batch_bytes.saturating_sub(MAX_RECORD_FRAMING_OVERHEAD_BYTES);
         if self.max_part_bytes == 0 {
             return Err(S2WalConfigError::new("max_part_bytes must be at least 1"));
         }
         if self.max_part_bytes > max_allowed_part {
             return Err(S2WalConfigError::new(format!(
-                "max_part_bytes ({}) exceeds max_batch_bytes ({}) minus framing overhead ({MAX_RECORD_FRAMING_OVERHEAD_BYTES})",
-                self.max_part_bytes, self.max_batch_bytes
+                "max_part_bytes ({}) exceeds max_batch_bytes ({max_batch_bytes}) minus framing overhead ({MAX_RECORD_FRAMING_OVERHEAD_BYTES})",
+                self.max_part_bytes
             )));
         }
         if self.max_reassembly_bytes < self.max_part_bytes {
@@ -285,13 +232,5 @@ impl S2WalConfig {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn to_producer_config(&self) -> ProducerConfig {
-        ProducerConfig::new()
-            .with_linger(self.linger)
-            .with_max_batch_records(self.max_batch_records)
-            .with_max_batch_bytes(self.max_batch_bytes)
-            .with_max_unacked_bytes(self.max_unacked_bytes)
     }
 }

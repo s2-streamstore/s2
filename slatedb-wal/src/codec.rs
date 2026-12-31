@@ -6,7 +6,7 @@
 //! - `entry_count: u32`
 //! - `entries[entry_count]`:
 //!   - `value_kind: u8` (`0` = Value, `1` = Merge, `2` = Tombstone)
-//!   - `ts_flags: u8` (bit `0` = `create_ts` present, bit `1` = `expire_ts` present)
+//!   - `ts_flags: u8` (bit `0` = `create_ts`, bit `1` = `expire_ts`)
 //!   - `seq: u64`
 //!   - `create_ts: i64` (if bit `0` set)
 //!   - `expire_ts: i64` (if bit `1` set)
@@ -23,7 +23,6 @@ use crate::framing::LogicalPayload;
 const FORMAT_VERSION: u8 = 0x01;
 const HEADER_LEN: usize = 1 + 1 + 4;
 const CHECKSUM_LEN: usize = 8;
-// Minimum bytes for a single encoded entry (kind + ts_flags + seq + key_len).
 const MIN_ENTRY_BYTES: usize = 1 + 1 + 8 + 4;
 
 const VALUE_KIND_VALUE: u8 = 0;
@@ -34,7 +33,6 @@ const TS_FLAG_CREATE: u8 = 0x01;
 const TS_FLAG_EXPIRE: u8 = 0x02;
 const TS_FLAGS_KNOWN_MASK: u8 = TS_FLAG_CREATE | TS_FLAG_EXPIRE;
 
-/// Error returned while encoding or decoding a WAL write batch.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CodecError {
     #[error("write batch exceeds maximum encodable entry count or field length")]
@@ -55,7 +53,6 @@ pub(crate) enum CodecError {
     TrailingBytes(usize),
 }
 
-/// Encodes a slice of [`RowEntry`]s into a self-contained checksummed byte buffer.
 pub(crate) fn encode_batch(entries: &[RowEntry]) -> Result<Bytes, CodecError> {
     let entry_count = u32::try_from(entries.len()).map_err(|_| CodecError::LengthOverflow)?;
 
@@ -120,8 +117,8 @@ pub(crate) fn encode_batch(entries: &[RowEntry]) -> Result<Bytes, CodecError> {
     Ok(buf.freeze())
 }
 
-/// Verifies the checksum and decodes a [`LogicalPayload`] without forcing chunked payloads into a
-/// contiguous allocation.
+/// Verifies the trailing `xxh3_64` checksum first, then decodes without forcing chunked payloads
+/// into a contiguous allocation.
 pub(crate) fn decode_batch(mut payload: LogicalPayload) -> Result<Vec<RowEntry>, CodecError> {
     let total_len = payload.remaining();
     if total_len < HEADER_LEN + CHECKSUM_LEN {
@@ -130,8 +127,12 @@ pub(crate) fn decode_batch(mut payload: LogicalPayload) -> Result<Vec<RowEntry>,
 
     let body_len = total_len - CHECKSUM_LEN;
     let computed = compute_xxh3(&payload, body_len);
-
     let mut body = payload.take_prefix(body_len);
+    let expected = read_u64(&mut payload)?;
+    if computed != expected {
+        return Err(CodecError::ChecksumMismatch { expected, computed });
+    }
+
     let version = read_u8(&mut body)?;
     if version != FORMAT_VERSION {
         return Err(CodecError::UnsupportedVersion(version));
@@ -142,7 +143,6 @@ pub(crate) fn decode_batch(mut payload: LogicalPayload) -> Result<Vec<RowEntry>,
     }
 
     let entry_count = read_u32(&mut body)? as usize;
-    // Bound initial allocation by what can physically fit in the remaining bytes.
     let max_possible = body.remaining() / MIN_ENTRY_BYTES;
     let mut entries = Vec::with_capacity(entry_count.min(max_possible));
 
@@ -193,25 +193,25 @@ pub(crate) fn decode_batch(mut payload: LogicalPayload) -> Result<Vec<RowEntry>,
         return Err(CodecError::TrailingBytes(body.remaining()));
     }
 
-    let expected = read_u64(&mut payload)?;
-    if computed != expected {
-        return Err(CodecError::ChecksumMismatch { expected, computed });
-    }
-
     Ok(entries)
 }
 
 fn compute_xxh3(payload: &LogicalPayload, mut len: usize) -> u64 {
-    let mut hasher = Xxh3::new();
-    let mut cursor = payload.clone();
-    while len > 0 {
-        let slice = cursor.chunk();
-        let take = slice.len().min(len);
-        hasher.update(&slice[..take]);
-        cursor.advance(take);
-        len -= take;
+    match payload {
+        LogicalPayload::Single(bytes) => xxhash_rust::xxh3::xxh3_64(&bytes[..len]),
+        LogicalPayload::Chunked(chunked) => {
+            let mut hasher = Xxh3::new();
+            let mut cursor = chunked.clone();
+            while len > 0 {
+                let slice = cursor.chunk();
+                let take = slice.len().min(len);
+                hasher.update(&slice[..take]);
+                cursor.advance(take);
+                len -= take;
+            }
+            hasher.digest()
+        }
     }
-    hasher.digest()
 }
 
 fn read_u8(buf: &mut impl Buf) -> Result<u8, CodecError> {
@@ -285,36 +285,40 @@ mod tests {
         let entries = sample_entries();
         let encoded = encode_batch(&entries).expect("encode");
 
-        let decoded_single =
-            decode_batch(LogicalPayload::Single(encoded.clone())).expect("decode single");
-        assert_eq!(decoded_single, entries);
+        assert_eq!(
+            decode_batch(LogicalPayload::Single(encoded.clone())).expect("decode single"),
+            entries
+        );
 
-        // Split at an odd stride so integers, keys, values, and checksum straddle chunk edges.
+        // Odd stride forces integers, keys, values, and checksum to straddle chunk boundaries.
         let chunks: Vec<Bytes> = (0..encoded.len())
             .step_by(7)
             .map(|start| encoded.slice(start..(start + 7).min(encoded.len())))
             .collect();
         let chunked = ChunkedBytes::new(chunks, encoded.len());
-        let decoded_chunked =
-            decode_batch(LogicalPayload::Chunked(chunked)).expect("decode chunked");
-        assert_eq!(decoded_chunked, entries);
+        assert_eq!(
+            decode_batch(LogicalPayload::Chunked(chunked)).expect("decode chunked"),
+            entries
+        );
     }
 
     #[test]
-    fn detects_checksum_corruption_and_truncation() {
+    fn rejects_corruption_before_parsing_and_rejects_truncation() {
         let encoded = encode_batch(&sample_entries()).expect("encode");
 
-        let mut corrupted = encoded.to_vec();
-        corrupted[10] ^= 0xff;
+        // Corrupting the header/entry_count bytes must fail on checksum before any decode work.
+        let mut corrupt_header = encoded.to_vec();
+        corrupt_header[2] ^= 0xff;
         assert!(matches!(
-            decode_batch(LogicalPayload::Single(Bytes::from(corrupted))),
+            decode_batch(LogicalPayload::Single(Bytes::from(corrupt_header))),
             Err(CodecError::ChecksumMismatch { .. })
         ));
 
-        let truncated = encoded.slice(..encoded.len() - 1);
-        assert!(matches!(
-            decode_batch(LogicalPayload::Single(truncated)),
-            Err(CodecError::Truncated | CodecError::ChecksumMismatch { .. })
-        ));
+        // Payload shorter than header + checksum fails with Truncated.
+        let too_short = encoded.slice(..HEADER_LEN + CHECKSUM_LEN - 1);
+        assert_eq!(
+            decode_batch(LogicalPayload::Single(too_short)),
+            Err(CodecError::Truncated)
+        );
     }
 }

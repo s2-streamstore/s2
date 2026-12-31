@@ -25,13 +25,14 @@ struct ObserverState {
     listeners: Vec<WalStatusListener>,
 }
 
+/// Shared WAL status and subscriber registry; single source of truth for terminal errors.
 #[derive(Clone)]
-pub(crate) struct ObserverShared {
+struct ObserverShared {
     inner: Arc<Mutex<ObserverState>>,
 }
 
 impl ObserverShared {
-    pub(crate) fn new(initial_last_flushed_wal_id: u64) -> Self {
+    fn new(initial_last_flushed_wal_id: u64) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ObserverState {
                 status: WalStatus {
@@ -46,7 +47,7 @@ impl ObserverShared {
         }
     }
 
-    pub(crate) fn status(&self) -> Result<WalStatus, WalStatus> {
+    fn status(&self) -> Result<WalStatus, WalStatus> {
         let status = self.inner.lock().status.clone();
         if status.closed_reason.is_some() {
             Err(status)
@@ -55,7 +56,7 @@ impl ObserverShared {
         }
     }
 
-    pub(crate) fn subscribe(&self, listener: WalStatusListener) -> Result<(), WalError> {
+    fn subscribe(&self, listener: WalStatusListener) -> Result<(), WalError> {
         let already_closed = {
             let mut state = self.inner.lock();
             if state.status.closed_reason.is_some() {
@@ -71,7 +72,7 @@ impl ObserverShared {
         Ok(())
     }
 
-    pub(crate) fn update_buffered(&self, estimated_bytes: usize, buffered_entries: usize) {
+    fn update_buffered(&self, estimated_bytes: usize, buffered_entries: usize) {
         let mut state = self.inner.lock();
         if state.status.closed_reason.is_none() {
             state.status.estimated_bytes = estimated_bytes;
@@ -79,14 +80,14 @@ impl ObserverShared {
         }
     }
 
-    pub(crate) fn record_flushed(
+    fn record_flushed(
         &self,
         wal_id: u64,
         seq: u64,
         estimated_bytes: usize,
         buffered_entries: usize,
     ) {
-        let event = {
+        let (status, listeners) = {
             let mut state = self.inner.lock();
             if state.status.closed_reason.is_some() {
                 return;
@@ -102,14 +103,14 @@ impl ObserverShared {
             state.status.buffered_wal_entries_count = buffered_entries;
             (state.status.clone(), state.listeners.clone())
         };
-        let (status, listeners) = event;
         for listener in listeners {
             listener(WalEvent::WalFlushed(status.clone()));
         }
     }
 
-    pub(crate) fn mark_closed(&self, reason: WalError) {
-        let event = {
+    /// Transitions to closed exactly once (first error wins) and notifies subscribers.
+    fn mark_closed(&self, reason: WalError) {
+        let (status, listeners) = {
             let mut state = self.inner.lock();
             if state.status.closed_reason.is_some() {
                 return;
@@ -119,7 +120,6 @@ impl ObserverShared {
             state.status.buffered_wal_entries_count = 0;
             (state.status.clone(), state.listeners.clone())
         };
-        let (status, listeners) = event;
         for listener in listeners {
             listener(WalEvent::WalClosed(status.clone()));
         }
@@ -131,7 +131,7 @@ impl ObserverShared {
 }
 
 #[derive(Clone)]
-pub(crate) struct S2WalObserver {
+struct S2WalObserver {
     shared: ObserverShared,
 }
 
@@ -148,7 +148,7 @@ impl WalObserver for S2WalObserver {
 enum AckTaskCmd {
     Part {
         ticket: RecordTicket,
-        /// Present only on the final physical part of a logical write batch so durability and
+        /// Set only on the final physical part of a logical batch so durability and
         /// `WalEvent::WalFlushed` advance strictly on atomic batch boundaries.
         final_batch_seq: Option<u64>,
     },
@@ -156,7 +156,7 @@ enum AckTaskCmd {
         tx: oneshot::Sender<Result<u64, WalError>>,
     },
     Close {
-        tx: oneshot::Sender<Result<(), WalError>>,
+        tx: oneshot::Sender<()>,
     },
 }
 
@@ -165,15 +165,13 @@ async fn run_ack_watcher(
     producer: Arc<Producer>,
     observer: ObserverShared,
 ) {
-    let mut terminal_err: Option<WalError> = None;
-
     while let Some(cmd) = rx.recv().await {
         match cmd {
             AckTaskCmd::Part {
                 ticket,
                 final_batch_seq,
             } => {
-                if terminal_err.is_some() {
+                if observer.closed_error().is_some() {
                     continue;
                 }
                 match ticket.await {
@@ -191,30 +189,19 @@ async fn run_ack_watcher(
                             observer.update_buffered(pstate.unacked_bytes, pstate.unacked_records);
                         }
                     }
-                    Err(err) => {
-                        let wal_err = map_append_error(&err);
-                        observer.mark_closed(wal_err.clone());
-                        terminal_err = Some(wal_err);
-                    }
+                    Err(err) => observer.mark_closed(map_append_error(&err)),
                 }
             }
             AckTaskCmd::FlushBarrier { tx } => {
-                let reply = match terminal_err.as_ref() {
-                    Some(err) => Err(err.clone()),
-                    None => match observer.status() {
-                        Ok(status) => Ok(status.last_flushed_wal_id),
-                        Err(status) => Err(status.into()),
-                    },
-                };
+                let reply = observer
+                    .status()
+                    .map(|status| status.last_flushed_wal_id)
+                    .map_err(WalError::from);
                 let _ = tx.send(reply);
             }
             AckTaskCmd::Close { tx } => {
                 observer.mark_closed(WalError::Closed);
-                let reply = match terminal_err.as_ref() {
-                    Some(err) => Err(err.clone()),
-                    None => Ok(()),
-                };
-                let _ = tx.send(reply);
+                let _ = tx.send(());
                 break;
             }
         }
@@ -230,7 +217,7 @@ pub(crate) struct S2WalWriter {
     max_wal_files_before_l0_flush: Option<u64>,
     observer: ObserverShared,
     ack_tx: mpsc::UnboundedSender<AckTaskCmd>,
-    closed: bool,
+    close_called: bool,
 }
 
 impl S2WalWriter {
@@ -259,7 +246,7 @@ impl S2WalWriter {
             max_wal_files_before_l0_flush,
             observer,
             ack_tx,
-            closed: false,
+            close_called: false,
         }
     }
 
@@ -267,23 +254,22 @@ impl S2WalWriter {
         if let Some(err) = self.observer.closed_error() {
             return Err(err);
         }
-        if self.closed {
+        if self.close_called {
             return Err(WalError::Closed);
         }
         Ok(())
     }
 
     fn fail_writer(&mut self, err: WalError) -> WalError {
-        self.closed = true;
         self.producer.abort();
         self.observer.mark_closed(err.clone());
-        err
+        self.observer.closed_error().unwrap_or(err)
     }
 }
 
 impl Drop for S2WalWriter {
     fn drop(&mut self) {
-        if !self.closed {
+        if !self.close_called {
             self.producer.abort();
             self.observer.mark_closed(WalError::Closed);
         }
@@ -308,7 +294,6 @@ impl WalWriter for S2WalWriter {
         let parts = split_payload(encoded, self.max_part_bytes).map_err(internal_error)?;
         let part_count = parts.len();
 
-        // Reserve sequence space up front so a split batch never wraps `u64::MAX`.
         if self
             .next_writer_seq
             .checked_add(part_count as u64)
@@ -387,28 +372,28 @@ impl WalWriter for S2WalWriter {
             return Err(self.fail_writer(err));
         }
 
-        // Kick off `Producer::flush` immediately so the flush cut is queued even if the caller
-        // delays polling the returned future.
+        // Start `Producer::flush` immediately so the flush cut is queued before the caller polls.
         let producer = Arc::clone(&self.producer);
         let observer = self.observer.clone();
-        let flush_task = tokio::spawn(async move { producer.flush().await });
+        let flush_task = tokio::spawn(async move {
+            if let Err(err) = producer.flush().await {
+                producer.abort();
+                let mapped = map_append_error(&err);
+                observer.mark_closed(mapped.clone());
+                return Err(observer.closed_error().unwrap_or(mapped));
+            }
+            Ok(())
+        });
 
+        let observer_for_fut = self.observer.clone();
         Ok(Box::pin(async move {
-            let flush_res = flush_task
+            flush_task
                 .await
-                .map_err(|err| WalError::InternalError(Arc::new(err)))?;
+                .map_err(|err| WalError::InternalError(Arc::new(err)))??;
             let barrier_res = rx
                 .await
-                .map_err(|_| observer.closed_error().unwrap_or(WalError::Closed))?;
-            match (flush_res, barrier_res) {
-                (Ok(()), Ok(_wal_id)) => Ok(()),
-                (Err(err), Ok(_)) => {
-                    let wal_err = map_append_error(&err);
-                    observer.mark_closed(wal_err.clone());
-                    Err(wal_err)
-                }
-                (_, Err(wal_err)) => Err(wal_err),
-            }
+                .map_err(|_| observer_for_fut.closed_error().unwrap_or(WalError::Closed))?;
+            barrier_res.map(|_wal_id| ())
         }))
     }
 
@@ -433,33 +418,24 @@ impl WalWriter for S2WalWriter {
     }
 
     async fn close(&mut self) -> Result<(), WalError> {
-        if self.closed {
+        if self.close_called {
             return Ok(());
         }
-        self.closed = true;
+        self.close_called = true;
 
-        let producer_res = self.producer.close().await;
+        if let Err(err) = self.producer.close().await {
+            self.observer.mark_closed(map_append_error(&err));
+        }
 
         let (tx, rx) = oneshot::channel();
-        let ack_res = if self.ack_tx.send(AckTaskCmd::Close { tx }).is_ok() {
-            rx.await.unwrap_or(Ok(()))
-        } else {
-            self.observer.closed_error().map_or(Ok(()), |e| {
-                if matches!(e, WalError::Closed) {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })
-        };
-
+        if self.ack_tx.send(AckTaskCmd::Close { tx }).is_ok() {
+            let _ = rx.await;
+        }
         self.observer.mark_closed(WalError::Closed);
 
-        match (producer_res, ack_res) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(err), _) => Err(map_append_error(&err)),
-            (Ok(()), Err(WalError::Closed)) => Ok(()),
-            (Ok(()), Err(err)) => Err(err),
+        match self.observer.closed_error() {
+            Some(WalError::Closed) | None => Ok(()),
+            Some(err) => Err(err),
         }
     }
 }
