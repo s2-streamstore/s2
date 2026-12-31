@@ -57,7 +57,6 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -130,7 +129,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -141,7 +140,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1429,7 +1428,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2684,7 +2683,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3266,7 +3265,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3561,7 +3560,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3619,7 +3618,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4249,15 +4248,16 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slatedb"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371b0832486277108a130202eb2ce404e5ac426edd1490b5b973ca2d561b6055"
+checksum = "238766384428bce0908259281bc51d12b1cf9c33d65acde821e5ce9b7eec36b5"
 dependencies = [
  "async-channel",
  "async-trait",
  "atomic",
  "backon",
  "bitflags",
+ "bytemuck",
  "bytes",
  "chrono",
  "crc32fast",
@@ -4270,7 +4270,6 @@ dependencies = [
  "foyer",
  "futures",
  "log",
- "lru",
  "lz4_flex",
  "object_store",
  "ouroboros",
@@ -4291,15 +4290,14 @@ dependencies = [
  "ulid",
  "url",
  "uuid",
- "walkdir",
  "zstd 0.14.6",
 ]
 
 [[package]]
 name = "slatedb-common"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c6758f235603647a9a689d827852222d475e2011b1ea32d62d87d0808881f63"
+checksum = "d5af06b136b7bf12c5fa52f466bbeecc17670c3ac6c8ccd38337caed8ac80519"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4317,9 +4315,9 @@ dependencies = [
 
 [[package]]
 name = "slatedb-mirror"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f36b72ff54ab4f3ec6014f9aa316c6953d5c1ea1606534418081d7de76c6cb66"
+checksum = "548786463a12def9ded4536f28edfb73722b5a7eb33c43baae82d40b537c2e21"
 dependencies = [
  "async-trait",
  "backon",
@@ -4341,9 +4339,9 @@ dependencies = [
 
 [[package]]
 name = "slatedb-txn-obj"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fca84a01520f0ed924133792ece98ac1768be50bb5785db2487c63cf17a12c5"
+checksum = "7acf8607e5b8cb53a473c08a261c829e84b9b96e6ae225cea5b09c0c94e4fd37"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5205,7 +5203,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

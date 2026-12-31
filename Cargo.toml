@@ -94,7 +94,7 @@ serde_json = "1.0"
 serde_urlencoded = "0.7"
 serial_test = "4.0"
 sha2 = "0.11"
-slatedb = "0.18.1"
+slatedb = "0.19.0"
 smallvec = { version = "1.15", features = ["union"] }
 smol_str = "0.3"
 socket2 = "0.6.5"

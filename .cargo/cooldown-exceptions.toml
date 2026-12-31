@@ -21,3 +21,27 @@ crate = "zvariant_utils"
 version = "4.2.1"
 advisory = "RUSTSEC-2026-0741"
 reason = "Companion utility crate required by zvariant 5.15.2 and zbus 5.19.2"
+
+[[exception]]
+crate = "slatedb"
+version = "0.19.0"
+advisory = "https://github.com/slatedb/slatedb/releases/tag/v0.19.0"
+reason = "Reviewed SlateDB 0.19.0 release granted cooldown exemption"
+
+[[exception]]
+crate = "slatedb-common"
+version = "0.19.0"
+advisory = "https://github.com/slatedb/slatedb/releases/tag/v0.19.0"
+reason = "Companion crate required by slatedb 0.19.0"
+
+[[exception]]
+crate = "slatedb-mirror"
+version = "0.19.0"
+advisory = "https://github.com/slatedb/slatedb/releases/tag/v0.19.0"
+reason = "Companion crate required by slatedb 0.19.0"
+
+[[exception]]
+crate = "slatedb-txn-obj"
+version = "0.19.0"
+advisory = "https://github.com/slatedb/slatedb/releases/tag/v0.19.0"
+reason = "Companion crate required by slatedb 0.19.0"
