@@ -45,7 +45,7 @@ s2-sdk = { path = "../sdk", features = ["_hidden"] }
 s2-verification = { git = "https://github.com/s2-streamstore/s2-verification", rev = "d67f71ee8159f9ef2213e95f928cdad64a5c37c4", version = "0.4.0", default-features = false }
 s3s = "0.17.0"
 serde_json = "1.0"
-slatedb = { version = "0.18", features = ["lz4", "zstd"] }
+slatedb = { version = "0.19.0", features = ["lz4", "zstd"] }
 tokio = { version = "1.53", features = ["macros", "rt", "sync", "time", "io-util"] }
 tower = "0.5"
 tracing = "0.1"
