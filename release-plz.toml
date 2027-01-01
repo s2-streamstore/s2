@@ -5,6 +5,10 @@ git_tag_name = "{{ package }}-v{{ version }}"
 git_release_enable = true
 pr_labels = ["release"]
 
+# Independently versioned HTTP/2 transport primitives shared across clients.
+[[package]]
+name = "s2-h2"
+
 # The SDK re-exports types from both s2-api and s2-common. A breaking
 # change here also bumps the server group (see .github/scripts/release_versions.py).
 [[package]]

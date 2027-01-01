@@ -17,16 +17,25 @@ use bytes::Bytes;
 use futures_core::Stream;
 use http::{
     HeaderMap, Method, StatusCode, Uri, Version,
-    header::{
-        CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, TE,
-        TRANSFER_ENCODING, UPGRADE,
-    },
+    header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
 };
 use s2_api::compression;
+use s2_h2::conn::{
+    Connection as H2Connection, ConnectionConfig, H2Error, KeepAlive, Sender as H2SendRequest,
+    is_dead_connection as is_dead_connection_h2_error,
+};
+pub(crate) use s2_h2::{
+    conn::format_h2_error,
+    format_error_chain,
+    stream::{
+        CollectError, DEFAULT_SEND_CHUNK_BYTES as H2_SEND_CHUNK_BYTES, RecvDataStream, ResetOnDrop,
+        UploadBody, collect_bounded, next_capacity as h2_next_capacity, strip_connection_headers,
+    },
+};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Notify, watch},
+    io::{AsyncRead, AsyncWrite},
+    sync::watch,
     time::{Instant, timeout, timeout_at},
 };
 
@@ -45,44 +54,11 @@ const DEFAULT_CONNECTION_RECEIVE_WINDOW: u32 = 256 * 1024 * 1024;
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const H2_SEND_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 const HTTP_BODY_MIN_SLACK_BYTES: usize = 4096;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut source = err.source();
-    while let Some(cur) = source {
-        let part = cur.to_string();
-        if !part.is_empty() && !out.contains(&part) {
-            out.push_str(": ");
-            out.push_str(&part);
-        }
-        source = cur.source();
-    }
-    out
-}
-
-/// Format an `h2::Error` without exposing peer-supplied `GOAWAY` debug data (`L3`).
-pub(crate) fn format_h2_error(err: &h2::Error) -> String {
-    if err.is_go_away() {
-        let dir = if err.is_remote() {
-            "received"
-        } else if err.is_library() {
-            "detected"
-        } else {
-            "sent"
-        };
-        return match err.reason() {
-            Some(reason) => format!("HTTP/2 connection error {dir}: {reason}"),
-            None => format!("HTTP/2 connection error {dir}"),
-        };
-    }
-    format_error_chain(err)
-}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HttpError {
@@ -366,14 +342,6 @@ impl RetireHandle {
     }
 }
 
-fn is_dead_connection_h2_error(err: &h2::Error) -> bool {
-    err.is_io()
-        || err.is_go_away()
-        || (!err.is_reset() && err.reason().is_some())
-        // `h2 0.4.21` does not expose a dedicated predicate for `UserError::OverflowedStreamId`.
-        || err.to_string().contains("stream ID overflowed")
-}
-
 async fn with_deadline<T>(
     deadline: Option<Instant>,
     fut: impl Future<Output = T>,
@@ -381,57 +349,6 @@ async fn with_deadline<T>(
     match deadline {
         Some(dl) => timeout_at(dl, fut).await,
         None => Ok(fut.await),
-    }
-}
-
-/// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
-/// bytes. Cancel-safe across `tokio::select!`.
-async fn h2_next_capacity(
-    send: &mut h2::SendStream<Bytes>,
-    want: usize,
-) -> Result<Option<usize>, h2::Error> {
-    loop {
-        let cap = send.capacity();
-        if cap > 0 {
-            return Ok(Some(cap));
-        }
-        send.reserve_capacity(want);
-        let cap = send.capacity();
-        if cap > 0 {
-            return Ok(Some(cap));
-        }
-        match std::future::poll_fn(|cx| send.poll_capacity(cx))
-            .await
-            .transpose()?
-        {
-            Some(cap) => {
-                let avail = cap.min(send.capacity());
-                if avail > 0 {
-                    return Ok(Some(avail));
-                }
-            }
-            None => return Ok(None),
-        }
-    }
-}
-
-/// Explicitly sends `RST_STREAM(CANCEL)` on drop.
-///
-/// In `h2 0.4.21`, dropping `SendStream` skips implicit reset once `state.is_closed()`, even if
-/// outbound `DATA` frames are still buffered in `Prioritize`; explicit `send_reset(CANCEL)`
-/// clears queued frames whenever the send queue is non-empty and is a no-op once both directions
-/// are closed and the send queue is flushed (`send.rs:245`, `T10`).
-struct ResetOnDrop(h2::SendStream<Bytes>);
-
-impl ResetOnDrop {
-    fn stream_mut(&mut self) -> &mut h2::SendStream<Bytes> {
-        &mut self.0
-    }
-}
-
-impl Drop for ResetOnDrop {
-    fn drop(&mut self) {
-        self.0.send_reset(h2::Reason::CANCEL);
     }
 }
 
@@ -462,7 +379,9 @@ impl H2SendStream {
     /// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
     /// bytes. Cancel-safe across `tokio::select!`.
     pub(crate) async fn next_capacity(&mut self, want: usize) -> Result<Option<usize>, h2::Error> {
-        h2_next_capacity(self.inner.stream_mut(), want).await
+        h2_next_capacity(self.inner.stream_mut(), want)
+            .await
+            .map_err(H2Error::into_inner)
     }
 
     /// Send a DATA frame whose length fits within the capacity returned by [`next_capacity`].
@@ -482,34 +401,15 @@ impl H2SendStream {
     pub(crate) fn close_gracefully(&mut self) {
         if self.writable {
             self.writable = false;
-            let stream = self.inner.stream_mut();
-            stream.reserve_capacity(0);
-            let _ = stream.send_data(Bytes::new(), true);
+            self.inner.close_gracefully();
         }
-    }
-}
-
-struct H2DataStream(h2::RecvStream);
-
-impl Stream for H2DataStream {
-    type Item = Result<Bytes, h2::Error>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let recv = &mut self.get_mut().0;
-        let item = ready!(recv.poll_data(cx));
-        if let Some(Ok(chunk)) = &item
-            && !chunk.is_empty()
-        {
-            let _ = recv.flow_control().release_capacity(chunk.len());
-        }
-        Poll::Ready(item)
     }
 }
 
 struct H2RecvStream {
     // Declare `recv` before `_permit` so `h2::RecvStream` drops and resets the HTTP/2 stream
     // before the pool slot is released (`T10`, `C13a`).
-    recv: H2DataStream,
+    recv: RecvDataStream,
     retire_handle: RetireHandle,
     _permit: Arc<RequestPermit>,
 }
@@ -521,18 +421,18 @@ impl Stream for H2RecvStream {
         let this = self.get_mut();
         let item = ready!(Pin::new(&mut this.recv).poll_next(cx));
         if let Some(Err(err)) = &item
-            && is_dead_connection_h2_error(err)
+            && err.is_dead_connection()
         {
             this.retire_handle.retire();
         }
-        Poll::Ready(item.map(|res| res.map_err(HttpError::Transport)))
+        Poll::Ready(item.map(|res| res.map_err(|err| HttpError::Transport(err.into_inner()))))
     }
 }
 
 impl H2RecvStream {
     fn new(recv: h2::RecvStream, permit: Arc<RequestPermit>, retire_handle: RetireHandle) -> Self {
         Self {
-            recv: H2DataStream(recv),
+            recv: RecvDataStream::new(recv),
             retire_handle,
             _permit: permit,
         }
@@ -654,67 +554,23 @@ impl StreamingResponse {
     }
 }
 
-enum CollectBodyError<E> {
+enum CollectBodyError {
     Timeout,
     TooLarge,
-    Transport(E),
-}
-
-async fn collect_bounded_stream<S, E>(
-    mut stream: S,
-    limit: usize,
-    deadline: Option<Instant>,
-) -> Result<Bytes, CollectBodyError<E>>
-where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-{
-    let collect = async {
-        let mut first: Option<Bytes> = None;
-        let mut buf: Option<Vec<u8>> = None;
-        let mut total: usize = 0;
-
-        while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
-        {
-            let data = chunk.map_err(CollectBodyError::Transport)?;
-            if data.is_empty() {
-                continue;
-            }
-            if data.len() > limit - total {
-                return Err(CollectBodyError::TooLarge);
-            }
-            total += data.len();
-            if let Some(buf) = buf.as_mut() {
-                buf.extend_from_slice(&data);
-            } else if let Some(prev) = first.take() {
-                let mut combined = Vec::with_capacity(total.saturating_mul(2).min(limit));
-                combined.extend_from_slice(&prev);
-                combined.extend_from_slice(&data);
-                buf = Some(combined);
-            } else {
-                first = Some(data);
-            }
-        }
-
-        Ok(match buf {
-            Some(mut buf) => {
-                compression::trim_excess_capacity(&mut buf, HTTP_BODY_MIN_SLACK_BYTES);
-                Bytes::from(buf)
-            }
-            None => first.unwrap_or_default(),
-        })
-    };
-
-    with_deadline(deadline, collect)
-        .await
-        .unwrap_or(Err(CollectBodyError::Timeout))
+    Transport(h2::Error),
 }
 
 async fn collect_h2_recv_body(
     recv: h2::RecvStream,
     limit: usize,
     deadline: Option<Instant>,
-) -> Result<Bytes, CollectBodyError<h2::Error>> {
-    collect_bounded_stream(H2DataStream(recv), limit, deadline).await
+) -> Result<Bytes, CollectBodyError> {
+    match with_deadline(deadline, collect_bounded(recv, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(CollectError::TooLarge(_))) => Err(CollectBodyError::TooLarge),
+        Ok(Err(CollectError::H2(err))) => Err(CollectBodyError::Transport(err.into_inner())),
+        Err(_) => Err(CollectBodyError::Timeout),
+    }
 }
 
 async fn collect_and_decompress_error_body(
@@ -766,101 +622,6 @@ async fn collect_and_decompress_error_body(
                 "failed decompressing non-2xx error body; preserving HTTP status"
             );
             Bytes::new()
-        }
-    }
-}
-
-/// `tokio::io` wrapper placed directly beneath `h2::client::Connection` to record
-/// [`ReadActivity`] on real inbound connection reads (`C13b`), never on locally buffered
-/// `RecvStream` dequeues.
-struct ActivityIo<T> {
-    io: T,
-    shared: Arc<ConnShared>,
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        let before = buf.filled().len();
-        let res = Pin::new(&mut this.io).poll_read(cx, buf);
-        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            this.shared.activity.touch();
-        }
-        res
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
-    }
-}
-
-/// Strip RFC 9113 §8.2.2 connection-specific headers that `h2` rejects with `MalformedHeaders`.
-pub(crate) fn strip_connection_headers(headers: &mut HeaderMap) {
-    const CONNECTION_HEADERS: [HeaderName; 4] = [
-        HeaderName::from_static("keep-alive"),
-        HeaderName::from_static("proxy-connection"),
-        TRANSFER_ENCODING,
-        UPGRADE,
-    ];
-    for header in &CONNECTION_HEADERS {
-        headers.remove(header);
-    }
-    if headers.contains_key(TE) {
-        let all_trailers = headers
-            .get_all(TE)
-            .iter()
-            .all(|v| v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("trailers")));
-        if all_trailers {
-            // `h2` checks `te == "trailers"` case-sensitively; normalize valid case variants.
-            if headers.get_all(TE).iter().any(|v| v != "trailers") {
-                headers.insert(TE, HeaderValue::from_static("trailers"));
-            }
-        } else {
-            headers.remove(TE);
-        }
-    }
-    if let http::header::Entry::Occupied(entry) = headers.entry(CONNECTION) {
-        let (_, values) = entry.remove_entry_mult();
-        let values: Vec<_> = values.collect();
-        for value in values {
-            if let Ok(contents) = value.to_str() {
-                for name in contents.split(',') {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        headers.remove(name);
-                    }
-                }
-            }
         }
     }
 }
@@ -1094,60 +855,20 @@ fn decompress_body(
     Ok(bytes)
 }
 
-/// Lock-free tracker of connection establishment or the most recent inbound connection read on a
-/// pooled connection for `C13b` keep-alive PING scheduling.
-struct ReadActivity {
-    base: Instant,
-    last_read_ms: AtomicU64,
-}
-
-impl ReadActivity {
-    fn new() -> Self {
-        Self {
-            base: Instant::now(),
-            last_read_ms: AtomicU64::new(0),
-        }
-    }
-
-    fn touch(&self) {
-        let elapsed_ms = Instant::now()
-            .saturating_duration_since(self.base)
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        self.last_read_ms.store(elapsed_ms, Ordering::Relaxed);
-    }
-
-    fn last_read_at(&self) -> Instant {
-        self.base + Duration::from_millis(self.last_read_ms.load(Ordering::Relaxed))
-    }
-}
-
 struct PermitState {
     active_requests: usize,
     idle_since: Option<Instant>,
     retired: bool,
 }
 
-enum ConnTimer {
-    Idle,
-    WaitingForPing,
-    WaitingForPong,
-}
-
 struct ConnShared {
     max_concurrent_requests: usize,
     permits: Mutex<PermitState>,
-    activity: ReadActivity,
-    active_notify: Notify,
     peer_max_streams: AtomicUsize,
     closed: AtomicBool,
 }
 
 impl ConnShared {
-    fn has_active_requests(&self) -> bool {
-        self.permits.lock().unwrap().active_requests > 0
-    }
-
     fn effective_limit(&self) -> usize {
         self.max_concurrent_requests
             .min(self.peer_max_streams.load(Ordering::Acquire))
@@ -1164,12 +885,12 @@ impl ConnShared {
         self.permits.lock().unwrap().retired = true;
     }
 
-    /// Compute the next keep-alive (`C13b`) or idle-expiry (`C13c`) timer state and deadline,
-    /// returning `None` if the connection has reached `IDLE_TIMEOUT`.
+    /// Compute the next idle-expiry (`C13c`) wakeup deadline, returning `None` if the connection
+    /// has reached `IDLE_TIMEOUT`.
     ///
     /// Atomically marks the connection `retired` under `permits` on expiry so no concurrent
     /// checkout can acquire a permit on an expiring connection.
-    fn next_timer(&self, now: Instant) -> Option<(ConnTimer, Instant)> {
+    fn next_idle_deadline(&self, now: Instant) -> Option<Instant> {
         let mut state = self.permits.lock().unwrap();
         if state.active_requests == 0
             && let Some(since) = state.idle_since
@@ -1179,13 +900,9 @@ impl ConnShared {
                 state.retired = true;
                 return None;
             }
-            return Some((ConnTimer::Idle, deadline));
+            return Some(deadline);
         }
-        drop(state);
-        Some((
-            ConnTimer::WaitingForPing,
-            self.activity.last_read_at() + KEEP_ALIVE_INTERVAL,
-        ))
+        Some(now + IDLE_TIMEOUT)
     }
 }
 
@@ -1200,8 +917,6 @@ impl Drop for RequestPermit {
         }
     }
 }
-
-type H2SendRequest = h2::client::SendRequest<Bytes>;
 
 #[derive(Clone)]
 enum DialOutcome {
@@ -1235,8 +950,6 @@ impl PooledConnection {
                 idle_since: None,
                 retired: false,
             }),
-            activity: ReadActivity::new(),
-            active_notify: Notify::new(),
             peer_max_streams: AtomicUsize::new(usize::MAX),
             closed: AtomicBool::new(false),
         });
@@ -1256,29 +969,23 @@ impl PooledConnection {
     }
 
     fn try_acquire_permit(&self) -> Option<RequestPermit> {
-        let became_active = {
-            let mut state = self.shared.permits.lock().unwrap();
-            if state.retired || state.active_requests >= self.shared.effective_limit() {
-                return None;
-            }
-            let was_idle = state.active_requests == 0;
-            if was_idle
-                && state
-                    .idle_since
-                    .is_some_and(|since| since + IDLE_TIMEOUT <= Instant::now())
-            {
-                // C13c: enforce the 90 s idle deadline even if checkout races ahead of
-                // `drive_connection`'s timer task.
-                state.retired = true;
-                return None;
-            }
-            state.active_requests += 1;
-            state.idle_since = None;
-            was_idle
-        };
-        if became_active {
-            self.shared.active_notify.notify_one();
+        let mut state = self.shared.permits.lock().unwrap();
+        if state.retired || state.active_requests >= self.shared.effective_limit() {
+            return None;
         }
+        if state.active_requests == 0
+            && state
+                .idle_since
+                .is_some_and(|since| since + IDLE_TIMEOUT <= Instant::now())
+        {
+            // C13c: enforce the 90 s idle deadline even if checkout races ahead of
+            // `drive_connection`'s timer task.
+            state.retired = true;
+            return None;
+        }
+        state.active_requests += 1;
+        state.idle_since = None;
+        drop(state);
         Some(RequestPermit(self.shared.clone()))
     }
 }
@@ -1497,7 +1204,6 @@ impl PoolInner {
                 connection_timeout,
                 http2,
                 shutdown.clone(),
-                shared.clone(),
             )
             .await
             {
@@ -1527,19 +1233,17 @@ impl PoolInner {
             // Drop the watch sender immediately so the pooled `watch::Receiver` owns the stored
             // `SendRequest` and releases it once evicted or reaped.
             drop(tx);
-            // Anchor the `C13b` keep-alive idle window at handshake completion, not dial start.
-            shared.activity.touch();
 
             drive_connection(conn, &origin, id, &shared, &shutdown).await;
         });
     }
 }
 
-/// Drive an established HTTP/2 connection, its `C13b` keep-alive PING loop, and its `C13c`
-/// per-connection 90 s idle timeout until all handles close, idle/PING expiry fires, a transport
-/// error occurs, or client shutdown fires (`C12`).
+/// Drive an established HTTP/2 connection (including `C13b` keep-alive probing inside
+/// `s2_h2::conn::Connection`) and its `C13c` per-connection 90 s idle timeout until all handles
+/// close, idle/PING expiry fires, a transport error occurs, or client shutdown fires (`C12`).
 async fn drive_connection<T>(
-    mut conn: h2::client::Connection<T, Bytes>,
+    mut conn: H2Connection<T>,
     origin: &str,
     id: ConnectionId,
     shared: &ConnShared,
@@ -1547,19 +1251,17 @@ async fn drive_connection<T>(
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut ping_pong = conn.ping_pong().expect("h2 connection provides ping_pong");
-    let Some((mut timer_state, deadline)) = shared.next_timer(Instant::now()) else {
+    let Some(deadline) = shared.next_idle_deadline(Instant::now()) else {
         return;
     };
-    let mut timer_sleep = pin!(tokio::time::sleep_until(deadline));
+    let mut idle_sleep = pin!(tokio::time::sleep_until(deadline));
 
-    let mut conn = pin!(conn);
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             res = std::future::poll_fn(|cx| {
-                let poll = conn.as_mut().poll(cx);
+                let poll = Pin::new(&mut conn).poll(cx);
                 shared.update_peer_max_streams(conn.max_concurrent_send_streams());
                 poll
             }) => {
@@ -1567,84 +1269,24 @@ async fn drive_connection<T>(
                     tracing::debug!(
                         origin = %origin,
                         connection = id.0,
-                        err = %format_h2_error(&err),
+                        %err,
                         "HTTP/2 connection closed"
                     );
                 }
                 break;
             }
-            res = std::future::poll_fn(|cx| ping_pong.poll_pong(cx)),
-                if matches!(timer_state, ConnTimer::WaitingForPong) =>
-            {
-                match res {
-                    Ok(_) => match shared.next_timer(Instant::now()) {
-                        Some((next_state, deadline)) => {
-                            timer_state = next_state;
-                            timer_sleep.as_mut().reset(deadline);
-                        }
-                        None => break,
-                    },
-                    Err(err) => {
+            // C13c: wake at the next idle check deadline without per-request wakeup overhead.
+            _ = &mut idle_sleep => {
+                match shared.next_idle_deadline(Instant::now()) {
+                    Some(next) => idle_sleep.as_mut().reset(next),
+                    None => {
                         tracing::debug!(
                             origin = %origin,
                             connection = id.0,
-                            err = %format_h2_error(&err),
-                            "HTTP/2 keep-alive PING failed"
+                            "reaped idle HTTP/2 connection"
                         );
                         break;
                     }
-                }
-            }
-            // C13b / C13c: placed after `conn` and `poll_pong` so an already-arrived PONG always
-            // wins over the 10 s timeout. Because `KEEP_ALIVE_INTERVAL` (20 s) < `IDLE_TIMEOUT`
-            // (90 s), a connection going idle while waiting for a PING transitions to `Idle` on the
-            // next tick and closes at the exact `idle_since + 90 s` deadline without per-request
-            // wakeup overhead.
-            _ = &mut timer_sleep => {
-                let now = Instant::now();
-                if matches!(timer_state, ConnTimer::WaitingForPong) {
-                    tracing::debug!(
-                        origin = %origin,
-                        connection = id.0,
-                        "HTTP/2 keep-alive PING timed out; closing connection"
-                    );
-                    break;
-                }
-                let Some((next_state, deadline)) = shared.next_timer(now) else {
-                    tracing::debug!(
-                        origin = %origin,
-                        connection = id.0,
-                        "reaped idle HTTP/2 connection"
-                    );
-                    break;
-                };
-                if matches!(
-                    (&timer_state, &next_state),
-                    (ConnTimer::WaitingForPing, ConnTimer::WaitingForPing)
-                ) && deadline <= now
-                {
-                    if let Err(err) = ping_pong.send_ping(h2::Ping::opaque()) {
-                        tracing::debug!(
-                            origin = %origin,
-                            connection = id.0,
-                            err = %format_h2_error(&err),
-                            "failed to send HTTP/2 keep-alive PING"
-                        );
-                        break;
-                    }
-                    timer_state = ConnTimer::WaitingForPong;
-                    timer_sleep.as_mut().reset(now + KEEP_ALIVE_TIMEOUT);
-                } else {
-                    timer_state = next_state;
-                    timer_sleep.as_mut().reset(deadline);
-                }
-            }
-            _ = shared.active_notify.notified(), if matches!(timer_state, ConnTimer::Idle) => {
-                if shared.has_active_requests() {
-                    timer_state = ConnTimer::WaitingForPing;
-                    timer_sleep
-                        .as_mut()
-                        .reset(shared.activity.last_read_at() + KEEP_ALIVE_INTERVAL);
                 }
             }
         }
@@ -1688,28 +1330,19 @@ async fn dial_http2(
     connection_timeout: Duration,
     http2_config: Http2Config,
     shutdown: CancellationToken,
-    shared: Arc<ConnShared>,
-) -> Result<
-    (
-        H2SendRequest,
-        h2::client::Connection<ActivityIo<DynIo>, Bytes>,
-    ),
-    H2DialError,
-> {
+) -> Result<(H2SendRequest, H2Connection<DynIo>), H2DialError> {
     let dial = async {
         let io = connector(origin_uri)
             .await
             .map_err(|e| H2DialError::Connect(format_error_chain(e.as_ref())))?;
         let (stream_window, conn_window) = effective_receive_windows(http2_config);
-        let mut builder = h2::client::Builder::new();
-        builder
-            .initial_window_size(stream_window)
-            .initial_connection_window_size(conn_window)
-            .enable_push(false);
-        builder
-            .handshake::<_, Bytes>(ActivityIo { io, shared })
+        let conn_config = ConnectionConfig::new()
+            .with_initial_window_size(stream_window)
+            .with_initial_connection_window_size(conn_window)
+            .with_keep_alive(KeepAlive::new(KEEP_ALIVE_INTERVAL, KEEP_ALIVE_TIMEOUT));
+        s2_h2::conn::handshake(io, &conn_config)
             .await
-            .map_err(|e| H2DialError::Connect(format_h2_error(&e)))
+            .map_err(|e| H2DialError::Connect(e.to_string()))
     };
 
     tokio::select! {
@@ -1834,7 +1467,8 @@ impl Pool {
             // `h2::client::SendRequest` has no pending stream slot, so `poll_ready` completes
             // immediately without waiting on peer stream limits; any pending-open stall is bounded
             // by `deadline` when awaiting the response (`T7b`).
-            if let Err(err) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+            if let Err(err) = sender.ready().await {
+                let err = err.into_inner();
                 self.inner.remove(&origin, id);
                 drop(permit);
                 if reused {
@@ -1862,6 +1496,7 @@ impl Pool {
             let (resp_fut, send_stream) = match sender.send_request(http_request, end_of_stream) {
                 Ok(pair) => pair,
                 Err(err) => {
+                    let err = err.into_inner();
                     if is_dead_connection_h2_error(&err) {
                         self.inner.remove(&origin, id);
                     }
@@ -1871,7 +1506,7 @@ impl Pool {
             let retire_handle = RetireHandle::new(Arc::downgrade(&self.inner), origin, id);
             return Ok(SentStream {
                 resp_fut,
-                send_stream: (!end_of_stream).then(|| ResetOnDrop(send_stream)),
+                send_stream: (!end_of_stream).then(|| ResetOnDrop::new(send_stream)),
                 permit,
                 retire_handle,
                 deadline,
@@ -1980,62 +1615,6 @@ impl Pool {
     }
 }
 
-async fn drive_full_body(
-    send_stream: &mut h2::SendStream<Bytes>,
-    remaining: &mut Bytes,
-    body_sent: &mut bool,
-    on_send: &mut Option<&mut AppendTimer>,
-) {
-    while !remaining.is_empty() {
-        let want = remaining.len().min(H2_SEND_CHUNK_BYTES);
-        let Ok(Some(cap)) = h2_next_capacity(send_stream, want).await else {
-            return;
-        };
-        let take = remaining.len().min(cap);
-        let chunk = remaining.split_to(take);
-        let eos = remaining.is_empty();
-        let sent_at = on_send.as_ref().map(|_| Instant::now());
-        if send_stream.send_data(chunk, eos).is_err() {
-            return;
-        }
-        *body_sent = true;
-        if let (Some(timer), Some(at)) = (on_send.take(), sent_at) {
-            timer.record_send_at(at);
-        }
-    }
-}
-
-async fn drive_with_upload<F: Future>(
-    fut: F,
-    send_stream: &mut Option<ResetOnDrop>,
-    remaining: &mut Bytes,
-    body_done: &mut bool,
-    body_sent: &mut bool,
-    on_send: &mut Option<&mut AppendTimer>,
-) -> F::Output {
-    let mut fut = pin!(fut);
-    loop {
-        tokio::select! {
-            biased;
-            res = fut.as_mut() => return res,
-            () = async {
-                drive_full_body(
-                    send_stream
-                        .as_mut()
-                        .expect("non-empty unary body has open send_stream")
-                        .stream_mut(),
-                    remaining,
-                    body_sent,
-                    on_send,
-                )
-                .await
-            }, if !*body_done => {
-                *body_done = true;
-            }
-        }
-    }
-}
-
 async fn await_h2_response<F, T>(
     deadline: Option<Instant>,
     retire_handle: &RetireHandle,
@@ -2060,7 +1639,7 @@ where
 
 async fn execute_unary_on_stream(
     sent_stream: SentStream,
-    mut remaining: Bytes,
+    remaining: Bytes,
     compression: Compression,
     require_body_before_response: bool,
     mut on_send: Option<&mut AppendTimer>,
@@ -2075,23 +1654,26 @@ async fn execute_unary_on_stream(
         deadline,
     } = sent_stream;
 
-    let mut body_done = remaining.is_empty();
-    let mut body_sent = body_done;
-    let response = await_h2_response(
-        deadline,
-        &retire_handle,
-        drive_with_upload(
-            resp_fut,
-            &mut send_stream,
-            &mut remaining,
-            &mut body_done,
-            &mut body_sent,
-            &mut on_send,
-        ),
-    )
-    .await?;
+    let mut upload = UploadBody::new(remaining).with_timing(on_send.is_some());
+    let response_res = match send_stream.as_mut() {
+        Some(send) => {
+            await_h2_response(
+                deadline,
+                &retire_handle,
+                upload.drive_concurrently(send.stream_mut(), resp_fut),
+            )
+            .await
+        }
+        None => await_h2_response(deadline, &retire_handle, resp_fut).await,
+    };
+    if let Some(at) = upload.first_sent_at()
+        && let Some(timer) = on_send.take()
+    {
+        timer.record_send_at(at);
+    }
+    let response = response_res?;
 
-    let body_sent_before_response = body_sent;
+    let body_sent_before_response = upload.body_sent();
     let (parts, recv) = response.into_parts();
     let bytes = if parts.status.is_success() {
         if require_body_before_response && !body_sent_before_response {
@@ -2102,19 +1684,23 @@ async fn execute_unary_on_stream(
             Bytes::new()
         } else {
             validate_content_encoding(&parts.headers, compression)?;
-            let collect_res = with_deadline(
-                deadline,
-                drive_with_upload(
-                    collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None),
-                    &mut send_stream,
-                    &mut remaining,
-                    &mut body_done,
-                    &mut body_sent,
-                    &mut on_send,
-                ),
-            )
-            .await
-            .unwrap_or(Err(CollectBodyError::Timeout));
+            let collect_res = match send_stream.as_mut() {
+                Some(send) => with_deadline(
+                    deadline,
+                    upload.drive_concurrently(
+                        send.stream_mut(),
+                        collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, None),
+                    ),
+                )
+                .await
+                .unwrap_or(Err(CollectBodyError::Timeout)),
+                None => collect_h2_recv_body(recv, MAX_RESPONSE_BYTES, deadline).await,
+            };
+            if let Some(at) = upload.first_sent_at()
+                && let Some(timer) = on_send.take()
+            {
+                timer.record_send_at(at);
+            }
             let bytes = collect_res.map_err(|err| match err {
                 CollectBodyError::Timeout => {
                     retire_handle.retire();
@@ -2194,7 +1780,8 @@ async fn init_streaming_on_stream(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::io::DuplexStream;
+    use http::header::{CONNECTION, TE, TRANSFER_ENCODING, UPGRADE};
+    use tokio::{io::DuplexStream, sync::Notify};
 
     use super::*;
 
@@ -2882,65 +2469,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn collect_bounded_body_enforces_limit_across_single_and_multiple_frames() {
-        // Empty stream.
-        let empty = collect_bounded_stream(
-            futures_util::stream::empty::<Result<Bytes, std::convert::Infallible>>(),
-            8,
-            None,
-        )
-        .await
-        .ok()
-        .unwrap();
-        assert!(empty.is_empty());
-
-        // Single-frame exact boundary succeeds; one byte over fails.
-        let exact = collect_bounded_stream(
-            futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
-                b"12345678",
-            ))]),
-            8,
-            None,
-        )
-        .await
-        .ok()
-        .unwrap();
-        assert_eq!(exact.as_ref(), b"12345678");
-        assert!(matches!(
-            collect_bounded_stream(
-                futures_util::stream::iter([Ok::<_, std::convert::Infallible>(
-                    Bytes::from_static(b"123456789",)
-                )]),
-                8,
-                None,
-            )
-            .await,
-            Err(CollectBodyError::TooLarge)
-        ));
-
-        // Multi-frame stream: exact limit succeeds, +1 byte fails.
-        let ok_stream = futures_util::stream::iter([
-            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"abcd")),
-            Ok(Bytes::new()),
-            Ok(Bytes::from_static(b"efgh")),
-        ]);
-        let combined = collect_bounded_stream(ok_stream, 8, None)
-            .await
-            .ok()
-            .unwrap();
-        assert_eq!(combined.as_ref(), b"abcdefgh");
-
-        let over_stream = futures_util::stream::iter([
-            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"abcd")),
-            Ok(Bytes::from_static(b"efghi")),
-        ]);
-        assert!(matches!(
-            collect_bounded_stream(over_stream, 8, None).await,
-            Err(CollectBodyError::TooLarge)
-        ));
-    }
-
     // spec: r1 C13d
     #[test]
     fn effective_receive_windows_auto_scale_unset_connection_window() {
@@ -3423,158 +2951,195 @@ mod tests {
     // spec: r1 C13b
     #[tokio::test(start_paused = true)]
     async fn idle_to_active_reuse_does_not_postpone_keep_alive_ping() {
-        // Test both idle-to-active cases:
-        // 1. Reused after 15 s idle (< 20 s): PING fires 5 s later (20 s after last read), timing
-        //    out 10 s after that (15 s after reuse).
-        // 2. Reused after 30 s idle (> 20 s, connection in `ConnTimer::Idle`): PING fires
-        //    immediately on reuse, timing out 10 s after reuse.
-        for (idle_before_reuse, expected_ping_delay_after_reuse) in [
-            (Duration::from_secs(15), Duration::from_secs(5)),
-            (Duration::from_secs(30), Duration::ZERO),
-        ] {
-            let dials = Arc::new(AtomicUsize::new(0));
-            let freeze = Arc::new(Notify::new());
-            let frozen = Arc::new(Notify::new());
-            let server_shutdown = CancellationToken::new();
-            let pool = Arc::new(Pool::new(
-                {
-                    let dials = dials.clone();
+        // Test both idle-connection cases against a frozen peer:
+        // 1. Reused after 15 s idle (< 20 s): reuses the warm connection; PING fires 5 s later (20
+        //    s after last read) and times out 10 s after that (15 s after reuse).
+        // 2. Idle for 30 s (> 20 s + 10 s): keep-alive probes while idle and evicts the dead
+        //    connection by 30 s, so the next request dials a fresh connection instead of stalling.
+        let make_pool = |dials: Arc<AtomicUsize>,
+                         freeze: Arc<Notify>,
+                         frozen: Arc<Notify>,
+                         shutdown: CancellationToken| {
+            Arc::new(Pool::new(
+                move |_| {
+                    let dial_num = dials.fetch_add(1, Ordering::SeqCst) + 1;
                     let freeze = freeze.clone();
                     let frozen = frozen.clone();
-                    let shutdown = server_shutdown.clone();
-                    move |_| {
-                        dials.fetch_add(1, Ordering::SeqCst);
-                        let freeze = freeze.clone();
-                        let frozen = frozen.clone();
-                        let shutdown = shutdown.clone();
-                        async move {
-                            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-                            tokio::spawn(async move {
-                                let Ok(mut conn) = h2::server::handshake(server_io).await else {
-                                    return;
-                                };
-                                let freeze_notified = freeze.notified();
-                                tokio::pin!(freeze_notified);
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        _ = shutdown.cancelled() => break,
-                                        _ = &mut freeze_notified => {
-                                            // Hold `conn` (and its `DuplexStream`) open without
-                                            // polling so the peer acts as a silent blackhole (no
-                                            // EOF, no PONG).
-                                            frozen.notify_one();
-                                            shutdown.cancelled().await;
+                    let shutdown = shutdown.clone();
+                    async move {
+                        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                        tokio::spawn(async move {
+                            let Ok(mut conn) = h2::server::handshake(server_io).await else {
+                                return;
+                            };
+                            let freeze_notified = freeze.notified();
+                            tokio::pin!(freeze_notified);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown.cancelled() => break,
+                                    _ = &mut freeze_notified, if dial_num == 1 => {
+                                        // Hold `conn` (and its `DuplexStream`) open without
+                                        // polling so connection #1 acts as a silent blackhole.
+                                        frozen.notify_one();
+                                        shutdown.cancelled().await;
+                                        break;
+                                    }
+                                    next = conn.accept() => {
+                                        let Some(Ok((_req, mut respond))) = next else {
                                             break;
-                                        }
-                                        next = conn.accept() => {
-                                            let Some(Ok((_req, mut respond))) = next else {
-                                                break;
-                                            };
-                                            let _ = respond.send_response(
-                                                http::Response::builder()
-                                                    .status(200)
-                                                    .body(())
-                                                    .unwrap(),
-                                                true,
-                                            );
-                                        }
+                                        };
+                                        let _ = respond.send_response(
+                                            http::Response::builder()
+                                                .status(200)
+                                                .body(())
+                                                .unwrap(),
+                                            true,
+                                        );
                                     }
                                 }
-                            });
-                            Ok::<_, std::io::Error>(client_io)
-                        }
+                            }
+                        });
+                        Ok::<_, std::io::Error>(client_io)
                     }
                 },
                 Duration::from_secs(5),
                 Http2Config::new(),
                 Compression::None,
                 CancellationToken::new(),
-            ));
+            ))
+        };
 
-            let req1 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
-                .build()
-                .unwrap();
-            assert_eq!(
-                pool.execute_unary(req1).await.unwrap().status(),
-                StatusCode::OK
-            );
-            assert_eq!(dials.load(Ordering::SeqCst), 1);
+        // Case 1: reused after 15 s idle (< 20 s).
+        let dials = Arc::new(AtomicUsize::new(0));
+        let freeze = Arc::new(Notify::new());
+        let frozen = Arc::new(Notify::new());
+        let server_shutdown = CancellationToken::new();
+        let pool = make_pool(
+            dials.clone(),
+            freeze.clone(),
+            frozen.clone(),
+            server_shutdown.clone(),
+        );
 
-            freeze.notify_one();
-            frozen.notified().await;
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+        let req1 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.execute_unary(req1).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
 
-            if idle_before_reuse > KEEP_ALIVE_INTERVAL {
-                // Step past 20 s first so `drive_connection` transitions into `ConnTimer::Idle`.
-                tokio::time::advance(KEEP_ALIVE_INTERVAL + Duration::from_secs(1)).await;
-                for _ in 0..8 {
-                    tokio::task::yield_now().await;
-                }
-                tokio::time::advance(
-                    idle_before_reuse - KEEP_ALIVE_INTERVAL - Duration::from_secs(1),
-                )
-                .await;
-            } else {
-                tokio::time::advance(idle_before_reuse).await;
-            }
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-
-            let req2 = RequestBuilder::get(format!("{TEST_ORIGIN}/stall").parse().unwrap())
-                .build()
-                .unwrap();
-            let req2_task = tokio::spawn({
-                let pool = pool.clone();
-                async move { pool.execute_unary(req2).await }
-            });
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(
-                dials.load(Ordering::SeqCst),
-                1,
-                "C13b: second request must reuse the idle pooled connection"
-            );
-
-            if !expected_ping_delay_after_reuse.is_zero() {
-                tokio::time::advance(expected_ping_delay_after_reuse).await;
-                for _ in 0..8 {
-                    tokio::task::yield_now().await;
-                }
-            }
-            tokio::time::advance(Duration::from_secs(9)).await;
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            assert!(
-                !req2_task.is_finished(),
-                "C13b: PONG timeout must not fire before 10 s after PING (idle={idle_before_reuse:?})"
-            );
-
-            tokio::time::advance(Duration::from_secs(2)).await;
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            assert!(
-                req2_task.is_finished(),
-                "C13b: idle-to-active reuse must not postpone keep-alive PING (idle={idle_before_reuse:?})"
-            );
-            let err = req2_task
-                .await
-                .unwrap()
-                .err()
-                .expect("C13b: blackholed reused connection must fail after PING timeout");
-            assert!(
-                matches!(err, HttpError::Transport(_)),
-                "expected Transport error after keep-alive timeout, got {err:?}"
-            );
-
-            pool.close();
-            server_shutdown.cancel();
+        freeze.notify_one();
+        frozen.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
         }
+
+        tokio::time::advance(Duration::from_secs(15)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let req2 = RequestBuilder::get(format!("{TEST_ORIGIN}/stall").parse().unwrap())
+            .build()
+            .unwrap();
+        let req2_task = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.execute_unary(req2).await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "C13b: second request must reuse the warm pooled connection"
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !req2_task.is_finished(),
+            "C13b: PONG timeout must not fire before 10 s after PING"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            req2_task.is_finished(),
+            "C13b: idle-to-active reuse must not postpone keep-alive PING"
+        );
+        let err = req2_task
+            .await
+            .unwrap()
+            .err()
+            .expect("C13b: blackholed reused connection must fail after PING timeout");
+        assert!(
+            matches!(err, HttpError::Transport(_)),
+            "expected Transport error after keep-alive timeout, got {err:?}"
+        );
+        pool.close();
+        server_shutdown.cancel();
+
+        // Case 2: blackholed idle connection is detected and evicted within 30 s while idle.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let freeze = Arc::new(Notify::new());
+        let frozen = Arc::new(Notify::new());
+        let server_shutdown = CancellationToken::new();
+        let pool = make_pool(
+            dials.clone(),
+            freeze.clone(),
+            frozen.clone(),
+            server_shutdown.clone(),
+        );
+
+        let req1 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.execute_unary(req1).await.unwrap().status(),
+            StatusCode::OK
+        );
+        freeze.notify_one();
+        frozen.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Advance past the 20 s PING interval so the probe fires, then past the 10 s PONG timeout.
+        tokio::time::advance(KEEP_ALIVE_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(KEEP_ALIVE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            host_connection_count(&pool, TEST_ORIGIN),
+            0,
+            "C13b: dead idle connection must be evicted after keep-alive timeout"
+        );
+
+        let req2 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.execute_unary(req2).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        pool.close();
+        server_shutdown.cancel();
     }
 }

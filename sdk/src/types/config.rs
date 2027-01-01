@@ -1308,15 +1308,16 @@ impl TlsConfig {
         }
     }
 
-    /// Skip TLS certificate verification (insecure).
+    /// Skip TLS server certificate chain, hostname, and validity checks while still verifying
+    /// TLS handshake signatures (insecure).
     ///
-    /// This is useful for connecting to endpoints with self-signed certificates
-    /// or certificates that don't match the hostname (similar to `curl -k`).
+    /// Useful for connecting to endpoints with self-signed X.509 v3 certificates or certificates
+    /// that do not match the hostname.
     ///
     /// # Warning
     ///
-    /// This disables certificate verification and should only be used for
-    /// testing or development purposes. **Never use this in production.**
+    /// This disables certificate trust verification and should only be used for testing or
+    /// development purposes. **Never use this in production.**
     ///
     /// Defaults to `false`.
     pub fn with_insecure_skip_cert_verification(self, skip: bool) -> Self {

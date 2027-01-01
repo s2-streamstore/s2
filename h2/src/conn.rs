@@ -1,0 +1,1331 @@
+//! Single HTTP/2 client connection handshake, sender handle, keep-alive driver, and `h2::Error`
+//! helpers.
+
+use std::{
+    fmt,
+    future::Future,
+    io::{self, IoSlice},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    time::{Instant, Sleep},
+};
+
+use crate::{deadline_after, format_error_chain};
+
+/// Configuration for HTTP/2 `PING` keep-alive probing driven by [`Connection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct KeepAlive {
+    interval: Duration,
+    timeout: Duration,
+}
+
+impl KeepAlive {
+    /// Send a keep-alive `PING` after `interval` of inbound wire silence, failing [`Connection`]
+    /// with [`ConnectionError::KeepAliveTimeout`] if no `PING` ACK arrives within `timeout`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` or `timeout` is zero.
+    pub fn new(interval: Duration, timeout: Duration) -> Self {
+        assert!(!interval.is_zero(), "keep-alive interval must be non-zero");
+        assert!(!timeout.is_zero(), "keep-alive timeout must be non-zero");
+        Self { interval, timeout }
+    }
+
+    /// Silence window before sending a keep-alive `PING`.
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Maximum time to wait for the peer's `PING` ACK.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+/// HTTP/2 client connection settings passed to [`handshake`].
+///
+/// Server push is always disabled (`enable_push(false)`).
+#[derive(Debug, Clone, Default)]
+#[must_use]
+#[non_exhaustive]
+pub struct ConnectionConfig {
+    /// Initial per-stream flow-control receive window (`SETTINGS_INITIAL_WINDOW_SIZE`).
+    pub initial_window_size: Option<u32>,
+    /// Initial connection-level flow-control receive window.
+    pub initial_connection_window_size: Option<u32>,
+    /// Maximum HTTP/2 frame payload size (`SETTINGS_MAX_FRAME_SIZE`).
+    pub max_frame_size: Option<u32>,
+    /// Maximum uncompressed header list size (`SETTINGS_MAX_HEADER_LIST_SIZE`).
+    pub max_header_list_size: Option<u32>,
+    /// Maximum per-stream outbound send buffer size in bytes.
+    pub max_send_buffer_size: Option<usize>,
+    /// Initial outbound concurrent stream cap assumed before the server's `SETTINGS` arrives.
+    pub initial_max_send_streams: Option<usize>,
+    /// Maximum number of locally reset streams remembered for late-frame tolerance.
+    pub max_concurrent_reset_streams: Option<usize>,
+    /// Maximum lifetime local-error-reset stream count (`Some(None)` disables `h2`'s default
+    /// 1,024 cap; `None` preserves `h2`'s default).
+    pub max_local_error_reset_streams: Option<Option<usize>>,
+    /// Optional HTTP/2 `PING` keep-alive configuration.
+    pub keep_alive: Option<KeepAlive>,
+}
+
+impl ConnectionConfig {
+    /// Start from `h2` defaults with server push disabled and keep-alive disabled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the initial per-stream receive window size in bytes.
+    pub fn with_initial_window_size(mut self, size: u32) -> Self {
+        self.initial_window_size = Some(size);
+        self
+    }
+
+    /// Set the initial connection-level receive window size in bytes.
+    pub fn with_initial_connection_window_size(mut self, size: u32) -> Self {
+        self.initial_connection_window_size = Some(size);
+        self
+    }
+
+    /// Set the maximum HTTP/2 frame payload size in bytes.
+    pub fn with_max_frame_size(mut self, size: u32) -> Self {
+        self.max_frame_size = Some(size);
+        self
+    }
+
+    /// Set the maximum uncompressed header list size in bytes.
+    pub fn with_max_header_list_size(mut self, size: u32) -> Self {
+        self.max_header_list_size = Some(size);
+        self
+    }
+
+    /// Set the maximum outbound send buffer size per stream in bytes.
+    pub fn with_max_send_buffer_size(mut self, size: usize) -> Self {
+        self.max_send_buffer_size = Some(size);
+        self
+    }
+
+    /// Set the initial outbound concurrent stream cap before the peer's `SETTINGS` arrives.
+    pub fn with_initial_max_send_streams(mut self, max: usize) -> Self {
+        self.initial_max_send_streams = Some(max);
+        self
+    }
+
+    /// Set the maximum number of locally reset streams remembered.
+    pub fn with_max_concurrent_reset_streams(mut self, max: usize) -> Self {
+        self.max_concurrent_reset_streams = Some(max);
+        self
+    }
+
+    /// Override `h2`'s lifetime local-error-reset stream limit (`None` disables the limit).
+    pub fn with_max_local_error_reset_streams(mut self, max: Option<usize>) -> Self {
+        self.max_local_error_reset_streams = Some(max);
+        self
+    }
+
+    /// Enable HTTP/2 `PING` keep-alive probing on the returned [`Connection`].
+    pub fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Self {
+        self.keep_alive = Some(keep_alive);
+        self
+    }
+
+    fn apply(&self, builder: &mut h2::client::Builder) {
+        builder.enable_push(false);
+        if let Some(size) = self.initial_window_size {
+            builder.initial_window_size(size);
+        }
+        if let Some(size) = self.initial_connection_window_size {
+            builder.initial_connection_window_size(size);
+        }
+        if let Some(size) = self.max_frame_size {
+            builder.max_frame_size(size);
+        }
+        if let Some(size) = self.max_header_list_size {
+            builder.max_header_list_size(size);
+        }
+        if let Some(size) = self.max_send_buffer_size {
+            builder.max_send_buffer_size(size);
+        }
+        if let Some(max) = self.initial_max_send_streams {
+            builder.initial_max_send_streams(max);
+        }
+        if let Some(max) = self.max_concurrent_reset_streams {
+            builder.max_concurrent_reset_streams(max);
+        }
+        if let Some(max) = self.max_local_error_reset_streams {
+            builder.max_local_error_reset_streams(max);
+        }
+    }
+}
+
+/// Wrapper around [`h2::Error`] that redacts peer-supplied `GOAWAY` debug data in both
+/// [`Display`](fmt::Display) and [`Debug`](fmt::Debug).
+///
+/// [`Error::source`](std::error::Error::source) intentionally returns `None` so error-chain
+/// formatters cannot bypass `GOAWAY` redaction.
+pub struct H2Error(h2::Error);
+
+impl H2Error {
+    /// Borrow the underlying [`h2::Error`].
+    pub fn as_inner(&self) -> &h2::Error {
+        &self.0
+    }
+
+    /// Unwrap the underlying [`h2::Error`].
+    pub fn into_inner(self) -> h2::Error {
+        self.0
+    }
+
+    /// See [`is_dead_connection`].
+    pub fn is_dead_connection(&self) -> bool {
+        is_dead_connection(&self.0)
+    }
+
+    /// See [`is_per_stream_reset`].
+    pub fn is_per_stream_reset(&self) -> bool {
+        is_per_stream_reset(&self.0)
+    }
+
+    /// See [`is_unprocessed`].
+    pub fn is_unprocessed(&self) -> bool {
+        is_unprocessed(&self.0)
+    }
+
+    /// See [`is_stale_reused_io`].
+    pub fn is_stale_reused_io(&self) -> bool {
+        is_stale_reused_io(&self.0)
+    }
+}
+
+impl From<h2::Error> for H2Error {
+    fn from(err: h2::Error) -> Self {
+        Self(err)
+    }
+}
+
+impl fmt::Display for H2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_h2_error(&self.0))
+    }
+}
+
+impl fmt::Debug for H2Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("H2Error")
+            .field(&format_h2_error(&self.0))
+            .finish()
+    }
+}
+
+impl std::error::Error for H2Error {}
+
+/// Error returned when a [`Connection`] terminates abnormally.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectionError {
+    /// Underlying HTTP/2 protocol or transport error (with `GOAWAY` debug data redacted).
+    #[error("{0}")]
+    H2(#[from] H2Error),
+    /// Peer did not acknowledge a keep-alive `PING` within the configured timeout.
+    #[error("HTTP/2 keep-alive PING timed out")]
+    KeepAliveTimeout,
+}
+
+impl ConnectionError {
+    /// Borrow the underlying [`H2Error`], if this error originated from `h2`.
+    pub fn as_h2(&self) -> Option<&H2Error> {
+        match self {
+            Self::H2(err) => Some(err),
+            Self::KeepAliveTimeout => None,
+        }
+    }
+
+    /// Unwrap the underlying [`H2Error`], returning `Err(self)` for non-`h2` variants.
+    pub fn into_h2(self) -> Result<H2Error, Self> {
+        match self {
+            Self::H2(err) => Ok(err),
+            other => Err(other),
+        }
+    }
+}
+
+impl From<h2::Error> for ConnectionError {
+    fn from(err: h2::Error) -> Self {
+        Self::H2(H2Error(err))
+    }
+}
+
+/// Cloneable HTTP/2 request sender handle returned by [`handshake`].
+///
+/// Wraps [`h2::client::SendRequest<Bytes>`] with synchronous liveness checking
+/// ([`is_closed`](Self::is_closed)) that observes both driver termination and graceful remote
+/// `GOAWAY` frames while in-flight streams are still draining.
+///
+/// Note that cloning a `Sender` (like [`h2::client::SendRequest::clone`]) resets any pending
+/// stream-open reservation on the clone. Pools that enforce per-connection concurrency caps above
+/// `Sender` can clone freely; callers relying on `h2`'s built-in `pending_open` backpressure
+/// should serialize `ready()` + `send_request()` on a single `Sender`.
+#[derive(Clone, Debug)]
+pub struct Sender {
+    inner: h2::client::SendRequest<Bytes>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Sender {
+    /// Return the underlying [`H2Error`] if the connection has already failed, received a remote
+    /// `GOAWAY`, or exhausted its HTTP/2 stream ID space.
+    ///
+    /// Returns `None` while the connection is still accepting streams (including when it is
+    /// merely at peer concurrency capacity). Does not disturb any in-progress `poll_ready` waker
+    /// on `self`.
+    pub fn close_error(&self) -> Option<H2Error> {
+        // `SendRequest::clone` clears `pending`, so `poll_ready` on the clone checks only
+        // `conn_error` (including remote `GOAWAY` while streams drain) and stream-ID availability
+        // without touching the waker or registering in `pending_open`.
+        let mut probe = self.inner.clone();
+        match probe.poll_ready(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Err(err)) => Some(H2Error(err)),
+            _ => None,
+        }
+    }
+
+    /// Return `true` if the underlying connection has terminated, is draining after a remote
+    /// `GOAWAY`, or has exhausted its HTTP/2 stream ID space.
+    ///
+    /// Does not disturb any in-progress `poll_ready` waker on `self`.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.close_error().is_some()
+    }
+
+    /// Poll for readiness to open a new HTTP/2 stream.
+    pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), H2Error>> {
+        self.inner.poll_ready(cx).map_err(H2Error)
+    }
+
+    /// Wait until the connection is ready to open a new HTTP/2 stream.
+    pub async fn ready(&mut self) -> Result<(), H2Error> {
+        std::future::poll_fn(|cx| self.poll_ready(cx)).await
+    }
+
+    /// Open a new HTTP/2 stream and send the request headers.
+    ///
+    /// Call [`ready`](Self::ready) (or [`poll_ready`](Self::poll_ready)) beforehand to ensure the
+    /// connection is open and within peer concurrency limits.
+    pub fn send_request(
+        &mut self,
+        request: http::Request<()>,
+        end_of_stream: bool,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>), H2Error> {
+        self.inner
+            .send_request(request, end_of_stream)
+            .map_err(H2Error)
+    }
+
+    /// Current peer-advertised `SETTINGS_MAX_CONCURRENT_STREAMS` (or the configured initial cap
+    /// until the peer's `SETTINGS` frame is processed).
+    pub fn current_max_send_streams(&self) -> usize {
+        self.inner.current_max_send_streams()
+    }
+
+    /// Unwrap the underlying [`h2::client::SendRequest<Bytes>`].
+    pub fn into_inner(self) -> h2::client::SendRequest<Bytes> {
+        self.inner
+    }
+}
+
+/// Lock-free nanosecond-resolution tracker of inbound wire reads and initial peer `SETTINGS` ACK.
+#[derive(Debug)]
+struct ReadActivity {
+    base: Instant,
+    last_read_ns: AtomicU64,
+    peer_ready: AtomicBool,
+}
+
+impl ReadActivity {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            last_read_ns: AtomicU64::new(0),
+            peer_ready: AtomicBool::new(false),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_ns = Instant::now()
+            .saturating_duration_since(self.base)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.last_read_ns.store(elapsed_ns, Ordering::Relaxed);
+    }
+
+    fn last_read_at(&self) -> Instant {
+        self.base + Duration::from_nanos(self.last_read_ns.load(Ordering::Relaxed))
+    }
+
+    fn mark_peer_ready(&self) {
+        self.peer_ready.store(true, Ordering::Release);
+    }
+
+    fn peer_ready(&self) -> bool {
+        self.peer_ready.load(Ordering::Acquire)
+    }
+}
+
+/// Minimal 9-byte HTTP/2 frame-header observer that watches inbound wire bytes until the peer's
+/// `SETTINGS` ACK arrives (proving the peer processed the client preface), then deactivates.
+struct PrefaceObserver {
+    header: [u8; 9],
+    header_len: usize,
+    payload_remaining: usize,
+}
+
+impl PrefaceObserver {
+    fn new() -> Self {
+        Self {
+            header: [0; 9],
+            header_len: 0,
+            payload_remaining: 0,
+        }
+    }
+
+    fn observe(&mut self, mut bytes: &[u8]) -> bool {
+        const FRAME_SETTINGS: u8 = 0x04;
+        const FLAG_ACK: u8 = 0x01;
+
+        while !bytes.is_empty() {
+            let skip = self.payload_remaining.min(bytes.len());
+            self.payload_remaining -= skip;
+            bytes = &bytes[skip..];
+
+            let take = (self.header.len() - self.header_len).min(bytes.len());
+            self.header[self.header_len..][..take].copy_from_slice(&bytes[..take]);
+            self.header_len += take;
+            bytes = &bytes[take..];
+
+            if self.header_len == self.header.len() {
+                let [l0, l1, l2, frame_type, flags, s0, s1, s2, s3] = self.header;
+                let length = u32::from_be_bytes([0, l0, l1, l2]) as usize;
+                let stream_id = u32::from_be_bytes([s0, s1, s2, s3]) & 0x7fff_ffff;
+                if frame_type == FRAME_SETTINGS
+                    && flags & FLAG_ACK != 0
+                    && length == 0
+                    && stream_id == 0
+                {
+                    return true;
+                }
+                self.header_len = 0;
+                self.payload_remaining = length;
+            }
+        }
+        false
+    }
+}
+
+/// `tokio::io` wrapper placed directly beneath `h2::client::Connection` so keep-alive timers
+/// measure real inbound wire reads (not buffered `RecvStream` dequeues) and
+/// [`Connection::peer_ready`] observes the peer's initial `SETTINGS` ACK with zero steady-state
+/// overhead.
+struct ActivityIo<T> {
+    io: T,
+    activity: Arc<ReadActivity>,
+    preface: Option<PrefaceObserver>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.io).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.activity.touch();
+            if let Some(preface) = &mut this.preface
+                && preface.observe(&buf.filled()[before..])
+            {
+                this.activity.mark_peer_ready();
+                this.preface = None;
+            }
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+}
+
+enum KeepAliveState {
+    WaitingForPing,
+    WaitingForPong,
+}
+
+struct KeepAliveDriver {
+    ping_pong: h2::PingPong,
+    interval: Duration,
+    timeout: Duration,
+    state: KeepAliveState,
+    sleep: Pin<Box<Sleep>>,
+}
+
+impl KeepAliveDriver {
+    fn new(ping_pong: h2::PingPong, config: KeepAlive, now: Instant) -> Self {
+        Self {
+            ping_pong,
+            interval: config.interval,
+            timeout: config.timeout,
+            state: KeepAliveState::WaitingForPing,
+            sleep: Box::pin(tokio::time::sleep_until(deadline_after(
+                now,
+                config.interval,
+            ))),
+        }
+    }
+}
+
+/// HTTP/2 client connection driver returned by [`handshake`].
+///
+/// Poll this [`Future`] (in a spawned task or `tokio::select!`) to drive HTTP/2 I/O and optional
+/// keep-alive `PING` probes. Completing or dropping `Connection` marks paired [`Sender`] handles
+/// closed and tears down the underlying transport.
+pub struct Connection<T> {
+    inner: h2::client::Connection<ActivityIo<T>, Bytes>,
+    activity: Arc<ReadActivity>,
+    closed: Arc<AtomicBool>,
+    keep_alive: Option<KeepAliveDriver>,
+}
+
+impl<T> Drop for Connection<T> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl<T> fmt::Debug for Connection<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("peer_ready", &self.activity.peer_ready())
+            .field("last_read_at", &self.activity.last_read_at())
+            .field("keep_alive", &self.keep_alive.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Connection<T> {
+    /// Return `true` once the peer's initial `SETTINGS` ACK frame has been read from the wire,
+    /// proving the peer processed the client HTTP/2 connection preface.
+    pub fn peer_ready(&self) -> bool {
+        self.activity.peer_ready()
+    }
+}
+
+impl<T> Connection<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Current peer-advertised `SETTINGS_MAX_CONCURRENT_STREAMS` (or the configured initial cap
+    /// until the peer's `SETTINGS` frame is processed).
+    pub fn max_concurrent_send_streams(&self) -> usize {
+        self.inner.max_concurrent_send_streams()
+    }
+}
+
+impl<T> Future for Connection<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    type Output = Result<(), ConnectionError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+
+        if let Poll::Ready(res) = Pin::new(&mut this.inner).poll(cx) {
+            this.closed.store(true, Ordering::Release);
+            return Poll::Ready(res.map_err(ConnectionError::from));
+        }
+
+        let Some(ka) = this.keep_alive.as_mut() else {
+            return Poll::Pending;
+        };
+
+        loop {
+            match ka.state {
+                KeepAliveState::WaitingForPong => {
+                    // Always poll PONG before timeout sleep so an already-arrived PONG wins.
+                    match ka.ping_pong.poll_pong(cx) {
+                        Poll::Ready(Ok(_)) => {
+                            ka.sleep
+                                .as_mut()
+                                .reset(deadline_after(this.activity.last_read_at(), ka.interval));
+                            ka.state = KeepAliveState::WaitingForPing;
+                        }
+                        Poll::Ready(Err(err)) => {
+                            this.closed.store(true, Ordering::Release);
+                            return Poll::Ready(Err(ConnectionError::from(err)));
+                        }
+                        Poll::Pending => {
+                            if ka.sleep.as_mut().poll(cx).is_ready() {
+                                this.closed.store(true, Ordering::Release);
+                                return Poll::Ready(Err(ConnectionError::KeepAliveTimeout));
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                KeepAliveState::WaitingForPing => {
+                    if ka.sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    let now = Instant::now();
+                    let next_ping_at = deadline_after(this.activity.last_read_at(), ka.interval);
+                    if next_ping_at > now {
+                        ka.sleep.as_mut().reset(next_ping_at);
+                        continue;
+                    }
+                    if let Err(err) = ka.ping_pong.send_ping(h2::Ping::opaque()) {
+                        this.closed.store(true, Ordering::Release);
+                        return Poll::Ready(Err(ConnectionError::from(err)));
+                    }
+                    ka.sleep.as_mut().reset(deadline_after(now, ka.timeout));
+                    ka.state = KeepAliveState::WaitingForPong;
+                }
+            }
+        }
+    }
+}
+
+/// Initiate an HTTP/2 client handshake over `io`, sending the client connection preface and
+/// initial `SETTINGS` without waiting for the peer's response.
+///
+/// Returns a cloneable [`Sender`] and a [`Connection`] future that must be polled to drive HTTP/2
+/// I/O and optional keep-alive `PING` probes.
+pub async fn handshake<T>(
+    io: T,
+    config: &ConnectionConfig,
+) -> Result<(Sender, Connection<T>), H2Error>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let activity = Arc::new(ReadActivity::new());
+    let mut builder = h2::client::Builder::new();
+    config.apply(&mut builder);
+
+    let (inner_sender, mut inner) = builder
+        .handshake::<_, Bytes>(ActivityIo {
+            io,
+            activity: Arc::clone(&activity),
+            preface: Some(PrefaceObserver::new()),
+        })
+        .await
+        .map_err(H2Error)?;
+
+    // Anchor keep-alive timing at handshake completion, not dial start.
+    activity.touch();
+    let keep_alive = config.keep_alive.map(|ka_cfg| {
+        let ping_pong = inner.ping_pong().expect("h2 connection provides ping_pong");
+        KeepAliveDriver::new(ping_pong, ka_cfg, activity.last_read_at())
+    });
+
+    let closed = Arc::new(AtomicBool::new(false));
+    Ok((
+        Sender {
+            inner: inner_sender,
+            closed: Arc::clone(&closed),
+        },
+        Connection {
+            inner,
+            activity,
+            closed,
+            keep_alive,
+        },
+    ))
+}
+
+/// Format an [`h2::Error`] without exposing peer-supplied `GOAWAY` debug data.
+pub fn format_h2_error(err: &h2::Error) -> String {
+    if err.is_go_away() {
+        let dir = if err.is_remote() {
+            "received"
+        } else if err.is_library() {
+            "detected"
+        } else {
+            "sent"
+        };
+        return match err.reason() {
+            Some(reason) => format!("HTTP/2 connection error {dir}: {reason}"),
+            None => format!("HTTP/2 connection error {dir}"),
+        };
+    }
+    format_error_chain(err)
+}
+
+/// Return `true` when `err` indicates that the underlying HTTP/2 connection is unusable and should
+/// be evicted from a pool.
+///
+/// Stream-level resets (including `REFUSED_STREAM`) return `false`; callers that also want to
+/// evict connections on `REFUSED_STREAM` can combine with [`is_per_stream_reset`].
+pub fn is_dead_connection(err: &h2::Error) -> bool {
+    err.is_io()
+        || err.is_go_away()
+        || (!err.is_reset() && err.reason().is_some())
+        // `h2 0.4.21` does not expose a dedicated predicate for `UserError::OverflowedStreamId`.
+        || err.to_string().contains("stream ID overflowed")
+}
+
+/// Return `true` for per-stream resets that leave the underlying connection healthy.
+///
+/// Excludes `REFUSED_STREAM`, which signals a draining or saturated peer rather than a localized
+/// per-stream error.
+pub fn is_per_stream_reset(err: &h2::Error) -> bool {
+    err.is_reset() && err.reason() != Some(h2::Reason::REFUSED_STREAM)
+}
+
+/// Return `true` when the peer explicitly reported that the stream was not processed
+/// (`RST_STREAM(REFUSED_STREAM)` or remote `GOAWAY(NO_ERROR)`).
+///
+/// Under RFC 9113 and `h2`, these errors guarantee the server did not process the stream, making a
+/// retry on another connection safe even for non-idempotent requests. For idempotent requests that
+/// also retry stale reused-socket I/O errors, combine with [`is_stale_reused_io`].
+pub fn is_unprocessed(err: &h2::Error) -> bool {
+    (err.is_go_away() && err.is_remote() && err.reason() == Some(h2::Reason::NO_ERROR))
+        || (err.is_reset() && err.is_remote() && err.reason() == Some(h2::Reason::REFUSED_STREAM))
+}
+
+/// Return `true` for transport I/O errors (`BrokenPipe`, `ConnectionReset`, `ConnectionAborted`,
+/// `UnexpectedEof`) typical of a stale reused pooled socket closing mid-flight.
+///
+/// Unlike [`is_unprocessed`], these errors do **not** prove the peer never processed the request
+/// and should only trigger automatic retries for idempotent operations (or when no request bytes
+/// were sent).
+pub fn is_stale_reused_io(err: &h2::Error) -> bool {
+    err.get_io().is_some_and(|io_err| {
+        matches!(
+            io_err.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::UnexpectedEof
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::{Notify, mpsc, oneshot},
+    };
+
+    use super::*;
+    use crate::stream::ResetOnDrop;
+
+    const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+    #[test]
+    fn public_types_are_send_sync_and_unpin() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        fn assert_unpin<T: Unpin>() {}
+
+        assert_send::<Connection<tokio::net::TcpStream>>();
+        assert_unpin::<Connection<tokio::net::TcpStream>>();
+        assert_send::<Sender>();
+        assert_sync::<Sender>();
+        assert_send::<KeepAlive>();
+        assert_sync::<KeepAlive>();
+        assert_send::<ConnectionConfig>();
+        assert_sync::<ConnectionConfig>();
+        assert_send::<H2Error>();
+        assert_sync::<H2Error>();
+        assert_send::<ConnectionError>();
+        assert_sync::<ConnectionError>();
+    }
+
+    struct RawPeerHandle {
+        pings: Arc<AtomicUsize>,
+        ping_seen: Arc<Notify>,
+        pongs: Arc<AtomicUsize>,
+        pong_seen: Arc<Notify>,
+        send_frame: mpsc::UnboundedSender<Vec<u8>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl RawPeerHandle {
+        async fn wait_pings(&self, target: usize) {
+            loop {
+                let notified = self.ping_seen.notified();
+                if self.pings.load(Ordering::SeqCst) >= target {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        async fn wait_pongs(&self, target: usize) {
+            loop {
+                let notified = self.pong_seen.notified();
+                if self.pongs.load(Ordering::SeqCst) >= target {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        fn send_server_ping(&self) {
+            let mut frame = vec![0u8; 17];
+            frame[2] = 8;
+            frame[3] = 0x06; // PING (non-ACK)
+            let _ = self.send_frame.send(frame);
+        }
+
+        fn abort(self) {
+            self.task.abort();
+        }
+    }
+
+    /// Raw HTTP/2 peer that completes the initial SETTINGS exchange, sends back the client's
+    /// parsed `(setting_id, value)` pairs on `handshake_done`, counts client PINGs (optionally
+    /// ACKing them) and client PING ACKs, and can inject arbitrary outbound frames.
+    async fn spawn_raw_h2_peer(
+        mut io: tokio::io::DuplexStream,
+        ack_pings: bool,
+    ) -> (RawPeerHandle, oneshot::Receiver<Vec<(u16, u32)>>) {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let ping_seen = Arc::new(Notify::new());
+        let pongs = Arc::new(AtomicUsize::new(0));
+        let pong_seen = Arc::new(Notify::new());
+        let (handshake_tx, handshake_rx) = oneshot::channel();
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        let task = tokio::spawn({
+            let pings = Arc::clone(&pings);
+            let ping_seen = Arc::clone(&ping_seen);
+            let pongs = Arc::clone(&pongs);
+            let pong_seen = Arc::clone(&pong_seen);
+            async move {
+                let mut handshake_tx = Some(handshake_tx);
+                // Non-empty server SETTINGS frame (MAX_CONCURRENT_STREAMS = 128) to exercise
+                // skipping frame payload before observing the subsequent SETTINGS ACK.
+                let server_settings = [
+                    0, 0, 6, // length = 6
+                    0x04, 0x00, // SETTINGS (non-ACK)
+                    0, 0, 0, 0, // stream 0
+                    0x00, 0x03, // SETTINGS_MAX_CONCURRENT_STREAMS
+                    0, 0, 0, 128,
+                ];
+                if io.write_all(&server_settings).await.is_err() {
+                    return;
+                }
+                let _ = io.flush().await;
+
+                let mut preface = [0u8; 24];
+                if io.read_exact(&mut preface).await.is_err() || preface != CLIENT_PREFACE {
+                    return;
+                }
+
+                let mut header = [0u8; 9];
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(frame) = frame_rx.recv() => {
+                            if io.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                            let _ = io.flush().await;
+                        }
+                        res = io.read_exact(&mut header) => {
+                            if res.is_err() {
+                                return;
+                            }
+                            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                            let frame_type = header[3];
+                            let flags = header[4];
+                            let mut payload = vec![0u8; len];
+                            if len > 0 && io.read_exact(&mut payload).await.is_err() {
+                                return;
+                            }
+                            match frame_type {
+                                // Client SETTINGS (non-ACK) -> reply with SETTINGS ACK.
+                                0x04 if flags & 0x01 == 0 => {
+                                    let settings: Vec<(u16, u32)> = payload
+                                        .as_chunks::<6>()
+                                        .0
+                                        .iter()
+                                        .map(|c| {
+                                            (
+                                                u16::from_be_bytes([c[0], c[1]]),
+                                                u32::from_be_bytes([c[2], c[3], c[4], c[5]]),
+                                            )
+                                        })
+                                        .collect();
+                                    if io.write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]).await.is_err() {
+                                        return;
+                                    }
+                                    let _ = io.flush().await;
+                                    if let Some(tx) = handshake_tx.take() {
+                                        let _ = tx.send(settings);
+                                    }
+                                }
+                                // Client PING (non-ACK).
+                                0x06 if flags & 0x01 == 0 => {
+                                    if ack_pings && payload.len() == 8 {
+                                        let mut ack = [0u8; 17];
+                                        ack[2] = 8;
+                                        ack[3] = 0x06;
+                                        ack[4] = 0x01;
+                                        ack[9..17].copy_from_slice(&payload);
+                                        if io.write_all(&ack).await.is_err() {
+                                            return;
+                                        }
+                                        let _ = io.flush().await;
+                                    }
+                                    pings.fetch_add(1, Ordering::SeqCst);
+                                    ping_seen.notify_waiters();
+                                }
+                                // Client PING ACK (in response to a server PING).
+                                0x06 if flags & 0x01 != 0 => {
+                                    pongs.fetch_add(1, Ordering::SeqCst);
+                                    pong_seen.notify_waiters();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        (
+            RawPeerHandle {
+                pings,
+                ping_seen,
+                pongs,
+                pong_seen,
+                send_frame: frame_tx,
+                task,
+            },
+            handshake_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn handshake_applies_settings_tracks_peer_ready_and_sender_liveness() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (peer, handshake_done) = spawn_raw_h2_peer(server_io, false).await;
+
+        let cfg = ConnectionConfig::new()
+            .with_initial_window_size(128 * 1024)
+            .with_max_frame_size(32 * 1024)
+            .with_max_header_list_size(64 * 1024)
+            .with_initial_max_send_streams(42);
+        let (sender, mut conn) = handshake(client_io, &cfg).await.unwrap();
+        assert_eq!(conn.max_concurrent_send_streams(), 42);
+        assert_eq!(sender.current_max_send_streams(), 42);
+        assert!(!conn.peer_ready());
+        assert!(!sender.is_closed());
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let conn_task = tokio::spawn(async move {
+            let mut ready_tx = Some(ready_tx);
+            std::future::poll_fn(|cx| {
+                let poll = Pin::new(&mut conn).poll(cx);
+                if conn.peer_ready()
+                    && let Some(tx) = ready_tx.take()
+                {
+                    let _ = tx.send(conn.max_concurrent_send_streams());
+                }
+                poll
+            })
+            .await
+        });
+
+        let settings = handshake_done.await.unwrap();
+        // RFC 9113 §6.5.2: 0x02 ENABLE_PUSH, 0x04 INITIAL_WINDOW_SIZE, 0x05 MAX_FRAME_SIZE,
+        // 0x06 MAX_HEADER_LIST_SIZE.
+        assert!(settings.contains(&(0x02, 0)), "settings: {settings:?}");
+        assert!(
+            settings.contains(&(0x04, 128 * 1024)),
+            "settings: {settings:?}"
+        );
+        assert!(
+            settings.contains(&(0x05, 32 * 1024)),
+            "settings: {settings:?}"
+        );
+        assert!(
+            settings.contains(&(0x06, 64 * 1024)),
+            "settings: {settings:?}"
+        );
+
+        let observed_max = ready_rx.await.unwrap();
+        assert_eq!(observed_max, 128);
+        assert_eq!(sender.current_max_send_streams(), 128);
+        assert!(!sender.is_closed());
+
+        // Aborting/dropping the connection marks `sender.is_closed()` immediately.
+        conn_task.abort();
+        let _ = conn_task.await;
+        assert!(sender.is_closed());
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn sender_is_closed_detects_graceful_goaway_while_inflight_stream_drains() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (goaway_sent_tx, goaway_sent_rx) = oneshot::channel();
+        let (release_stream_tx, release_stream_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let (req, mut respond) = h2.accept().await.unwrap().unwrap();
+            assert_eq!(req.uri().path(), "/inflight");
+            // Initiate graceful GOAWAY while stream 1 is still open and awaiting response.
+            h2.graceful_shutdown();
+            let _ = goaway_sent_tx.send(());
+
+            let server_task = tokio::spawn(async move {
+                release_stream_rx.await.unwrap();
+                respond
+                    .send_response(
+                        http::Response::builder().status(200).body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+            });
+            while let Some(Ok(_)) = h2.accept().await {}
+            server_task.await.unwrap();
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        sender.ready().await.unwrap();
+        assert!(sender.close_error().is_none());
+        let (resp_fut, _) = sender
+            .send_request(
+                http::Request::get("http://localhost/inflight")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+
+        goaway_sent_rx.await.unwrap();
+        // Wait until client reads the GOAWAY frame while stream 1 is still open.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sender.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sender.is_closed() must report true during graceful GOAWAY drain");
+        let close_err = sender
+            .close_error()
+            .expect("sender.close_error() must surface the remote GOAWAY during drain");
+        assert!(close_err.is_unprocessed());
+        assert!(
+            !conn_task.is_finished(),
+            "connection must stay alive while in-flight stream finishes"
+        );
+
+        // Complete the in-flight stream cleanly.
+        let _ = release_stream_tx.send(());
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        drop(resp);
+        drop(sender);
+        conn_task.await.unwrap().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_pings_resets_on_wire_read_and_times_out() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (peer, handshake_done) = spawn_raw_h2_peer(server_io, false).await;
+
+        let cfg = ConnectionConfig::new().with_keep_alive(KeepAlive::new(
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        ));
+        let (sender, conn) = handshake(client_io, &cfg).await.unwrap();
+        let conn_task = tokio::spawn(conn);
+        handshake_done.await.unwrap();
+        tokio::task::yield_now().await;
+
+        // At t = 7s, an inbound frame from the peer resets the 10s keep-alive window to t = 17s.
+        // Waiting for the client's PING ACK guarantees `ActivityIo::poll_read` recorded t = 7s.
+        tokio::time::advance(Duration::from_secs(7)).await;
+        peer.send_server_ping();
+        peer.wait_pongs(1).await;
+        assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
+
+        // At t = 16s (9s since the inbound frame, 16s since handshake), no PING yet.
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
+
+        // Crossing t = 17s fires the client PING; silent peer then times out after 5s.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        peer.wait_pings(1).await;
+        assert!(!conn_task.is_finished());
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let err = conn_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, ConnectionError::KeepAliveTimeout),
+            "got: {err:?}"
+        );
+        assert!(sender.is_closed());
+        peer.abort();
+
+        // `Duration::MAX` keep-alive durations must clamp without panicking.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (peer, handshake_done) = spawn_raw_h2_peer(server_io, false).await;
+        let max_cfg =
+            ConnectionConfig::new().with_keep_alive(KeepAlive::new(Duration::MAX, Duration::MAX));
+        let (_sender, conn) = handshake(client_io, &max_cfg).await.unwrap();
+        let conn_task = tokio::spawn(conn);
+        handshake_done.await.unwrap();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
+        assert!(!conn_task.is_finished());
+        conn_task.abort();
+        peer.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_survives_when_peer_acks_pings() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (peer, handshake_done) = spawn_raw_h2_peer(server_io, true).await;
+
+        let cfg = ConnectionConfig::new().with_keep_alive(KeepAlive::new(
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        ));
+        let (_sender, conn) = handshake(client_io, &cfg).await.unwrap();
+        let conn_task = tokio::spawn(conn);
+        handshake_done.await.unwrap();
+        tokio::task::yield_now().await;
+
+        for expected in 1..=3 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            peer.wait_pings(expected).await;
+            tokio::task::yield_now().await;
+            assert!(!conn_task.is_finished());
+        }
+
+        conn_task.abort();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn error_classifiers_and_goaway_redaction() {
+        // 1. Remote GOAWAY(NO_ERROR) with peer debug data: redacted across H2Error and
+        //    ConnectionError Display, Debug, and format_error_chain; classified as dead &
+        //    unprocessed (not stale reused IO).
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let secret = b"top-secret-peer-debug-token";
+        let server = tokio::spawn(async move {
+            server_io
+                .write_all(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut preface = [0u8; 24];
+            server_io.read_exact(&mut preface).await.unwrap();
+
+            let mut payload = Vec::with_capacity(8 + secret.len());
+            payload.extend_from_slice(&0u32.to_be_bytes());
+            payload.extend_from_slice(&0u32.to_be_bytes()); // NO_ERROR
+            payload.extend_from_slice(secret);
+            let len = payload.len() as u32;
+            let header = [
+                ((len >> 16) & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+                0x07, // GOAWAY
+                0x00,
+                0,
+                0,
+                0,
+                0,
+            ];
+            server_io.write_all(&header).await.unwrap();
+            server_io.write_all(&payload).await.unwrap();
+            server_io.flush().await.unwrap();
+            let _ = server_io.shutdown().await;
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        let h2_err = loop {
+            match sender.ready().await {
+                Ok(()) => tokio::task::yield_now().await,
+                Err(err) => break err,
+            }
+        };
+        assert!(!format_h2_error(h2_err.as_inner()).contains("top-secret-peer-debug-token"));
+        assert!(!h2_err.to_string().contains("top-secret-peer-debug-token"));
+        assert!(!format!("{h2_err:?}").contains("top-secret-peer-debug-token"));
+        assert!(!format_error_chain(&h2_err).contains("top-secret-peer-debug-token"));
+        assert!(h2_err.is_dead_connection());
+        assert!(!h2_err.is_per_stream_reset());
+        assert!(h2_err.is_unprocessed());
+        assert!(!h2_err.is_stale_reused_io());
+
+        let conn_err = ConnectionError::from(h2_err);
+        assert!(!conn_err.to_string().contains("top-secret-peer-debug-token"));
+        assert!(!format!("{conn_err:?}").contains("top-secret-peer-debug-token"));
+        assert!(!format_error_chain(&conn_err).contains("top-secret-peer-debug-token"));
+        assert!(conn_err.as_h2().is_some());
+        assert!(conn_err.into_h2().is_ok());
+        assert!(matches!(
+            ConnectionError::KeepAliveTimeout.into_h2(),
+            Err(ConnectionError::KeepAliveTimeout)
+        ));
+
+        let _ = conn_task.await;
+        server.await.unwrap();
+
+        // 2. Remote RST_STREAM(REFUSED_STREAM) vs remote RST_STREAM(CANCEL) vs local reset vs stale
+        //    socket EOF (`is_stale_reused_io`).
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                match req.uri().path() {
+                    "/refused" => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                    "/cancel" => respond.send_reset(h2::Reason::CANCEL),
+                    _ => {
+                        tokio::spawn(async move {
+                            let mut recv = req.into_body();
+                            while let Some(Ok(_)) = recv.data().await {}
+                            drop(respond);
+                        });
+                    }
+                }
+            }
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        sender.ready().await.unwrap();
+        let (refused_fut, _) = sender
+            .send_request(
+                http::Request::get("http://localhost/refused")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        let refused_err = refused_fut.await.unwrap_err();
+        assert!(!is_dead_connection(&refused_err));
+        assert!(!is_per_stream_reset(&refused_err));
+        assert!(is_unprocessed(&refused_err));
+        assert!(!is_stale_reused_io(&refused_err));
+
+        sender.ready().await.unwrap();
+        let (cancel_fut, _) = sender
+            .send_request(
+                http::Request::get("http://localhost/cancel")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        let cancel_err = cancel_fut.await.unwrap_err();
+        assert!(!is_dead_connection(&cancel_err));
+        assert!(is_per_stream_reset(&cancel_err));
+        assert!(!is_unprocessed(&cancel_err));
+
+        // Local reset with REFUSED_STREAM is NOT a remote server refusal.
+        sender.ready().await.unwrap();
+        let (local_fut, mut local_send) = sender
+            .send_request(
+                http::Request::post("http://localhost/local-reset")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        local_send.send_reset(h2::Reason::REFUSED_STREAM);
+        let local_err = local_fut.await.unwrap_err();
+        assert!(!is_unprocessed(&local_err));
+        drop(ResetOnDrop::new(local_send));
+
+        // Abrupt connection drop surfaces as stale reused I/O (not `is_unprocessed`).
+        sender.ready().await.unwrap();
+        let (eof_fut, _eof_send) = sender
+            .send_request(
+                http::Request::post("http://localhost/drop-peer")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        conn_task.abort();
+        let _ = conn_task.await;
+        let eof_err = eof_fut.await.unwrap_err();
+        assert!(is_dead_connection(&eof_err));
+        assert!(!is_unprocessed(&eof_err));
+        assert!(is_stale_reused_io(&eof_err));
+
+        drop(sender);
+        let _ = server.await;
+    }
+}

@@ -1,10 +1,11 @@
 import unittest
 
-from release_versions import groups, server_bump, update_body
+from release_versions import INDEPENDENT_PACKAGES, groups, server_bump, update_body
 
 
 class ReleaseVersions(unittest.TestCase):
     def test_release_groups(self):
+        self.assertEqual(INDEPENDENT_PACKAGES, {"s2-h2"})
         members = groups()
         self.assertCountEqual(members["sdk"], ["s2-common", "s2-api", "s2-sdk"])
         self.assertCountEqual(

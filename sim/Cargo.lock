@@ -3693,6 +3693,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "s2-h2"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "h2",
+ "http",
+ "rustls",
+ "rustls-native-certs",
+ "socket2",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "s2-lite"
 version = "0.62.0"
 dependencies = [
@@ -3768,9 +3785,9 @@ dependencies = [
  "prost",
  "rand 0.10.5",
  "rustls",
- "rustls-native-certs",
  "s2-api",
  "s2-common",
+ "s2-h2",
  "secrecy",
  "serde",
  "serde_json",
@@ -3778,7 +3795,6 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.24",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "tracing",
 ]
