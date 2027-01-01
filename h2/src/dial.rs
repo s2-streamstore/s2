@@ -1657,6 +1657,10 @@ mod tests {
             tls_stream.get_ref().1.alpn_protocol(),
             Some(b"h2".as_slice())
         );
+        assert_eq!(
+            tls_stream.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
         let server_tls = server_task.await.unwrap();
         assert_eq!(
             server_tls.get_ref().1.alpn_protocol(),

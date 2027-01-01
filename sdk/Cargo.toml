@@ -43,10 +43,10 @@ jiff = { workspace = true }
 pin-project-lite = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
-rustls = { workspace = true, features = ["tls12"] }
+rustls = { workspace = true }
 s2-api = { workspace = true, default-features = false }
 s2-common = { workspace = true }
-s2-h2 = { workspace = true, features = ["tls12"] }
+s2-h2 = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -65,7 +65,7 @@ rstest = { workspace = true }
 sha2 = { workspace = true }
 test-context = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
-tokio-rustls = { workspace = true, features = ["tls12"] }
+tokio-rustls = { workspace = true }
 tokio-shared-rt = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 zstd = { workspace = true }

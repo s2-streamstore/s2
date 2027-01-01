@@ -3,8 +3,8 @@
 //!
 //! `s2-h2` provides the per-connection transport layer beneath custom HTTP/2 connection pools:
 //!
-//! - [`tls`]: `rustls::ClientConfig` builder and helpers for `h2` ALPN, TLS version policy, crypto
-//!   provider resolution, and root-store selection.
+//! - [`tls`]: TLS 1.3 `rustls::ClientConfig` builder and helpers for `h2` ALPN, crypto provider
+//!   resolution, and root-store selection.
 //! - [`dial`]: RFC 8305 Happy Eyeballs TCP and TLS (`h2` ALPN) dialer with DNS resolution via
 //!   `tokio::net::lookup_host`, optional DNS/TCP/TLS timeouts, single-address fast paths, bracketed
 //!   IPv6 support, and optional TCP socket tuning.

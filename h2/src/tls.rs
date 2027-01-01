@@ -1,4 +1,4 @@
-//! TLS configuration helpers for HTTP/2 (`h2` ALPN) clients.
+//! TLS 1.3 configuration helpers for HTTP/2 (`h2` ALPN) clients.
 
 use std::{fmt, io, sync::Arc};
 
@@ -11,17 +11,6 @@ use rustls::{
 
 /// ALPN protocol identifier for HTTP/2 over TLS (RFC 9113 §3.3).
 pub const H2_ALPN: &[u8] = b"h2";
-
-/// Protocol version policy for [`TlsConfig`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TlsVersion {
-    /// Rustls safe defaults (TLS 1.3, plus TLS 1.2 when the `tls12` feature is enabled).
-    #[default]
-    SafeDefault,
-    /// Restrict connections to TLS 1.3 only.
-    Tls13Only,
-}
 
 /// Trust store selection for [`TlsConfig`].
 #[derive(Clone, Default)]
@@ -83,11 +72,10 @@ pub enum TlsError {
     Rustls(#[from] rustls::Error),
 }
 
-/// Builder for a `rustls::ClientConfig` configured for HTTP/2 (`alpn_protocols = ["h2"]`).
+/// Builder for a TLS 1.3 `rustls::ClientConfig` configured for HTTP/2 (`alpn_protocols = ["h2"]`).
 #[derive(Clone, Default)]
 #[must_use]
 pub struct TlsConfig {
-    protocol_versions: TlsVersion,
     crypto_provider: Option<Arc<CryptoProvider>>,
     root_certs: RootCerts,
     insecure_skip_cert_verification: bool,
@@ -96,7 +84,6 @@ pub struct TlsConfig {
 impl fmt::Debug for TlsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConfig")
-            .field("protocol_versions", &self.protocol_versions)
             .field(
                 "crypto_provider",
                 &self.crypto_provider.as_ref().map(|_| ".."),
@@ -111,15 +98,9 @@ impl fmt::Debug for TlsConfig {
 }
 
 impl TlsConfig {
-    /// Create a default configuration using verified TLS and [`TlsVersion::SafeDefault`].
+    /// Create a default configuration using verified TLS 1.3.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Select the TLS protocol version policy (default: [`TlsVersion::SafeDefault`]).
-    pub fn with_protocol_versions(mut self, version: TlsVersion) -> Self {
-        self.protocol_versions = version;
-        self
     }
 
     /// Set an explicit rustls [`CryptoProvider`].
@@ -149,20 +130,12 @@ impl TlsConfig {
         self
     }
 
-    /// Build a [`rustls::ClientConfig`] with `alpn_protocols = [b"h2"]`.
+    /// Build a TLS 1.3 [`rustls::ClientConfig`] with `alpn_protocols = [b"h2"]`.
     pub fn build_client_config(&self) -> Result<rustls::ClientConfig, TlsError> {
         let provider = resolve_crypto_provider(self.crypto_provider.clone())?;
 
-        let builder = match self.protocol_versions {
-            TlsVersion::SafeDefault => {
-                rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-                    .with_safe_default_protocol_versions()
-            }
-            TlsVersion::Tls13Only => {
-                rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-            }
-        }?;
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
 
         let client_config = if self.insecure_skip_cert_verification {
             builder
@@ -223,11 +196,13 @@ impl ServerCertVerifier for InsecureCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algs)
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -435,65 +410,6 @@ mod tests {
             .expect_err("insecure verifier must still reject invalid handshake signatures");
         assert!(matches!(err, crate::dial::DialError::TlsHandshake(_)));
         let _ = server_task.await;
-    }
-
-    #[cfg(all(
-        feature = "tls12",
-        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")
-    ))]
-    #[tokio::test]
-    async fn tls13_only_rejects_tls12_only_peer_while_safe_default_accepts() {
-        let provider = test_provider();
-        let cert = CertificateDer::from(crate::dial::test_certs::SERVER_CERT_DER.to_vec());
-        let key =
-            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-                crate::dial::test_certs::SERVER_KEY_PKCS8_DER.to_vec(),
-            ));
-        let mut tls12_server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS12])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
-        tls12_server.alpn_protocols = vec![H2_ALPN.to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls12_server));
-        let server_name = ServerName::try_from("127.0.0.1").unwrap().to_owned();
-
-        // Tls13Only must reject a TLS 1.2-only server.
-        let tls13_connector = TlsConfig::new()
-            .with_crypto_provider(Arc::clone(&provider))
-            .with_protocol_versions(TlsVersion::Tls13Only)
-            .with_insecure_skip_cert_verification(true)
-            .build_connector()
-            .unwrap();
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn({
-            let acceptor = acceptor.clone();
-            async move { acceptor.accept(server_io).await }
-        });
-        let err = crate::dial::tls_handshake(client_io, server_name.clone(), &tls13_connector)
-            .await
-            .expect_err("Tls13Only client must reject TLS 1.2-only server");
-        assert!(matches!(err, crate::dial::DialError::TlsHandshake(_)));
-        let _ = server_task.await;
-
-        // SafeDefault (with `tls12` enabled) succeeds against the same TLS 1.2-only server.
-        let safe_connector = TlsConfig::new()
-            .with_crypto_provider(provider)
-            .with_insecure_skip_cert_verification(true)
-            .build_connector()
-            .unwrap();
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(async move { acceptor.accept(server_io).await.unwrap() });
-        let client_tls = crate::dial::tls_handshake(client_io, server_name, &safe_connector)
-            .await
-            .expect("SafeDefault with tls12 feature should connect to TLS 1.2 peer");
-        let server_tls = server_task.await.unwrap();
-        assert_eq!(
-            client_tls.get_ref().1.protocol_version(),
-            Some(rustls::ProtocolVersion::TLSv1_2)
-        );
-        drop((client_tls, server_tls));
     }
 
     #[cfg(all(

@@ -16,7 +16,6 @@ features = [
     "rustls-native-roots",
     "rustls-ring",
     "rustls-webpki-roots",
-    "tls12",
 ]
 
 [features]
@@ -25,7 +24,6 @@ rustls-aws-lc-rs = ["rustls/aws-lc-rs"]
 rustls-native-roots = ["dep:rustls-native-certs"]
 rustls-ring = ["rustls/ring"]
 rustls-webpki-roots = ["dep:webpki-roots"]
-tls12 = ["rustls/tls12", "tokio-rustls/tls12"]
 
 [dependencies]
 bytes = { workspace = true }
