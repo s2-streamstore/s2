@@ -16,8 +16,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     codec::encode_batch,
+    crypto::StreamCrypto,
     error::{internal_error, map_append_error},
-    framing::{build_s2_record, split_payload},
+    framing::{encode_s2_record, split_payload},
 };
 
 struct ObserverState {
@@ -215,6 +216,7 @@ pub(crate) struct S2WalWriter {
     next_writer_seq: u64,
     max_part_bytes: usize,
     max_wal_files_before_l0_flush: Option<u64>,
+    crypto: Option<StreamCrypto>,
     observer: ObserverShared,
     ack_tx: mpsc::UnboundedSender<AckTaskCmd>,
     close_called: bool,
@@ -227,6 +229,7 @@ impl S2WalWriter {
         initial_last_flushed_wal_id: u64,
         max_part_bytes: usize,
         max_wal_files_before_l0_flush: Option<u64>,
+        crypto: Option<StreamCrypto>,
     ) -> Self {
         let producer = Arc::new(producer);
         let observer = ObserverShared::new(initial_last_flushed_wal_id);
@@ -244,6 +247,7 @@ impl S2WalWriter {
             next_writer_seq: 0,
             max_part_bytes,
             max_wal_files_before_l0_flush,
+            crypto,
             observer,
             ack_tx,
             close_called: false,
@@ -294,20 +298,35 @@ impl WalWriter for S2WalWriter {
         let parts = split_payload(encoded, self.max_part_bytes).map_err(internal_error)?;
         let part_count = parts.len();
 
+        let last_wseq = self.next_writer_seq.checked_add((part_count - 1) as u64);
+        let max_wseq = self
+            .crypto
+            .as_ref()
+            .map_or(u64::MAX, |c| c.cipher().max_writer_seq_num());
         if self
             .next_writer_seq
             .checked_add(part_count as u64)
             .is_none()
+            || last_wseq.is_none_or(|last| last > max_wseq)
         {
             return Err(self.fail_writer(internal_error(std::io::Error::other(
-                "WAL writer sequence number overflow",
+                "WAL writer sequence number or cipher nonce limit exceeded",
             ))));
         }
 
         for (idx, (part_header, chunk)) in parts.into_iter().enumerate() {
             let wseq = self.next_writer_seq;
             self.next_writer_seq += 1;
-            let s2_record = build_s2_record(self.writer_epoch, wseq, part_header, chunk);
+            let s2_record = match encode_s2_record(
+                self.writer_epoch,
+                wseq,
+                part_header,
+                chunk,
+                self.crypto.as_mut(),
+            ) {
+                Ok(record) => record,
+                Err(err) => return Err(self.fail_writer(internal_error(err))),
+            };
 
             let ticket = match self.producer.submit(s2_record).await {
                 Ok(ticket) => ticket,

@@ -44,16 +44,38 @@ Split-record framing follows the same layout used by TSF:
 
 - Header `"w"` (`16 B`, always present): `writer_epoch (u64 BE) || writer_seq_num (u64 BE)`.
 - Header `"p"` (`4 B`, omitted when unsplit): packed `PartHeader(u32 BE)` where bit 31 (`0x8000_0000`) is `is_final` and bits 0..30 hold the zero-based `part_index`.
-- Body: raw payload slice (zero-copy `Bytes::slice` of the encoded batch).
+- Header `"e"` (`1 B`, omitted when unencrypted): client-side encryption format ID (`0x01` = AEGIS-256 v1, `0x02` = AES-256-GCM v1).
+- Body: raw payload slice (zero-copy `Bytes::slice` of the encoded batch), or `[nonce][ciphertext][tag]` when client-side encryption is enabled.
 
-Total framing overhead is at most `34` metered bytes (`8 + 19 + 7`), so `DEFAULT_MAX_PART_BYTES` is `1 MiB - 64 B`.
+Total overhead per physical record is at most `34` metered bytes unencrypted, `66` bytes with AES-256-GCM, and `86` bytes with AEGIS-256, so `DEFAULT_MAX_PART_BYTES` is `1 MiB - 128 B` (validated against `producer_config.max_batch_bytes()`).
 
-Every physical part appended by a writer receives a consecutive `writer_seq_num`. On read, `WalRecordAssembler` tracks a single active `(current_epoch, highest_writer_seq, pending)` state:
+Every physical part appended by a writer receives a consecutive `writer_seq_num`. On read, `WalRecordAssembler` authenticates and decrypts each data part (when configured) *before* mutating reassembly state, then tracks a single active `(current_epoch, highest_writer_seq, pending)` state:
 
 - **Duplicate suppression**: records with `writer_seq_num <= highest_writer_seq` in the same epoch are skipped (supports `AppendRetryPolicy::All` if configured).
 - **Split continuity**: continuation part `k > 0` must match `writer_seq_num - k == pending.start_writer_seq` and `k == pending.next_part_index`. Because continuity keys on `writer_seq_num` rather than S2's physical `seq_num`, concurrent `CommandRecord::trim` appends interleaved between parts never break reassembly.
 - **Crash atomicity**: an incomplete trailing split from a crashed writer is discarded on the next `CommandRecord::fence`, higher `writer_epoch`, or end of bounded replay. Broken splits or orphan continuation parts within the same epoch return `WalError::DataError`.
 - **Bounded memory**: reassembly fails with `WalError::DataError` if a split batch exceeds `max_reassembly_bytes` (default `64 MiB`).
+
+## Optional Client-Side E2E Encryption (`crypto.rs`)
+
+Client-side encryption is opt-in via `S2WalConfig::with_encryption(WalEncryption)` so deployments that do not want key management can run unencrypted without overhead. It is distinct from S2's server-side encryption header (`S2WalConfig::with_s2_encryption_key`): with `WalEncryption`, key material is held in zeroized client memory (`SecretBox<[u8; 32]>`) and never sent to S2.
+
+Supported ciphers match S2's symmetric AEAD suite:
+
+| Cipher (`WalCipher`) | `"e"` header | Key | Random nonce | Tag | Per-epoch part limit |
+|---|---|---|---|---|---|
+| `Aegis256` (`aegis-256`) | `0x01` | `32 B` | `32 B` | `16 B` | `u64::MAX` |
+| `Aes256Gcm` (`aes-256-gcm`) | `0x02` | `32 B` | `12 B` | `16 B` | `2^32 - 1` (NIST SP 800-38D) |
+
+### Key derivation, AAD, and per-part encryption
+
+Each physical S2 data record is encrypted independently into `[nonce][ciphertext][tag]`:
+
+- **Per-`(format_id, basin, stream, writer_epoch)` subkeys**: Derived via keyed BLAKE3 (`"s2-slatedb-wal-e2ee-key-v1" || format_id || len(basin) || basin || len(stream) || stream || writer_epoch`) and cached per epoch. Multiple databases sharing a master key under `S2WalAdmin` and successive writer epochs receive independent 256-bit subkeys, scoping `Aes256Gcm`'s `2^32` random-nonce cap per epoch rather than across an entire basin or database lifetime.
+- **AAD**: Authenticates `"s2-slatedb-wal-e2ee-aad-v1" || format_id || len(basin) || basin || len(stream) || stream || writer_epoch || writer_seq_num || part_header.raw()`. A malicious or faulty S2 server cannot forge epochs, reorder or splice parts across batches, alter `is_final`, or transplant ciphertext between streams or basins.
+- **Why per-part rather than per-batch**: Decrypting part-by-part fails immediately on the first tampered part (never buffering up to `64 MiB` of unauthenticated garbage), avoids coalescing multi-part batches into one contiguous buffer, and keeps `clone_wal` partial retries safe even when interrupted mid-split (each resumed part gets a fresh random nonce with deterministic destination AAD).
+- **Fail-closed mode checks**: Plaintext readers reject encrypted records, encrypted readers reject plaintext records, and cipher mismatches fail immediately with `WalError::DataError`.
+- **What S2 sees**: S2 never sees `RowEntry` keys, values, tombstones, merge operands, SlateDB sequences, timestamps, or entry counts. S2 still sees structural stream metadata: stream names, record arrival timestamps, approximate ciphertext sizes, `fence` / `trim` commands, and `"w"` / `"p"` / `"e"` headers.
 
 ## Fencing Protocol (`wal.rs`)
 
@@ -111,4 +133,4 @@ S2 trims strictly from the head (`CommandRecord::trim(trim_point)` discards `seq
 
 - `delete_wal`: checks stream existence via `get_stream_config` (treating `StreamNotFound`/`StreamDeletionPending` as absent), deletes unless `dry_run`, and returns `s2://{basin}/{stream}`.
 - `is_empty`: reads WAL IDs `(replay_after_wal_id, wal_id_last_seen]` (S2 `seq_num`s `[replay_after_wal_id, wal_id_last_seen)`) through `ContiguousS2Reader` + `WalRecordAssembler` and returns `false` on the first complete logical batch (command records and incomplete crashed partials count as empty).
-- `clone_wal`: reads `(replay_after_wal_id, next_wal_sst_id - 1]` from the source stream through `ContiguousS2Reader` + `WalRecordAssembler` and re-emits complete logical batches' parts zero-copy into the destination stream under `writer_epoch = 0` with contiguous `writer_seq_num`. Normalizing to epoch `0` drops incomplete splits, deduplicates retries, and prevents epoch regressions on multi-hop clones (clone of a clone). Skipping the first `already_copied = to_stream.check_tail().seq_num` parts and appending with `match_seq_num = already_copied` makes partial and full retries idempotent. Returns `(0, total_parts)` to remap the clone onto S2's 0-based stream start.
+- `clone_wal`: reads `(replay_after_wal_id, next_wal_sst_id - 1]` from the source stream through `ContiguousS2Reader` + `WalRecordAssembler` (authenticating and decrypting when client-side encryption is enabled) and re-emits complete logical batches' parts into the destination stream under `writer_epoch = 0` with contiguous `writer_seq_num` (zero-copy when unencrypted, or freshly re-encrypted under the destination stream's subkey and AAD when encrypted). Normalizing to epoch `0` drops incomplete splits, deduplicates retries, and prevents epoch regressions on multi-hop clones (clone of a clone). Skipping the first `already_copied = to_stream.check_tail().seq_num` parts and appending with `match_seq_num = already_copied` makes partial and full retries idempotent even when interrupted mid-split. Returns `(0, total_parts)` to remap the clone onto S2's 0-based stream start.

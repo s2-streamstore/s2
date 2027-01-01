@@ -13,6 +13,7 @@ use slatedb::wal::{WalError, WalFileRange, WalIterator, WalRows};
 
 use crate::{
     codec::decode_batch,
+    crypto::StreamCrypto,
     error::{data_error, internal_error, map_read_error},
     framing::{AssembleOutcome, WalRecordAssembler},
 };
@@ -183,12 +184,13 @@ impl S2WalIterator {
         stream: &S2Stream,
         range: WalFileRange,
         max_reassembly_bytes: usize,
+        crypto: Option<StreamCrypto>,
     ) -> Result<Self, WalError> {
         let (start_s2_seq, end_s2_seq) = wal_file_range_to_s2_bounds(range)?;
         let reader = ContiguousS2Reader::open_range(stream, start_s2_seq, end_s2_seq)?;
         Ok(Self {
             reader,
-            assembler: WalRecordAssembler::new(max_reassembly_bytes),
+            assembler: WalRecordAssembler::new(max_reassembly_bytes, crypto),
         })
     }
 }

@@ -5,15 +5,15 @@ use s2_sdk::{
     types::{AppendRetryPolicy, EncryptionKey, RetentionPolicy, StreamConfig},
 };
 
-use crate::framing::MAX_RECORD_FRAMING_OVERHEAD_BYTES;
+use crate::{crypto::WalEncryption, framing::MAX_RECORD_FRAMING_OVERHEAD_BYTES};
 
 pub(crate) const ONE_MIB: usize = 1024 * 1024;
 
-/// Default maximum payload bytes per physical S2 record (`1 MiB - 64 B`).
+/// Default maximum payload bytes per physical S2 record (`1 MiB - 128 B`).
 ///
-/// S2 caps each record at `1 MiB` metered bytes, and split-record headers add at most `34` bytes
-/// of overhead.
-pub const DEFAULT_MAX_PART_BYTES: usize = ONE_MIB - 64;
+/// S2 caps each record at `1 MiB` metered bytes; split-record framing (`34 B`) plus AEGIS-256
+/// client-side encryption (`52 B`) adds at most `86` bytes of overhead.
+pub const DEFAULT_MAX_PART_BYTES: usize = ONE_MIB - 128;
 
 /// Default maximum reassembled logical write-batch size (`64 MiB`).
 pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 64 * ONE_MIB;
@@ -24,7 +24,7 @@ pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 64 * ONE_MIB;
 pub struct S2WalConfigError(String);
 
 impl S2WalConfigError {
-    fn new(msg: impl Into<String>) -> Self {
+    pub(crate) fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }
 }
@@ -37,7 +37,8 @@ pub struct S2WalConfig {
     max_reassembly_bytes: usize,
     max_wal_files_before_l0_flush: Option<u64>,
     stream_config: StreamConfig,
-    encryption_key: Option<EncryptionKey>,
+    encryption: Option<WalEncryption>,
+    s2_encryption_key: Option<EncryptionKey>,
     append_retry_policy: AppendRetryPolicy,
 }
 
@@ -52,9 +53,10 @@ impl std::fmt::Debug for S2WalConfig {
                 &self.max_wal_files_before_l0_flush,
             )
             .field("stream_config", &self.stream_config)
+            .field("encryption", &self.encryption)
             .field(
-                "encryption_key",
-                &self.encryption_key.as_ref().map(|_| "<redacted>"),
+                "s2_encryption_key",
+                &self.s2_encryption_key.as_ref().map(|_| "<redacted>"),
             )
             .field("append_retry_policy", &self.append_retry_policy)
             .finish()
@@ -69,7 +71,8 @@ impl Default for S2WalConfig {
             max_reassembly_bytes: DEFAULT_MAX_REASSEMBLY_BYTES,
             max_wal_files_before_l0_flush: None,
             stream_config: StreamConfig::new().with_retention_policy(RetentionPolicy::Infinite),
-            encryption_key: None,
+            encryption: None,
+            s2_encryption_key: None,
             append_retry_policy: AppendRetryPolicy::NoSideEffects,
         }
     }
@@ -80,7 +83,8 @@ impl S2WalConfig {
     /// - `RetentionPolicy::Infinite` on created streams (GC trims explicitly)
     /// - `AppendRetryPolicy::NoSideEffects` (prevents duplicate records on ambiguous failures)
     /// - Default [`ProducerConfig`] (`5 ms` linger, `5 MiB` unacked buffer, `1 MiB` batch)
-    /// - `1 MiB - 64 B` max physical part payload and `64 MiB` max reassembled batch size.
+    /// - `1 MiB - 128 B` max physical part payload and `64 MiB` max reassembled batch size
+    /// - Client-side encryption disabled (opt-in via [`Self::with_encryption`]).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -130,10 +134,24 @@ impl S2WalConfig {
         self
     }
 
-    /// Sets an optional per-stream server-side [`EncryptionKey`].
+    /// Sets optional end-to-end client-side WAL encryption.
+    ///
+    /// When configured, WAL record payloads are encrypted and authenticated locally on the client
+    /// before being sent to S2 so S2 never receives plaintext `RowEntry` data or key material.
     #[must_use]
-    pub fn with_encryption_key(mut self, encryption_key: EncryptionKey) -> Self {
-        self.encryption_key = Some(encryption_key);
+    pub fn with_encryption(mut self, encryption: WalEncryption) -> Self {
+        self.encryption = Some(encryption);
+        self
+    }
+
+    /// Sets an optional S2 server-side stream [`EncryptionKey`] sent via the `s2-encryption-key`
+    /// header when the target S2 basin has a `stream_cipher` configured.
+    ///
+    /// For end-to-end client-side encryption where S2 never sees plaintext or key material, use
+    /// [`Self::with_encryption`] instead.
+    #[must_use]
+    pub fn with_s2_encryption_key(mut self, encryption_key: EncryptionKey) -> Self {
+        self.s2_encryption_key = Some(encryption_key);
         self
     }
 
@@ -176,10 +194,16 @@ impl S2WalConfig {
         &self.stream_config
     }
 
-    /// Returns the configured encryption key, if any.
+    /// Returns the configured end-to-end client-side WAL encryption, if any.
     #[must_use]
-    pub fn encryption_key(&self) -> Option<&EncryptionKey> {
-        self.encryption_key.as_ref()
+    pub fn encryption(&self) -> Option<&WalEncryption> {
+        self.encryption.as_ref()
+    }
+
+    /// Returns the configured S2 server-side encryption key header, if any.
+    #[must_use]
+    pub fn s2_encryption_key(&self) -> Option<&EncryptionKey> {
+        self.s2_encryption_key.as_ref()
     }
 
     /// Returns the configured append retry policy.
@@ -210,13 +234,18 @@ impl S2WalConfig {
         }
 
         let max_batch_bytes = self.producer_config.max_batch_bytes();
-        let max_allowed_part = max_batch_bytes.saturating_sub(MAX_RECORD_FRAMING_OVERHEAD_BYTES);
+        let record_overhead = MAX_RECORD_FRAMING_OVERHEAD_BYTES
+            + self
+                .encryption
+                .as_ref()
+                .map_or(0, |enc| enc.cipher().record_overhead_bytes());
+        let max_allowed_part = max_batch_bytes.saturating_sub(record_overhead);
         if self.max_part_bytes == 0 {
             return Err(S2WalConfigError::new("max_part_bytes must be at least 1"));
         }
         if self.max_part_bytes > max_allowed_part {
             return Err(S2WalConfigError::new(format!(
-                "max_part_bytes ({}) exceeds max_batch_bytes ({max_batch_bytes}) minus framing overhead ({MAX_RECORD_FRAMING_OVERHEAD_BYTES})",
+                "max_part_bytes ({}) exceeds max_batch_bytes ({max_batch_bytes}) minus record overhead ({record_overhead})",
                 self.max_part_bytes
             )));
         }

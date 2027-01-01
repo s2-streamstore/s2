@@ -13,7 +13,7 @@ use slatedb::{
 use crate::{
     config::{S2WalConfig, S2WalConfigError},
     error::{data_error, internal_error, map_append_error, map_read_error, map_request_error},
-    framing::{AssembleOutcome, WalRecordAssembler, build_s2_record},
+    framing::{AssembleOutcome, WalRecordAssembler, encode_s2_record},
     reader::ContiguousS2Reader,
     wal::S2Wal,
 };
@@ -189,7 +189,8 @@ impl WalAdmin for S2WalAdmin {
 
         let mut reader =
             ContiguousS2Reader::open_range(&stream, replay_after_wal_id, Some(wal_id_last_seen))?;
-        let mut assembler = WalRecordAssembler::new(self.config.max_reassembly_bytes());
+        let mut assembler =
+            WalRecordAssembler::new(self.config.max_reassembly_bytes(), wal.stream_crypto());
 
         while let Some(rec) = reader.next_record().await? {
             if matches!(
@@ -240,7 +241,9 @@ impl WalAdmin for S2WalAdmin {
             replay_after_wal_id,
             Some(wal_id_last_seen),
         )?;
-        let mut assembler = WalRecordAssembler::new(self.config.max_reassembly_bytes());
+        let mut assembler =
+            WalRecordAssembler::new(self.config.max_reassembly_bytes(), from_wal.stream_crypto());
+        let mut to_crypto = to_wal.stream_crypto();
 
         let producer = to_stream
             .producer(
@@ -252,9 +255,10 @@ impl WalAdmin for S2WalAdmin {
             )
             .map_err(|err| map_append_error(&err))?;
 
-        // Re-emit only complete logical batches zero-copy under `writer_epoch = 0` with contiguous
-        // `writer_seq_num`. This drops crashed partial splits, deduplicates physical retries, and
-        // ensures multi-hop clones never regress epochs when reopened at epoch 1.
+        // Re-emit only complete logical batches under `writer_epoch = 0` with contiguous
+        // `writer_seq_num` (re-encrypting each part for the destination stream when client-side
+        // encryption is enabled). This drops crashed partial splits, deduplicates physical
+        // retries, binds destination AAD with fresh nonces, and keeps multi-hop clones valid.
         let mut total_parts = 0u64;
         while let Some(rec) = match reader.next_record().await {
             Ok(rec) => rec,
@@ -284,7 +288,19 @@ impl WalAdmin for S2WalAdmin {
 
             for (part_header, chunk) in parts {
                 if total_parts >= already_copied {
-                    let record = build_s2_record(0, total_parts, part_header, chunk);
+                    let record = match encode_s2_record(
+                        0,
+                        total_parts,
+                        part_header,
+                        chunk,
+                        to_crypto.as_mut(),
+                    ) {
+                        Ok(record) => record,
+                        Err(err) => {
+                            producer.abort();
+                            return Err(internal_error(err));
+                        }
+                    };
                     if let Err(err) = producer.submit(record).await {
                         producer.abort();
                         return Err(map_append_error(&err));

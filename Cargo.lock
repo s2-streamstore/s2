@@ -5387,13 +5387,17 @@ dependencies = [
 name = "s2-slatedb-wal"
 version = "0.1.0"
 dependencies = [
+ "aegis",
+ "aes-gcm",
  "async-trait",
  "blake3",
  "bytes",
  "clap",
  "parking_lot 0.12.5",
+ "rand 0.10.5",
  "s2-lite",
  "s2-sdk",
+ "secrecy",
  "slatedb",
  "thiserror 2.0.24",
  "tokio",

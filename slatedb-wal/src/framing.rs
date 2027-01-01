@@ -3,10 +3,15 @@
 //! Each physical S2 data record carries:
 //! - Header `"w"` (`16` bytes): `writer_epoch (u64 BE) || writer_seq_num (u64 BE)`
 //! - Header `"p"` (`4` bytes, omitted when unsplit): packed [`PartHeader`] (`u32 BE`)
-//! - Body: raw payload bytes (zero-copy slice of the encoded batch)
+//! - Header `"e"` (`1` byte, omitted when unencrypted): encryption format ID
+//! - Body: raw payload slice (or `[nonce][ciphertext][tag]` when encrypted)
 
 use bytes::{Buf, Bytes, BytesMut};
 use s2_sdk::types::{AppendRecord, Command, Header, SequencedRecord};
+
+use crate::crypto::{
+    CryptoError, ENCRYPTION_HEADER_LEN, HEADER_ENCRYPTION, StreamCrypto, WalCipher,
+};
 
 pub(crate) const HEADER_WRITER: &[u8] = b"w";
 pub(crate) const HEADER_PART: &[u8] = b"p";
@@ -71,6 +76,10 @@ pub(crate) enum FramingError {
     InvalidWriterHeaderLength(usize),
     #[error("invalid WAL part header length {0} (expected 4)")]
     InvalidPartHeaderLength(usize),
+    #[error("invalid WAL encryption header length {0} (expected 1)")]
+    InvalidEncryptionHeaderLength(usize),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
     #[error("writer epoch regressed within fence segment from {previous} to {observed}")]
     EpochRegressed { previous: u64, observed: u64 },
     #[error("incomplete split batch abandoned within the same writer epoch {epoch}")]
@@ -107,18 +116,47 @@ pub(crate) fn split_payload(
     Ok(parts)
 }
 
+/// Encrypts `plaintext` (when `crypto` is `Some`) and encodes one physical part into an S2
+/// [`AppendRecord`].
+pub(crate) fn encode_s2_record(
+    writer_epoch: u64,
+    writer_seq_num: u64,
+    part: PartHeader,
+    plaintext: Bytes,
+    crypto: Option<&mut StreamCrypto>,
+) -> Result<AppendRecord, CryptoError> {
+    let (encryption, body) = match crypto {
+        Some(crypto) => {
+            let cipher = crypto.cipher();
+            let encrypted =
+                crypto.encrypt_part(writer_epoch, writer_seq_num, part, plaintext.as_ref())?;
+            (Some(cipher), encrypted)
+        }
+        None => (None, plaintext),
+    };
+    Ok(build_s2_record(
+        writer_epoch,
+        writer_seq_num,
+        part,
+        encryption,
+        body,
+    ))
+}
+
 /// Encodes one physical part into an S2 [`AppendRecord`].
 pub(crate) fn build_s2_record(
     writer_epoch: u64,
     writer_seq_num: u64,
     part: PartHeader,
+    encryption: Option<WalCipher>,
     body: Bytes,
 ) -> AppendRecord {
     let mut writer_buf = [0u8; WRITER_HEADER_LEN];
     writer_buf[..8].copy_from_slice(&writer_epoch.to_be_bytes());
     writer_buf[8..].copy_from_slice(&writer_seq_num.to_be_bytes());
 
-    let mut headers = Vec::with_capacity(if part == PartHeader::unsplit() { 1 } else { 2 });
+    let cap = 1 + usize::from(part != PartHeader::unsplit()) + usize::from(encryption.is_some());
+    let mut headers = Vec::with_capacity(cap);
     headers.push(Header::new(
         Bytes::from_static(HEADER_WRITER),
         Bytes::copy_from_slice(&writer_buf),
@@ -129,6 +167,12 @@ pub(crate) fn build_s2_record(
             Bytes::copy_from_slice(&part.raw().to_be_bytes()),
         ));
     }
+    if let Some(cipher) = encryption {
+        headers.push(Header::new(
+            Bytes::from_static(HEADER_ENCRYPTION),
+            Bytes::copy_from_slice(&[cipher.format_id()]),
+        ));
+    }
     AppendRecord::new(body).with_headers(headers)
 }
 
@@ -137,21 +181,27 @@ pub(crate) struct ParsedHeaders {
     pub(crate) writer_epoch: u64,
     pub(crate) writer_seq_num: u64,
     pub(crate) part: PartHeader,
+    pub(crate) encryption: Option<WalCipher>,
 }
 
 pub(crate) fn parse_s2_headers(record: &SequencedRecord) -> Result<ParsedHeaders, FramingError> {
     let mut writer_val: Option<&[u8]> = None;
     let mut part_val: Option<&[u8]> = None;
+    let mut enc_val: Option<&[u8]> = None;
 
     for header in &record.headers {
         if header.name.as_ref() == HEADER_WRITER {
             if writer_val.replace(header.value.as_ref()).is_some() {
                 return Err(FramingError::DuplicateHeader("w"));
             }
-        } else if header.name.as_ref() == HEADER_PART
-            && part_val.replace(header.value.as_ref()).is_some()
+        } else if header.name.as_ref() == HEADER_PART {
+            if part_val.replace(header.value.as_ref()).is_some() {
+                return Err(FramingError::DuplicateHeader("p"));
+            }
+        } else if header.name.as_ref() == HEADER_ENCRYPTION
+            && enc_val.replace(header.value.as_ref()).is_some()
         {
-            return Err(FramingError::DuplicateHeader("p"));
+            return Err(FramingError::DuplicateHeader("e"));
         }
     }
 
@@ -172,10 +222,21 @@ pub(crate) fn parse_s2_headers(record: &SequencedRecord) -> Result<ParsedHeaders
         }
     };
 
+    let encryption = match enc_val {
+        None => None,
+        Some(bytes) => {
+            if bytes.len() != ENCRYPTION_HEADER_LEN {
+                return Err(FramingError::InvalidEncryptionHeaderLength(bytes.len()));
+            }
+            Some(WalCipher::try_from_format_id(bytes[0])?)
+        }
+    };
+
     Ok(ParsedHeaders {
         writer_epoch,
         writer_seq_num,
         part,
+        encryption,
     })
 }
 
@@ -370,15 +431,17 @@ struct PendingSplit {
 /// Single-epoch split-record reassembler and duplicate suppressor for SlateDB WAL streams.
 pub(crate) struct WalRecordAssembler {
     max_reassembly_bytes: usize,
+    crypto: Option<StreamCrypto>,
     current_epoch: Option<u64>,
     highest_writer_seq: Option<u64>,
     pending: Option<PendingSplit>,
 }
 
 impl WalRecordAssembler {
-    pub(crate) fn new(max_reassembly_bytes: usize) -> Self {
+    pub(crate) fn new(max_reassembly_bytes: usize, crypto: Option<StreamCrypto>) -> Self {
         Self {
             max_reassembly_bytes,
+            crypto,
             current_epoch: None,
             highest_writer_seq: None,
             pending: None,
@@ -424,6 +487,32 @@ impl WalRecordAssembler {
     ) -> Result<AssembleOutcome, FramingError> {
         let headers = parse_s2_headers(&record)?;
 
+        // Authenticate and decrypt before mutating epoch/sequence/split state so tampered or
+        // mismatched records fail immediately without buffering unauthenticated bytes.
+        let body = match (&mut self.crypto, headers.encryption) {
+            (None, None) => record.body,
+            (None, Some(found)) => return Err(CryptoError::UnexpectedEncryption { found }.into()),
+            (Some(crypto), None) => {
+                return Err(CryptoError::MissingEncryption {
+                    expected: crypto.cipher(),
+                }
+                .into());
+            }
+            (Some(crypto), Some(found)) if found != crypto.cipher() => {
+                return Err(CryptoError::CipherMismatch {
+                    expected: crypto.cipher(),
+                    found,
+                }
+                .into());
+            }
+            (Some(crypto), Some(_)) => crypto.decrypt_part(
+                headers.writer_epoch,
+                headers.writer_seq_num,
+                headers.part,
+                record.body,
+            )?,
+        };
+
         match self.current_epoch {
             Some(cur) if headers.writer_epoch < cur => {
                 return Err(FramingError::EpochRegressed {
@@ -464,7 +553,7 @@ impl WalRecordAssembler {
             }
             return Ok(AssembleOutcome::Complete {
                 writer_epoch: headers.writer_epoch,
-                payload: LogicalPayload::Single(record.body),
+                payload: LogicalPayload::Single(body),
             });
         }
 
@@ -481,16 +570,16 @@ impl WalRecordAssembler {
                     epoch: headers.writer_epoch,
                 });
             }
-            if record.body.len() > self.max_reassembly_bytes {
+            if body.len() > self.max_reassembly_bytes {
                 return Err(FramingError::ReassemblyLimitExceeded {
-                    actual: record.body.len(),
+                    actual: body.len(),
                     max: self.max_reassembly_bytes,
                 });
             }
-            let len = record.body.len();
+            let len = body.len();
             let mut chunks = Vec::new();
-            if !record.body.is_empty() {
-                chunks.push(record.body);
+            if !body.is_empty() {
+                chunks.push(body);
             }
             self.pending = Some(PendingSplit {
                 start_writer_seq,
@@ -510,12 +599,14 @@ impl WalRecordAssembler {
             });
         }
 
-        let next_len = pending.len.checked_add(record.body.len()).ok_or(
-            FramingError::ReassemblyLimitExceeded {
-                actual: usize::MAX,
-                max: self.max_reassembly_bytes,
-            },
-        )?;
+        let next_len =
+            pending
+                .len
+                .checked_add(body.len())
+                .ok_or(FramingError::ReassemblyLimitExceeded {
+                    actual: usize::MAX,
+                    max: self.max_reassembly_bytes,
+                })?;
         if next_len > self.max_reassembly_bytes {
             return Err(FramingError::ReassemblyLimitExceeded {
                 actual: next_len,
@@ -523,8 +614,8 @@ impl WalRecordAssembler {
             });
         }
         pending.len = next_len;
-        if !record.body.is_empty() {
-            pending.chunks.push(record.body);
+        if !body.is_empty() {
+            pending.chunks.push(body);
         }
 
         if headers.part.is_final() {
@@ -571,13 +662,19 @@ mod tests {
         let parts = split_payload(data.clone(), 10).expect("split");
         assert_eq!(parts.len(), 3);
 
-        let mut asm = WalRecordAssembler::new(1024);
+        let mut asm = WalRecordAssembler::new(1024, None);
 
-        let r0 = to_sequenced(0, build_s2_record(1, 0, parts[0].0, parts[0].1.clone()));
+        let r0 = to_sequenced(
+            0,
+            build_s2_record(1, 0, parts[0].0, None, parts[0].1.clone()),
+        );
         assert!(matches!(asm.on_data(r0), Ok(AssembleOutcome::Buffered)));
 
         // Physical retry duplicate of part 0 must be suppressed without disturbing pending state.
-        let r0_dup = to_sequenced(1, build_s2_record(1, 0, parts[0].0, parts[0].1.clone()));
+        let r0_dup = to_sequenced(
+            1,
+            build_s2_record(1, 0, parts[0].0, None, parts[0].1.clone()),
+        );
         assert!(matches!(asm.on_data(r0_dup), Ok(AssembleOutcome::Buffered)));
 
         // Interleaved GC trim record must not disturb the active split batch.
@@ -586,10 +683,16 @@ mod tests {
             AssembleOutcome::Buffered
         ));
 
-        let r1 = to_sequenced(3, build_s2_record(1, 1, parts[1].0, parts[1].1.clone()));
+        let r1 = to_sequenced(
+            3,
+            build_s2_record(1, 1, parts[1].0, None, parts[1].1.clone()),
+        );
         assert!(matches!(asm.on_data(r1), Ok(AssembleOutcome::Buffered)));
 
-        let r2 = to_sequenced(4, build_s2_record(1, 2, parts[2].0, parts[2].1.clone()));
+        let r2 = to_sequenced(
+            4,
+            build_s2_record(1, 2, parts[2].0, None, parts[2].1.clone()),
+        );
         match asm.on_data(r2).expect("final part") {
             AssembleOutcome::Complete {
                 writer_epoch,
@@ -604,13 +707,14 @@ mod tests {
 
     #[test]
     fn fence_discards_incomplete_split_and_resets_epoch_boundary() {
-        let mut asm = WalRecordAssembler::new(1024);
+        let mut asm = WalRecordAssembler::new(1024, None);
         let p0 = to_sequenced(
             0,
             build_s2_record(
                 5,
                 0,
                 PartHeader::new(0, false).unwrap(),
+                None,
                 Bytes::from_static(b"partial"),
             ),
         );
@@ -619,7 +723,13 @@ mod tests {
 
         let next = to_sequenced(
             2,
-            build_s2_record(1, 0, PartHeader::unsplit(), Bytes::from_static(b"fresh")),
+            build_s2_record(
+                1,
+                0,
+                PartHeader::unsplit(),
+                None,
+                Bytes::from_static(b"fresh"),
+            ),
         );
         match asm.on_data(next).expect("post-fence record") {
             AssembleOutcome::Complete {
@@ -635,13 +745,14 @@ mod tests {
 
     #[test]
     fn rejects_broken_split_within_same_epoch_and_reassembly_overflow() {
-        let mut asm = WalRecordAssembler::new(8);
+        let mut asm = WalRecordAssembler::new(8, None);
         let p0 = to_sequenced(
             0,
             build_s2_record(
                 2,
                 0,
                 PartHeader::new(0, false).unwrap(),
+                None,
                 Bytes::from_static(b"12345"),
             ),
         );
@@ -653,6 +764,7 @@ mod tests {
                 2,
                 1,
                 PartHeader::new(1, true).unwrap(),
+                None,
                 Bytes::from_static(b"6789"),
             ),
         );
@@ -667,17 +779,69 @@ mod tests {
                 2,
                 2,
                 PartHeader::new(0, false).unwrap(),
+                None,
                 Bytes::from_static(b"ab"),
             ),
         );
         assert!(matches!(asm.on_data(p0b), Ok(AssembleOutcome::Buffered)));
         let unsplit = to_sequenced(
             3,
-            build_s2_record(2, 3, PartHeader::unsplit(), Bytes::from_static(b"cd")),
+            build_s2_record(2, 3, PartHeader::unsplit(), None, Bytes::from_static(b"cd")),
         );
         assert!(matches!(
             asm.on_data(unsplit),
             Err(FramingError::BrokenSplitInEpoch { epoch: 2 })
         ));
+    }
+
+    #[test]
+    fn rejects_encryption_mode_and_cipher_mismatches() {
+        use crate::crypto::WalEncryption;
+
+        let key = [0x42; 32];
+        let mut aegis = StreamCrypto::new(WalEncryption::aegis256(key), "b", "s");
+        let ct = aegis
+            .encrypt_part(1, 0, PartHeader::unsplit(), b"secret")
+            .unwrap();
+        let enc_rec = to_sequenced(
+            0,
+            build_s2_record(1, 0, PartHeader::unsplit(), Some(WalCipher::Aegis256), ct),
+        );
+        let plain_rec = to_sequenced(
+            0,
+            build_s2_record(
+                1,
+                0,
+                PartHeader::unsplit(),
+                None,
+                Bytes::from_static(b"plain"),
+            ),
+        );
+
+        let mut plain_asm = WalRecordAssembler::new(1024, None);
+        assert_eq!(
+            plain_asm.on_data(enc_rec.clone()).err(),
+            Some(FramingError::Crypto(CryptoError::UnexpectedEncryption {
+                found: WalCipher::Aegis256,
+            }))
+        );
+
+        let mut gcm_asm = WalRecordAssembler::new(
+            1024,
+            Some(StreamCrypto::new(WalEncryption::aes256_gcm(key), "b", "s")),
+        );
+        assert_eq!(
+            gcm_asm.on_data(enc_rec).err(),
+            Some(FramingError::Crypto(CryptoError::CipherMismatch {
+                expected: WalCipher::Aes256Gcm,
+                found: WalCipher::Aegis256,
+            }))
+        );
+        assert_eq!(
+            gcm_asm.on_data(plain_rec).err(),
+            Some(FramingError::Crypto(CryptoError::MissingEncryption {
+                expected: WalCipher::Aes256Gcm,
+            }))
+        );
     }
 }

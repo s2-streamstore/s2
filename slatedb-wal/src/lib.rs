@@ -11,6 +11,7 @@
 mod admin;
 mod codec;
 mod config;
+mod crypto;
 mod error;
 mod framing;
 mod reader;
@@ -21,4 +22,5 @@ pub use admin::{S2WalAdmin, StreamNameMapper, default_stream_name_for_path};
 pub use config::{
     DEFAULT_MAX_PART_BYTES, DEFAULT_MAX_REASSEMBLY_BYTES, S2WalConfig, S2WalConfigError,
 };
+pub use crypto::{WalCipher, WalEncryption};
 pub use wal::S2Wal;

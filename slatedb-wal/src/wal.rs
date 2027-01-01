@@ -23,6 +23,7 @@ use slatedb::wal::{
 
 use crate::{
     config::{S2WalConfig, S2WalConfigError},
+    crypto::StreamCrypto,
     error::{data_error, internal_error, map_append_error, map_read_error, map_request_error},
     reader::S2WalIterator,
     writer::S2WalWriter,
@@ -141,14 +142,21 @@ impl S2Wal {
         &self.config
     }
 
-    /// Returns an [`S2Stream`] handle with any configured encryption key applied.
+    /// Returns an [`S2Stream`] handle with any configured S2 server-side encryption key applied.
     #[must_use]
     pub fn stream(&self) -> S2Stream {
         let stream = self.basin.stream(self.stream_name.clone());
-        match self.config.encryption_key() {
+        match self.config.s2_encryption_key() {
             Some(key) => stream.with_encryption_key(key.clone()),
             None => stream,
         }
+    }
+
+    pub(crate) fn stream_crypto(&self) -> Option<StreamCrypto> {
+        self.config
+            .encryption()
+            .cloned()
+            .map(|encryption| StreamCrypto::new(encryption, self.basin.name(), &self.stream_name))
     }
 
     pub(crate) fn writer_stream(&self) -> Result<S2Stream, WalError> {
@@ -260,6 +268,7 @@ impl WriterInit for S2Wal {
             &self.stream(),
             replay_range,
             self.config.max_reassembly_bytes(),
+            self.stream_crypto(),
         )?);
 
         let producer = self
@@ -278,6 +287,7 @@ impl WriterInit for S2Wal {
             fence_wal_id,
             self.config.max_part_bytes(),
             self.config.max_wal_files_before_l0_flush(),
+            self.stream_crypto(),
         ));
 
         Ok(WriterInitResult {
@@ -297,6 +307,7 @@ impl WalReader for S2Wal {
             &self.stream(),
             wal_file_id_range,
             self.config.max_reassembly_bytes(),
+            self.stream_crypto(),
         )?))
     }
 

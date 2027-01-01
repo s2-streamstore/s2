@@ -15,7 +15,7 @@ use s2_sdk::{
     producer::ProducerConfig,
     types::{AppendRecord, BasinName, Header, StreamName},
 };
-use s2_slatedb_wal::{S2Wal, S2WalAdmin, S2WalConfig};
+use s2_slatedb_wal::{S2Wal, S2WalAdmin, S2WalConfig, WalCipher, WalEncryption};
 use slatedb::{
     CloseReason, Db, DbReader, DbReaderMode, ErrorKind, GarbageCollectorBuilder, WriteBatch,
     admin::{Admin, CloneSourceSpec},
@@ -851,4 +851,320 @@ async fn clone_wal_is_idempotent_across_partial_and_full_retries() {
         .unwrap();
     assert_eq!(range3, (0, 2));
     assert_eq!(partial_wal.last_wal_file_id(0).await.unwrap(), 2);
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test]
+async fn client_encryption_e2e_hides_plaintext_and_protects_splits_clones_and_reads() {
+    let (_s2, basin) = test_basin("wal-e2ee").await;
+
+    for (cipher, other_cipher, expected_format_id) in [
+        (WalCipher::Aegis256, WalCipher::Aes256Gcm, 0x01u8),
+        (WalCipher::Aes256Gcm, WalCipher::Aegis256, 0x02u8),
+    ] {
+        let key = [0x5a; 32];
+        let wrong_key = [0xa5; 32];
+        let enc_cfg = fast_config().with_encryption(WalEncryption::new(cipher, key));
+        let prefix = format!("e2ee-{}", cipher.as_str());
+        let wal_admin = S2WalAdmin::new(basin.clone(), enc_cfg.clone())
+            .unwrap()
+            .with_stream_prefix(&prefix);
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let source_path = Path::from("/src");
+        let clone_path = Path::from("/clone");
+        let source_wal = wal_admin.wal(&source_path).unwrap();
+
+        let secret_key = b"ultra-secret-customer-key";
+        let secret_val = b"super-confidential-plaintext-value-must-never-reach-s2";
+        // Distinct 1.5 MiB payload to force multi-part splitting with default max_part_bytes.
+        let marker = b"SPLIT-PLAINTEXT-SENTINEL-0123456789";
+        let mut big_val = Vec::with_capacity(1_550_000);
+        while big_val.len() < 1_550_000 {
+            big_val.extend_from_slice(marker);
+        }
+        big_val.truncate(1_550_000);
+        let big_val = Bytes::from(big_val);
+
+        let db = open_db(
+            source_path.clone(),
+            Arc::clone(&object_store),
+            source_wal.clone(),
+        )
+        .await;
+        db.put(secret_key, secret_val)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        db.put(b"big-encrypted-key", &big_val)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        let cp = db
+            .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        close_without_memtable_flush(&db).await;
+
+        // Inspect raw S2 stream records directly: S2 must never see any plaintext key/value bytes,
+        // and every data record must carry the `"e"` header matching this cipher.
+        let tail = source_wal.last_wal_file_id(0).await.unwrap();
+        assert!(tail >= 4, "expected fence + small + >=2 split parts");
+        let mut raw_data_records = Vec::new();
+        for seq in 0..tail {
+            let batch = source_wal
+                .stream()
+                .read(
+                    s2_sdk::types::ReadInput::new(s2_sdk::types::ReadStart::SeqNum(seq))
+                        .with_count(1),
+                )
+                .await
+                .unwrap();
+            let rec = batch.records.into_iter().next().unwrap();
+            if rec.is_command() {
+                continue;
+            }
+            assert!(
+                rec.headers
+                    .iter()
+                    .any(|h| h.name.as_ref() == b"e" && h.value.as_ref() == [expected_format_id]),
+                "missing or wrong encryption header for {cipher}"
+            );
+            for needle in [&secret_key[..], &secret_val[..], &marker[..]] {
+                assert!(
+                    !contains_subslice(rec.body.as_ref(), needle),
+                    "plaintext leaked into S2 record body for {cipher}"
+                );
+                for h in &rec.headers {
+                    assert!(
+                        !contains_subslice(h.value.as_ref(), needle),
+                        "plaintext leaked into S2 header for {cipher}"
+                    );
+                }
+            }
+            raw_data_records.push(rec);
+        }
+        assert!(raw_data_records.len() >= 3);
+
+        // Recovery and DbReader with the right key decrypt both small and split batches.
+        let recovered = open_db(
+            source_path.clone(),
+            Arc::clone(&object_store),
+            source_wal.clone(),
+        )
+        .await;
+        assert_eq!(
+            recovered.get(secret_key).await.unwrap().as_deref(),
+            Some(&secret_val[..])
+        );
+        assert_eq!(
+            recovered.get(b"big-encrypted-key").await.unwrap().as_ref(),
+            Some(&big_val)
+        );
+        let reader = DbReader::builder(source_path.clone(), Arc::clone(&object_store))
+            .with_reader_mode(DbReaderMode::FollowLatest)
+            .with_wal_reader(Arc::new(source_wal.clone()))
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.get(secret_key).await.unwrap().as_deref(),
+            Some(&secret_val[..])
+        );
+        reader.close().await.unwrap();
+        close_without_memtable_flush(&recovered).await;
+
+        assert!(!wal_admin.is_empty(&source_path, 0, tail).await.unwrap());
+
+        // Clone re-encrypts complete batches under the destination stream's subkey/AAD.
+        Admin::builder(clone_path.clone(), Arc::clone(&object_store))
+            .with_wal_admin(Arc::new(wal_admin.clone()))
+            .build()
+            .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint(
+                source_path.clone(),
+                cp.id,
+            ))
+            .build()
+            .await
+            .expect("clone encrypted DB");
+
+        let clone_wal = wal_admin.wal(&clone_path).unwrap();
+        let clone_db = open_db(
+            clone_path.clone(),
+            Arc::clone(&object_store),
+            clone_wal.clone(),
+        )
+        .await;
+        assert_eq!(
+            clone_db.get(secret_key).await.unwrap().as_deref(),
+            Some(&secret_val[..])
+        );
+        assert_eq!(
+            clone_db.get(b"big-encrypted-key").await.unwrap().as_ref(),
+            Some(&big_val)
+        );
+        clone_db
+            .put(b"post-clone", b"encrypted-post-clone")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        close_without_memtable_flush(&clone_db).await;
+
+        // Mid-split partial retry of clone_wal: clone into `partial_path`, save its first 2
+        // encrypted records (small batch + part 0 of the split batch, bound to `partial_path`'s
+        // stream AAD), recreate `partial_path` with only those 2 records, and resume `clone_wal`.
+        let src_admin = Admin::builder(source_path.clone(), Arc::clone(&object_store))
+            .with_wal_admin(Arc::new(wal_admin.clone()))
+            .build();
+        let cp_manifest = src_admin
+            .read_manifest(Some(cp.manifest_id))
+            .await
+            .unwrap()
+            .expect("cp manifest");
+        let partial_path = Path::from("/clone-partial");
+        let partial_wal = wal_admin.wal(&partial_path).unwrap();
+        let (r_start, r_end) = wal_admin
+            .clone_wal(&source_path, cp_manifest.clone(), &partial_path)
+            .await
+            .unwrap();
+        assert_eq!(r_start, 0);
+        assert!(r_end >= 3);
+        let seeded_count = 2u64;
+        let mut first_two = Vec::new();
+        for seq in 0..seeded_count {
+            let rec = partial_wal
+                .stream()
+                .read(
+                    s2_sdk::types::ReadInput::new(s2_sdk::types::ReadStart::SeqNum(seq))
+                        .with_count(1),
+                )
+                .await
+                .unwrap()
+                .records
+                .into_iter()
+                .next()
+                .unwrap();
+            first_two.push(rec);
+        }
+        wal_admin.delete_wal(&partial_path, false).await.unwrap();
+        for _ in 0..40 {
+            if partial_wal
+                .basin()
+                .create_stream(partial_wal.stream_name().clone())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        for rec in first_two {
+            partial_wal
+                .stream()
+                .append(AppendRecord::new(rec.body).with_headers(rec.headers))
+                .await
+                .unwrap();
+        }
+        let resumed = wal_admin
+            .clone_wal(&source_path, cp_manifest, &partial_path)
+            .await
+            .unwrap();
+        assert_eq!(resumed, (0, r_end));
+        // Read all logical batches from `partial_wal` to prove part 0 (attempt 1) + remaining
+        // parts (attempt 2, fresh nonces) decrypt and reassemble cleanly.
+        let mut partial_iter = partial_wal.iterator((1..r_end + 1).into()).await.unwrap();
+        let b1 = partial_iter.next().await.unwrap().unwrap();
+        assert_eq!(b1.rows[0].key.as_ref(), secret_key);
+        let b2 = partial_iter.next().await.unwrap().unwrap();
+        assert_eq!(b2.rows[0].key.as_ref(), b"big-encrypted-key");
+        assert_eq!(b2.rows[0].value.as_bytes().as_ref(), Some(&big_val));
+        assert!(partial_iter.next().await.unwrap().is_none());
+
+        // Security failure checks: wrong key, wrong cipher, plaintext reader, encrypted reader on
+        // plaintext stream, and cross-stream ciphertext transplant must all fail with DataError.
+        let wrong_key_wal = S2Wal::new(
+            basin.clone(),
+            source_wal.stream_name().clone(),
+            fast_config().with_encryption(WalEncryption::new(cipher, wrong_key)),
+        )
+        .unwrap();
+        let mut it = wrong_key_wal.iterator((1..tail + 1).into()).await.unwrap();
+        let _fence = it.next().await.unwrap().unwrap();
+        assert!(matches!(it.next().await, Err(WalError::DataError(_))));
+
+        let wrong_cipher_wal = S2Wal::new(
+            basin.clone(),
+            source_wal.stream_name().clone(),
+            fast_config().with_encryption(WalEncryption::new(other_cipher, key)),
+        )
+        .unwrap();
+        let mut it = wrong_cipher_wal
+            .iterator((1..tail + 1).into())
+            .await
+            .unwrap();
+        let _fence = it.next().await.unwrap().unwrap();
+        assert!(matches!(it.next().await, Err(WalError::DataError(_))));
+
+        let plain_wal = S2Wal::new(
+            basin.clone(),
+            source_wal.stream_name().clone(),
+            fast_config(),
+        )
+        .unwrap();
+        let mut it = plain_wal.iterator((1..tail + 1).into()).await.unwrap();
+        let _fence = it.next().await.unwrap().unwrap();
+        assert!(matches!(it.next().await, Err(WalError::DataError(_))));
+
+        // Cross-stream transplant: copying raw ciphertext from `source_wal` into a different
+        // stream sharing the exact same master key must fail authentication.
+        let transplant_stream: StreamName =
+            format!("transplant-{}", cipher.as_str()).parse().unwrap();
+        let transplant_wal = S2Wal::new(basin.clone(), transplant_stream, enc_cfg.clone()).unwrap();
+        transplant_wal
+            .basin()
+            .create_stream(transplant_wal.stream_name().clone())
+            .await
+            .unwrap();
+        let stolen = &raw_data_records[0];
+        transplant_wal
+            .stream()
+            .append(AppendRecord::new(stolen.body.clone()).with_headers(stolen.headers.clone()))
+            .await
+            .unwrap();
+        let mut it = transplant_wal.iterator((1..2).into()).await.unwrap();
+        assert!(matches!(it.next().await, Err(WalError::DataError(_))));
+
+        // Encrypted reader against a plaintext stream must fail with DataError.
+        let plain_stream: StreamName = format!("plain-src-{}", cipher.as_str()).parse().unwrap();
+        let plain_writer_wal =
+            S2Wal::new(basin.clone(), plain_stream.clone(), fast_config()).unwrap();
+        let plain_db = open_db(
+            Path::from(format!("/plain-{}", cipher.as_str())),
+            Arc::new(InMemory::new()),
+            plain_writer_wal.clone(),
+        )
+        .await;
+        plain_db
+            .put(b"k", b"v")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        close_without_memtable_flush(&plain_db).await;
+
+        let enc_reader_on_plain = S2Wal::new(basin.clone(), plain_stream, enc_cfg).unwrap();
+        let mut it = enc_reader_on_plain.iterator((1..3).into()).await.unwrap();
+        let _fence = it.next().await.unwrap().unwrap();
+        assert!(matches!(it.next().await, Err(WalError::DataError(_))));
+    }
 }

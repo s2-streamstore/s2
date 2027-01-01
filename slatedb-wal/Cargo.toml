@@ -10,11 +10,15 @@ keywords = ["s2", "slatedb", "wal", "durable", "streams"]
 categories = ["database"]
 
 [dependencies]
+aegis.workspace = true
+aes-gcm = { workspace = true, features = ["zeroize"] }
 async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 s2-sdk.workspace = true
+secrecy.workspace = true
 slatedb = { workspace = true, default-features = false }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
