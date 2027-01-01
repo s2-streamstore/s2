@@ -346,20 +346,18 @@ impl Sender {
     }
 }
 
-/// Lock-free nanosecond-resolution tracker of inbound wire reads and initial peer `SETTINGS` ACK.
+/// Nanosecond-resolution monotonic read clock used when keep-alive is enabled.
 #[derive(Debug)]
-struct ReadActivity {
+struct ReadClock {
     base: Instant,
     last_read_ns: AtomicU64,
-    peer_ready: AtomicBool,
 }
 
-impl ReadActivity {
+impl ReadClock {
     fn new() -> Self {
         Self {
             base: Instant::now(),
             last_read_ns: AtomicU64::new(0),
-            peer_ready: AtomicBool::new(false),
         }
     }
 
@@ -373,6 +371,32 @@ impl ReadActivity {
 
     fn last_read_at(&self) -> Instant {
         self.base + Duration::from_nanos(self.last_read_ns.load(Ordering::Relaxed))
+    }
+}
+
+/// Lock-free tracker of optional inbound wire-read timestamps and initial peer `SETTINGS` ACK.
+#[derive(Debug)]
+struct ReadActivity {
+    clock: Option<ReadClock>,
+    peer_ready: AtomicBool,
+}
+
+impl ReadActivity {
+    fn new(track_reads: bool) -> Self {
+        Self {
+            clock: track_reads.then(ReadClock::new),
+            peer_ready: AtomicBool::new(false),
+        }
+    }
+
+    fn touch(&self) {
+        if let Some(clock) = &self.clock {
+            clock.touch();
+        }
+    }
+
+    fn last_read_at(&self) -> Option<Instant> {
+        self.clock.as_ref().map(ReadClock::last_read_at)
     }
 
     fn mark_peer_ready(&self) {
@@ -595,9 +619,13 @@ where
                     // Always poll PONG before timeout sleep so an already-arrived PONG wins.
                     match ka.ping_pong.poll_pong(cx) {
                         Poll::Ready(Ok(_)) => {
+                            let last_read = this
+                                .activity
+                                .last_read_at()
+                                .expect("keep-alive enables read tracking");
                             ka.sleep
                                 .as_mut()
-                                .reset(deadline_after(this.activity.last_read_at(), ka.interval));
+                                .reset(deadline_after(last_read, ka.interval));
                             ka.state = KeepAliveState::WaitingForPing;
                         }
                         Poll::Ready(Err(err)) => {
@@ -618,7 +646,11 @@ where
                         return Poll::Pending;
                     }
                     let now = Instant::now();
-                    let next_ping_at = deadline_after(this.activity.last_read_at(), ka.interval);
+                    let last_read = this
+                        .activity
+                        .last_read_at()
+                        .expect("keep-alive enables read tracking");
+                    let next_ping_at = deadline_after(last_read, ka.interval);
                     if next_ping_at > now {
                         ka.sleep.as_mut().reset(next_ping_at);
                         continue;
@@ -647,7 +679,7 @@ pub async fn handshake<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let activity = Arc::new(ReadActivity::new());
+    let activity = Arc::new(ReadActivity::new(config.keep_alive.is_some()));
     let mut builder = h2::client::Builder::new();
     config.apply(&mut builder);
 
@@ -661,10 +693,16 @@ where
         .map_err(H2Error)?;
 
     // Anchor keep-alive timing at handshake completion, not dial start.
-    activity.touch();
     let keep_alive = config.keep_alive.map(|ka_cfg| {
+        activity.touch();
         let ping_pong = inner.ping_pong().expect("h2 connection provides ping_pong");
-        KeepAliveDriver::new(ping_pong, ka_cfg, activity.last_read_at())
+        KeepAliveDriver::new(
+            ping_pong,
+            ka_cfg,
+            activity
+                .last_read_at()
+                .expect("keep-alive enables read tracking"),
+        )
     });
 
     let closed = Arc::new(AtomicBool::new(false));
@@ -763,6 +801,29 @@ mod tests {
     use crate::stream::ResetOnDrop;
 
     const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+    #[test]
+    fn preface_observer_handles_byte_splits_and_rejects_malformed_or_http1_bytes() {
+        // Non-empty SETTINGS (6 bytes) followed by SETTINGS ACK, fed 1 byte at a time.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[0, 0, 6, 0x04, 0x00, 0, 0, 0, 0, 0, 3, 0, 0, 0, 128]);
+        wire.extend_from_slice(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]);
+
+        let mut observer = PrefaceObserver::new();
+        for (i, byte) in wire.iter().enumerate() {
+            let ready = observer.observe(std::slice::from_ref(byte));
+            assert_eq!(ready, i + 1 == wire.len(), "mismatch at byte {i}");
+        }
+
+        // Malformed SETTINGS ACK (non-zero length or non-zero stream ID) must not trigger ready.
+        let mut bad = PrefaceObserver::new();
+        assert!(!bad.observe(&[0, 0, 1, 0x04, 0x01, 0, 0, 0, 0, 0xff]));
+        assert!(!bad.observe(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 1]));
+
+        // Plaintext HTTP/1.1 response must not trigger ready.
+        let mut http1 = PrefaceObserver::new();
+        assert!(!http1.observe(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    }
 
     #[test]
     fn public_types_are_send_sync_and_unpin() {
@@ -1123,6 +1184,7 @@ mod tests {
             "got: {err:?}"
         );
         assert!(sender.is_closed());
+        assert!(sender.close_error().is_some());
         peer.abort();
 
         // `Duration::MAX` keep-alive durations must clamp without panicking.

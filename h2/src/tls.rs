@@ -67,7 +67,7 @@ pub enum TlsError {
     /// Loading root certificates from the host OS trust store failed or yielded no valid CAs.
     #[error("failed to load native root certificates: {0}")]
     NativeRootCerts(#[source] io::Error),
-    /// Rustls rejected the requested protocol versions or configuration.
+    /// Rustls rejected the TLS configuration.
     #[error("rustls configuration error: {0}")]
     Rustls(#[from] rustls::Error),
 }
@@ -150,7 +150,7 @@ impl TlsConfig {
         Ok(with_h2_alpn(client_config))
     }
 
-    /// Build a [`tokio_rustls::TlsConnector`] configured for HTTP/2 (`h2` ALPN).
+    /// Build a TLS 1.3 [`tokio_rustls::TlsConnector`] configured for HTTP/2 (`h2` ALPN).
     pub fn build_connector(&self) -> Result<tokio_rustls::TlsConnector, TlsError> {
         Ok(tokio_rustls::TlsConnector::from(Arc::new(
             self.build_client_config()?,
@@ -222,21 +222,9 @@ impl ServerCertVerifier for InsecureCertVerifier {
 fn resolve_crypto_provider(
     explicit: Option<Arc<CryptoProvider>>,
 ) -> Result<Arc<CryptoProvider>, TlsError> {
-    resolve_crypto_provider_with(
-        explicit,
-        CryptoProvider::get_default().cloned(),
-        feature_default_crypto_provider(),
-    )
-}
-
-fn resolve_crypto_provider_with(
-    explicit: Option<Arc<CryptoProvider>>,
-    process_default: Option<Arc<CryptoProvider>>,
-    feature_default: Option<Arc<CryptoProvider>>,
-) -> Result<Arc<CryptoProvider>, TlsError> {
     explicit
-        .or(process_default)
-        .or(feature_default)
+        .or_else(|| CryptoProvider::get_default().cloned())
+        .or_else(feature_default_crypto_provider)
         .ok_or(TlsError::NoCryptoProvider)
 }
 
@@ -352,10 +340,11 @@ mod tests {
         Arc::new(rustls::crypto::ring::default_provider())
     }
 
+    #[cfg(all(not(feature = "rustls-aws-lc-rs"), not(feature = "rustls-ring")))]
     #[test]
-    fn resolve_crypto_provider_errors_when_all_sources_missing() {
+    fn build_connector_errors_when_no_crypto_provider_is_configured() {
         assert!(matches!(
-            resolve_crypto_provider_with(None, None, None),
+            TlsConfig::new().build_connector(),
             Err(TlsError::NoCryptoProvider)
         ));
     }

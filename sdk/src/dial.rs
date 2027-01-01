@@ -67,6 +67,7 @@ mod tests {
     }
 
     #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
+    #[allow(deprecated)]
     fn test_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
         Arc::new(rustls::crypto::ring::default_provider())
     }

@@ -402,9 +402,7 @@ mod tests {
             .await
             .unwrap();
         let conn_task = tokio::spawn(conn);
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let (_resp_fut, mut send) = sender
             .send_request(
                 Request::post("http://localhost/zero").body(()).unwrap(),
@@ -469,9 +467,7 @@ mod tests {
         let conn_task = tokio::spawn(conn);
 
         // 1. Dropping `ResetOnDrop` on an unfinished stream sends `RST_STREAM(CANCEL)`.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let (resp_fut, send_stream) = sender
             .send_request(
                 Request::post("http://localhost/drop-reset")
@@ -496,9 +492,7 @@ mod tests {
         );
 
         // 2. `close_gracefully` sends an empty `END_STREAM` frame so the server observes EOF.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let (resp_fut, send_stream) = sender
             .send_request(
                 Request::post("http://localhost/graceful").body(()).unwrap(),
@@ -583,9 +577,7 @@ mod tests {
         let conn_task = tokio::spawn(conn);
 
         // 1. Early 409 rejection arrives while the 256 KiB upload is blocked on a 1 KiB window.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let payload = Bytes::from(vec![b'x'; 256 * 1024]);
         let req = Request::builder()
             .method(Method::PUT)
@@ -609,9 +601,7 @@ mod tests {
         drop(send_stream);
 
         // 2. Full upload with default timing leaves `first_sent_at` as `None`.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let payload = Bytes::from(vec![b'y'; 64 * 1024]);
         let req = Request::builder()
             .method(Method::PUT)
@@ -639,9 +629,7 @@ mod tests {
         drop(send_stream);
 
         // 3. Full upload with `.with_timing(true)` records `first_sent_at`.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let payload = Bytes::from(vec![b'z'; 64 * 1024]);
         let req = Request::builder()
             .method(Method::PUT)
@@ -668,9 +656,7 @@ mod tests {
         drop(send_stream);
 
         // 4. Direct `drive` returns `false` on peer reset and leaves `is_complete() == false`.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let (resp_fut, mut send_stream) = sender
             .send_request(
                 Request::put("http://localhost/reset").body(()).unwrap(),
@@ -739,9 +725,7 @@ mod tests {
         let conn_task = tokio::spawn(conn);
 
         // Large multi-chunk transfer exceeding stream & connection windows.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let (resp_fut, _) = sender
             .send_request(
                 Request::get("http://localhost/blob").body(()).unwrap(),
@@ -757,9 +741,7 @@ mod tests {
         );
 
         // Empty body.
-        std::future::poll_fn(|cx| sender.poll_ready(cx))
-            .await
-            .unwrap();
+        sender.ready().await.unwrap();
         let (resp_fut, _) = sender
             .send_request(
                 Request::get("http://localhost/empty").body(()).unwrap(),
@@ -775,9 +757,7 @@ mod tests {
 
         // Single-frame exact limit succeeds; 1 byte under fails.
         for (limit, should_succeed) in [(8, true), (7, false)] {
-            std::future::poll_fn(|cx| sender.poll_ready(cx))
-                .await
-                .unwrap();
+            sender.ready().await.unwrap();
             let (resp_fut, _) = sender
                 .send_request(
                     Request::get("http://localhost/single").body(()).unwrap(),
@@ -815,9 +795,7 @@ mod tests {
 
         // Multi-frame with empty intermediate frame: exact limit succeeds; 1 byte under fails.
         for (limit, should_succeed) in [(8, true), (7, false)] {
-            std::future::poll_fn(|cx| sender.poll_ready(cx))
-                .await
-                .unwrap();
+            sender.ready().await.unwrap();
             let (resp_fut, _) = sender
                 .send_request(
                     Request::get("http://localhost/multi").body(()).unwrap(),
@@ -873,7 +851,7 @@ mod tests {
             .unwrap();
         let conn_task = tokio::spawn(conn);
         let h2_err = loop {
-            match std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+            match sender.ready().await {
                 Ok(()) => tokio::task::yield_now().await,
                 Err(err) => break err,
             }

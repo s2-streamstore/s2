@@ -116,10 +116,8 @@ impl TcpConfig {
 
     /// Apply configured options to `stream`, logging any socket-option error at `debug` level.
     pub fn apply(&self, stream: &TcpStream) {
-        if self.nodelay
-            && let Err(err) = stream.set_nodelay(true)
-        {
-            tracing::debug!(%err, "failed to set TCP_NODELAY");
+        if let Err(err) = stream.set_nodelay(self.nodelay) {
+            tracing::debug!(%err, nodelay = self.nodelay, "failed to set TCP_NODELAY");
         }
         #[cfg(target_os = "linux")]
         let needs_sock_ref = self.keepalive.is_some() || self.user_timeout.is_some();
@@ -373,7 +371,7 @@ pub async fn https_uri(
 pub async fn tcp(host: &str, port: u16, config: &DialConfig) -> Result<TcpStream, DialError> {
     let host = strip_ipv6_brackets(host);
     let started = Instant::now();
-    let addrs = resolve_host_with_timeout(host, port, config.dns_timeout).await?;
+    let addrs = resolve_host(host, port, config.dns_timeout).await?;
     dial_tcp_addrs(addrs, started, config).await
 }
 
@@ -391,7 +389,7 @@ pub async fn tls(
         .map_err(DialError::InvalidServerName)?
         .to_owned();
     let started = Instant::now();
-    let addrs = resolve_host_with_timeout(host, port, config.dns_timeout).await?;
+    let addrs = resolve_host(host, port, config.dns_timeout).await?;
     dial_tls_addrs(addrs, server_name, tls, started, config).await
 }
 
@@ -594,7 +592,7 @@ pub fn parse_authority(authority: &Authority, default_port: u16) -> Result<(&str
 
 /// Extract `(host, port)` from `uri`, stripping IPv6 brackets and defaulting port to `80` (`http`)
 /// or `443` (`https`).
-pub fn parse_uri_host_port<'a>(
+fn parse_uri_host_port<'a>(
     uri: &'a Uri,
     expected_scheme: &Scheme,
 ) -> Result<(&'a str, u16), DialError> {
@@ -617,34 +615,31 @@ pub fn parse_uri_host_port<'a>(
     parse_authority(authority, default_port)
 }
 
-async fn resolve_host_with_timeout(
+async fn resolve_host(
     host: &str,
     port: u16,
     dns_timeout: Option<Duration>,
 ) -> Result<Vec<SocketAddr>, DialError> {
-    with_attempt_timeout(dns_timeout, resolve_host(host, port), || {
+    let lookup = async {
+        let addrs: Vec<_> = tokio::net::lookup_host((strip_ipv6_brackets(host), port))
+            .await
+            .map_err(DialError::Dns)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(DialError::Dns(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no addresses resolved",
+            )));
+        }
+        Ok(addrs)
+    };
+    with_attempt_timeout(dns_timeout, lookup, || {
         DialError::Dns(io::Error::new(
             io::ErrorKind::TimedOut,
             "DNS lookup timed out",
         ))
     })
     .await
-}
-
-/// Resolve `host:port` to socket addresses via [`tokio::net::lookup_host`], stripping optional
-/// IPv6 brackets.
-pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, DialError> {
-    let addrs: Vec<_> = tokio::net::lookup_host((strip_ipv6_brackets(host), port))
-        .await
-        .map_err(DialError::Dns)?
-        .collect();
-    if addrs.is_empty() {
-        return Err(DialError::Dns(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no addresses resolved",
-        )));
-    }
-    Ok(addrs)
 }
 
 /// Interleave addresses by address family (RFC 8305 §4), starting with the OS-preferred family
@@ -1478,6 +1473,11 @@ mod tests {
             socket2::SockRef::from(&stream).keepalive().unwrap(),
             "TCP keepalive must be enabled"
         );
+        TcpConfig::new().with_nodelay(false).apply(&stream);
+        assert!(
+            !stream.nodelay().unwrap(),
+            "TcpConfig::apply with nodelay=false must disable TCP_NODELAY"
+        );
 
         stream.write_all(b"ping").await.unwrap();
         let mut resp = [0u8; 4];
@@ -1499,6 +1499,45 @@ mod tests {
             drop(stream);
             v6_server.await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_attempt_timeout_bounds_stalled_attempts_and_allows_unbounded() {
+        let timed_out = with_attempt_timeout(
+            Some(Duration::from_millis(25)),
+            std::future::pending::<Result<(), DialError>>(),
+            || DialError::TcpConnect(io::Error::new(io::ErrorKind::TimedOut, "tcp timed out")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            timed_out.as_io_error().map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut)
+        );
+
+        let ok = with_attempt_timeout(
+            Some(Duration::from_millis(50)),
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, DialError>(42)
+            },
+            || unreachable!("must not time out before deadline"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+
+        let unbounded = with_attempt_timeout(
+            None,
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<_, DialError>(7)
+            },
+            || unreachable!("None limit must never trigger timeout"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unbounded, 7);
     }
 
     #[tokio::test]
