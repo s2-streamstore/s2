@@ -1,0 +1,31 @@
+[package]
+name = "s2-slatedb-wal"
+version = "0.1.0"
+description = "S2-backed pluggable WAL implementation for SlateDB"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["s2", "slatedb", "wal", "durable", "streams"]
+categories = ["database"]
+
+[dependencies]
+aegis.workspace = true
+aes-gcm = { workspace = true, features = ["zeroize"] }
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+s2-sdk.workspace = true
+secrecy.workspace = true
+slatedb = { workspace = true, default-features = false }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[dev-dependencies]
+clap = { workspace = true, features = ["derive"] }
+s2-lite.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid = { workspace = true, features = ["v4"] }
