@@ -51,8 +51,7 @@ pub enum TlsError {
     #[error(
         "no rustls crypto provider configured; pass a CryptoProvider via \
          TlsConfig::with_crypto_provider, install a process-global default with \
-         rustls::crypto::CryptoProvider::install_default, or enable the `rustls-aws-lc-rs` or \
-         `rustls-ring` feature"
+         rustls::crypto::CryptoProvider::install_default, or enable the `rustls-aws-lc-rs` feature"
     )]
     NoCryptoProvider,
     /// No root-store feature is enabled and no custom [`RootCertStore`] was supplied.
@@ -106,8 +105,8 @@ impl TlsConfig {
     /// Set an explicit rustls [`CryptoProvider`].
     ///
     /// When omitted, `build_client_config` falls back to rustls's process-global default
-    /// ([`CryptoProvider::get_default`]) and then enabled crate features (`rustls-aws-lc-rs`, then
-    /// `rustls-ring`).
+    /// ([`CryptoProvider::get_default`]) and then the `rustls-aws-lc-rs` crate feature when
+    /// enabled.
     pub fn with_crypto_provider(mut self, provider: impl Into<Arc<CryptoProvider>>) -> Self {
         self.crypto_provider = Some(provider.into());
         self
@@ -233,13 +232,7 @@ fn feature_default_crypto_provider() -> Option<Arc<CryptoProvider>> {
     Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
 }
 
-#[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
-#[allow(deprecated)]
-fn feature_default_crypto_provider() -> Option<Arc<CryptoProvider>> {
-    Some(Arc::new(rustls::crypto::ring::default_provider()))
-}
-
-#[cfg(all(not(feature = "rustls-aws-lc-rs"), not(feature = "rustls-ring")))]
+#[cfg(not(feature = "rustls-aws-lc-rs"))]
 fn feature_default_crypto_provider() -> Option<Arc<CryptoProvider>> {
     None
 }
@@ -334,13 +327,7 @@ mod tests {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 
-    #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
-    #[allow(deprecated)]
-    fn test_provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
-    }
-
-    #[cfg(all(not(feature = "rustls-aws-lc-rs"), not(feature = "rustls-ring")))]
+    #[cfg(not(feature = "rustls-aws-lc-rs"))]
     #[test]
     fn build_connector_errors_when_no_crypto_provider_is_configured() {
         assert!(matches!(
@@ -349,7 +336,7 @@ mod tests {
         ));
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn insecure_verifier_rejects_mismatched_handshake_signature() {
         let provider = test_provider();
@@ -401,10 +388,7 @@ mod tests {
         let _ = server_task.await;
     }
 
-    #[cfg(all(
-        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
-        feature = "rustls-webpki-roots",
-    ))]
+    #[cfg(all(feature = "rustls-aws-lc-rs", feature = "rustls-webpki-roots"))]
     #[test]
     fn webpki_root_certs_builds_connector() {
         let tls = TlsConfig::new()
@@ -416,7 +400,7 @@ mod tests {
     }
 
     #[cfg(all(
-        any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"),
+        feature = "rustls-aws-lc-rs",
         not(feature = "rustls-native-roots"),
         not(feature = "rustls-webpki-roots"),
     ))]

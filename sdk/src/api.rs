@@ -1423,11 +1423,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    #[cfg(any(
-        feature = "_hidden",
-        feature = "rustls-aws-lc-rs",
-        feature = "rustls-ring"
-    ))]
+    #[cfg(any(feature = "_hidden", feature = "rustls-aws-lc-rs"))]
     use crate::error::RequestError;
     use crate::error::{AppendError, ServerError};
 
@@ -1936,7 +1932,7 @@ mod tests {
         assert!(permanent.has_no_side_effects());
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn dns_errors_are_classified_as_connect() {
         let config = S2Config::new("test-token".to_owned())

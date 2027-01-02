@@ -130,11 +130,11 @@ jobs:
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings --allow deprecated
+      - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Clippy (simulator)
         env:
           RUSTFLAGS: --cfg tokio_unstable
-        run: cargo clippy --locked --manifest-path sim/Cargo.toml --all-targets -- -D warnings --allow deprecated
+        run: cargo clippy --locked --manifest-path sim/Cargo.toml --all-targets -- -D warnings
 
   test:
     name: Tests
@@ -430,7 +430,7 @@ jobs:
       - name: Test s2-h2 feature matrix
         run: |
           cargo test --locked -p s2-h2 --no-default-features
-          cargo test --locked -p s2-h2 --features rustls-ring,rustls-webpki-roots
+          cargo test --locked -p s2-h2 --features rustls-aws-lc-rs,rustls-webpki-roots
           cargo test --locked -p s2-h2 --doc --no-default-features
           cargo test --locked -p s2-h2 --doc --all-features
       - name: Run tests

@@ -1334,13 +1334,11 @@ impl TlsConfig {
     ///
     /// 1. Rustls's process-global default provider ([`CryptoProvider::get_default`], installed via
     ///    [`CryptoProvider::install_default`]), if one has been installed.
-    /// 2. Compile-time crate feature fallback: `rustls-aws-lc-rs` (enabled by default), then
-    ///    `rustls-ring`.
+    /// 2. Compile-time crate feature fallback: `rustls-aws-lc-rs` (enabled by default).
     /// 3. Otherwise, client initialization returns a [`ValidationError`] for HTTPS endpoints.
     ///
     /// Use this method to override the process-global or feature-default provider for a single
-    /// client (for example, to select a custom [`CryptoProvider`] or pick between `aws-lc-rs` and
-    /// `ring`).
+    /// client (for example, to supply a custom [`CryptoProvider`]).
     pub fn with_crypto_provider(self, provider: impl Into<Arc<CryptoProvider>>) -> Self {
         Self {
             crypto_provider: Some(provider.into()),
@@ -1354,14 +1352,6 @@ impl TlsConfig {
     #[cfg(feature = "rustls-aws-lc-rs")]
     pub fn with_aws_lc_rs_crypto_provider(self) -> Self {
         self.with_crypto_provider(rustls::crypto::aws_lc_rs::default_provider())
-    }
-
-    /// Use rustls's `ring` crypto provider.
-    ///
-    /// Requires the `rustls-ring` crate feature.
-    #[cfg(feature = "rustls-ring")]
-    pub fn with_ring_crypto_provider(self) -> Self {
-        self.with_crypto_provider(rustls::crypto::ring::default_provider())
     }
 
     /// Use an explicit rustls [`RootCertStore`] for verifying server certificates.

@@ -14,6 +14,5 @@ Direct HTTP/2 client connection and TCP/TLS dialer primitives built on [`h2`](ht
 All features are opt-in (`default = []`):
 
 - `rustls-aws-lc-rs`: enable `rustls/aws-lc-rs` as a crypto provider fallback.
-- `rustls-ring`: enable `rustls/ring` as a crypto provider fallback.
 - `rustls-native-roots`: enable loading OS trust-store root CAs via `rustls-native-certs`.
 - `rustls-webpki-roots`: enable bundled Mozilla root CAs via `webpki-roots`.

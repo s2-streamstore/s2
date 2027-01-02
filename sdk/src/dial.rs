@@ -66,13 +66,7 @@ mod tests {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 
-    #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
-    #[allow(deprecated)]
-    fn test_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
-    }
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     const TEST_CA_A_CERT_DER: &[u8] = &[
         0x30, 0x82, 0x01, 0x3c, 0x30, 0x81, 0xe3, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x10,
         0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x14,
@@ -98,7 +92,7 @@ mod tests {
         0xab, 0x4b, 0x42, 0xff, 0xc1,
     ];
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     const TEST_SERVER_CERT_DER: &[u8] = &[
         0x30, 0x82, 0x01, 0x5f, 0x30, 0x82, 0x01, 0x06, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02,
         0x10, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
@@ -126,7 +120,7 @@ mod tests {
         0x67, 0xb2, 0xf5, 0x7d, 0x39, 0x86, 0x6f, 0x24, 0xfc, 0x49,
     ];
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     const TEST_SERVER_KEY_PKCS8_DER: &[u8] = &[
         0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
         0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
@@ -140,7 +134,7 @@ mod tests {
         0xa2, 0xd7, 0x27,
     ];
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[test]
     fn tls_config_validation_and_connector_initialization() {
         let provider = test_rustls_crypto_provider();
@@ -161,7 +155,7 @@ mod tests {
         assert_eq!(dial_config(timeout).pacing_budget, timeout);
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn s2_new_executes_https_h2_request_end_to_end() {
         let provider = test_rustls_crypto_provider();
@@ -185,7 +179,7 @@ mod tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let tls = acceptor.accept(tcp).await.unwrap();
                 assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-                let mut h2 = h2::server::handshake(tls).await.unwrap();
+                let mut h2 = s2_h2::h2::server::handshake(tls).await.unwrap();
                 let (req, mut respond) = h2.accept().await.unwrap().unwrap();
                 assert_eq!(req.method(), http::Method::GET);
                 assert_eq!(req.uri().path(), "/v1/basins");

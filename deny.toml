@@ -39,13 +39,12 @@ multiple-versions = "warn"
 deny = [
     { crate = "openssl", use-instead = "rustls-tls" },
     { crate = "openssl-sys", use-instead = "rustls-tls" },
-    # TODO { crate = "ring", use-instead = "aws-lc-rs" },
+    { crate = "ring", use-instead = "aws-lc-rs" },
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
-    "https://github.com/slatedb/slatedb",
     "https://github.com/infiniteregrets/utoipa",
 ]

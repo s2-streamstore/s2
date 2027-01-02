@@ -12,6 +12,7 @@ use axum_server::{
 };
 use bytesize::ByteSize;
 use http::header::AUTHORIZATION;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject as _};
 use s2_common::encryption::S2_ENCRYPTION_KEY_HEADER;
 use slatedb::object_store;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -1143,7 +1144,11 @@ pub async fn run(args: LiteArgs) -> eyre::Result<ShutdownOutcome> {
                 ?cert_path,
                 "starting https server with provided certificate"
             );
-            Some(RustlsConfig::from_pem_file(cert_path, key_path).await?)
+            let cert_pem = tokio::fs::read(&cert_path).await?;
+            let key_pem = tokio::fs::read(&key_path).await?;
+            let certs = CertificateDer::pem_slice_iter(&cert_pem).collect::<Result<Vec<_>, _>>()?;
+            let key = PrivateKeyDer::from_pem_slice(&key_pem)?;
+            Some(build_tls13_server_config(certs, key)?)
         }
         (true, None, None) => {
             info!(
@@ -1155,13 +1160,10 @@ pub async fn run(args: LiteArgs) -> eyre::Result<ShutdownOutcome> {
                 "127.0.0.1".to_string(),
                 "::1".to_string(),
             ])?;
-            Some(
-                RustlsConfig::from_pem(
-                    cert.pem().into_bytes(),
-                    signing_key.serialize_pem().into_bytes(),
-                )
-                .await?,
-            )
+            Some(build_tls13_server_config(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der())),
+            )?)
         }
         (false, None, None) => {
             info!(%addr, "starting plain http server");
@@ -1580,6 +1582,21 @@ impl BoundSocket {
 }
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn build_tls13_server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> eyre::Result<RustlsConfig> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(RustlsConfig::from_config(Arc::new(config)))
+}
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 // Hyper also reuses `header_read_timeout` as the idle timeout between HTTP/1.1
 // keep-alive requests, so keep it generous enough for connection pooling.
@@ -2162,6 +2179,39 @@ mod tests {
                 "export S2_ACCESS_TOKEN=ignored\n",
                 "export S2_SSL_NO_VERIFY=true",
             )
+        );
+    }
+
+    #[test]
+    fn build_tls13_server_config_supports_pem_and_der_with_h2_and_http11_alpn() {
+        use rustls::pki_types::{
+            CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject,
+        };
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+
+        let from_der = super::build_tls13_server_config(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der())),
+        )
+        .unwrap();
+        let cfg = from_der.get_inner();
+        assert_eq!(
+            cfg.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        let cert_pem = cert.pem().into_bytes();
+        let key_pem = signing_key.serialize_pem().into_bytes();
+        let certs = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+        let from_pem = super::build_tls13_server_config(certs, key).unwrap();
+        assert_eq!(
+            from_pem.get_inner().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
     }
 

@@ -11,18 +11,12 @@ keywords = ["http2", "h2", "tls", "client", "tokio"]
 categories = ["network-programming", "asynchronous"]
 
 [package.metadata.docs.rs]
-features = [
-    "rustls-aws-lc-rs",
-    "rustls-native-roots",
-    "rustls-ring",
-    "rustls-webpki-roots",
-]
+features = ["rustls-aws-lc-rs", "rustls-native-roots", "rustls-webpki-roots"]
 
 [features]
 default = []
 rustls-aws-lc-rs = ["rustls/aws-lc-rs"]
 rustls-native-roots = ["dep:rustls-native-certs"]
-rustls-ring = ["rustls/ring"]
 rustls-webpki-roots = ["dep:webpki-roots"]
 
 [dependencies]

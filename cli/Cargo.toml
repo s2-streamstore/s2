@@ -34,7 +34,7 @@ miette = { workspace = true, features = ["fancy"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["form"] }
 rpassword = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 s2-common = { workspace = true }
 s2-lite = { workspace = true }
 s2-resource-spec = { workspace = true }
@@ -71,9 +71,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["http2", "server"] }
-hyper-util = { workspace = true, features = ["http2", "server", "tokio"] }
+h2 = { workspace = true }
 predicates = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }

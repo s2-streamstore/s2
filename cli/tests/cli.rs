@@ -1,5 +1,4 @@
 use std::{
-    convert::Infallible,
     net::TcpListener,
     sync::{Arc, Mutex},
     thread::JoinHandle,
@@ -63,41 +62,43 @@ async fn serve_one_request(listener: TcpListener) -> String {
         .expect("timed out waiting for a connection")
         .expect("accept connection");
 
-    let observed = Arc::new(Mutex::new(None));
-    let captured = observed.clone();
-    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-        let captured = captured.clone();
-        async move {
-            let mut rendered = format!("{} {}\r\n", req.method(), req.uri());
-            for (name, value) in req.headers() {
-                rendered.push_str(name.as_str());
-                rendered.push_str(": ");
-                rendered.push_str(value.to_str().unwrap_or_default());
-                rendered.push_str("\r\n");
-            }
-            *captured.lock().expect("capture request") = Some(rendered);
+    let mut conn = tokio::time::timeout(TEST_SERVER_TIMEOUT, h2::server::handshake(stream))
+        .await
+        .expect("timed out during HTTP/2 handshake")
+        .expect("HTTP/2 handshake");
 
-            let body = r#"{"basins":[],"has_more":false}"#;
-            Ok::<_, Infallible>(
-                hyper::Response::builder()
-                    .header("content-type", "application/json")
-                    .body(http_body_util::Full::new(bytes::Bytes::from(body)))
-                    .expect("build response"),
-            )
-        }
-    });
+    let (req, mut respond) = tokio::time::timeout(TEST_SERVER_TIMEOUT, conn.accept())
+        .await
+        .expect("timed out waiting for an HTTP/2 request")
+        .expect("server received no HTTP/2 request")
+        .expect("accept HTTP/2 request");
 
-    // A client that exits right after its response can reset the connection,
-    // so the served result only matters when no request came through.
-    let served = tokio::time::timeout(
-        TEST_SERVER_TIMEOUT,
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
-    )
+    let mut rendered = format!("{} {}\r\n", req.method(), req.uri());
+    for (name, value) in req.headers() {
+        rendered.push_str(name.as_str());
+        rendered.push_str(": ");
+        rendered.push_str(value.to_str().unwrap_or_default());
+        rendered.push_str("\r\n");
+    }
+
+    let body = r#"{"basins":[],"has_more":false}"#;
+    let resp = axum::http::Response::builder()
+        .header("content-type", "application/json")
+        .body(())
+        .expect("build response");
+    let mut send = respond
+        .send_response(resp, false)
+        .expect("send response headers");
+    send.send_data(bytes::Bytes::from_static(body.as_bytes()), true)
+        .expect("send response body");
+
+    // Keep driving the connection until the client finishes reading and closes.
+    let _ = tokio::time::timeout(TEST_SERVER_TIMEOUT, async {
+        while let Some(Ok(_)) = conn.accept().await {}
+    })
     .await;
 
-    let observed = observed.lock().expect("read request").take();
-    observed.unwrap_or_else(|| panic!("server received no HTTP/2 request: {served:?}"))
+    rendered
 }
 
 impl TestEnv {
@@ -743,34 +744,32 @@ impl StubServer {
                             let Ok((stream, _)) = accepted else { break };
                             let handler = handler.clone();
                             tokio::spawn(async move {
-                                let service = hyper::service::service_fn(
-                                    move |req: hyper::Request<hyper::body::Incoming>| {
-                                        let handler = handler.clone();
-                                        async move {
-                                            let method = req.method().as_str().to_owned();
-                                            let uri = req
-                                                .uri()
-                                                .path_and_query()
-                                                .map(|pq| pq.as_str().to_owned())
-                                                .unwrap_or_else(|| "/".to_owned());
-                                            let (status, body) = handler(method, uri).await;
-                                            Ok::<_, Infallible>(
-                                                hyper::Response::builder()
-                                                    .status(status)
-                                                    .header("content-type", "application/json")
-                                                    .body(http_body_util::Full::new(
-                                                        bytes::Bytes::from(body),
-                                                    ))
-                                                    .expect("build stub response"),
-                                            )
+                                let Ok(mut conn) = h2::server::handshake(stream).await else {
+                                    return;
+                                };
+                                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                                    let handler = handler.clone();
+                                    tokio::spawn(async move {
+                                        let method = req.method().as_str().to_owned();
+                                        let uri = req
+                                            .uri()
+                                            .path_and_query()
+                                            .map(|pq| pq.as_str().to_owned())
+                                            .unwrap_or_else(|| "/".to_owned());
+                                        let (status, body) = handler(method, uri).await;
+                                        let resp = axum::http::Response::builder()
+                                            .status(status)
+                                            .header("content-type", "application/json")
+                                            .body(())
+                                            .expect("build stub response");
+                                        if let Ok(mut send) =
+                                            respond.send_response(resp, body.is_empty())
+                                            && !body.is_empty()
+                                        {
+                                            let _ = send.send_data(bytes::Bytes::from(body), true);
                                         }
-                                    },
-                                );
-                                let _ = hyper::server::conn::http2::Builder::new(
-                                    hyper_util::rt::TokioExecutor::new(),
-                                )
-                                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                                .await;
+                                    });
+                                }
                             });
                         }
                     }

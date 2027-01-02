@@ -20,12 +20,13 @@ use http::{
     header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
 };
 use s2_api::compression;
-use s2_h2::conn::{
-    Connection as H2Connection, ConnectionConfig, H2Error, KeepAlive, Sender as H2SendRequest,
-    is_dead_connection as is_dead_connection_h2_error,
+use s2_h2::{
+    conn::{
+        Connection as H2Connection, ConnectionConfig, H2Error, KeepAlive, Sender as H2SendRequest,
+    },
+    h2,
 };
 pub(crate) use s2_h2::{
-    conn::format_h2_error,
     format_error_chain,
     stream::{
         CollectError, DEFAULT_SEND_CHUNK_BYTES as H2_SEND_CHUNK_BYTES, RecvDataStream, ResetOnDrop,
@@ -65,9 +66,9 @@ pub(crate) enum HttpError {
     #[error("connect error: {0}")]
     Connect(String),
     #[error("transport error: {0}")]
-    Transport(#[from] h2::Error),
+    Transport(#[from] H2Error),
     #[error("transport error before sending request: {0}")]
-    Unsent(h2::Error),
+    Unsent(H2Error),
     #[error("request build error: {0}")]
     RequestBuild(String),
     #[error("response decode error: {0}")]
@@ -378,15 +379,16 @@ impl H2SendStream {
 
     /// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
     /// bytes. Cancel-safe across `tokio::select!`.
-    pub(crate) async fn next_capacity(&mut self, want: usize) -> Result<Option<usize>, h2::Error> {
-        h2_next_capacity(self.inner.stream_mut(), want)
-            .await
-            .map_err(H2Error::into_inner)
+    pub(crate) async fn next_capacity(&mut self, want: usize) -> Result<Option<usize>, H2Error> {
+        h2_next_capacity(self.inner.stream_mut(), want).await
     }
 
     /// Send a DATA frame whose length fits within the capacity returned by [`next_capacity`].
-    pub(crate) fn send_data(&mut self, data: Bytes) -> Result<(), h2::Error> {
-        self.inner.stream_mut().send_data(data, false)
+    pub(crate) fn send_data(&mut self, data: Bytes) -> Result<(), H2Error> {
+        self.inner
+            .stream_mut()
+            .send_data(data, false)
+            .map_err(H2Error::from)
     }
 
     /// Stop writing after a peer reset/close while keeping `ResetOnDrop` alive until the attempt
@@ -425,7 +427,7 @@ impl Stream for H2RecvStream {
         {
             this.retire_handle.retire();
         }
-        Poll::Ready(item.map(|res| res.map_err(|err| HttpError::Transport(err.into_inner()))))
+        Poll::Ready(item.map(|res| res.map_err(HttpError::Transport)))
     }
 }
 
@@ -557,7 +559,7 @@ impl StreamingResponse {
 enum CollectBodyError {
     Timeout,
     TooLarge,
-    Transport(h2::Error),
+    Transport(H2Error),
 }
 
 async fn collect_h2_recv_body(
@@ -568,7 +570,7 @@ async fn collect_h2_recv_body(
     match with_deadline(deadline, collect_bounded(recv, limit)).await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(CollectError::TooLarge(_))) => Err(CollectBodyError::TooLarge),
-        Ok(Err(CollectError::H2(err))) => Err(CollectBodyError::Transport(err.into_inner())),
+        Ok(Err(CollectError::H2(err))) => Err(CollectBodyError::Transport(err)),
         Err(_) => Err(CollectBodyError::Timeout),
     }
 }
@@ -604,10 +606,10 @@ async fn collect_and_decompress_error_body(
         Err(CollectBodyError::Transport(err)) => {
             tracing::debug!(
                 status = status.as_u16(),
-                err = %format_h2_error(&err),
+                %err,
                 "failed reading non-2xx error body; preserving HTTP status"
             );
-            if is_dead_connection_h2_error(&err) {
+            if err.is_dead_connection() {
                 retire_handle.retire();
             }
             return Bytes::new();
@@ -1468,14 +1470,13 @@ impl Pool {
             // immediately without waiting on peer stream limits; any pending-open stall is bounded
             // by `deadline` when awaiting the response (`T7b`).
             if let Err(err) = sender.ready().await {
-                let err = err.into_inner();
                 self.inner.remove(&origin, id);
                 drop(permit);
                 if reused {
                     tracing::debug!(
                         origin = %origin,
                         connection = id.0,
-                        err = %format_h2_error(&err),
+                        %err,
                         "evicted stale pooled HTTP/2 connection; redialing"
                     );
                     continue 'checkout;
@@ -1496,8 +1497,7 @@ impl Pool {
             let (resp_fut, send_stream) = match sender.send_request(http_request, end_of_stream) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let err = err.into_inner();
-                    if is_dead_connection_h2_error(&err) {
+                    if err.is_dead_connection() {
                         self.inner.remove(&origin, id);
                     }
                     return Err(HttpError::Unsent(err));
@@ -1630,7 +1630,8 @@ where
             HttpError::Timeout
         })?
         .map_err(|err| {
-            if is_dead_connection_h2_error(&err) {
+            let err = H2Error::from(err);
+            if err.is_dead_connection() {
                 retire_handle.retire();
             }
             HttpError::Transport(err)
@@ -1708,7 +1709,7 @@ async fn execute_unary_on_stream(
                 }
                 CollectBodyError::TooLarge => HttpError::ResponseTooLarge(MAX_RESPONSE_BYTES),
                 CollectBodyError::Transport(h2_err) => {
-                    if is_dead_connection_h2_error(&h2_err) {
+                    if h2_err.is_dead_connection() {
                         retire_handle.retire();
                     }
                     HttpError::Transport(h2_err)

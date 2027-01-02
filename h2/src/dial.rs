@@ -783,7 +783,7 @@ where
     .await
 }
 
-#[cfg(all(test, any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+#[cfg(all(test, feature = "rustls-aws-lc-rs"))]
 pub(crate) mod test_certs {
     // Self-signed test root CAs (valid 2020-01-01..2099-01-01) and a server leaf certificate
     // (SAN: IP:127.0.0.1, EKU: serverAuth) signed by CA_A_CERT_DER.
@@ -892,7 +892,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     use crate::{
         format_error_chain,
         tls::{RootCerts, TlsConfig},
@@ -909,19 +909,13 @@ mod tests {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 
-    #[cfg(all(not(feature = "rustls-aws-lc-rs"), feature = "rustls-ring"))]
-    #[allow(deprecated)]
-    fn test_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
-    }
-
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     struct TestTlsPeer {
         alpn: Option<Vec<u8>>,
         server_name: Option<String>,
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     fn test_tls_server_config(
         provider: Arc<rustls::crypto::CryptoProvider>,
         alpn_protocols: Vec<Vec<u8>>,
@@ -940,7 +934,7 @@ mod tests {
         Arc::new(server_config)
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     fn spawn_test_tls_server_on(
         listener: std::net::TcpListener,
         provider: Arc<rustls::crypto::CryptoProvider>,
@@ -968,7 +962,7 @@ mod tests {
         (addr, handle)
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     fn spawn_test_tls_server(
         provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> (SocketAddr, std::thread::JoinHandle<Option<TestTlsPeer>>) {
@@ -1574,7 +1568,7 @@ mod tests {
         ));
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn dial_https_verifies_custom_root_cert_store_and_rejects_empty() {
         let provider = test_provider();
@@ -1629,7 +1623,7 @@ mod tests {
         let _ = server.join().unwrap();
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn dial_https_alpn_h2_rejects_non_h2_servers_and_supports_ipv6_and_custom_streams() {
         let provider = test_provider();
@@ -1730,7 +1724,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn dial_https_sends_dns_name_as_sni_and_verifies_hostname() {
         let provider = test_provider();
@@ -1773,7 +1767,7 @@ mod tests {
         let _ = server.join().unwrap();
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn dial_https_races_tls_and_enforces_attempt_tls_timeout() {
         let provider = test_provider();
@@ -1850,7 +1844,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn tls_addrs_prefers_deeper_tls_and_alpn_errors_over_tcp_refusal() {
         let provider = test_provider();

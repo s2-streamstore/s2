@@ -182,19 +182,17 @@ parsing a disabled algorithm with [`FromStr`](std::str::FromStr) returns
 For TLS, default features enable `rustls-aws-lc-rs` and `rustls-native-roots` (using the host OS
 trust store). Optional TLS features:
 
-* `rustls-ring`: use `ring` instead of `aws-lc-rs`
-  (`default-features = false, features = ["rustls-ring", "rustls-native-roots"]`).
 * `rustls-webpki-roots`: bundle Mozilla's root CA certificates (`webpki-roots`) for minimal
   containers (such as `FROM scratch` or distroless) without system CA bundles. When both
   `rustls-native-roots` and `rustls-webpki-roots` are enabled, the SDK tries native roots first and
   falls back to `webpki-roots` if no native roots are available.
 * Provider resolution order for HTTPS endpoints:
   1. An explicit provider set on [`TlsConfig`](types::TlsConfig) via [`S2Config::with_tls`]
-     ([`with_crypto_provider`](types::TlsConfig::with_crypto_provider),
-     `with_aws_lc_rs_crypto_provider`, or `with_ring_crypto_provider`).
+     ([`with_crypto_provider`](types::TlsConfig::with_crypto_provider) or
+     `with_aws_lc_rs_crypto_provider`).
   2. Rustls's process-global default installed via [`CryptoProvider::install_default`](types::CryptoProvider::install_default) (for
      example, a FIPS-validated provider).
-  3. Compile-time feature fallback (`rustls-aws-lc-rs`, then `rustls-ring`).
+  3. Compile-time feature fallback (`rustls-aws-lc-rs`).
 
   Plaintext `http://` endpoints do not require a TLS provider. When building with
   `default-features = false`, enable at least one root-store feature (`rustls-native-roots` or
