@@ -1,6 +1,7 @@
 //! HTTP/2 stream send/receive helpers and RFC 9113 header sanitization.
 
 use std::{
+    fmt,
     future::Future,
     pin::{Pin, pin},
     task::{Context, Poll, ready},
@@ -63,7 +64,7 @@ pub fn strip_connection_headers(headers: &mut HeaderMap) {
 }
 
 /// Wait for at least 1 byte of HTTP/2 stream+connection send capacity, reserving up to `want`
-/// bytes. Cancel-safe across `tokio::select!`.
+/// bytes (clamped to `u32::MAX`). Cancel-safe across `tokio::select!`.
 ///
 /// # Panics
 ///
@@ -73,6 +74,8 @@ pub async fn next_capacity(
     want: usize,
 ) -> Result<Option<usize>, H2Error> {
     assert!(want > 0, "next_capacity requires want > 0");
+    // `h2` truncates `reserve_capacity(usize)` to `u32`; clamp so values >= 2^32 never become 0.
+    let want = want.min(u32::MAX as usize);
     loop {
         let cap = send.capacity();
         if cap > 0 {
@@ -100,69 +103,114 @@ pub async fn next_capacity(
 }
 
 /// Wrapper around [`h2::SendStream<Bytes>`] that explicitly sends `RST_STREAM(CANCEL)` on drop
-/// when the stream is not yet completely closed and flushed.
+/// while armed, clearing any outbound `DATA` frames still buffered in `h2`.
 ///
 /// # Lifecycle
 ///
 /// - Only wrap a [`h2::SendStream`] opened with `end_of_stream = false`.
 /// - Hold `ResetOnDrop` until the response body ([`h2::RecvStream`]) has been completely read (or
-///   until you intentionally want to abort the stream). Dropping `ResetOnDrop` while the receive
-///   half is still open sends `RST_STREAM(CANCEL)` and aborts unread response data.
+///   until you intentionally want to abort the stream). Dropping an armed `ResetOnDrop` while the
+///   receive half is still open sends `RST_STREAM(CANCEL)` and aborts unread response data.
+/// - Once both upload and response have completed cleanly (i.e. `END_STREAM` sent and response body
+///   fully consumed), call [`disarm`](Self::disarm) before dropping. Calling `send_reset(CANCEL)`
+///   unconditionally in `h2 0.4.21` transitions local stream state and retains a reset-stream
+///   tracking entry for `reset_stream_duration` even when no wire frame is needed.
 #[derive(Debug)]
-pub struct ResetOnDrop(h2::SendStream<Bytes>);
+pub struct ResetOnDrop {
+    inner: h2::SendStream<Bytes>,
+    armed: bool,
+}
 
 impl ResetOnDrop {
     /// Wrap an open [`h2::SendStream<Bytes>`] (`end_of_stream = false`).
     pub fn new(stream: h2::SendStream<Bytes>) -> Self {
-        Self(stream)
+        Self {
+            inner: stream,
+            armed: true,
+        }
     }
 
     /// Mutably borrow the underlying [`h2::SendStream<Bytes>`].
     pub fn stream_mut(&mut self) -> &mut h2::SendStream<Bytes> {
-        &mut self.0
+        &mut self.inner
+    }
+
+    /// Disarm the drop reset after both request upload and response consumption have finished
+    /// cleanly so dropping `self` does not record a spurious reset stream in `h2`.
+    pub fn disarm(&mut self) {
+        self.armed = false;
     }
 
     /// Half-close the request stream with an empty `END_STREAM` frame, releasing unused reserved
-    /// capacity while keeping `ResetOnDrop` armed until drop so any still-queued outbound `DATA`
-    /// is cleared if the stream is abandoned early.
+    /// capacity while keeping `ResetOnDrop` armed until drop (or [`disarm`](Self::disarm)) so any
+    /// still-queued outbound `DATA` is cleared if the stream is abandoned early.
     pub fn close_gracefully(&mut self) {
-        self.0.reserve_capacity(0);
-        let _ = self.0.send_data(Bytes::new(), true);
+        self.inner.reserve_capacity(0);
+        let _ = self.inner.send_data(Bytes::new(), true);
     }
 }
 
 impl Drop for ResetOnDrop {
     fn drop(&mut self) {
-        // In `h2 0.4.21`, dropping `SendStream` skips implicit reset once `state.is_closed()`,
-        // even if outbound `DATA` frames are still buffered in `Prioritize`; explicit
-        // `send_reset(CANCEL)` clears queued frames whenever the send queue is non-empty and is a
-        // no-op once both directions are closed and flushed.
-        self.0.send_reset(h2::Reason::CANCEL);
+        if self.armed {
+            // In `h2 0.4.21`, dropping `SendStream` skips implicit reset once `state.is_closed()`,
+            // even if outbound `DATA` frames are still buffered in `Prioritize`; explicit
+            // `send_reset(CANCEL)` clears queued frames when the stream is abandoned early.
+            self.inner.send_reset(h2::Reason::CANCEL);
+        }
     }
 }
 
 /// State for uploading a fixed [`Bytes`] request body over an [`h2::SendStream<Bytes>`] with
 /// flow control, typically raced concurrently against awaiting the response.
-#[derive(Debug)]
 pub struct UploadBody {
     remaining: Bytes,
+    chunk_size: usize,
     stopped: bool,
     body_sent: bool,
     record_timing: bool,
     first_sent_at: Option<Instant>,
 }
 
+impl fmt::Debug for UploadBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadBody")
+            .field("remaining_len", &self.remaining.len())
+            .field("chunk_size", &self.chunk_size)
+            .field("stopped", &self.stopped)
+            .field("body_sent", &self.body_sent)
+            .field("record_timing", &self.record_timing)
+            .field("first_sent_at", &self.first_sent_at)
+            .finish()
+    }
+}
+
 impl UploadBody {
-    /// Create a new upload state for `body` (send-timestamp recording disabled by default).
+    /// Create a new upload state for `body` using [`DEFAULT_SEND_CHUNK_BYTES`] chunks and
+    /// send-timestamp recording disabled by default.
     pub fn new(body: Bytes) -> Self {
         let empty = body.is_empty();
         Self {
             remaining: body,
+            chunk_size: DEFAULT_SEND_CHUNK_BYTES,
             stopped: empty,
             body_sent: empty,
             record_timing: false,
             first_sent_at: None,
         }
+    }
+
+    /// Set the maximum `DATA` chunk size handed to `h2` per flow-control reservation (default:
+    /// [`DEFAULT_SEND_CHUNK_BYTES`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is `0`.
+    #[must_use]
+    pub fn with_chunk_size(mut self, bytes: usize) -> Self {
+        assert!(bytes > 0, "upload chunk size must be positive");
+        self.chunk_size = bytes;
+        self
     }
 
     /// Enable or disable capturing [`first_sent_at`](Self::first_sent_at) immediately before
@@ -194,15 +242,15 @@ impl UploadBody {
     /// Pump remaining bytes into `send` until complete or the stream closes/errors.
     ///
     /// Returns `true` if every byte was handed to `h2`, or `false` if `send` closed or returned
-    /// an error before completion (the corresponding `ResponseFuture` or `RecvStream` carries the
-    /// authoritative HTTP/2 error). Once an upload fails, subsequent calls continue returning
-    /// `false` and [`is_complete`](Self::is_complete) remains `false`.
+    /// an error before completion (the corresponding [`ResponseFuture`](crate::conn::ResponseFuture)
+    /// or `RecvStream` carries the authoritative HTTP/2 error). Once an upload fails, subsequent
+    /// calls continue returning `false` and [`is_complete`](Self::is_complete) remains `false`.
     pub async fn drive(&mut self, send: &mut h2::SendStream<Bytes>) -> bool {
         if self.stopped {
             return self.is_complete();
         }
         while !self.remaining.is_empty() {
-            let want = self.remaining.len().min(DEFAULT_SEND_CHUNK_BYTES);
+            let want = self.remaining.len().min(self.chunk_size);
             let Ok(Some(cap)) = next_capacity(send, want).await else {
                 self.stopped = true;
                 return false;
@@ -308,23 +356,19 @@ impl RecvDataStream {
             None => first.unwrap_or_default(),
         })
     }
-
-    /// Unwrap the underlying [`h2::RecvStream`] (for example, to read HTTP/2 trailers).
-    pub fn into_inner(self) -> h2::RecvStream {
-        self.0
-    }
 }
 
 impl Stream for RecvDataStream {
     type Item = Result<Bytes, H2Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let recv = &mut self.get_mut().0;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            match ready!(recv.poll_data(cx)) {
-                Some(Ok(chunk)) if chunk.is_empty() => continue,
+            match ready!(self.0.poll_data(cx)) {
                 Some(Ok(chunk)) => {
-                    let _ = recv.flow_control().release_capacity(chunk.len());
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let _ = self.0.flow_control().release_capacity(chunk.len());
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 Some(Err(err)) => return Poll::Ready(Some(Err(H2Error::from(err)))),
@@ -336,13 +380,20 @@ impl Stream for RecvDataStream {
 
 /// Error returned by [`collect_bounded`] and [`RecvDataStream::collect_bounded`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CollectError {
     /// Response body exceeded the configured byte limit.
     #[error("response body exceeded {0} byte limit")]
     TooLarge(usize),
     /// Underlying HTTP/2 stream error while reading the body (with `GOAWAY` debug data redacted).
     #[error("{0}")]
-    H2(#[from] H2Error),
+    H2(H2Error),
+}
+
+impl From<H2Error> for CollectError {
+    fn from(err: H2Error) -> Self {
+        Self::H2(err)
+    }
 }
 
 /// Collect an HTTP/2 response stream up to `limit` bytes, returning single-frame bodies zero-copy
@@ -419,47 +470,166 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[tokio::test]
-    async fn reset_on_drop_cancels_unfinished_stream_and_close_gracefully_sends_end_stream() {
+    async fn next_capacity_clamps_want_above_u32_max() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (drop_result_tx, drop_result_rx) = tokio::sync::oneshot::channel();
-        let (graceful_result_tx, graceful_result_rx) = tokio::sync::oneshot::channel();
-
+        let (exhausted_tx, exhausted_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut h2 = h2::server::Builder::new()
+                .initial_window_size(16)
                 .handshake::<_, Bytes>(server_io)
                 .await
                 .unwrap();
-            let mut drop_tx = Some(drop_result_tx);
-            let mut graceful_tx = Some(graceful_result_tx);
+            let mut exhausted_rx = Some(exhausted_rx);
             let mut tasks = Vec::new();
             while let Some(Ok((req, mut respond))) = h2.accept().await {
-                if req.uri().path() == "/drop-reset" {
-                    let tx = drop_tx.take().unwrap();
-                    tasks.push(tokio::spawn(async move {
-                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
-                        let _send = respond.send_response(resp, true).unwrap();
-                        let mut recv = req.into_body();
-                        let err = loop {
-                            match recv.data().await {
-                                Some(Ok(_)) => {}
-                                Some(Err(err)) => break Some(err.reason()),
-                                None => break None,
-                            }
-                        };
-                        let _ = tx.send(err);
-                    }));
+                let rx = exhausted_rx.take().unwrap();
+                tasks.push(tokio::spawn(async move {
+                    let mut recv = req.into_body();
+                    let first = recv.data().await.unwrap().unwrap();
+                    assert_eq!(first.len(), 16);
+                    // Wait until client is parked inside `next_capacity(..., 1 << 32)`, then
+                    // release the 16-byte window.
+                    rx.await.unwrap();
+                    recv.flow_control().release_capacity(16).unwrap();
+                    let second = recv.data().await.unwrap().unwrap();
+                    assert_eq!(second.as_ref(), b"ok");
+                    assert!(recv.data().await.is_none());
+                    respond
+                        .send_response(
+                            Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+        // Wait for the server's initial SETTINGS (`initial_window_size = 16`) before opening the
+        // stream so flow control starts at 16 bytes rather than the 65_535-byte default.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !sender.peer_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        sender.ready().await.unwrap();
+        let (resp_fut, mut send) = sender
+            .send_request(
+                Request::post("http://localhost/clamp").body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+        // Exhaust the 16-byte initial stream window so `next_capacity` must actually reserve and
+        // wait via `poll_capacity`.
+        assert_eq!(next_capacity(&mut send, 16).await.unwrap(), Some(16));
+        send.send_data(Bytes::from_static(&[b'a'; 16]), false)
+            .unwrap();
+        assert_eq!(send.capacity(), 0);
+        let _ = exhausted_tx.send(());
+
+        // `1usize << 32` would truncate to 0 if cast directly to `u32`, hanging forever.
+        let cap = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            next_capacity(&mut send, 1usize << 32),
+        )
+        .await
+        .expect("next_capacity must clamp want > u32::MAX instead of hanging")
+        .unwrap()
+        .unwrap();
+        assert_eq!(cap, 16);
+        send.send_data(Bytes::from_static(b"ok"), true).unwrap();
+        drop(send);
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            collect_bounded(resp.into_body(), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(sender);
+        let _ = conn_task.await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_on_drop_clears_queued_data_after_end_stream_and_disarm_preserves_delivery() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
+        let (disarmed_tx, disarmed_rx) = tokio::sync::oneshot::channel();
+        let (armed_dropped_tx, armed_dropped_rx) = tokio::sync::oneshot::channel();
+        let (disarmed_dropped_tx, disarmed_dropped_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .initial_window_size(16_384)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut armed_tx = Some(armed_tx);
+            let mut disarmed_tx = Some(disarmed_tx);
+            let mut armed_dropped_rx = Some(armed_dropped_rx);
+            let mut disarmed_dropped_rx = Some(disarmed_dropped_rx);
+            let mut tasks = Vec::new();
+            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                let is_armed = req.uri().path() == "/armed";
+                let tx = if is_armed {
+                    armed_tx.take().unwrap()
                 } else {
-                    let tx = graceful_tx.take().unwrap();
-                    tasks.push(tokio::spawn(async move {
-                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
-                        let _send = respond.send_response(resp, true).unwrap();
-                        let outcome = collect_bounded(req.into_body(), 1024)
-                            .await
-                            .map(|body| body.is_empty());
-                        let _ = tx.send(outcome);
-                    }));
-                }
+                    disarmed_tx.take().unwrap()
+                };
+                let dropped_rx = if is_armed {
+                    armed_dropped_rx.take().unwrap()
+                } else {
+                    disarmed_dropped_rx.take().unwrap()
+                };
+                tasks.push(tokio::spawn(async move {
+                    let mut recv = req.into_body();
+                    // Read the first window's worth without releasing flow control so the rest of
+                    // the 60 KiB upload stays queued in the client's `h2` send buffer after
+                    // `send_data(..., true)`.
+                    let mut total = 0usize;
+                    while total < 16_384 {
+                        match recv.data().await {
+                            Some(Ok(chunk)) => total += chunk.len(),
+                            other => panic!("unexpected initial read: {other:?}"),
+                        }
+                    }
+                    respond
+                        .send_response(
+                            Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                    // Wait until client has dropped `ResetOnDrop`, then release window capacity.
+                    dropped_rx.await.unwrap();
+                    let _ = recv.flow_control().release_capacity(16_384);
+                    let mut reset_reason = None;
+                    while let Some(res) = recv.data().await {
+                        match res {
+                            Ok(chunk) => {
+                                total += chunk.len();
+                                let _ = recv.flow_control().release_capacity(chunk.len());
+                            }
+                            Err(err) => {
+                                reset_reason = err.reason();
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx.send((total, reset_reason));
+                }));
             }
             for task in tasks {
                 task.await.unwrap();
@@ -471,17 +641,21 @@ mod tests {
             .unwrap();
         let conn_task = tokio::spawn(conn);
 
-        // 1. Dropping `ResetOnDrop` on an unfinished stream sends `RST_STREAM(CANCEL)`.
+        let payload = Bytes::from(vec![b'q'; 60_000]);
+
+        // 1. Armed `ResetOnDrop`: after `send_data(..., true)` buffers all 60 KiB (with only 16 KiB
+        //    sent on the wire), dropping the armed guard sends `RST_STREAM(CANCEL)` and clears the
+        //    remaining buffered `DATA` frames instead of draining all 60 KiB.
         sender.ready().await.unwrap();
-        let (resp_fut, send_stream) = sender
+        let (resp_fut, mut raw_send) = sender
             .send_request(
-                Request::post("http://localhost/drop-reset")
-                    .body(())
-                    .unwrap(),
+                Request::post("http://localhost/armed").body(()).unwrap(),
                 false,
             )
             .unwrap();
-        let send_stream = ResetOnDrop::new(send_stream);
+        raw_send.reserve_capacity(payload.len());
+        raw_send.send_data(payload.clone(), true).unwrap();
+        let guard = ResetOnDrop::new(raw_send);
         let resp = resp_fut.await.unwrap();
         assert!(
             collect_bounded(resp.into_body(), 0)
@@ -489,14 +663,83 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        drop(send_stream);
+        drop(guard);
+        let _ = armed_dropped_tx.send(());
+        let (armed_bytes, armed_reset) = armed_rx.await.unwrap();
+        assert_eq!(armed_bytes, 16_384);
         assert_eq!(
-            drop_result_rx.await.unwrap(),
-            Some(Some(h2::Reason::CANCEL)),
-            "dropping ResetOnDrop on an unfinished stream must send RST_STREAM(CANCEL)"
+            armed_reset,
+            Some(h2::Reason::CANCEL),
+            "armed ResetOnDrop must cancel queued DATA frames after END_STREAM"
         );
 
-        // 2. `close_gracefully` sends an empty `END_STREAM` frame so the server observes EOF.
+        // 2. Disarmed `ResetOnDrop`: calling `disarm()` skips the drop reset so all 60 KiB deliver
+        //    cleanly to EOF.
+        sender.ready().await.unwrap();
+        let (resp_fut, mut raw_send) = sender
+            .send_request(
+                Request::post("http://localhost/disarmed").body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+        raw_send.reserve_capacity(payload.len());
+        raw_send.send_data(payload, true).unwrap();
+        let mut guard = ResetOnDrop::new(raw_send);
+        let resp = resp_fut.await.unwrap();
+        assert!(
+            collect_bounded(resp.into_body(), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        guard.disarm();
+        drop(guard);
+        let _ = disarmed_dropped_tx.send(());
+        let (disarmed_bytes, disarmed_reset) = disarmed_rx.await.unwrap();
+        assert_eq!(disarmed_bytes, 60_000);
+        assert_eq!(
+            disarmed_reset, None,
+            "disarmed ResetOnDrop must not reset cleanly finished streams"
+        );
+
+        drop(sender);
+        let _ = conn_task.await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_gracefully_delivers_clean_end_stream() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut graceful_tx = Some(graceful_tx);
+            let mut tasks = Vec::new();
+            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                let tx = graceful_tx.take().unwrap();
+                tasks.push(tokio::spawn(async move {
+                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    let _send = respond.send_response(resp, true).unwrap();
+                    let outcome = collect_bounded(req.into_body(), 1024)
+                        .await
+                        .map(|body| body.is_empty());
+                    let _ = tx.send(outcome);
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
         sender.ready().await.unwrap();
         let (resp_fut, send_stream) = sender
             .send_request(
@@ -508,7 +751,7 @@ mod tests {
         let resp = resp_fut.await.unwrap();
         send_stream.close_gracefully();
         assert!(
-            graceful_result_rx.await.unwrap().unwrap(),
+            graceful_rx.await.unwrap().unwrap(),
             "close_gracefully must deliver clean END_STREAM to peer"
         );
         assert!(
@@ -517,6 +760,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        send_stream.disarm();
         drop(send_stream);
 
         drop(sender);
@@ -524,8 +768,22 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[test]
+    #[should_panic(expected = "upload chunk size must be positive")]
+    fn upload_body_rejects_zero_chunk_size() {
+        let _ = UploadBody::new(Bytes::from_static(b"abc")).with_chunk_size(0);
+    }
+
+    #[test]
+    fn upload_body_debug_omits_payload_bytes() {
+        let upload = UploadBody::new(Bytes::from_static(b"top-secret-body-bytes"));
+        let dbg = format!("{upload:?}");
+        assert!(!dbg.contains("top-secret-body-bytes"), "got: {dbg}");
+        assert!(dbg.contains("remaining_len: 21"), "got: {dbg}");
+    }
+
     #[tokio::test]
-    async fn upload_body_handles_full_upload_timing_opt_in_and_early_rejection() {
+    async fn upload_body_early_rejection_unblocks_stalled_upload() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
         let server = tokio::spawn(async move {
@@ -533,40 +791,23 @@ mod tests {
             // client races the upload against reading the response.
             let mut h2 = h2::server::Builder::new()
                 .initial_window_size(1024)
-                .handshake(server_io)
+                .handshake::<_, Bytes>(server_io)
                 .await
                 .unwrap();
             let mut tasks = Vec::new();
             while let Some(Ok((req, mut respond))) = h2.accept().await {
                 tasks.push(tokio::spawn(async move {
-                    match req.uri().path() {
-                        "/reject" => {
-                            let resp = Response::builder()
-                                .status(StatusCode::CONFLICT)
-                                .body(())
-                                .unwrap();
-                            let mut send = respond.send_response(resp, false).unwrap();
-                            send.send_data(Bytes::from_static(b"already-exists"), true)
-                                .unwrap();
-                            let mut recv = req.into_body();
-                            while let Some(res) = recv.data().await {
-                                if res.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        "/reset" => {
-                            respond.send_reset(h2::Reason::CANCEL);
-                        }
-                        _ => {
-                            let received =
-                                collect_bounded(req.into_body(), 256 * 1024).await.unwrap();
-                            assert_eq!(received.len(), 64 * 1024);
-                            let resp = Response::builder()
-                                .status(StatusCode::CREATED)
-                                .body(())
-                                .unwrap();
-                            respond.send_response(resp, true).unwrap();
+                    let resp = Response::builder()
+                        .status(StatusCode::CONFLICT)
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(Bytes::from_static(b"already-exists"), true)
+                        .unwrap();
+                    let mut recv = req.into_body();
+                    while let Some(res) = recv.data().await {
+                        if res.is_err() {
+                            break;
                         }
                     }
                 }));
@@ -581,7 +822,6 @@ mod tests {
             .unwrap();
         let conn_task = tokio::spawn(conn);
 
-        // 1. Early 409 rejection arrives while the 256 KiB upload is blocked on a 1 KiB window.
         sender.ready().await.unwrap();
         let payload = Bytes::from(vec![b'x'; 256 * 1024]);
         let req = Request::builder()
@@ -605,16 +845,72 @@ mod tests {
         assert_eq!(body.as_ref(), b"already-exists");
         drop(send_stream);
 
-        // 2. Full upload with default timing leaves `first_sent_at` as `None`.
+        drop(sender);
+        let _ = conn_task.await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_body_supports_timing_opt_in_and_custom_chunk_size() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (max_chunk_tx, max_chunk_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .max_frame_size(64 * 1024)
+                .initial_window_size(256 * 1024)
+                .initial_connection_window_size(256 * 1024)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut max_chunk_tx = Some(max_chunk_tx);
+            let mut tasks = Vec::new();
+            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                let is_large = req.uri().path() == "/large-chunk";
+                let tx = is_large.then(|| max_chunk_tx.take().unwrap());
+                tasks.push(tokio::spawn(async move {
+                    let mut recv = req.into_body();
+                    let mut total = 0usize;
+                    let mut max_chunk = 0usize;
+                    while let Some(chunk) = recv.data().await {
+                        let chunk = chunk.unwrap();
+                        max_chunk = max_chunk.max(chunk.len());
+                        total += chunk.len();
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
+                    assert_eq!(total, 64 * 1024);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(max_chunk);
+                    }
+                    respond
+                        .send_response(
+                            Response::builder()
+                                .status(StatusCode::CREATED)
+                                .body(())
+                                .unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+
+        let cfg = ConnectionConfig::new().with_max_frame_size(64 * 1024);
+        let (mut sender, conn) = handshake(client_io, &cfg).await.unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        // 1. Default timing leaves `first_sent_at` as `None`.
         sender.ready().await.unwrap();
         let payload = Bytes::from(vec![b'y'; 64 * 1024]);
-        let req = Request::builder()
-            .method(Method::PUT)
-            .uri("http://localhost/accept")
-            .header(http::header::CONTENT_LENGTH, payload.len())
-            .body(())
+        let (resp_fut, send_stream) = sender
+            .send_request(
+                Request::put("http://localhost/default").body(()).unwrap(),
+                false,
+            )
             .unwrap();
-        let (resp_fut, send_stream) = sender.send_request(req, false).unwrap();
         let mut send_stream = ResetOnDrop::new(send_stream);
         let mut upload = UploadBody::new(payload);
         let resp = upload
@@ -631,20 +927,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        send_stream.disarm();
         drop(send_stream);
 
-        // 3. Full upload with `.with_timing(true)` records `first_sent_at`.
+        // 2. `.with_timing(true)` records `first_sent_at`, and `.with_chunk_size(64 KiB)` sends
+        //    chunks larger than `DEFAULT_SEND_CHUNK_BYTES` once peer settings raise frame size.
         sender.ready().await.unwrap();
         let payload = Bytes::from(vec![b'z'; 64 * 1024]);
-        let req = Request::builder()
-            .method(Method::PUT)
-            .uri("http://localhost/accept")
-            .header(http::header::CONTENT_LENGTH, payload.len())
-            .body(())
+        let (resp_fut, send_stream) = sender
+            .send_request(
+                Request::put("http://localhost/large-chunk")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
             .unwrap();
-        let (resp_fut, send_stream) = sender.send_request(req, false).unwrap();
         let mut send_stream = ResetOnDrop::new(send_stream);
-        let mut upload = UploadBody::new(payload).with_timing(true);
+        let mut upload = UploadBody::new(payload)
+            .with_timing(true)
+            .with_chunk_size(64 * 1024);
         let resp = upload
             .drive_concurrently(send_stream.stream_mut(), resp_fut)
             .await
@@ -658,9 +959,48 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        send_stream.disarm();
         drop(send_stream);
 
-        // 4. Direct `drive` returns `false` on peer reset and leaves `is_complete() == false`.
+        assert!(
+            max_chunk_rx.await.unwrap() > DEFAULT_SEND_CHUNK_BYTES,
+            "with_chunk_size(64 KiB) must send frames larger than DEFAULT_SEND_CHUNK_BYTES"
+        );
+
+        drop(sender);
+        let _ = conn_task.await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_body_failure_stays_incomplete_across_redrives() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .initial_window_size(1024)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                if req.uri().path() == "/reset" {
+                    respond.send_reset(h2::Reason::CANCEL);
+                } else {
+                    respond
+                        .send_response(
+                            Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        // Peer reset stops upload and keeps `is_complete() == false` across repeated drives.
         sender.ready().await.unwrap();
         let (resp_fut, mut send_stream) = sender
             .send_request(
@@ -675,12 +1015,11 @@ mod tests {
         assert!(resp_fut.await.is_err());
         drop(send_stream);
 
-        // 5. Failed single-chunk upload on a closed send half must keep `is_complete()` and
-        //    `body_sent()` false and prevent a second `drive()` from falsely reporting success.
+        // Single-chunk failure on an already-closed send half keeps `body_sent()` false too.
         sender.ready().await.unwrap();
         let (resp_fut, mut send_stream) = sender
             .send_request(
-                Request::put("http://localhost/reject").body(()).unwrap(),
+                Request::put("http://localhost/closed").body(()).unwrap(),
                 false,
             )
             .unwrap();
@@ -699,7 +1038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_bounded_releases_flow_control_enforces_limits_and_redacts_goaway() {
+    async fn collect_bounded_releases_flow_control_and_enforces_limits() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let payload_len = 256 * 1024;
         let expected = Bytes::from(vec![0xAB; payload_len]);
@@ -728,7 +1067,8 @@ mod tests {
                                 let mut send = respond.send_response(resp, false).unwrap();
                                 send.send_data(Bytes::from_static(b"abcd"), false).unwrap();
                                 send.send_data(Bytes::new(), false).unwrap();
-                                send.send_data(Bytes::from_static(b"efgh"), true).unwrap();
+                                send.send_data(Bytes::from_static(b"efgh"), false).unwrap();
+                                send.send_data(Bytes::new(), true).unwrap();
                             }
                             _ => {
                                 let mut send = respond.send_response(resp, false).unwrap();
@@ -796,8 +1136,7 @@ mod tests {
             }
         }
 
-        // RecvDataStream skips empty intermediate DATA frames directly as well as in
-        // collect_bounded.
+        // RecvDataStream skips both intermediate and terminal empty DATA frames.
         sender.ready().await.unwrap();
         let (resp_fut, _) = sender
             .send_request(
@@ -815,9 +1154,11 @@ mod tests {
             b"efgh"
         );
         assert!(recv_stream.next_data().await.is_none());
+        assert!(recv_stream.is_end_stream());
         drop(recv_stream);
 
-        // Multi-frame with empty intermediate frame: exact limit succeeds; 1 byte under fails.
+        // Multi-frame with empty intermediate/terminal frames: exact limit succeeds; 1 byte under
+        // fails.
         for (limit, should_succeed) in [(8, true), (7, false)] {
             sender.ready().await.unwrap();
             let (resp_fut, _) = sender
@@ -837,9 +1178,10 @@ mod tests {
         drop(sender);
         let _ = conn_task.await;
         server.await.unwrap();
+    }
 
-        // CollectError::H2 redacts peer GOAWAY debug data in Display, Debug, and
-        // format_error_chain.
+    #[tokio::test]
+    async fn collect_error_redacts_goaway_and_does_not_duplicate_chain() {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
         let secret = b"secret-collect-goaway-data";
         let goaway_server = tokio::spawn(async move {
@@ -880,6 +1222,7 @@ mod tests {
                 Err(err) => break err,
             }
         };
+        let expected_msg = h2_err.to_string();
         let collect_err = CollectError::from(h2_err);
         assert!(
             !collect_err
@@ -887,7 +1230,7 @@ mod tests {
                 .contains("secret-collect-goaway-data")
         );
         assert!(!format!("{collect_err:?}").contains("secret-collect-goaway-data"));
-        assert!(!format_error_chain(&collect_err).contains("secret-collect-goaway-data"));
+        assert_eq!(format_error_chain(&collect_err), expected_msg);
         let _ = conn_task.await;
         goaway_server.await.unwrap();
     }

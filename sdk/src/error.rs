@@ -1955,8 +1955,9 @@ pub(crate) fn classify_http_error<E: TransportError>(
         transport::HttpError::Transport(h2_err) => {
             let detail = h2_err.to_string();
             let inner = h2_err.as_inner();
-            let refused =
-                inner.is_reset() && inner.reason() == Some(s2_h2::h2::Reason::REFUSED_STREAM);
+            let refused = inner.is_reset()
+                && inner.is_remote()
+                && inner.reason() == Some(s2_h2::h2::Reason::REFUSED_STREAM);
             ConnectionLostError::new_with_context(detail, context)
                 .with_no_side_effects(refused)
                 .into()
@@ -1982,6 +1983,9 @@ pub(crate) fn classify_http_error<E: TransportError>(
             context,
         )
         .into(),
+        transport::HttpError::Protocol(message) => {
+            ProtocolError::new_with_context(message, context).into()
+        }
         transport::HttpError::ResponseDecode(error) => ProtocolError::new_with_context(
             format!(
                 "response decode: invalid JSON payload ({:?} at line {} column {})",

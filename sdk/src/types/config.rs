@@ -1252,9 +1252,9 @@ impl fmt::Debug for RootCerts {
     }
 }
 
-/// TLS settings for HTTPS connections made by [`S2`](crate::S2).
+/// TLS 1.3 settings for HTTPS connections made by [`S2`](crate::S2).
 ///
-/// Defaults to verified TLS using the crate's enabled root-store and crypto-provider features
+/// Defaults to verified TLS 1.3 using the crate's enabled root-store and crypto-provider features
 /// (`rustls-native-roots` and `rustls-aws-lc-rs` by default). Plaintext `http://` endpoints do not
 /// initialize TLS.
 #[derive(Clone, Default)]

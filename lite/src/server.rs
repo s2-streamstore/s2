@@ -123,16 +123,16 @@ impl TimeoutConfig {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct TlsConfig {
-    /// Use a self-signed certificate for TLS
+    /// Use a self-signed certificate for TLS 1.3
     #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
     pub tls_self: bool,
 
-    /// Path to the TLS certificate file (e.g., cert.pem)
+    /// Path to the TLS 1.3 certificate file (e.g., cert.pem)
     /// Must be used together with --tls-key
     #[arg(long, requires = "tls_key")]
     pub tls_cert: Option<PathBuf>,
 
-    /// Path to the private key file (e.g., key.pem)
+    /// Path to the TLS 1.3 private key file (e.g., key.pem)
     /// Must be used together with --tls-cert
     #[arg(long, requires = "tls_cert")]
     pub tls_key: Option<PathBuf>,

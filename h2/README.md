@@ -1,13 +1,13 @@
 # `s2-h2`
 
-Direct HTTP/2 client connection and TCP/TLS dialer primitives built on [`h2`](https://crates.io/crates/h2) and [`tokio-rustls`](https://crates.io/crates/tokio-rustls), designed to sit beneath custom HTTP/2 connection pools.
+Direct HTTP/2 client connection and TCP/TLS 1.3 dialer primitives built on [`h2`](https://crates.io/crates/h2) and [`tokio-rustls`](https://crates.io/crates/tokio-rustls), designed to sit beneath custom HTTP/2 connection pools.
 
 ## Modules
 
 - `tls`: TLS 1.3 `rustls::ClientConfig` builder with `h2` ALPN, crypto provider resolution, and root-store selection.
-- `dial`: RFC 8305 Happy Eyeballs TCP and TLS (`h2` ALPN) dialer with optional DNS/TCP/TLS timeouts, single-address fast paths (`tcp_addr` / `tls_addr`), bracketed IPv6 support, and optional TCP socket tuning (`TCP_NODELAY`, keep-alive, Linux `TCP_USER_TIMEOUT`).
-- `conn`: Single HTTP/2 connection handshake returning a `Sender` (with synchronous `is_closed()` / `close_error()` including graceful `GOAWAY` drain detection) and `Connection` driver with wire-read-tracked `PING` keep-alive, peer `SETTINGS` ACK detection (`peer_ready()`), `h2::Error` classification, and `GOAWAY`-redacted `H2Error` / `ConnectionError`.
-- `stream`: Flow-controlled unary request uploads (`UploadBody` + `ResetOnDrop`), auto-capacity-releasing receive streams (`RecvDataStream`, skipping empty `DATA` frames), bounded body collection (`collect_bounded`), and RFC 9113 connection-header stripping.
+- `dial`: RFC 8305 Happy Eyeballs TCP and TLS (`h2` ALPN) dialer with bounded DNS resolution (canceling queued lookups on drop), optional per-attempt TCP/TLS timeouts, single-address fast paths, and TCP socket tuning.
+- `conn`: Single HTTP/2 connection handshake returning a `Sender` and `Connection` driver with wire-read-tracked `PING` keep-alive, peer `SETTINGS` ACK detection, error classification, and `GOAWAY`-redacted errors.
+- `stream`: Flow-controlled request uploads (`UploadBody` + `ResetOnDrop`), auto-capacity-releasing receive streams (`RecvDataStream`), bounded collection (`collect_bounded`), and RFC 9113 connection-header stripping.
 
 ## Features
 

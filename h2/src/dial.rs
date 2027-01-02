@@ -21,11 +21,12 @@ use tokio::{
 };
 pub use tokio_rustls::{TlsConnector, client::TlsStream};
 
-use crate::{deadline_after, tls::H2_ALPN};
+use crate::{deadline_after, format_error_chain, tls::H2_ALPN};
 
 /// RFC 8305 §5 default Connection Attempt Delay between staggered address attempts.
 pub const DEFAULT_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
-/// RFC 8305 §5 default minimum Connection Attempt Delay floor.
+/// RFC 8305 §5 absolute minimum Connection Attempt Delay floor (the RFC recommends 100 ms as a
+/// conservative default minimum and forbids values below 10 ms).
 pub const DEFAULT_MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 /// Default maximum concurrent in-flight connection attempts; remaining candidates stay queued so
 /// reachable addresses beyond the concurrency cap are never dropped.
@@ -34,14 +35,10 @@ pub const DEFAULT_MAX_CONCURRENT_CONNECTS: usize = 32;
 /// TCP keep-alive socket options applied via `socket2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-#[non_exhaustive]
 pub struct TcpKeepalive {
-    /// Idle duration before the first keep-alive probe is sent.
-    pub time: Duration,
-    /// Interval between subsequent keep-alive probes.
-    pub interval: Option<Duration>,
-    /// Maximum number of unacknowledged probes before dropping the connection.
-    pub retries: Option<u32>,
+    time: Duration,
+    interval: Option<Duration>,
+    retries: Option<u32>,
 }
 
 impl TcpKeepalive {
@@ -70,14 +67,10 @@ impl TcpKeepalive {
 /// Socket options applied to established TCP streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-#[non_exhaustive]
 pub struct TcpConfig {
-    /// Enable `TCP_NODELAY` (default: `true`).
-    pub nodelay: bool,
-    /// Optional TCP keep-alive parameters (default: `None`).
-    pub keepalive: Option<TcpKeepalive>,
-    /// Optional Linux `TCP_USER_TIMEOUT` (default: `None`; ignored on non-Linux targets).
-    pub user_timeout: Option<Duration>,
+    nodelay: bool,
+    keepalive: Option<TcpKeepalive>,
+    user_timeout: Option<Duration>,
 }
 
 impl Default for TcpConfig {
@@ -169,30 +162,15 @@ impl TcpConfig {
 /// Configuration for TCP and TLS dialing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-#[non_exhaustive]
 pub struct DialConfig {
-    /// Socket options applied to established TCP streams.
-    pub tcp: TcpConfig,
-    /// Timeout budget used to pace Happy Eyeballs stagger delays across resolved addresses after
-    /// DNS resolution completes.
-    ///
-    /// Callers remain the owners of the overall connection-setup deadline; this value ensures
-    /// secondary addresses are still attempted before that deadline expires.
-    pub pacing_budget: Duration,
-    /// Maximum delay before racing the next address candidate (default: `250 ms`).
-    pub happy_eyeballs_delay: Duration,
-    /// Minimum spacing floor between attempts when racing candidates (default: `10 ms`).
-    pub min_attempt_delay: Duration,
-    /// Maximum concurrent in-flight attempts (default: `32`; clamped to at least `1`; set to `1`
-    /// for sequential per-address dialing).
-    pub max_concurrent_connects: usize,
-    /// Optional DNS resolution timeout applied by [`tcp`], [`tls`], [`http_uri`], and
-    /// [`https_uri`] (default: `None`).
-    pub dns_timeout: Option<Duration>,
-    /// Optional per-address TCP connect timeout (default: `None`).
-    pub attempt_tcp_timeout: Option<Duration>,
-    /// Optional per-address TLS handshake timeout (default: `None`).
-    pub attempt_tls_timeout: Option<Duration>,
+    tcp: TcpConfig,
+    pacing_budget: Duration,
+    happy_eyeballs_delay: Duration,
+    min_attempt_delay: Duration,
+    max_concurrent_connects: usize,
+    dns_timeout: Option<Duration>,
+    attempt_tcp_timeout: Option<Duration>,
+    attempt_tls_timeout: Option<Duration>,
 }
 
 impl Default for DialConfig {
@@ -222,26 +200,41 @@ impl DialConfig {
         self
     }
 
-    /// Set the budget used to pace Happy Eyeballs stagger delays across resolved addresses.
+    /// Set the budget used to pace Happy Eyeballs stagger delays across resolved addresses
+    /// (default: `5 s`).
+    ///
+    /// Elapsed DNS resolution time is subtracted from this budget before computing per-address
+    /// stagger spacing. This value is **not** an overall dial timeout; callers remain responsible
+    /// for enforcing any outer connection-setup deadline (or combining with
+    /// [`with_dns_timeout`](Self::with_dns_timeout),
+    /// [`with_attempt_tcp_timeout`](Self::with_attempt_tcp_timeout), and
+    /// [`with_attempt_tls_timeout`](Self::with_attempt_tls_timeout)).
     pub fn with_pacing_budget(mut self, budget: Duration) -> Self {
         self.pacing_budget = budget;
         self
     }
 
-    /// Set the maximum stagger delay between address candidates.
+    /// Return the configured Happy Eyeballs pacing budget.
+    pub fn pacing_budget(&self) -> Duration {
+        self.pacing_budget
+    }
+
+    /// Set the maximum stagger delay between address candidates (default: `250 ms`).
     pub fn with_happy_eyeballs_delay(mut self, delay: Duration) -> Self {
         self.happy_eyeballs_delay = delay;
         self
     }
 
-    /// Set the minimum stagger floor between address candidates.
+    /// Set the minimum spacing floor between attempts while another attempt is still in flight
+    /// (default: `10 ms`). When all in-flight attempts have already failed, the next candidate
+    /// launches immediately without waiting for this floor.
     pub fn with_min_attempt_delay(mut self, delay: Duration) -> Self {
         self.min_attempt_delay = delay;
         self
     }
 
-    /// Set the maximum concurrent in-flight connection attempts (clamped to at least `1`; use `1`
-    /// for sequential per-address dialing).
+    /// Set the maximum concurrent in-flight connection attempts (default: `32`; clamped to at
+    /// least `1`; use `1` for sequential per-address dialing).
     pub fn with_max_concurrent_connects(mut self, max: usize) -> Self {
         self.max_concurrent_connects = max.max(1);
         self
@@ -263,10 +256,6 @@ impl DialConfig {
     pub fn with_attempt_tls_timeout(mut self, timeout: Duration) -> Self {
         self.attempt_tls_timeout = Some(timeout);
         self
-    }
-
-    fn effective_max_concurrent(&self) -> usize {
-        self.max_concurrent_connects.max(1)
     }
 
     fn effective_min_delay(&self) -> Duration {
@@ -319,14 +308,6 @@ fn format_alpn_mismatch(negotiated: Option<&str>) -> String {
 }
 
 impl DialError {
-    /// Borrow the underlying [`io::Error`] for DNS, TCP connect, or TLS handshake failures.
-    pub fn as_io_error(&self) -> Option<&io::Error> {
-        match self {
-            Self::Dns(err) | Self::TcpConnect(err) | Self::TlsHandshake(err) => Some(err),
-            _ => None,
-        }
-    }
-
     /// Unwrap the underlying [`io::Error`] for DNS, TCP connect, or TLS handshake failures,
     /// returning `Err(self)` for all other variants so callers can fall back without losing the
     /// error.
@@ -353,7 +334,7 @@ impl DialError {
 
 /// Dial a plaintext TCP connection for an `http://` URI.
 pub async fn http_uri(uri: &Uri, config: &DialConfig) -> Result<TcpStream, DialError> {
-    let (host, port) = parse_uri_host_port(uri, &Scheme::HTTP)?;
+    let (host, port) = parse_uri_host_port(uri, &Scheme::HTTP, 80)?;
     tcp(host, port, config).await
 }
 
@@ -363,7 +344,7 @@ pub async fn https_uri(
     tls: &TlsConnector,
     config: &DialConfig,
 ) -> Result<TlsStream<TcpStream>, DialError> {
-    let (host, port) = parse_uri_host_port(uri, &Scheme::HTTPS)?;
+    let (host, port) = parse_uri_host_port(uri, &Scheme::HTTPS, 443)?;
     self::tls(host, port, tls, config).await
 }
 
@@ -546,7 +527,9 @@ async fn connect_tcp_addr(
         ))
     })
     .await
-    .inspect_err(|err| tracing::debug!(%addr, %err, "tcp connect attempt failed"))?;
+    .inspect_err(|err| {
+        tracing::debug!(%addr, err = %format_error_chain(err), "tcp connect attempt failed");
+    })?;
     tcp_cfg.apply(&stream);
     Ok(stream)
 }
@@ -571,7 +554,9 @@ async fn connect_https_addr(
         },
     )
     .await
-    .inspect_err(|err| tracing::debug!(%addr, %err, "tls handshake attempt failed"))
+    .inspect_err(|err| {
+        tracing::debug!(%addr, err = %format_error_chain(err), "tls handshake attempt failed");
+    })
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {
@@ -608,11 +593,11 @@ pub fn parse_authority(authority: &Authority, default_port: u16) -> Result<(&str
     Ok((host, port))
 }
 
-/// Extract `(host, port)` from `uri`, stripping IPv6 brackets and defaulting port to `80` (`http`)
-/// or `443` (`https`).
+/// Extract `(host, port)` from `uri`, stripping IPv6 brackets and falling back to `default_port`.
 fn parse_uri_host_port<'a>(
     uri: &'a Uri,
     expected_scheme: &Scheme,
+    default_port: u16,
 ) -> Result<(&'a str, u16), DialError> {
     let scheme = uri
         .scheme()
@@ -620,13 +605,6 @@ fn parse_uri_host_port<'a>(
     if scheme != expected_scheme {
         return Err(DialError::UnsupportedScheme(scheme.as_str().to_owned()));
     }
-    let default_port = if *expected_scheme == Scheme::HTTPS {
-        443
-    } else if *expected_scheme == Scheme::HTTP {
-        80
-    } else {
-        return Err(DialError::UnsupportedScheme(scheme.as_str().to_owned()));
-    };
     let authority = uri
         .authority()
         .ok_or(DialError::InvalidUri("host is missing"))?;
@@ -638,11 +616,34 @@ async fn resolve_host(
     port: u16,
     dns_timeout: Option<Duration>,
 ) -> Result<Vec<SocketAddr>, DialError> {
+    let host = strip_ipv6_brackets(host);
+    // Avoid spawning onto Tokio's blocking pool for IP literals.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
     let lookup = async {
-        let addrs: Vec<_> = tokio::net::lookup_host((strip_ipv6_brackets(host), port))
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let host = host.to_owned();
+        // Use `spawn_blocking` + `AbortOnDrop` instead of `tokio::net::lookup_host` so a timed-out
+        // or dropped dial cancels still-queued lookups instead of starving the blocking pool
+        // during resolver outages. (An OS `getaddrinfo` call already executing on a worker thread
+        // cannot be interrupted.)
+        let handle = tokio::task::spawn_blocking(move || {
+            std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+                .map(Iterator::collect::<Vec<_>>)
+        });
+        let _abort = AbortOnDrop(handle.abort_handle());
+        let addrs = handle
             .await
-            .map_err(DialError::Dns)?
-            .collect();
+            .map_err(|err| DialError::Dns(io::Error::other(err)))?
+            .map_err(DialError::Dns)?;
         if addrs.is_empty() {
             return Err(DialError::Dns(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
@@ -795,85 +796,10 @@ where
         addrs,
         delay,
         config.effective_min_delay(),
-        config.effective_max_concurrent(),
+        config.max_concurrent_connects,
         dial,
     )
     .await
-}
-
-#[cfg(all(test, feature = "rustls-aws-lc-rs"))]
-pub(crate) mod test_certs {
-    use std::sync::OnceLock;
-
-    use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-        IsCa, Issuer, KeyPair,
-    };
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-
-    /// Test PKI generated once per test binary: two independent self-signed root CAs (`ca_a` and
-    /// `ca_b`) and a server leaf certificate (`SAN: IP:127.0.0.1`, `EKU: serverAuth`) signed by
-    /// `ca_a`.
-    pub(crate) struct TestCerts {
-        ca_a_der: Vec<u8>,
-        ca_b_der: Vec<u8>,
-        server_cert_der: Vec<u8>,
-        server_key_pkcs8_der: Vec<u8>,
-    }
-
-    impl TestCerts {
-        pub(crate) fn ca_a_cert(&self) -> CertificateDer<'static> {
-            CertificateDer::from(self.ca_a_der.clone())
-        }
-
-        pub(crate) fn ca_b_cert(&self) -> CertificateDer<'static> {
-            CertificateDer::from(self.ca_b_der.clone())
-        }
-
-        pub(crate) fn server_cert(&self) -> CertificateDer<'static> {
-            CertificateDer::from(self.server_cert_der.clone())
-        }
-
-        pub(crate) fn server_key(&self) -> PrivateKeyDer<'static> {
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.server_key_pkcs8_der.clone()))
-        }
-    }
-
-    pub(crate) fn get() -> &'static TestCerts {
-        static CERTS: OnceLock<TestCerts> = OnceLock::new();
-        CERTS.get_or_init(|| {
-            let mut ca_a_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-            ca_a_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            ca_a_params.distinguished_name = DistinguishedName::new();
-            ca_a_params
-                .distinguished_name
-                .push(DnType::CommonName, "test-ca-a");
-            let ca_a_key = KeyPair::generate().unwrap();
-            let ca_a = ca_a_params.self_signed(&ca_a_key).unwrap();
-            let ca_a_issuer = Issuer::from_params(&ca_a_params, &ca_a_key);
-
-            let mut ca_b_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-            ca_b_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            ca_b_params.distinguished_name = DistinguishedName::new();
-            ca_b_params
-                .distinguished_name
-                .push(DnType::CommonName, "test-ca-b");
-            let ca_b_key = KeyPair::generate().unwrap();
-            let ca_b = ca_b_params.self_signed(&ca_b_key).unwrap();
-
-            let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
-            leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-            let leaf_key = KeyPair::generate().unwrap();
-            let leaf = leaf_params.signed_by(&leaf_key, &ca_a_issuer).unwrap();
-
-            TestCerts {
-                ca_a_der: ca_a.der().to_vec(),
-                ca_b_der: ca_b.der().to_vec(),
-                server_cert_der: leaf.der().to_vec(),
-                server_key_pkcs8_der: leaf_key.serialize_der(),
-            }
-        })
-    }
 }
 
 #[cfg(test)]
@@ -892,7 +818,7 @@ mod tests {
     use super::*;
     #[cfg(feature = "rustls-aws-lc-rs")]
     use crate::{
-        format_error_chain,
+        format_error_chain, test_certs,
         tls::{RootCerts, TlsConfig},
     };
 
@@ -968,46 +894,57 @@ mod tests {
     #[test]
     fn parse_uri_host_port_handles_schemes_ports_and_ipv6_literals() {
         assert_eq!(
-            parse_uri_host_port(&"http://127.0.0.1:8080/v1".parse().unwrap(), &Scheme::HTTP)
-                .unwrap(),
+            parse_uri_host_port(
+                &"http://127.0.0.1:8080/v1".parse().unwrap(),
+                &Scheme::HTTP,
+                80,
+            )
+            .unwrap(),
             ("127.0.0.1", 8080)
         );
         assert_eq!(
-            parse_uri_host_port(&"http://example.com/v1".parse().unwrap(), &Scheme::HTTP).unwrap(),
+            parse_uri_host_port(&"http://example.com/v1".parse().unwrap(), &Scheme::HTTP, 80)
+                .unwrap(),
             ("example.com", 80)
         );
         assert_eq!(
-            parse_uri_host_port(&"https://example.com/v1".parse().unwrap(), &Scheme::HTTPS)
-                .unwrap(),
+            parse_uri_host_port(
+                &"https://example.com/v1".parse().unwrap(),
+                &Scheme::HTTPS,
+                443,
+            )
+            .unwrap(),
             ("example.com", 443)
         );
         assert_eq!(
-            parse_uri_host_port(&"http://[::1]:8080/v1".parse().unwrap(), &Scheme::HTTP).unwrap(),
+            parse_uri_host_port(&"http://[::1]:8080/v1".parse().unwrap(), &Scheme::HTTP, 80)
+                .unwrap(),
             ("::1", 8080)
         );
         assert_eq!(
-            parse_uri_host_port(&"https://[::1]/v1".parse().unwrap(), &Scheme::HTTPS).unwrap(),
+            parse_uri_host_port(&"https://[::1]/v1".parse().unwrap(), &Scheme::HTTPS, 443).unwrap(),
             ("::1", 443)
         );
         assert_eq!(
             parse_uri_host_port(
                 &"https://[2001:db8::1]:8443/v1".parse().unwrap(),
-                &Scheme::HTTPS
+                &Scheme::HTTPS,
+                443,
             )
             .unwrap(),
             ("2001:db8::1", 8443)
         );
 
         assert!(matches!(
-            parse_uri_host_port(&"https://example.com".parse().unwrap(), &Scheme::HTTP),
+            parse_uri_host_port(&"https://example.com".parse().unwrap(), &Scheme::HTTP, 80),
             Err(DialError::UnsupportedScheme(ref s)) if s == "https"
         ));
         assert!(matches!(
-            parse_uri_host_port(&"http://example.com".parse().unwrap(), &Scheme::HTTPS),
+            parse_uri_host_port(&"http://example.com".parse().unwrap(), &Scheme::HTTPS, 443),
             Err(DialError::UnsupportedScheme(ref s)) if s == "http"
         ));
         assert!(matches!(
-            parse_uri_host_port(&"/relative/path".parse().unwrap(), &Scheme::HTTPS),
+            parse_uri_host_port(&"/relative/path".parse().unwrap(), &Scheme::HTTPS, 443),
             Err(DialError::InvalidUri(_))
         ));
         assert_eq!(
@@ -1035,7 +972,8 @@ mod tests {
         assert!(matches!(
             parse_uri_host_port(
                 &"https://example.com:65536/v1".parse().unwrap(),
-                &Scheme::HTTPS
+                &Scheme::HTTPS,
+                443,
             ),
             Err(DialError::InvalidUri("port is invalid"))
         ));
@@ -1139,9 +1077,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(winner, v4);
-        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert_eq!(t0.elapsed(), Duration::from_millis(3));
 
         // Slow primary stays alive and wins when fallback fails.
+        let t0 = Instant::now();
         let winner = race_connect(
             vec![v6_1, v4],
             DEFAULT_HAPPY_EYEBALLS_DELAY,
@@ -1159,6 +1098,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(winner, v6_1);
+        assert_eq!(t0.elapsed(), Duration::from_millis(350));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1511,50 +1451,90 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn with_attempt_timeout_bounds_stalled_attempts_and_allows_unbounded() {
-        let timed_out = with_attempt_timeout(
-            Some(Duration::from_millis(25)),
-            std::future::pending::<Result<(), DialError>>(),
-            || DialError::TcpConnect(io::Error::new(io::ErrorKind::TimedOut, "tcp timed out")),
+    #[test]
+    fn dns_timeout_bounds_blocked_lookup_and_cancels_queued_tasks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Occupy the single blocking thread so DNS lookups queue behind it.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            // IP literals bypass the blocking pool even while it is saturated.
+            let ip_addrs = resolve_host("127.0.0.1", 8080, Some(Duration::from_millis(20)))
+                .await
+                .unwrap();
+            assert_eq!(ip_addrs, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))]);
+
+            // Hostname lookup hits `dns_timeout` and cancels its queued blocking task on drop.
+            let cfg = DialConfig::new().with_dns_timeout(Duration::from_millis(20));
+            let err = tcp("localhost", 80, &cfg).await.unwrap_err();
+            assert!(
+                matches!(err, DialError::Dns(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut),
+                "expected DNS timeout, got: {err:?}"
+            );
+
+            // Release the blocker and verify the pool is immediately free for unrelated work.
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::task::spawn_blocking(|| 42usize),
+            )
+            .await
+            .expect("blocking pool should be unblocked promptly after timed-out DNS aborts")
+            .unwrap();
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn attempt_tcp_timeout_bounds_stalled_connect() {
+        // Fill a `listen(1)` socket's accept queue without calling `accept()` so subsequent
+        // connects stall in TCP handshake until `attempt_tcp_timeout` fires.
+        let listener = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
         )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            timed_out.as_io_error().map(io::Error::kind),
-            Some(io::ErrorKind::TimedOut)
+        .unwrap();
+        listener
+            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+            .unwrap();
+        listener.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap().as_socket().unwrap();
+
+        let mut fillers = Vec::new();
+        for _ in 0..8 {
+            match tokio::time::timeout(Duration::from_millis(20), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => fillers.push(stream),
+                _ => break,
+            }
+        }
+
+        let cfg = DialConfig::new().with_attempt_tcp_timeout(Duration::from_millis(30));
+        let err = tcp_addr(addr, &cfg)
+            .await
+            .expect_err("stalled TCP connect must hit attempt_tcp_timeout");
+        assert!(
+            matches!(err, DialError::TcpConnect(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut),
+            "expected TCP connect timeout, got: {err:?}"
         );
-
-        let ok = with_attempt_timeout(
-            Some(Duration::from_millis(50)),
-            async {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                Ok::<_, DialError>(42)
-            },
-            || unreachable!("must not time out before deadline"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(ok, 42);
-
-        let unbounded = with_attempt_timeout(
-            None,
-            async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                Ok::<_, DialError>(7)
-            },
-            || unreachable!("None limit must never trigger timeout"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(unbounded, 7);
+        drop(fillers);
+        drop(listener);
     }
 
     #[tokio::test]
     async fn tcp_addrs_fails_over_from_closed_port_to_live_listener() {
-        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
+        let closed_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
 
         let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live_listener.local_addr().unwrap();
@@ -1566,18 +1546,13 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
         accept_task.await.unwrap().unwrap();
 
-        // Single-address `tcp_addr` connects without allocating a Vec and preserves `as_io_error`.
+        // Single-address `tcp_addr` connects without allocating a Vec and `into_io_error` unwraps.
         let err = tcp_addr(closed_addr, &test_config()).await.unwrap_err();
-        assert_eq!(
-            err.as_io_error().map(io::Error::kind),
-            Some(io::ErrorKind::ConnectionRefused)
-        );
         assert_eq!(
             err.into_io_error().map(|e| e.kind()).ok(),
             Some(io::ErrorKind::ConnectionRefused)
         );
         let non_io = DialError::InvalidUri("missing host");
-        assert!(non_io.as_io_error().is_none());
         assert!(matches!(
             non_io.into_io_error(),
             Err(DialError::InvalidUri("missing host"))
@@ -1633,7 +1608,7 @@ mod tests {
 
     #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
-    async fn dial_https_alpn_h2_rejects_non_h2_servers_and_supports_ipv6_and_custom_streams() {
+    async fn dial_https_rejects_non_h2_and_missing_alpn() {
         let provider = test_provider();
         let mut store = rustls::RootCertStore::empty();
         store.add(test_certs::get().ca_a_cert()).unwrap();
@@ -1643,7 +1618,7 @@ mod tests {
             .build_connector()
             .unwrap();
 
-        // 1. Server offering only `http/1.1` ALPN fails TLS ALPN negotiation.
+        // Server offering only `http/1.1` ALPN fails TLS ALPN negotiation.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (addr, server) =
             spawn_test_tls_server_on(listener, provider.clone(), vec![b"http/1.1".to_vec()]);
@@ -1659,9 +1634,9 @@ mod tests {
         assert!(chain.contains("NoApplicationProtocol"), "got: {chain}");
         let _ = server.join().unwrap();
 
-        // 2. Server omitting ALPN altogether returns `DialError::AlpnMismatch`.
+        // Server omitting ALPN altogether returns `DialError::AlpnMismatch`.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let (addr, server) = spawn_test_tls_server_on(listener, provider.clone(), vec![]);
+        let (addr, server) = spawn_test_tls_server_on(listener, provider, vec![]);
         let err = https_uri(
             &format!("https://{addr}").parse().unwrap(),
             &connector,
@@ -1678,13 +1653,23 @@ mod tests {
             "server did not negotiate HTTP/2 (h2) via ALPN"
         );
         assert_eq!(server.join().unwrap().unwrap().alpn, None);
+    }
 
-        // 3. `tls_handshake` works over an arbitrary `AsyncRead + AsyncWrite` duplex stream.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[tokio::test]
+    async fn tls_handshake_negotiates_tls13_h2_over_custom_stream() {
+        let provider = test_provider();
+        let mut store = rustls::RootCertStore::empty();
+        store.add(test_certs::get().ca_a_cert()).unwrap();
+        let connector = TlsConfig::new()
+            .with_crypto_provider(provider.clone())
+            .with_root_certs(RootCerts::Custom(Arc::new(store)))
+            .build_connector()
+            .unwrap();
+
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let acceptor = tokio_rustls::TlsAcceptor::from(test_tls_server_config(
-            provider.clone(),
-            vec![b"h2".to_vec()],
-        ));
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(test_tls_server_config(provider, vec![b"h2".to_vec()]));
         let server_task = tokio::spawn(async move { acceptor.accept(server_io).await.unwrap() });
         let server_name = ServerName::try_from("127.0.0.1").unwrap().to_owned();
         let tls_stream = tls_handshake(client_io, server_name, &connector)
@@ -1704,8 +1689,12 @@ mod tests {
             Some(b"h2".as_slice())
         );
         drop((tls_stream, server_tls));
+    }
 
-        // 4. Bracketed IPv6 literal URI negotiates TLS + ALPN h2 over IPv6 loopback.
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[tokio::test]
+    async fn dial_https_connects_ipv6_literal() {
+        let provider = test_provider();
         if let Ok(v6_listener) = std::net::TcpListener::bind("[::1]:0") {
             let (v6_addr, v6_server) =
                 spawn_test_tls_server_on(v6_listener, provider.clone(), vec![b"h2".to_vec()]);
@@ -1861,9 +1850,7 @@ mod tests {
             .unwrap();
 
         let server_name = ServerName::try_from("127.0.0.1").unwrap().to_owned();
-        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
+        let closed_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
 
         // Candidate 1: immediate TCP refusal; candidate 2: TLS cert verification fails -> returns
         // the deeper `TlsHandshake` error instead of `TcpConnect`.

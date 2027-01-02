@@ -179,8 +179,9 @@ parsing a disabled algorithm with [`FromStr`](std::str::FromStr) returns
 
 # TLS features
 
-For TLS, default features enable `rustls-aws-lc-rs` and `rustls-native-roots` (using the host OS
-trust store). Optional TLS features:
+HTTPS endpoints use TLS 1.3 only (with HTTP/2 ALPN `h2`). Default features enable
+`rustls-aws-lc-rs` and `rustls-native-roots` (using the host OS trust store). Optional TLS
+features:
 
 * `rustls-webpki-roots`: bundle Mozilla's root CA certificates (`webpki-roots`) for minimal
   containers (such as `FROM scratch` or distroless) without system CA bundles. When both

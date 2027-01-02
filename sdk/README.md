@@ -78,10 +78,10 @@ The `Compression::Gzip` and `Compression::Zstd` variants are gated behind those 
 
 ## TLS Features
 
-For TLS, default features enable `rustls-aws-lc-rs` and `rustls-native-roots` (host OS trust store).
+HTTPS endpoints use TLS 1.3 only (with HTTP/2 ALPN `h2`). Default features enable `rustls-aws-lc-rs` and `rustls-native-roots` (host OS trust store).
 
 - `rustls-webpki-roots`: bundle Mozilla's root CA certificates for minimal containers (`FROM scratch`, distroless) without system CA bundles. When enabled alongside `rustls-native-roots`, native roots are tried first with automatic fallback to `webpki-roots`.
-- Runtime TLS settings live on `TlsConfig` (`S2Config::with_tls(TlsConfig::new()...)`): select a custom `RootCertStore` (`with_root_cert_store(...)`), explicitly pick `with_native_roots()` or `with_webpki_roots()`, or pick a crypto provider (`with_crypto_provider(...)` or `with_aws_lc_rs_crypto_provider()`).
+- Runtime TLS settings live on `TlsConfig` (`S2Config::with_tls(TlsConfig::new()...)`): select a custom `RootCertStore` (`with_root_cert_store(...)`), explicitly pick `with_native_roots()` or `with_webpki_roots()`, or supply a custom crypto provider (`with_crypto_provider(...)` or `with_aws_lc_rs_crypto_provider()`).
 - Provider resolution order for HTTPS endpoints: (1) an explicit provider on `TlsConfig`, (2) rustls's process-global default installed via `CryptoProvider::install_default()` (such as a FIPS provider), then (3) the `rustls-aws-lc-rs` crate feature when enabled. When building with `default-features = false`, enable at least one root-store feature (`rustls-native-roots` or `rustls-webpki-roots`) or configure `TlsConfig::with_root_cert_store(...)` for HTTPS endpoints. Plaintext `http://` endpoints do not require a TLS provider.
 
 ## Examples

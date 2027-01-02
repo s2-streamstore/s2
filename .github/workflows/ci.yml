@@ -431,6 +431,7 @@ jobs:
         run: |
           cargo test --locked -p s2-h2 --no-default-features
           cargo test --locked -p s2-h2 --features rustls-aws-lc-rs
+          cargo test --locked -p s2-h2 --features rustls-aws-lc-rs,rustls-native-roots
           cargo test --locked -p s2-h2 --features rustls-aws-lc-rs,rustls-webpki-roots
           cargo test --locked -p s2-h2 --doc --no-default-features
           cargo test --locked -p s2-h2 --doc --all-features

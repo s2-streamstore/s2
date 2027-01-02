@@ -64,10 +64,10 @@ pub enum TlsError {
     #[error("TLS root certificate store must not be empty")]
     EmptyRootCertStore,
     /// Loading root certificates from the host OS trust store failed or yielded no valid CAs.
-    #[error("failed to load native root certificates: {0}")]
+    #[error("failed to load native root certificates")]
     NativeRootCerts(#[source] io::Error),
     /// Rustls rejected the TLS configuration.
-    #[error("rustls configuration error: {0}")]
+    #[error("rustls configuration error")]
     Rustls(#[from] rustls::Error),
 }
 
@@ -221,9 +221,21 @@ impl ServerCertVerifier for InsecureCertVerifier {
 fn resolve_crypto_provider(
     explicit: Option<Arc<CryptoProvider>>,
 ) -> Result<Arc<CryptoProvider>, TlsError> {
+    resolve_crypto_provider_with(
+        explicit,
+        CryptoProvider::get_default().cloned(),
+        feature_default_crypto_provider(),
+    )
+}
+
+fn resolve_crypto_provider_with(
+    explicit: Option<Arc<CryptoProvider>>,
+    process_default: Option<Arc<CryptoProvider>>,
+    feature_default: Option<Arc<CryptoProvider>>,
+) -> Result<Arc<CryptoProvider>, TlsError> {
     explicit
-        .or_else(|| CryptoProvider::get_default().cloned())
-        .or_else(feature_default_crypto_provider)
+        .or(process_default)
+        .or(feature_default)
         .ok_or(TlsError::NoCryptoProvider)
 }
 
@@ -337,12 +349,85 @@ mod tests {
     }
 
     #[cfg(feature = "rustls-aws-lc-rs")]
+    #[test]
+    fn crypto_provider_resolution_precedence() {
+        let explicit = test_provider();
+        let process = test_provider();
+        let feature = test_provider();
+
+        let chosen = resolve_crypto_provider_with(
+            Some(Arc::clone(&explicit)),
+            Some(Arc::clone(&process)),
+            Some(Arc::clone(&feature)),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&chosen, &explicit));
+
+        let chosen = resolve_crypto_provider_with(
+            None,
+            Some(Arc::clone(&process)),
+            Some(Arc::clone(&feature)),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&chosen, &process));
+
+        let chosen = resolve_crypto_provider_with(None, None, Some(Arc::clone(&feature))).unwrap();
+        assert!(Arc::ptr_eq(&chosen, &feature));
+
+        assert!(matches!(
+            resolve_crypto_provider_with(None, None, None),
+            Err(TlsError::NoCryptoProvider)
+        ));
+    }
+
+    #[test]
+    fn tls_error_chain_does_not_duplicate_source() {
+        let err =
+            TlsError::NativeRootCerts(io::Error::new(io::ErrorKind::NotFound, "missing ca bundle"));
+        let chain = crate::format_error_chain(&err);
+        assert_eq!(
+            chain,
+            "failed to load native root certificates: missing ca bundle"
+        );
+    }
+
+    #[cfg(all(feature = "rustls-aws-lc-rs", feature = "rustls-native-roots"))]
+    #[test]
+    fn native_root_certs_matches_default_when_only_native_or_falls_back_to_webpki() {
+        let provider = test_provider();
+        let native_res = TlsConfig::new()
+            .with_crypto_provider(Arc::clone(&provider))
+            .with_root_certs(RootCerts::Native)
+            .build_connector();
+        let default_res = TlsConfig::new()
+            .with_crypto_provider(provider)
+            .build_connector();
+        match native_res {
+            Ok(_) => assert!(default_res.is_ok()),
+            Err(TlsError::NativeRootCerts(io_err)) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
+                #[cfg(feature = "rustls-webpki-roots")]
+                assert!(
+                    default_res.is_ok(),
+                    "Default must fall back to webpki-roots when native roots are unavailable"
+                );
+                #[cfg(not(feature = "rustls-webpki-roots"))]
+                assert!(matches!(
+                    default_res,
+                    Err(TlsError::NativeRootCerts(ref e)) if e.kind() == io::ErrorKind::NotFound
+                ));
+            }
+            Err(other) => panic!("unexpected native roots error: {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn insecure_verifier_rejects_mismatched_handshake_signature() {
         let provider = test_provider();
         // Pair CA_B's certificate with SERVER's unrelated private key so the server's TLS
         // `CertificateVerify` signature does not verify under the presented certificate.
-        let certs = crate::dial::test_certs::get();
+        let certs = crate::test_certs::get();
         let wrong_cert = certs.ca_b_cert();
         let key = certs.server_key();
         let signing_key = provider.key_provider.load_private_key(key).unwrap();
@@ -383,6 +468,11 @@ mod tests {
             .await
             .expect_err("insecure verifier must still reject invalid handshake signatures");
         assert!(matches!(err, crate::dial::DialError::TlsHandshake(_)));
+        let chain = crate::format_error_chain(&err);
+        assert!(
+            chain.contains("BadSignature"),
+            "expected signature verification failure, got: {chain}"
+        );
         let _ = server_task.await;
     }
 

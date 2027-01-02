@@ -1494,10 +1494,36 @@ fn test_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 #[cfg(feature = "rustls-aws-lc-rs")]
 #[test]
 fn tls_config_validation_and_connector_initialization() {
-    let provider = test_rustls_crypto_provider();
+    let explicit = test_rustls_crypto_provider();
+    let process = test_rustls_crypto_provider();
+    let feature = test_rustls_crypto_provider();
+
+    // Provider resolution precedence: explicit > process-global default > feature fallback.
+    let chosen = resolve_sdk_crypto_provider_with(
+        Some(Arc::clone(&explicit)),
+        Some(Arc::clone(&process)),
+        Some(Arc::clone(&feature)),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&chosen, &explicit));
+    let chosen = resolve_sdk_crypto_provider_with(
+        None,
+        Some(Arc::clone(&process)),
+        Some(Arc::clone(&feature)),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&chosen, &process));
+    let chosen = resolve_sdk_crypto_provider_with(None, None, Some(Arc::clone(&feature))).unwrap();
+    assert!(Arc::ptr_eq(&chosen, &feature));
+    assert!(
+        resolve_sdk_crypto_provider_with(None, None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("TlsConfig::with_crypto_provider")
+    );
 
     let empty_tls = TlsConfig::new()
-        .with_crypto_provider(provider.clone())
+        .with_crypto_provider(explicit.clone())
         .with_root_cert_store(rustls::RootCertStore::empty());
     assert!(empty_tls.validate().is_err());
     let err = tls_connector(&empty_tls).err().unwrap();
@@ -1505,11 +1531,35 @@ fn tls_config_validation_and_connector_initialization() {
 
     let insecure_tls = TlsConfig::new()
         .with_insecure_skip_cert_verification(true)
-        .with_crypto_provider(provider);
+        .with_crypto_provider(explicit);
     assert!(tls_connector(&insecure_tls).is_ok());
 
     let timeout = Duration::from_millis(1234);
-    assert_eq!(dial_config(timeout).pacing_budget, timeout);
+    assert_eq!(dial_config(timeout).pacing_budget(), timeout);
+}
+
+#[cfg(not(feature = "rustls-aws-lc-rs"))]
+#[test]
+fn tls_connector_errors_when_sdk_has_no_crypto_provider_feature() {
+    let err = tls_connector(&TlsConfig::new()).err().unwrap();
+    assert!(
+        err.to_string().contains("TlsConfig::with_crypto_provider"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(all(
+    feature = "rustls-aws-lc-rs",
+    not(feature = "rustls-native-roots"),
+    not(feature = "rustls-webpki-roots"),
+))]
+#[test]
+fn tls_connector_errors_when_sdk_has_no_root_cert_features() {
+    let err = tls_connector(&TlsConfig::new()).err().unwrap();
+    assert!(
+        err.to_string().contains("no TLS root certificates"),
+        "unexpected error: {err}"
+    );
 }
 
 #[cfg(feature = "rustls-aws-lc-rs")]

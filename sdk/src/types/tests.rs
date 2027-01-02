@@ -1512,7 +1512,10 @@ fn endpoint_authority_rejects_trailing_characters_after_bracketed_ipv6() {
     let zero_padded = format!("https://example.com:{}443", "0".repeat(70_000));
     let ep = S2Endpoints::single(&zero_padded).unwrap();
     assert_eq!(ep.account_endpoint(), "https://example.com:443");
-    assert!(crate::S2::new(S2Config::new("tok").with_endpoints(ep)).is_ok());
+    let zero_padded_http = format!("http://example.com:{}8080", "0".repeat(70_000));
+    let http_ep = S2Endpoints::single(&zero_padded_http).unwrap();
+    assert_eq!(http_ep.account_endpoint(), "http://example.com:8080");
+    assert!(crate::S2::new(S2Config::new("tok").with_endpoints(http_ep)).is_ok());
 
     // A 253-byte `{basin}.` parent zone leaves no room for any valid 8-byte basin name.
     let long_zone = format!(

@@ -16,10 +16,11 @@ use bytes::Bytes;
 use http::Uri;
 use s2_h2::{
     conn::{
-        Connection as H2Connection, ConnectionConfig, H2Error, KeepAlive, Sender as H2SendRequest,
+        Connection as H2Connection, ConnectionConfig, H2Error, KeepAlive,
+        ResponseFuture as H2ResponseFuture, Sender as H2SendRequest,
     },
     dial::{DialConfig, DialError, TlsConnector, TlsStream},
-    format_error_chain, h2,
+    format_error_chain,
     stream::{ResetOnDrop, UploadBody},
     tls::{RootCerts as H2RootCerts, TlsConfig as H2TlsConfig, TlsError},
 };
@@ -246,7 +247,7 @@ pub(super) struct Checkout {
 }
 
 struct SentStream {
-    resp_fut: h2::client::ResponseFuture,
+    resp_fut: H2ResponseFuture,
     /// Present only when the request has an open send half (`!end_of_stream`); requests whose
     /// `HEADERS` already set `END_STREAM` drop the plain `h2::SendStream` immediately so
     /// `ResetOnDrop` cannot send a premature `RST_STREAM(CANCEL)` while `recv` is still open.
@@ -898,7 +899,7 @@ async fn await_h2_response<F, T>(
     fut: F,
 ) -> Result<T, HttpError>
 where
-    F: Future<Output = Result<T, h2::Error>>,
+    F: Future<Output = Result<T, H2Error>>,
 {
     with_deadline(deadline, fut)
         .await
@@ -907,7 +908,6 @@ where
             HttpError::Timeout
         })?
         .map_err(|err| {
-            let err = H2Error::from(err);
             if err.is_dead_connection() {
                 retire_handle.retire();
             }
@@ -991,10 +991,18 @@ async fn execute_unary_on_stream(
                     }
                     HttpError::Transport(h2_err)
                 }
+                CollectBodyError::Protocol(msg) => HttpError::Protocol(msg),
             })?;
-            // Dropping `send_stream` (`ResetOnDrop`) is a no-op once both directions are closed
-            // and flushed (`h2 0.4.21` `send.rs:245`), and clears any still-queued outbound `DATA`
-            // if the peer completed an early 2xx response (`T10`).
+            if upload.is_complete()
+                && let Some(send) = send_stream.as_mut()
+            {
+                // Both request upload (`END_STREAM`) and response body completed cleanly; disarm
+                // `ResetOnDrop` so drop does not record a spurious reset stream in `h2`. If the
+                // peer sent an early 2xx response while request bytes remain unsent, keep
+                // `ResetOnDrop` armed so drop sends `RST_STREAM(CANCEL)` and clears queued `DATA`
+                // (`T10`).
+                send.disarm();
+            }
             drop(send_stream);
             decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES, compression)?
         }
@@ -1066,17 +1074,11 @@ pub(super) async fn dial_http(
 }
 
 pub(super) fn tls_connector(tls: &TlsConfig) -> io::Result<TlsConnector> {
-    to_h2_tls_config(tls)
-        .build_connector()
-        .map_err(|err| match err {
-            TlsError::NoCryptoProvider => io::Error::other(
-                "no rustls crypto provider configured; configure \
-                 TlsConfig::with_crypto_provider(...) or install a process-global provider with \
-                 s2_sdk::types::CryptoProvider::install_default",
-            ),
-            TlsError::NativeRootCerts(io_err) => io_err,
-            other => io::Error::other(other),
-        })
+    let config = to_h2_tls_config(tls)?;
+    config.build_connector().map_err(|err| match err {
+        TlsError::NativeRootCerts(io_err) => io_err,
+        other => io::Error::other(format_error_chain(&other)),
+    })
 }
 
 async fn dial_https(
@@ -1087,20 +1089,79 @@ async fn dial_https(
     s2_h2::dial::https_uri(&uri, &tls, &dial_config(connection_timeout)).await
 }
 
-fn to_h2_tls_config(tls: &TlsConfig) -> H2TlsConfig {
-    let root_certs = match &tls.root_certs {
-        RootCerts::Default => H2RootCerts::Default,
-        #[cfg(feature = "rustls-native-roots")]
-        RootCerts::Native => H2RootCerts::Native,
-        #[cfg(feature = "rustls-webpki-roots")]
-        RootCerts::Webpki => H2RootCerts::Webpki,
-        RootCerts::Custom(store) => H2RootCerts::Custom(Arc::clone(store)),
-    };
+#[cfg(feature = "rustls-aws-lc-rs")]
+fn sdk_feature_default_crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
+    Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+#[cfg(not(feature = "rustls-aws-lc-rs"))]
+fn sdk_feature_default_crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
+    None
+}
+
+pub(super) fn resolve_sdk_crypto_provider_with(
+    explicit: Option<Arc<rustls::crypto::CryptoProvider>>,
+    process_default: Option<Arc<rustls::crypto::CryptoProvider>>,
+    feature_default: Option<Arc<rustls::crypto::CryptoProvider>>,
+) -> io::Result<Arc<rustls::crypto::CryptoProvider>> {
+    explicit
+        .or(process_default)
+        .or(feature_default)
+        .ok_or_else(|| {
+            io::Error::other(
+                "no rustls crypto provider configured; configure \
+                 TlsConfig::with_crypto_provider(...) or install a process-global provider with \
+                 s2_sdk::types::CryptoProvider::install_default",
+            )
+        })
+}
+
+/// Translate `s2-sdk`'s `TlsConfig` into `s2_h2::tls::TlsConfig`, resolving both the default
+/// `CryptoProvider` and `RootCerts::Default` strictly against `s2-sdk`'s own enabled Cargo
+/// features so workspace feature unification on `s2-h2` cannot silently bypass `s2-sdk` feature
+/// selection.
+fn to_h2_tls_config(tls: &TlsConfig) -> io::Result<H2TlsConfig> {
+    let provider = resolve_sdk_crypto_provider_with(
+        tls.crypto_provider.clone(),
+        rustls::crypto::CryptoProvider::get_default().cloned(),
+        sdk_feature_default_crypto_provider(),
+    )?;
+
     let mut config = H2TlsConfig::new()
-        .with_root_certs(root_certs)
+        .with_crypto_provider(provider)
         .with_insecure_skip_cert_verification(tls.insecure_skip_cert_verification);
-    if let Some(provider) = &tls.crypto_provider {
-        config = config.with_crypto_provider(Arc::clone(provider));
+
+    if !tls.insecure_skip_cert_verification {
+        let root_certs = match &tls.root_certs {
+            RootCerts::Default => {
+                #[cfg(all(feature = "rustls-native-roots", feature = "rustls-webpki-roots"))]
+                {
+                    H2RootCerts::Default
+                }
+                #[cfg(all(feature = "rustls-native-roots", not(feature = "rustls-webpki-roots")))]
+                {
+                    H2RootCerts::Native
+                }
+                #[cfg(all(not(feature = "rustls-native-roots"), feature = "rustls-webpki-roots"))]
+                {
+                    H2RootCerts::Webpki
+                }
+                #[cfg(all(
+                    not(feature = "rustls-native-roots"),
+                    not(feature = "rustls-webpki-roots")
+                ))]
+                {
+                    return Err(io::Error::other(TlsError::NoRootCerts));
+                }
+            }
+            #[cfg(feature = "rustls-native-roots")]
+            RootCerts::Native => H2RootCerts::Native,
+            #[cfg(feature = "rustls-webpki-roots")]
+            RootCerts::Webpki => H2RootCerts::Webpki,
+            RootCerts::Custom(store) => H2RootCerts::Custom(Arc::clone(store)),
+        };
+        config = config.with_root_certs(root_certs);
     }
-    config
+
+    Ok(config)
 }
