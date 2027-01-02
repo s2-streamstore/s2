@@ -1911,6 +1911,7 @@ mod tests {
         assert!(permanent.has_no_side_effects());
     }
 
+    // spec: r1 E3
     #[cfg(feature = "rustls-aws-lc-rs")]
     #[tokio::test]
     async fn dns_errors_are_classified_as_connect() {

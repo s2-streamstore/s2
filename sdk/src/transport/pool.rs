@@ -761,9 +761,14 @@ impl Pool {
                 return Err(HttpError::Unsent(err));
             }
 
-            // Check retirement / peer stream cap / in-flight keep-alive probe and release
-            // `permits` before calling `sender.send_request` so we never hold `ConnShared.permits`
-            // across h2's lock.
+            // Refresh peer stream cap directly from `sender` (outside `hosts` and `permits`)
+            // before checking `effective_limit()` so a lowered `SETTINGS_MAX_CONCURRENT_STREAMS`
+            // processed in the same driver poll as a `PONG` cannot race past checkout; release
+            // `permits` before `send_request` so we never hold `ConnShared.permits` across h2's
+            // lock.
+            permit
+                .0
+                .update_peer_max_streams(sender.max_concurrent_send_streams());
             let should_retry_checkout = (reused && sender.is_awaiting_pong()) || {
                 let state = permit.0.permits.lock().unwrap();
                 state.retired || state.active_requests > permit.0.effective_limit()
