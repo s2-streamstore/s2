@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
@@ -281,7 +281,7 @@ impl From<h2::Error> for ConnectionError {
 #[derive(Clone, Debug)]
 pub struct Sender {
     inner: h2::client::SendRequest<Bytes>,
-    closed: Arc<AtomicBool>,
+    state: Arc<ConnState>,
 }
 
 impl Sender {
@@ -313,7 +313,22 @@ impl Sender {
     ///
     /// Does not disturb any in-progress `poll_ready` waker on `self`.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.close_error().is_some()
+        self.state.is_closed() || self.close_error().is_some()
+    }
+
+    /// Return `true` once the peer's initial `SETTINGS` ACK frame has been read from the wire,
+    /// proving the peer processed the client HTTP/2 connection preface.
+    pub fn peer_ready(&self) -> bool {
+        self.state.peer_ready()
+    }
+
+    /// Return `true` while a keep-alive `PING` probe is in flight awaiting the peer's `PONG`.
+    ///
+    /// Pools can check this directly on a pooled `Sender` to avoid routing new requests onto a
+    /// connection whose keep-alive timeout is already counting down, without wrapping
+    /// [`Connection`] in a custom poll loop or evicting a healthy connection mid-probe.
+    pub fn is_awaiting_pong(&self) -> bool {
+        self.state.is_awaiting_pong()
     }
 
     /// Poll for readiness to open a new HTTP/2 stream.
@@ -380,18 +395,23 @@ impl ReadClock {
     }
 }
 
-/// Lock-free tracker of optional inbound wire-read timestamps and initial peer `SETTINGS` ACK.
+const FLAG_PEER_READY: u8 = 1 << 0;
+const FLAG_AWAITING_PONG: u8 = 1 << 1;
+const FLAG_CLOSED: u8 = 1 << 2;
+
+/// Lock-free state shared between [`Sender`], [`Connection`], and [`ActivityIo`]: optional
+/// inbound wire-read clock plus peer-ready, probing, and closed flags.
 #[derive(Debug)]
-struct ReadActivity {
+struct ConnState {
     clock: Option<ReadClock>,
-    peer_ready: AtomicBool,
+    flags: AtomicU8,
 }
 
-impl ReadActivity {
+impl ConnState {
     fn new(track_reads: bool) -> Self {
         Self {
             clock: track_reads.then(ReadClock::new),
-            peer_ready: AtomicBool::new(false),
+            flags: AtomicU8::new(0),
         }
     }
 
@@ -406,11 +426,32 @@ impl ReadActivity {
     }
 
     fn mark_peer_ready(&self) {
-        self.peer_ready.store(true, Ordering::Release);
+        self.flags.fetch_or(FLAG_PEER_READY, Ordering::Release);
     }
 
     fn peer_ready(&self) -> bool {
-        self.peer_ready.load(Ordering::Acquire)
+        self.flags.load(Ordering::Acquire) & FLAG_PEER_READY != 0
+    }
+
+    fn set_awaiting_pong(&self, awaiting: bool) {
+        if awaiting {
+            self.flags.fetch_or(FLAG_AWAITING_PONG, Ordering::Release);
+        } else {
+            self.flags.fetch_and(!FLAG_AWAITING_PONG, Ordering::Release);
+        }
+    }
+
+    fn is_awaiting_pong(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_AWAITING_PONG != 0
+    }
+
+    fn mark_closed(&self) {
+        self.flags.fetch_or(FLAG_CLOSED, Ordering::Release);
+        self.flags.fetch_and(!FLAG_AWAITING_PONG, Ordering::Release);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_CLOSED != 0
     }
 }
 
@@ -470,7 +511,7 @@ impl PrefaceObserver {
 /// overhead.
 struct ActivityIo<T> {
     io: T,
-    activity: Arc<ReadActivity>,
+    state: Arc<ConnState>,
     preface: Option<PrefaceObserver>,
 }
 
@@ -484,11 +525,11 @@ impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
         let before = buf.filled().len();
         let res = Pin::new(&mut this.io).poll_read(cx, buf);
         if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            this.activity.touch();
+            this.state.touch();
             if let Some(preface) = &mut this.preface
                 && preface.observe(&buf.filled()[before..])
             {
-                this.activity.mark_peer_ready();
+                this.state.mark_peer_ready();
                 this.preface = None;
             }
         }
@@ -561,14 +602,13 @@ impl KeepAliveDriver {
 /// closed and tears down the underlying transport.
 pub struct Connection<T> {
     inner: Option<h2::client::Connection<ActivityIo<T>, Bytes>>,
-    activity: Arc<ReadActivity>,
-    closed: Arc<AtomicBool>,
+    state: Arc<ConnState>,
     keep_alive: Option<KeepAliveDriver>,
 }
 
 impl<T> Connection<T> {
     fn close(&mut self) {
-        self.closed.store(true, Ordering::Release);
+        self.state.mark_closed();
         self.keep_alive = None;
         self.inner = None;
     }
@@ -583,9 +623,10 @@ impl<T> Drop for Connection<T> {
 impl<T> fmt::Debug for Connection<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
-            .field("peer_ready", &self.activity.peer_ready())
-            .field("last_read_at", &self.activity.last_read_at())
+            .field("peer_ready", &self.state.peer_ready())
+            .field("last_read_at", &self.state.last_read_at())
             .field("keep_alive", &self.keep_alive.is_some())
+            .field("awaiting_pong", &self.state.is_awaiting_pong())
             .finish_non_exhaustive()
     }
 }
@@ -594,22 +635,14 @@ impl<T> Connection<T> {
     /// Return `true` once the peer's initial `SETTINGS` ACK frame has been read from the wire,
     /// proving the peer processed the client HTTP/2 connection preface.
     pub fn peer_ready(&self) -> bool {
-        self.activity.peer_ready()
+        self.state.peer_ready()
     }
 
     /// Return `true` while a keep-alive `PING` probe is in flight awaiting the peer's `PONG`.
     ///
-    /// Pools can use this to skip a connection whose liveness is currently unverified (and whose
-    /// keep-alive timeout is already counting down) during checkout without evicting a healthy
-    /// connection mid-probe.
+    /// Also readable lock-free on any cloned [`Sender::is_awaiting_pong`].
     pub fn is_awaiting_pong(&self) -> bool {
-        matches!(
-            self.keep_alive,
-            Some(KeepAliveDriver {
-                state: KeepAliveState::WaitingForPong,
-                ..
-            })
-        )
+        self.state.is_awaiting_pong()
     }
 }
 
@@ -656,13 +689,14 @@ where
                         match ka.ping_pong.poll_pong(cx) {
                             Poll::Ready(Ok(_)) => {
                                 let last_read = this
-                                    .activity
+                                    .state
                                     .last_read_at()
                                     .expect("keep-alive enables read tracking");
                                 ka.sleep
                                     .as_mut()
                                     .reset(deadline_after(last_read, ka.interval));
                                 ka.state = KeepAliveState::WaitingForPing;
+                                this.state.set_awaiting_pong(false);
                             }
                             Poll::Ready(Err(err)) => {
                                 break 'ka ConnectionError::from(err);
@@ -681,7 +715,7 @@ where
                         }
                         let now = Instant::now();
                         let last_read = this
-                            .activity
+                            .state
                             .last_read_at()
                             .expect("keep-alive enables read tracking");
                         let next_ping_at = deadline_after(last_read, ka.interval);
@@ -694,6 +728,7 @@ where
                         }
                         ka.sleep.as_mut().reset(deadline_after(now, ka.timeout));
                         ka.state = KeepAliveState::WaitingForPong;
+                        this.state.set_awaiting_pong(true);
                     }
                 }
             }
@@ -719,14 +754,14 @@ pub async fn handshake<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let activity = Arc::new(ReadActivity::new(config.keep_alive.is_some()));
+    let state = Arc::new(ConnState::new(config.keep_alive.is_some()));
     let mut builder = h2::client::Builder::new();
     config.apply(&mut builder);
 
     let (inner_sender, mut inner) = builder
         .handshake::<_, Bytes>(ActivityIo {
             io,
-            activity: Arc::clone(&activity),
+            state: Arc::clone(&state),
             preface: Some(PrefaceObserver::new()),
         })
         .await
@@ -734,27 +769,25 @@ where
 
     // Anchor keep-alive timing at handshake completion, not dial start.
     let keep_alive = config.keep_alive.map(|ka_cfg| {
-        activity.touch();
+        state.touch();
         let ping_pong = inner.ping_pong().expect("h2 connection provides ping_pong");
         KeepAliveDriver::new(
             ping_pong,
             ka_cfg,
-            activity
+            state
                 .last_read_at()
                 .expect("keep-alive enables read tracking"),
         )
     });
 
-    let closed = Arc::new(AtomicBool::new(false));
     Ok((
         Sender {
             inner: inner_sender,
-            closed: Arc::clone(&closed),
+            state: Arc::clone(&state),
         },
         Connection {
             inner: Some(inner),
-            activity,
-            closed,
+            state,
             keep_alive,
         },
     ))
@@ -1203,27 +1236,19 @@ mod tests {
         let (mut sender, mut conn) = handshake(client_io, &cfg).await.unwrap();
         // Drive `&mut conn` inside a task that retains `conn` after completion so we also verify
         // that `KeepAliveTimeout` tears down the inner `h2` connection immediately on `Poll::Ready`
-        // rather than waiting for `Connection::drop`, and track `is_awaiting_pong()` transitions.
-        let awaiting_pong = Arc::new(AtomicBool::new(false));
+        // rather than waiting for `Connection::drop`.
         let (done_tx, done_rx) = oneshot::channel();
         let (release_conn_tx, release_conn_rx) = oneshot::channel::<()>();
-        let conn_task = tokio::spawn({
-            let awaiting_pong = Arc::clone(&awaiting_pong);
-            async move {
-                let res = std::future::poll_fn(|cx| {
-                    let poll = Pin::new(&mut conn).poll(cx);
-                    awaiting_pong.store(conn.is_awaiting_pong(), Ordering::SeqCst);
-                    poll
-                })
-                .await;
-                let _ = done_tx.send(res);
-                let _ = release_conn_rx.await;
-                drop(conn);
-            }
+        let conn_task = tokio::spawn(async move {
+            let res = (&mut conn).await;
+            let _ = done_tx.send(res);
+            let _ = release_conn_rx.await;
+            drop(conn);
         });
         handshake_done.await.unwrap();
         tokio::task::yield_now().await;
-        assert!(!awaiting_pong.load(Ordering::SeqCst));
+        assert!(sender.peer_ready());
+        assert!(!sender.is_awaiting_pong());
 
         sender.ready().await.unwrap();
         let (inflight_resp, _) = sender
@@ -1241,18 +1266,18 @@ mod tests {
         peer.send_server_ping();
         peer.wait_pongs(1).await;
         assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
-        assert!(!awaiting_pong.load(Ordering::SeqCst));
+        assert!(!sender.is_awaiting_pong());
 
         // At t = 16s (9s since the inbound frame, 16s since handshake), no PING yet.
         tokio::time::advance(Duration::from_secs(9)).await;
         tokio::task::yield_now().await;
         assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
-        assert!(!awaiting_pong.load(Ordering::SeqCst));
+        assert!(!sender.is_awaiting_pong());
 
         // Crossing t = 17s fires the client PING; silent peer then times out after 5s.
         tokio::time::advance(Duration::from_secs(2)).await;
         peer.wait_pings(1).await;
-        assert!(awaiting_pong.load(Ordering::SeqCst));
+        assert!(sender.is_awaiting_pong());
         assert!(!conn_task.is_finished());
 
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -1261,7 +1286,7 @@ mod tests {
             matches!(err, ConnectionError::KeepAliveTimeout),
             "got: {err:?}"
         );
-        assert!(!awaiting_pong.load(Ordering::SeqCst));
+        assert!(!sender.is_awaiting_pong());
         // Even while `conn` is still retained alive, inner `h2` teardown must already have run.
         assert!(sender.is_closed());
         assert!(sender.close_error().is_some());
