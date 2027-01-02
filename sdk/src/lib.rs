@@ -236,11 +236,10 @@ issue.
 
 mod api;
 mod cancel;
-mod client;
-mod dial;
 mod limits;
 mod reconnect;
 mod timer;
+mod transport;
 
 pub mod batching;
 pub mod error;

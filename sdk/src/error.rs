@@ -26,7 +26,7 @@ pub use s2_common::ValidationError;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 
 use crate::{
-    client,
+    transport,
     types::{BasinName, FencingToken, StreamName, StreamPosition},
 };
 
@@ -1709,7 +1709,7 @@ pub(crate) trait TransportError:
     + From<ClientClosedError>
     + From<AbortedError>
 {
-    fn from_http(err: client::HttpError, context: ErrorContext) -> Self {
+    fn from_http(err: transport::HttpError, context: ErrorContext) -> Self {
         classify_http_error(err, context)
     }
 
@@ -1939,20 +1939,20 @@ impl TransportError for AppendError {
 }
 
 pub(crate) fn classify_http_error<E: TransportError>(
-    err: client::HttpError,
+    err: transport::HttpError,
     context: ErrorContext,
 ) -> E {
     match err {
-        client::HttpError::Connect(message) => {
+        transport::HttpError::Connect(message) => {
             ConnectError::new_with_context(message, context).into()
         }
-        client::HttpError::Timeout => {
+        transport::HttpError::Timeout => {
             TimeoutError::new_with_context("request timed out", context).into()
         }
-        client::HttpError::Closed => {
+        transport::HttpError::Closed => {
             AbortedError::new_with_context("client closed", context).into()
         }
-        client::HttpError::Transport(h2_err) => {
+        transport::HttpError::Transport(h2_err) => {
             let detail = h2_err.to_string();
             let inner = h2_err.as_inner();
             let refused =
@@ -1961,28 +1961,28 @@ pub(crate) fn classify_http_error<E: TransportError>(
                 .with_no_side_effects(refused)
                 .into()
         }
-        client::HttpError::Unsent(h2_err) => {
+        transport::HttpError::Unsent(h2_err) => {
             ConnectionLostError::new_with_context(h2_err.to_string(), context)
                 .with_no_side_effects(true)
                 .into()
         }
-        client::HttpError::RequestBuild(message) => {
+        transport::HttpError::RequestBuild(message) => {
             ProtocolError::new_with_context(format!("request build: {message}"), context).into()
         }
-        client::HttpError::RequestCompression(message) => {
+        transport::HttpError::RequestCompression(message) => {
             ProtocolError::new_with_context(format!("request compression: {message}"), context)
                 .into()
         }
-        client::HttpError::ResponseCompression(message) => {
+        transport::HttpError::ResponseCompression(message) => {
             ProtocolError::new_with_context(format!("response compression: {message}"), context)
                 .into()
         }
-        client::HttpError::ResponseTooLarge(limit) => ProtocolError::new_with_context(
+        transport::HttpError::ResponseTooLarge(limit) => ProtocolError::new_with_context(
             format!("response exceeded {limit} byte limit"),
             context,
         )
         .into(),
-        client::HttpError::ResponseDecode(error) => ProtocolError::new_with_context(
+        transport::HttpError::ResponseDecode(error) => ProtocolError::new_with_context(
             format!(
                 "response decode: invalid JSON payload ({:?} at line {} column {})",
                 error.classify(),
@@ -2016,15 +2016,15 @@ mod tests {
             .expect_err("invalid JSON should fail");
         for (err, substr) in [
             (
-                client::HttpError::RequestBuild("bad request".to_owned()),
+                transport::HttpError::RequestBuild("bad request".to_owned()),
                 "bad request",
             ),
             (
-                client::HttpError::ResponseCompression("corrupt".to_owned()),
+                transport::HttpError::ResponseCompression("corrupt".to_owned()),
                 "corrupt",
             ),
-            (client::HttpError::ResponseTooLarge(1024), "1024"),
-            (client::HttpError::ResponseDecode(json_error), ""),
+            (transport::HttpError::ResponseTooLarge(1024), "1024"),
+            (transport::HttpError::ResponseDecode(json_error), ""),
         ] {
             assert!(matches!(
                 classify_http_error::<RequestError>(err, ErrorContext::default()),
@@ -2208,7 +2208,7 @@ mod tests {
             .expect("h2 refused stream test timed out")
             .unwrap_err();
         let classified = classify_http_error::<RequestError>(
-            client::HttpError::Transport(s2_h2::conn::H2Error::from(h2_err)),
+            transport::HttpError::Transport(s2_h2::conn::H2Error::from(h2_err)),
             ErrorContext::default(),
         );
         assert!(
@@ -2226,8 +2226,8 @@ mod tests {
         let write_ctx = test_stream_ctx("append");
         let read_ctx = test_stream_ctx("read");
         for err in [
-            client::HttpError::RequestBuild("bad header".into()),
-            client::HttpError::RequestCompression("zstd failed".into()),
+            transport::HttpError::RequestBuild("bad header".into()),
+            transport::HttpError::RequestCompression("zstd failed".into()),
         ] {
             let classified = classify_http_error::<AppendError>(err, write_ctx.clone());
             assert!(matches!(classified, AppendError::Protocol(_)));
@@ -2235,7 +2235,7 @@ mod tests {
             assert!(!classified.is_retryable());
         }
         let classified = classify_http_error::<RequestError>(
-            client::HttpError::RequestBuild("bad header".into()),
+            transport::HttpError::RequestBuild("bad header".into()),
             read_ctx,
         )
         .into_read_only();
@@ -2249,7 +2249,7 @@ mod tests {
     fn h2_unsent_maps_to_definite_connection_lost_even_for_writes() {
         let write_ctx = test_stream_ctx("append");
         let unsent = classify_http_error::<AppendError>(
-            client::HttpError::Unsent(s2_h2::conn::H2Error::from(s2_h2::h2::Error::from(
+            transport::HttpError::Unsent(s2_h2::conn::H2Error::from(s2_h2::h2::Error::from(
                 s2_h2::h2::Reason::INTERNAL_ERROR,
             ))),
             write_ctx.clone(),
@@ -2259,7 +2259,7 @@ mod tests {
         assert!(unsent.has_no_side_effects());
 
         let sent = classify_http_error::<AppendError>(
-            client::HttpError::Transport(s2_h2::conn::H2Error::from(s2_h2::h2::Error::from(
+            transport::HttpError::Transport(s2_h2::conn::H2Error::from(s2_h2::h2::Error::from(
                 s2_h2::h2::Reason::INTERNAL_ERROR,
             ))),
             write_ctx,
@@ -2462,7 +2462,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(r#"{"access_token":"SECRET_TOKEN_ABC""#)
                 .unwrap_err();
         let classified = classify_http_error::<RequestError>(
-            client::HttpError::ResponseDecode(decode_err),
+            transport::HttpError::ResponseDecode(decode_err),
             ErrorContext::default(),
         );
         let msg = classified.to_string();
@@ -2518,7 +2518,7 @@ mod tests {
             "H2Error Display leaked GOAWAY debug_data: {formatted}"
         );
         let classified = classify_http_error::<RequestError>(
-            client::HttpError::Transport(h2_err),
+            transport::HttpError::Transport(h2_err),
             ErrorContext::default(),
         );
         assert!(matches!(classified, RequestError::ConnectionLost(_)));

@@ -23,13 +23,13 @@ use crate::{
         metrics_stream_path, network_policy_path, stream_path, stream_records_path,
         stream_tail_path, token_path,
     },
-    client,
     error::{
         AppendError, ClientClosedError, ErrorCode, ErrorContext, OpScope, ProtocolError, ReadError,
         RequestError, ValidationError,
     },
     producer::{Producer, ProducerConfig},
     session::{AppendSession, AppendSessionConfig, ReadBatchSession, ReadSession, StreamHeaders},
+    transport,
     types::{
         AccessTokenId, AccessTokenInfo, AccountMetricSet, AppendAck, AppendInput, AppendTimer,
         BasinConfig, BasinInfo, BasinMetricSet, BasinName, BasinReconfiguration, CreateBasinInput,
@@ -53,7 +53,7 @@ fn encode_stream_config(config: StreamConfig) -> Result<HeaderValue, ValidationE
 
 async fn fetch_metrics(
     base: &BaseClient,
-    request: Result<client::Request, client::HttpError>,
+    request: Result<transport::Request, transport::HttpError>,
     scope: OpScope<'_>,
 ) -> Result<Vec<Metric>, RequestError> {
     let response: api::metrics::MetricSetResponse = base.unary(request, scope).send_json().await?;
@@ -280,26 +280,26 @@ impl S2 {
     }
 
     fn uri(&self, path: impl AsRef<str>) -> Uri {
-        client::uri_with_path(&self.base_url, path)
+        transport::uri_with_path(&self.base_url, path)
     }
 
-    fn get(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    fn get(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.get(self.uri(path))
     }
 
-    fn post(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    fn post(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.post(self.uri(path))
     }
 
-    fn put(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    fn put(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.put(self.uri(path))
     }
 
-    fn patch(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    fn patch(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.patch(self.uri(path))
     }
 
-    fn delete(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    fn delete(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.delete(self.uri(path))
     }
 

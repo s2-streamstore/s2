@@ -1197,10 +1197,10 @@ impl Http2Config {
         }
         let stream_window = self
             .stream_receive_window
-            .unwrap_or(crate::client::DEFAULT_STREAM_RECEIVE_WINDOW);
+            .unwrap_or(crate::transport::DEFAULT_STREAM_RECEIVE_WINDOW);
         let max_concurrent = self
             .max_concurrent_requests
-            .unwrap_or(crate::client::DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION);
+            .unwrap_or(crate::transport::DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION);
         let required_conn_window = (max_concurrent as u64).saturating_mul(u64::from(stream_window));
         if let Some(conn_window) = self.connection_receive_window {
             if u64::from(conn_window) < required_conn_window {

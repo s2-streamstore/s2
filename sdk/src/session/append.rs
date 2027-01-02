@@ -12,6 +12,7 @@ use atomic_waker::AtomicWaker;
 use bytes::Bytes;
 use futures_core::FusedFuture;
 use s2_api::v1::stream::{proto, s2s};
+use s2_h2::stream::DEFAULT_SEND_CHUNK_BYTES as H2_SEND_CHUNK_BYTES;
 use smallvec::SmallVec;
 use tokio::{
     sync::{Notify, watch},
@@ -23,7 +24,6 @@ use crate::{
     api::{BasinClient, SessionOpenError, Streaming},
     batching::{BatchAccumulator, MatchSeqState},
     cancel::CancellationToken,
-    client::{H2_SEND_CHUNK_BYTES, H2SendStream, IDLE_TIMEOUT},
     error::{
         AbortedError, AppendError, ConnectionLostError, ErrorContext, ProtocolError,
         SessionClosedError, TimeoutError, TransportError, ValidationError,
@@ -34,6 +34,7 @@ use crate::{
     retry::{RetryBackoff, RetrySleep, apply_retry_after},
     session::StreamHeaders,
     timer::Linger,
+    transport::{H2SendStream, IDLE_TIMEOUT},
     types::{
         AppendAck, AppendInput, AppendRecord, AppendRetryPolicy, AppendTimer, BasinName,
         BatchLimits, FencingToken, RecordTiming, RetryEvent, StreamName, TimingConfig,

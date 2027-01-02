@@ -29,14 +29,13 @@ use tracing::{Instrument, debug, debug_span};
 
 use crate::{
     cancel::CancellationToken,
-    client::{self, StreamingResponse, UnaryResponse},
-    dial,
     error::{
         AbortedError, AppendError, ClientClosedError, ConnectionLostError, ErrorCode, ErrorContext,
         OpScope, ProtocolError, ReadError, TransportError, ValidationError,
     },
     retry::{RetryBackoff, RetrySleep, apply_retry_after, parse_retry_after_ms_values},
     session::StreamHeaders,
+    transport::{self, StreamingResponse, UnaryResponse},
     types::{
         AccessToken, AccessTokenId, AppendRetryPolicy, AppendTimer, BasinName, Compression,
         EnsureOutput, NetworkPolicySelector, RetryConfig, RetryEvent, S2Config, S2Endpoints,
@@ -73,7 +72,7 @@ pub(crate) struct S2sFrame<T> {
 
 pub(crate) struct Streaming<R, E> {
     stream: Pin<Box<dyn Send + Stream<Item = Result<S2sFrame<R>, E>>>>,
-    retire_handle: client::RetireHandle,
+    retire_handle: transport::RetireHandle,
     chunks_received: Arc<AtomicU64>,
 }
 
@@ -100,7 +99,7 @@ impl<R, E> Streaming<R, E> {
     {
         Self {
             stream: Box::pin(stream),
-            retire_handle: client::RetireHandle::noop(),
+            retire_handle: transport::RetireHandle::noop(),
             chunks_received,
         }
     }
@@ -125,7 +124,7 @@ pin_project! {
         bytes_stream: S,
         state: Option<S2sDecodeState>,
         client: BaseClient,
-        retire_handle: client::RetireHandle,
+        retire_handle: transport::RetireHandle,
         chunks_received: Arc<AtomicU64>,
         access_token: Option<String>,
         ctx: ErrorContext,
@@ -137,7 +136,7 @@ impl<T, E, S> Stream for S2sDecodeStream<T, E, S>
 where
     T: Message + Default,
     E: TransportError,
-    S: Stream<Item = Result<Bytes, client::HttpError>>,
+    S: Stream<Item = Result<Bytes, transport::HttpError>>,
 {
     type Item = Result<S2sFrame<T>, E>;
 
@@ -294,7 +293,7 @@ pub(crate) fn authorization_header(access_token: &str) -> Result<HeaderValue, Va
 }
 
 enum Transport {
-    Pool(client::Pool),
+    Pool(transport::Pool),
     #[cfg(all(test, feature = "_hidden"))]
     Mock(Arc<dyn tests::MockTransport>),
 }
@@ -302,10 +301,10 @@ enum Transport {
 impl Transport {
     async fn execute_unary(
         &self,
-        request: client::Request,
+        request: transport::Request,
         require_body_before_response: bool,
         on_send: Option<&mut AppendTimer>,
-    ) -> Result<UnaryResponse, client::HttpError> {
+    ) -> Result<UnaryResponse, transport::HttpError> {
         match self {
             Self::Pool(pool) => {
                 pool.execute_unary_with_timer(request, require_body_before_response, on_send)
@@ -323,9 +322,9 @@ impl Transport {
 
     async fn init_streaming(
         &self,
-        request: client::Request,
+        request: transport::Request,
         bidi: bool,
-    ) -> Result<StreamingResponse, client::HttpError> {
+    ) -> Result<StreamingResponse, transport::HttpError> {
         match self {
             Self::Pool(pool) => pool.init_streaming(request, bidi).await,
             #[cfg(all(test, feature = "_hidden"))]
@@ -377,30 +376,18 @@ impl BaseClient {
         // masked by missing TLS providers or native CA errors.
         let (default_headers, auth) = Self::prepare(config)?;
         let shutdown = CancellationToken::new();
-        let connection_timeout = config.connection_timeout;
-        // `Pool` bounds the full DNS + TCP + TLS + HTTP/2 handshake with
-        // `config.connection_timeout`; `dial` only uses `connection_timeout` to pace Happy
-        // Eyeballs stagger delays so secondary addresses are still tried under short timeouts.
-        if config.endpoints.scheme == http::uri::Scheme::HTTP {
-            Ok(Self::from_parts(
-                config,
-                default_headers,
-                auth,
-                move |uri| dial::http(uri, connection_timeout),
-                shutdown,
-            ))
-        } else {
-            let tls = dial::tls_connector(&config.tls).map_err(|e| {
-                ValidationError::new(format!("failed to initialize TLS connector: {e}"))
-            })?;
-            Ok(Self::from_parts(
-                config,
-                default_headers,
-                auth,
-                move |uri| dial::https(tls.clone(), uri, connection_timeout),
-                shutdown,
-            ))
-        }
+        // Give the pool a child token so `S2::close()` cancels both client sessions and pool
+        // tasks, while dropping the last client handle (`Pool::drop`) tears down pool tasks
+        // without falsely signalling `S2::close()` to a finished session that already released its
+        // `BasinClient`.
+        let pool = transport::Pool::from_config(config, shutdown.child_token())?;
+        Ok(Self::from_pool(
+            config,
+            default_headers,
+            auth,
+            pool,
+            shutdown,
+        ))
     }
 
     #[cfg(feature = "_hidden")]
@@ -412,15 +399,23 @@ impl BaseClient {
         F: Fn(Uri) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Io, E>> + Send + 'static,
         Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        E: Into<client::BoxError>,
+        E: Into<transport::BoxError>,
     {
         let (default_headers, auth) = Self::prepare(config)?;
-        Ok(Self::from_parts(
+        let shutdown = CancellationToken::new();
+        let pool = transport::Pool::new(
+            connector,
+            config.connection_timeout,
+            config.http2,
+            config.compression,
+            shutdown.child_token(),
+        );
+        Ok(Self::from_pool(
             config,
             default_headers,
             auth,
-            connector,
-            CancellationToken::new(),
+            pool,
+            shutdown,
         ))
     }
 
@@ -430,7 +425,7 @@ impl BaseClient {
         // Sanitize caller-supplied default headers before inserting SDK-managed headers so
         // HTTP/1.1 hop-by-hop `Connection: ...` values cannot strip `Authorization`, `s2-basin`,
         // or `Content-Encoding` (`C3`).
-        client::strip_connection_headers(&mut default_headers);
+        s2_h2::stream::strip_connection_headers(&mut default_headers);
         default_headers.remove(AUTHORIZATION);
         default_headers.remove(&BASIN_HEADER);
         let auth = match &config.access_token {
@@ -444,30 +439,13 @@ impl BaseClient {
         Ok((default_headers, auth))
     }
 
-    fn from_parts<F, Fut, Io, E>(
+    fn from_pool(
         config: &S2Config,
         default_headers: HeaderMap,
         auth: Auth,
-        connector: F,
+        pool: transport::Pool,
         shutdown: CancellationToken,
-    ) -> Self
-    where
-        F: Fn(Uri) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Io, E>> + Send + 'static,
-        Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        E: Into<client::BoxError>,
-    {
-        let pool = client::Pool::new(
-            connector,
-            config.connection_timeout,
-            config.http2,
-            config.compression,
-            // Give the pool a child token so `S2::close()` cancels both client sessions and pool
-            // tasks, while dropping the last client handle (`Pool::drop`) tears down pool tasks
-            // without falsely signalling `S2::close()` to a finished session that already
-            // released its `BasinClient`.
-            shutdown.child_token(),
-        );
+    ) -> Self {
         Self {
             inner: Arc::new(BaseClientInner {
                 client: Transport::Pool(pool),
@@ -554,7 +532,7 @@ impl BaseClient {
         &self.timing
     }
 
-    fn request_builder(&self, builder: client::RequestBuilder) -> client::RequestBuilder {
+    fn request_builder(&self, builder: transport::RequestBuilder) -> transport::RequestBuilder {
         let builder = builder
             .timeout(self.inner.request_timeout)
             .headers(&self.inner.default_headers);
@@ -565,29 +543,29 @@ impl BaseClient {
         }
     }
 
-    pub(crate) fn get(&self, uri: Uri) -> client::RequestBuilder {
-        self.request_builder(client::RequestBuilder::get(uri))
+    pub(crate) fn get(&self, uri: Uri) -> transport::RequestBuilder {
+        self.request_builder(transport::RequestBuilder::get(uri))
     }
 
-    pub(crate) fn post(&self, uri: Uri) -> client::RequestBuilder {
-        self.request_builder(client::RequestBuilder::post(uri))
+    pub(crate) fn post(&self, uri: Uri) -> transport::RequestBuilder {
+        self.request_builder(transport::RequestBuilder::post(uri))
     }
 
-    pub(crate) fn patch(&self, uri: Uri) -> client::RequestBuilder {
-        self.request_builder(client::RequestBuilder::patch(uri))
+    pub(crate) fn patch(&self, uri: Uri) -> transport::RequestBuilder {
+        self.request_builder(transport::RequestBuilder::patch(uri))
     }
 
-    pub(crate) fn put(&self, uri: Uri) -> client::RequestBuilder {
-        self.request_builder(client::RequestBuilder::put(uri))
+    pub(crate) fn put(&self, uri: Uri) -> transport::RequestBuilder {
+        self.request_builder(transport::RequestBuilder::put(uri))
     }
 
-    pub(crate) fn delete(&self, uri: Uri) -> client::RequestBuilder {
-        self.request_builder(client::RequestBuilder::delete(uri))
+    pub(crate) fn delete(&self, uri: Uri) -> transport::RequestBuilder {
+        self.request_builder(transport::RequestBuilder::delete(uri))
     }
 
     pub(crate) fn unary<'a>(
         &'a self,
-        request: Result<client::Request, client::HttpError>,
+        request: Result<transport::Request, transport::HttpError>,
         scope: OpScope<'a>,
     ) -> UnaryCall<'a> {
         UnaryCall {
@@ -602,7 +580,7 @@ impl BaseClient {
 
     async fn authorize_for_send<E: TransportError>(
         &self,
-        request: &mut client::Request,
+        request: &mut transport::Request,
         make_context: impl Fn() -> ErrorContext,
     ) -> Result<Option<String>, E> {
         if self.refreshes_tokens() {
@@ -620,7 +598,7 @@ impl BaseClient {
         }
     }
 
-    fn http_err<E: TransportError>(&self, err: client::HttpError, context: ErrorContext) -> E {
+    fn http_err<E: TransportError>(&self, err: transport::HttpError, context: ErrorContext) -> E {
         if self.is_closed() {
             AbortedError::new_with_context("client closed", context).into()
         } else {
@@ -630,7 +608,7 @@ impl BaseClient {
 
     async fn init_streaming_authorized<E: TransportError>(
         &self,
-        mut request: client::Request,
+        mut request: transport::Request,
         bidi: bool,
         context: ErrorContext,
     ) -> Result<(StreamingResponse, Option<String>), E> {
@@ -648,7 +626,7 @@ impl BaseClient {
 
     async fn send_attempt<E: TransportError>(
         &self,
-        mut request: client::Request,
+        mut request: transport::Request,
         scope: OpScope<'_>,
         attempts: u32,
         require_body_before_response: bool,
@@ -672,7 +650,7 @@ impl BaseClient {
 
     async fn authorize<E: TransportError>(
         &self,
-        _request: &mut client::Request,
+        _request: &mut transport::Request,
         _make_context: impl FnOnce() -> ErrorContext,
     ) -> Result<Option<String>, E> {
         #[cfg(feature = "_hidden")]
@@ -709,14 +687,14 @@ impl BaseClient {
     fn decode_s2s_stream<T, E, S>(
         &self,
         bytes_stream: S,
-        retire_handle: client::RetireHandle,
+        retire_handle: transport::RetireHandle,
         access_token: Option<String>,
         ctx: ErrorContext,
     ) -> Streaming<T, E>
     where
         T: Message + Default + 'static,
         E: TransportError + Send + 'static,
-        S: Stream<Item = Result<Bytes, client::HttpError>> + Send + 'static,
+        S: Stream<Item = Result<Bytes, transport::HttpError>> + Send + 'static,
     {
         let chunks_received = Arc::new(AtomicU64::new(0));
         let stream = Box::pin(S2sDecodeStream {
@@ -742,7 +720,7 @@ impl BaseClient {
     fn handle_s2s_message<T, E>(
         &self,
         msg: SessionMessage,
-        retire_handle: &client::RetireHandle,
+        retire_handle: &transport::RetireHandle,
         access_token: Option<&str>,
         ctx: &ErrorContext,
     ) -> Result<S2sFrame<T>, E>
@@ -813,7 +791,7 @@ enum RetrySafety {
 
 pub(crate) struct UnaryCall<'a> {
     client: &'a BaseClient,
-    request: Result<client::Request, client::HttpError>,
+    request: Result<transport::Request, transport::HttpError>,
     scope: OpScope<'a>,
     retry_safety: RetrySafety,
     unbounded_retries: bool,
@@ -1143,9 +1121,9 @@ impl BasinClient {
         &self.base_url
     }
 
-    pub(crate) fn account_get(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    pub(crate) fn account_get(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base
-            .get(client::uri_with_path(&self.account_base_url, path))
+            .get(transport::uri_with_path(&self.account_base_url, path))
     }
 
     pub(crate) fn with_retry(
@@ -1198,26 +1176,26 @@ impl BasinClient {
     }
 
     pub(crate) fn uri(&self, path: impl AsRef<str>) -> Uri {
-        client::uri_with_path(&self.base_url, path)
+        transport::uri_with_path(&self.base_url, path)
     }
 
-    pub(crate) fn get(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    pub(crate) fn get(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.get(self.uri(path))
     }
 
-    pub(crate) fn post(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    pub(crate) fn post(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.post(self.uri(path))
     }
 
-    pub(crate) fn put(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    pub(crate) fn put(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.put(self.uri(path))
     }
 
-    pub(crate) fn patch(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    pub(crate) fn patch(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.patch(self.uri(path))
     }
 
-    pub(crate) fn delete(&self, path: impl AsRef<str>) -> client::RequestBuilder {
+    pub(crate) fn delete(&self, path: impl AsRef<str>) -> transport::RequestBuilder {
         self.base.delete(self.uri(path))
     }
 
@@ -1234,7 +1212,7 @@ impl BasinClient {
         OpScope::stream(op, &self.name, stream, read_only)
     }
 
-    fn apply_basin_header(&self, request: &mut client::Request) {
+    fn apply_basin_header(&self, request: &mut transport::Request) {
         if let Some(ref header) = self.basin_header {
             request
                 .headers_mut()
@@ -1244,7 +1222,7 @@ impl BasinClient {
 
     pub(crate) fn unary<'a>(
         &'a self,
-        request: Result<client::Request, client::HttpError>,
+        request: Result<transport::Request, transport::HttpError>,
         scope: OpScope<'a>,
     ) -> UnaryCall<'a> {
         let request = request.map(|mut req| {
@@ -1256,12 +1234,12 @@ impl BasinClient {
 
     async fn init_s2s_response<E>(
         &self,
-        builder: client::RequestBuilder,
+        builder: transport::RequestBuilder,
         bidi: bool,
         headers: &StreamHeaders,
         attempt: u32,
         ctx: ErrorContext,
-    ) -> Result<(client::StreamingResponse, Option<String>), SessionOpenError<E>>
+    ) -> Result<(transport::StreamingResponse, Option<String>), SessionOpenError<E>>
     where
         E: TransportError + Send + 'static,
     {
@@ -1314,7 +1292,7 @@ impl BasinClient {
         headers: &StreamHeaders,
         attempt: u32,
     ) -> Result<
-        (Streaming<AppendAck, AppendError>, client::H2SendStream),
+        (Streaming<AppendAck, AppendError>, transport::H2SendStream),
         SessionOpenError<AppendError>,
     > {
         // Keep attempts at 1 here; the session task owns retry accounting across budget resets
@@ -1431,14 +1409,14 @@ mod tests {
     pub(super) trait MockTransport: Send + Sync {
         fn execute_unary(
             &self,
-            request: client::Request,
-        ) -> Result<UnaryResponse, client::HttpError>;
+            request: transport::Request,
+        ) -> Result<UnaryResponse, transport::HttpError>;
 
         fn init_streaming(
             &self,
-            _request: client::Request,
+            _request: transport::Request,
             _bidi: bool,
-        ) -> Result<StreamingResponse, client::HttpError> {
+        ) -> Result<StreamingResponse, transport::HttpError> {
             unreachable!("unary test does not initialize a stream")
         }
     }
@@ -1454,8 +1432,8 @@ mod tests {
     impl MockTransport for HeaderCapture {
         fn execute_unary(
             &self,
-            mut request: client::Request,
-        ) -> Result<UnaryResponse, client::HttpError> {
+            mut request: transport::Request,
+        ) -> Result<UnaryResponse, transport::HttpError> {
             let mut headers = self.unary.lock().unwrap();
             headers.push(request.headers_mut().clone());
             // Exercise a real retry through UnaryCall::send_raw.
@@ -1474,15 +1452,15 @@ mod tests {
 
         fn init_streaming(
             &self,
-            mut request: client::Request,
+            mut request: transport::Request,
             _bidi: bool,
-        ) -> Result<StreamingResponse, client::HttpError> {
+        ) -> Result<StreamingResponse, transport::HttpError> {
             self.streaming
                 .lock()
                 .unwrap()
                 .push(request.headers_mut().clone());
             // Capturing initiation is sufficient: do not construct a response body.
-            Err(client::HttpError::Timeout)
+            Err(transport::HttpError::Timeout)
         }
     }
 
@@ -1648,8 +1626,8 @@ mod tests {
                     http::header::ACCEPT_ENCODING,
                     HeaderValue::from_static("gzip, zstd"),
                 )]));
-            let client = BaseClient::init_with_connector(&config, |uri| {
-                dial::http(uri, Duration::from_secs(3))
+            let client = BaseClient::init_with_connector(&config, |uri| async move {
+                s2_h2::dial::http_uri(&uri, &s2_h2::dial::DialConfig::new()).await
             })
             .unwrap();
             // Below 1 KiB stays uncompressed (`Content-Encoding` omitted) while `Accept-Encoding`
@@ -1741,8 +1719,8 @@ mod tests {
     impl MockTransport for RejectOldTokenExecutor {
         fn execute_unary(
             &self,
-            mut request: client::Request,
-        ) -> Result<UnaryResponse, client::HttpError> {
+            mut request: transport::Request,
+        ) -> Result<UnaryResponse, transport::HttpError> {
             let authorization = request
                 .headers_mut()
                 .get(AUTHORIZATION)
@@ -1803,9 +1781,10 @@ mod tests {
             .with_access_token_provider(RotatingTokenProvider {
                 generation: AtomicUsize::new(1),
             });
-        let client =
-            BaseClient::init_with_connector(&config, |uri| dial::http(uri, Duration::from_secs(3)))
-                .unwrap();
+        let client = BaseClient::init_with_connector(&config, |uri| async move {
+            s2_h2::dial::http_uri(&uri, &s2_h2::dial::DialConfig::new()).await
+        })
+        .unwrap();
         let uri = "http://example.test/v1/basins".parse().unwrap();
         let mut request = client.get(uri).build().unwrap();
         assert!(request.headers_mut().get(AUTHORIZATION).is_none());
@@ -2036,8 +2015,8 @@ mod tests {
         impl MockTransport for RetryAfterExecutor {
             fn execute_unary(
                 &self,
-                _request: client::Request,
-            ) -> Result<UnaryResponse, client::HttpError> {
+                _request: transport::Request,
+            ) -> Result<UnaryResponse, transport::HttpError> {
                 let idx = {
                     let mut times = self.attempt_times.lock().unwrap();
                     times.push(tokio::time::Instant::now());
@@ -2254,10 +2233,10 @@ mod tests {
         let basin: BasinName = "test-basin".parse().unwrap();
         let stream_name: StreamName = "test-stream".parse().unwrap();
         let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
-        let open_stream = |chunks: Vec<Result<Bytes, client::HttpError>>| {
+        let open_stream = |chunks: Vec<Result<Bytes, transport::HttpError>>| {
             client.decode_s2s_stream::<ReadBatch, ReadError, _>(
                 futures_util::stream::iter(chunks),
-                client::RetireHandle::noop(),
+                transport::RetireHandle::noop(),
                 None,
                 ctx.clone(),
             )
@@ -2332,7 +2311,7 @@ mod tests {
         let truncated = vec![Ok(Bytes::copy_from_slice(&wire[..wire.len() - 3]))];
         let mut stream = client.decode_s2s_stream::<ReadBatch, ReadError, _>(
             futures_util::stream::iter(truncated),
-            client::RetireHandle::noop(),
+            transport::RetireHandle::noop(),
             None,
             ctx,
         );
@@ -2373,7 +2352,7 @@ mod tests {
         let ctx = OpScope::stream("read_session", &basin, &stream_name, true).context(1);
         let mut stream = client.decode_s2s_stream::<ReadBatch, ReadError, _>(
             upstream,
-            client::RetireHandle::noop(),
+            transport::RetireHandle::noop(),
             None,
             ctx,
         );
