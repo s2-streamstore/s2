@@ -24,13 +24,13 @@ pub use tokio_rustls::{TlsConnector, client::TlsStream};
 use crate::{deadline_after, format_error_chain, tls::H2_ALPN};
 
 /// RFC 8305 §5 default Connection Attempt Delay between staggered address attempts.
-pub const DEFAULT_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const DEFAULT_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 /// RFC 8305 §5 absolute minimum Connection Attempt Delay floor (the RFC recommends 100 ms as a
 /// conservative default minimum and forbids values below 10 ms).
-pub const DEFAULT_MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+const DEFAULT_MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 /// Default maximum concurrent in-flight connection attempts; remaining candidates stay queued so
 /// reachable addresses beyond the concurrency cap are never dropped.
-pub const DEFAULT_MAX_CONCURRENT_CONNECTS: usize = 32;
+const DEFAULT_MAX_CONCURRENT_CONNECTS: usize = 32;
 
 /// TCP keep-alive socket options applied via `socket2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +160,7 @@ impl TcpConfig {
 }
 
 /// Configuration for TCP and TLS dialing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[must_use]
 pub struct DialConfig {
     tcp: TcpConfig,
@@ -214,21 +214,14 @@ impl DialConfig {
         self
     }
 
-    /// Return the configured Happy Eyeballs pacing budget.
-    pub fn pacing_budget(&self) -> Duration {
-        self.pacing_budget
-    }
-
-    /// Set the maximum stagger delay between address candidates (default: `250 ms`).
-    pub fn with_happy_eyeballs_delay(mut self, delay: Duration) -> Self {
+    #[cfg(test)]
+    fn with_happy_eyeballs_delay(mut self, delay: Duration) -> Self {
         self.happy_eyeballs_delay = delay;
         self
     }
 
-    /// Set the minimum spacing floor between attempts while another attempt is still in flight
-    /// (default: `10 ms`). When all in-flight attempts have already failed, the next candidate
-    /// launches immediately without waiting for this floor.
-    pub fn with_min_attempt_delay(mut self, delay: Duration) -> Self {
+    #[cfg(test)]
+    fn with_min_attempt_delay(mut self, delay: Duration) -> Self {
         self.min_attempt_delay = delay;
         self
     }
@@ -352,8 +345,18 @@ pub async fn https_uri(
 }
 
 /// Resolve `host:port` and dial a TCP connection using RFC 8305 Happy Eyeballs racing.
+///
+/// IP literals bypass DNS resolution and connect directly without allocating an address list.
 pub async fn tcp(host: &str, port: u16, config: &DialConfig) -> Result<TcpStream, DialError> {
     let host = strip_ipv6_brackets(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return connect_tcp_addr(
+            SocketAddr::new(ip, port),
+            config.tcp,
+            config.attempt_tcp_timeout,
+        )
+        .await;
+    }
     let started = Instant::now();
     let addrs = resolve_host(host, port, config.dns_timeout).await?;
     dial_tcp_addrs(addrs, started, config).await
@@ -362,6 +365,8 @@ pub async fn tcp(host: &str, port: u16, config: &DialConfig) -> Result<TcpStream
 /// Resolve `host:port` and dial a TCP + TLS + `h2` ALPN connection, racing the full TCP + TLS
 /// handshake per candidate so a peer that accepts TCP and stalls in TLS cannot starve a healthy
 /// candidate.
+///
+/// IP literals bypass DNS resolution and connect directly without allocating an address list.
 pub async fn tls(
     host: &str,
     port: u16,
@@ -369,67 +374,23 @@ pub async fn tls(
     config: &DialConfig,
 ) -> Result<TlsStream<TcpStream>, DialError> {
     let host = strip_ipv6_brackets(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return connect_https_addr(
+            tls.clone(),
+            ServerName::from(ip),
+            SocketAddr::new(ip, port),
+            config.tcp,
+            config.attempt_tcp_timeout,
+            config.attempt_tls_timeout,
+        )
+        .await;
+    }
     let server_name = ServerName::try_from(host)
         .map_err(DialError::InvalidServerName)?
         .to_owned();
     let started = Instant::now();
     let addrs = resolve_host(host, port, config.dns_timeout).await?;
     dial_tls_addrs(addrs, server_name, tls, started, config).await
-}
-
-/// Dial a single pre-resolved TCP [`SocketAddr`] without allocating an address list.
-pub async fn tcp_addr(addr: SocketAddr, config: &DialConfig) -> Result<TcpStream, DialError> {
-    connect_tcp_addr(addr, config.tcp, config.attempt_tcp_timeout).await
-}
-
-/// Dial a single pre-resolved TCP + TLS + `h2` ALPN [`SocketAddr`] without allocating an address
-/// list.
-pub async fn tls_addr(
-    addr: SocketAddr,
-    server_name: ServerName<'static>,
-    tls: &TlsConnector,
-    config: &DialConfig,
-) -> Result<TlsStream<TcpStream>, DialError> {
-    connect_https_addr(
-        tls.clone(),
-        server_name,
-        addr,
-        config.tcp,
-        config.attempt_tcp_timeout,
-        config.attempt_tls_timeout,
-    )
-    .await
-}
-
-/// Dial a TCP connection across pre-resolved `addrs` using RFC 8305 Happy Eyeballs racing.
-pub async fn tcp_addrs(
-    addrs: Vec<SocketAddr>,
-    config: &DialConfig,
-) -> Result<TcpStream, DialError> {
-    if addrs.is_empty() {
-        return Err(DialError::Dns(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no addresses resolved",
-        )));
-    }
-    dial_tcp_addrs(addrs, Instant::now(), config).await
-}
-
-/// Dial a TCP + TLS + `h2` ALPN connection across pre-resolved `addrs` using RFC 8305 Happy
-/// Eyeballs racing.
-pub async fn tls_addrs(
-    addrs: Vec<SocketAddr>,
-    server_name: ServerName<'static>,
-    tls: &TlsConnector,
-    config: &DialConfig,
-) -> Result<TlsStream<TcpStream>, DialError> {
-    if addrs.is_empty() {
-        return Err(DialError::Dns(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no addresses resolved",
-        )));
-    }
-    dial_tls_addrs(addrs, server_name, tls, Instant::now(), config).await
 }
 
 async fn dial_tcp_addrs(
@@ -1553,7 +1514,7 @@ mod tests {
         }
 
         let cfg = DialConfig::new().with_attempt_tcp_timeout(Duration::from_millis(30));
-        let err = tcp_addr(addr, &cfg)
+        let err = tcp(&addr.ip().to_string(), addr.port(), &cfg)
             .await
             .expect_err("stalled TCP connect must hit attempt_tcp_timeout");
         assert!(
@@ -1572,14 +1533,20 @@ mod tests {
         let live_addr = live_listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move { live_listener.accept().await });
 
-        let stream = tcp_addrs(vec![closed_addr, live_addr], &test_config())
+        let stream = dial_tcp_addrs(vec![closed_addr, live_addr], Instant::now(), &test_config())
             .await
             .expect("should fail over to live listener");
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
         accept_task.await.unwrap().unwrap();
 
-        // Single-address `tcp_addr` connects without allocating a Vec and `into_io_error` unwraps.
-        let err = tcp_addr(closed_addr, &test_config()).await.unwrap_err();
+        // Direct IP-literal `tcp` connects without DNS and `into_io_error` unwraps.
+        let err = tcp(
+            &closed_addr.ip().to_string(),
+            closed_addr.port(),
+            &test_config(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             err.into_io_error().map(|e| e.kind()).ok(),
             Some(io::ErrorKind::ConnectionRefused)
@@ -1824,10 +1791,11 @@ mod tests {
         let cfg = DialConfig::new()
             .with_pacing_budget(TEST_TIMEOUT)
             .with_happy_eyeballs_delay(Duration::from_millis(20));
-        let stream = tls_addrs(
+        let stream = dial_tls_addrs(
             vec![hung_addr, healthy_addr],
             server_name.clone(),
             &connector,
+            Instant::now(),
             &cfg,
         )
         .await
@@ -1838,7 +1806,7 @@ mod tests {
         healthy_task.await.unwrap();
         hung_task.abort();
 
-        // 2. Per-attempt TLS timeout bounds a stalled single peer.
+        // 2. Per-attempt TLS timeout bounds a stalled single peer (via IP-literal `tls` fast path).
         let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled_addr = stalled_listener.local_addr().unwrap();
         let stalled_task = tokio::spawn(async move {
@@ -1848,9 +1816,14 @@ mod tests {
         let timeout_cfg = DialConfig::new()
             .with_pacing_budget(TEST_TIMEOUT)
             .with_attempt_tls_timeout(Duration::from_millis(50));
-        let err = tls_addrs(vec![stalled_addr], server_name, &connector, &timeout_cfg)
-            .await
-            .expect_err("stalled TLS handshake must hit attempt_tls_timeout");
+        let err = tls(
+            &stalled_addr.ip().to_string(),
+            stalled_addr.port(),
+            &connector,
+            &timeout_cfg,
+        )
+        .await
+        .expect_err("stalled TLS handshake must hit attempt_tls_timeout");
         assert!(
             matches!(err, DialError::TlsHandshake(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut),
             "got: {err:?}"
@@ -1887,10 +1860,11 @@ mod tests {
         // Candidate 1: immediate TCP refusal; candidate 2: TLS cert verification fails -> returns
         // the deeper `TlsHandshake` error instead of `TcpConnect`.
         let (tls_addr, server) = spawn_test_tls_server(provider.clone());
-        let err = tls_addrs(
+        let err = dial_tls_addrs(
             vec![closed_addr, tls_addr],
             server_name.clone(),
             &wrong_ca_connector,
+            Instant::now(),
             &test_config(),
         )
         .await
@@ -1901,10 +1875,11 @@ mod tests {
         // Candidate 1: immediate TCP refusal; candidate 2: omits ALPN -> returns `AlpnMismatch`.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (no_alpn_addr, server) = spawn_test_tls_server_on(listener, provider, vec![]);
-        let err = tls_addrs(
+        let err = dial_tls_addrs(
             vec![closed_addr, no_alpn_addr],
             server_name,
             &matching_connector,
+            Instant::now(),
             &test_config(),
         )
         .await

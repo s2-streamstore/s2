@@ -1979,9 +1979,6 @@ pub(crate) fn classify_http_error<E: TransportError>(
             context,
         )
         .into(),
-        transport::HttpError::Protocol(message) => {
-            ProtocolError::new_with_context(message, context).into()
-        }
         transport::HttpError::ResponseDecode(error) => ProtocolError::new_with_context(
             format!(
                 "response decode: invalid JSON payload ({:?} at line {} column {})",

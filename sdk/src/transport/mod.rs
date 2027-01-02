@@ -68,8 +68,6 @@ pub(crate) enum HttpError {
     ResponseCompression(String),
     #[error("response exceeded {0} byte limit")]
     ResponseTooLarge(usize),
-    #[error("protocol error: {0}")]
-    Protocol(String),
 }
 
 #[derive(Clone)]
@@ -503,7 +501,6 @@ enum CollectBodyError {
     Timeout,
     TooLarge,
     Transport(H2Error),
-    Protocol(String),
 }
 
 async fn collect_h2_recv_body(
@@ -515,7 +512,6 @@ async fn collect_h2_recv_body(
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(CollectError::TooLarge(_))) => Err(CollectBodyError::TooLarge),
         Ok(Err(CollectError::H2(err))) => Err(CollectBodyError::Transport(err)),
-        Ok(Err(other)) => Err(CollectBodyError::Protocol(other.to_string())),
         Err(_) => Err(CollectBodyError::Timeout),
     }
 }
@@ -557,14 +553,6 @@ async fn collect_and_decompress_error_body(
             if err.is_dead_connection() {
                 retire_handle.retire();
             }
-            return Bytes::new();
-        }
-        Err(CollectBodyError::Protocol(err)) => {
-            tracing::debug!(
-                status = status.as_u16(),
-                %err,
-                "unexpected error reading non-2xx error body; preserving HTTP status"
-            );
             return Bytes::new();
         }
     };

@@ -1615,6 +1615,7 @@ fn build_tls13_server_config(
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(RustlsConfig::from_config(Arc::new(config)))
 }
+
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 // Hyper also reuses `header_read_timeout` as the idle timeout between HTTP/1.1
 // keep-alive requests, so keep it generous enough for connection pooling.

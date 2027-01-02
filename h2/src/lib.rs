@@ -7,9 +7,9 @@
 //!
 //! - [`tls`]: TLS 1.3 `rustls::ClientConfig` builder with `h2` ALPN, crypto provider resolution,
 //!   and root-store selection.
-//! - [`dial`]: RFC 8305 Happy Eyeballs TCP and TLS (`h2` ALPN) dialer with bounded DNS resolution
-//!   (canceling queued lookups on drop), optional per-attempt TCP/TLS timeouts, single-address fast
-//!   paths, and TCP socket tuning.
+//! - [`dial`]: RFC 8305 Happy Eyeballs TCP and TLS (`h2` ALPN) dialer with IP-literal fast paths,
+//!   bounded DNS resolution (canceling queued lookups on drop), optional per-attempt TCP/TLS
+//!   timeouts, and TCP socket tuning.
 //! - [`conn`]: Single HTTP/2 connection handshake returning a [`conn::Sender`] and
 //!   [`conn::Connection`] driver with wire-read-tracked `PING` keep-alive, peer `SETTINGS` ACK
 //!   detection, error classification, and `GOAWAY`-redacted errors.

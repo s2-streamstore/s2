@@ -252,8 +252,9 @@ impl UploadBody {
     ///
     /// Returns `true` if every byte was handed to `h2`, or `false` if `send` closed or returned
     /// an error before completion (the corresponding [`ResponseFuture`](crate::conn::ResponseFuture)
-    /// or `RecvStream` carries the authoritative HTTP/2 error). Once an upload fails, subsequent
-    /// calls continue returning `false` and [`is_complete`](Self::is_complete) remains `false`.
+    /// or [`RecvDataStream`] carries the authoritative HTTP/2 error). Once an upload fails,
+    /// subsequent calls continue returning `false` and [`is_complete`](Self::is_complete) remains
+    /// `false`.
     pub async fn drive(&mut self, send: &mut h2::SendStream<Bytes>) -> bool {
         if self.stopped {
             return self.is_complete();
@@ -403,7 +404,6 @@ impl Stream for RecvDataStream {
 
 /// Error returned by [`collect_bounded`] and [`RecvDataStream::collect_bounded`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum CollectError {
     /// Response body exceeded the configured byte limit.
     #[error("response body exceeded {0} byte limit")]

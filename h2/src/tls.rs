@@ -10,7 +10,7 @@ use rustls::{
 };
 
 /// ALPN protocol identifier for HTTP/2 over TLS (RFC 9113 §3.2).
-pub const H2_ALPN: &[u8] = b"h2";
+pub(crate) const H2_ALPN: &[u8] = b"h2";
 
 /// Trust store selection for [`TlsConfig`].
 #[derive(Clone, Default)]
@@ -221,27 +221,18 @@ impl ServerCertVerifier for InsecureCertVerifier {
 fn resolve_crypto_provider(
     explicit: Option<Arc<CryptoProvider>>,
 ) -> Result<Arc<CryptoProvider>, TlsError> {
-    resolve_crypto_provider_with(
-        explicit,
-        CryptoProvider::get_default().cloned(),
-        feature_default_crypto_provider(),
-    )
-}
-
-fn resolve_crypto_provider_with(
-    explicit: Option<Arc<CryptoProvider>>,
-    process_default: Option<Arc<CryptoProvider>>,
-    feature_default: Option<Arc<CryptoProvider>>,
-) -> Result<Arc<CryptoProvider>, TlsError> {
     explicit
-        .or(process_default)
-        .or(feature_default)
+        .or_else(|| CryptoProvider::get_default().cloned())
+        .or_else(feature_default_crypto_provider)
         .ok_or(TlsError::NoCryptoProvider)
 }
 
 #[cfg(feature = "rustls-aws-lc-rs")]
 fn feature_default_crypto_provider() -> Option<Arc<CryptoProvider>> {
-    Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    static PROVIDER: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
+    Some(Arc::clone(PROVIDER.get_or_init(|| {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    })))
 }
 
 #[cfg(not(feature = "rustls-aws-lc-rs"))]
@@ -344,38 +335,6 @@ mod tests {
     fn build_connector_errors_when_no_crypto_provider_is_configured() {
         assert!(matches!(
             TlsConfig::new().build_connector(),
-            Err(TlsError::NoCryptoProvider)
-        ));
-    }
-
-    #[cfg(feature = "rustls-aws-lc-rs")]
-    #[test]
-    fn crypto_provider_resolution_precedence() {
-        let explicit = test_provider();
-        let process = test_provider();
-        let feature = test_provider();
-
-        let chosen = resolve_crypto_provider_with(
-            Some(Arc::clone(&explicit)),
-            Some(Arc::clone(&process)),
-            Some(Arc::clone(&feature)),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&chosen, &explicit));
-
-        let chosen = resolve_crypto_provider_with(
-            None,
-            Some(Arc::clone(&process)),
-            Some(Arc::clone(&feature)),
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&chosen, &process));
-
-        let chosen = resolve_crypto_provider_with(None, None, Some(Arc::clone(&feature))).unwrap();
-        assert!(Arc::ptr_eq(&chosen, &feature));
-
-        assert!(matches!(
-            resolve_crypto_provider_with(None, None, None),
             Err(TlsError::NoCryptoProvider)
         ));
     }

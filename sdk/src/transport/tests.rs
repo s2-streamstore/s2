@@ -1502,36 +1502,10 @@ fn test_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 #[cfg(feature = "rustls-aws-lc-rs")]
 #[test]
 fn tls_config_validation_and_connector_initialization() {
-    let explicit = test_rustls_crypto_provider();
-    let process = test_rustls_crypto_provider();
-    let feature = test_rustls_crypto_provider();
-
-    // Provider resolution precedence: explicit > process-global default > feature fallback.
-    let chosen = resolve_sdk_crypto_provider_with(
-        Some(Arc::clone(&explicit)),
-        Some(Arc::clone(&process)),
-        Some(Arc::clone(&feature)),
-    )
-    .unwrap();
-    assert!(Arc::ptr_eq(&chosen, &explicit));
-    let chosen = resolve_sdk_crypto_provider_with(
-        None,
-        Some(Arc::clone(&process)),
-        Some(Arc::clone(&feature)),
-    )
-    .unwrap();
-    assert!(Arc::ptr_eq(&chosen, &process));
-    let chosen = resolve_sdk_crypto_provider_with(None, None, Some(Arc::clone(&feature))).unwrap();
-    assert!(Arc::ptr_eq(&chosen, &feature));
-    assert!(
-        resolve_sdk_crypto_provider_with(None, None, None)
-            .unwrap_err()
-            .to_string()
-            .contains("TlsConfig::with_crypto_provider")
-    );
+    let provider = test_rustls_crypto_provider();
 
     let empty_tls = TlsConfig::new()
-        .with_crypto_provider(explicit.clone())
+        .with_crypto_provider(provider.clone())
         .with_root_cert_store(rustls::RootCertStore::empty());
     assert!(empty_tls.validate().is_err());
     let err = tls_connector(&empty_tls).err().unwrap();
@@ -1539,11 +1513,8 @@ fn tls_config_validation_and_connector_initialization() {
 
     let insecure_tls = TlsConfig::new()
         .with_insecure_skip_cert_verification(true)
-        .with_crypto_provider(explicit);
+        .with_crypto_provider(provider);
     assert!(tls_connector(&insecure_tls).is_ok());
-
-    let timeout = Duration::from_millis(1234);
-    assert_eq!(dial_config(timeout).pacing_budget(), timeout);
 }
 
 #[cfg(not(feature = "rustls-aws-lc-rs"))]

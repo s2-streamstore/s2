@@ -229,7 +229,7 @@ impl H2Error {
     ///
     /// Under RFC 9113 §6.8 / §8.7 and `h2`, when returned by a request's own error path
     /// ([`Sender::ready`], [`Sender::send_request`], [`ResponseFuture`], `SendStream`, or
-    /// `RecvStream`), `h2` delivers remote `GOAWAY` only to streams with `stream_id >
+    /// [`RecvDataStream`]), `h2` delivers remote `GOAWAY` only to streams with `stream_id >
     /// last_stream_id` (streams at or below `last_stream_id` keep draining or fail with `Io` on
     /// EOF), guaranteeing the server did not process that stream so a retry on another connection
     /// is safe even for non-idempotent requests. Do **not** apply this predicate to a
@@ -327,9 +327,9 @@ impl Future for ResponseFuture {
 
 /// Cloneable HTTP/2 request sender handle returned by [`handshake`].
 ///
-/// Wraps [`h2::client::SendRequest<Bytes>`] with synchronous liveness checking
-/// ([`is_closed`](Self::is_closed)) that observes both driver termination and graceful remote
-/// `GOAWAY` frames while in-flight streams are still draining.
+/// Wraps [`h2::client::SendRequest<Bytes>`] with lock-free liveness checking
+/// ([`is_closed`](Self::is_closed)) that observes driver termination, remote `GOAWAY` drains, and
+/// stream-ID exhaustion without acquiring `h2`'s internal mutex.
 ///
 /// # Concurrency and `h2` pending-stream caveats
 ///
@@ -370,19 +370,21 @@ impl Sender {
         // without touching the waker or registering in `pending_open`.
         let mut probe = self.inner.clone();
         match probe.poll_ready(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(Err(err)) => Some(H2Error(err)),
+            Poll::Ready(Err(err)) => {
+                if is_dead_connection(&err) {
+                    self.state.mark_draining();
+                }
+                Some(H2Error(err))
+            }
             _ => None,
         }
     }
 
-    /// Return `true` if the underlying connection has terminated, is draining after a remote
-    /// `GOAWAY`, or has exhausted its HTTP/2 stream ID space.
-    ///
-    /// Fast-paths lock-free once the [`Connection`] driver has completed; while the driver is
-    /// still running, delegates to [`close_error`](Self::close_error) to detect remote `GOAWAY`
-    /// drains and stream-ID exhaustion without disturbing `poll_ready` wakers.
+    /// Lock-free check returning `true` once the [`Connection`] driver has closed, processed a
+    /// remote `GOAWAY` frame, or exhausted its HTTP/2 stream ID space (or after a sender operation
+    /// observes a dead-connection error).
     pub fn is_closed(&self) -> bool {
-        self.state.is_closed() || self.close_error().is_some()
+        self.state.is_closed()
     }
 
     /// Return `true` once the peer's initial `SETTINGS` ACK frame has been read from the wire,
@@ -409,7 +411,12 @@ impl Sender {
     /// concurrency using [`max_concurrent_send_streams`](Self::max_concurrent_send_streams) above
     /// `Sender`.
     pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), H2Error>> {
-        self.inner.poll_ready(cx).map_err(H2Error)
+        self.inner.poll_ready(cx).map_err(|err| {
+            if is_dead_connection(&err) {
+                self.state.mark_draining();
+            }
+            H2Error(err)
+        })
     }
 
     /// Wait until [`poll_ready`](Self::poll_ready) completes (connection open, stream IDs
@@ -428,10 +435,20 @@ impl Sender {
         request: http::Request<()>,
         end_of_stream: bool,
     ) -> Result<(ResponseFuture, h2::SendStream<Bytes>), H2Error> {
-        let (resp_fut, send_stream) = self
-            .inner
-            .send_request(request, end_of_stream)
-            .map_err(H2Error)?;
+        let (resp_fut, send_stream) =
+            self.inner
+                .send_request(request, end_of_stream)
+                .map_err(|err| {
+                    if is_dead_connection(&err) {
+                        self.state.mark_draining();
+                    }
+                    H2Error(err)
+                })?;
+        // Client stream IDs are odd up to 2^31 - 1; once the final ID is issued, no new stream can
+        // open on this connection.
+        if u32::from(resp_fut.stream_id()) == 0x7fff_ffff {
+            self.state.mark_draining();
+        }
         Ok((ResponseFuture(resp_fut), send_stream))
     }
 
@@ -476,6 +493,8 @@ impl ReadClock {
 const FLAG_PEER_READY: u8 = 1 << 0;
 const FLAG_AWAITING_PONG: u8 = 1 << 1;
 const FLAG_CLOSED: u8 = 1 << 2;
+const FLAG_DRAINING: u8 = 1 << 3;
+const FLAG_WIRE_GOAWAY: u8 = 1 << 4;
 
 /// Lock-free state shared between [`Sender`], [`Connection`], and [`ActivityIo`]: optional
 /// inbound wire-read clock, peer concurrent-stream limit, and peer-ready/probing/closed flags.
@@ -535,6 +554,23 @@ impl ConnState {
         self.flags.load(Ordering::Acquire) & FLAG_AWAITING_PONG != 0
     }
 
+    fn mark_wire_goaway(&self) {
+        self.flags.fetch_or(FLAG_WIRE_GOAWAY, Ordering::Relaxed);
+    }
+
+    fn promote_wire_goaway(&self) {
+        let flags = self.flags.load(Ordering::Relaxed);
+        if flags & FLAG_WIRE_GOAWAY != 0 && flags & FLAG_DRAINING == 0 {
+            self.flags.fetch_or(FLAG_DRAINING, Ordering::Release);
+        }
+    }
+
+    fn mark_draining(&self) {
+        if self.flags.load(Ordering::Relaxed) & FLAG_DRAINING == 0 {
+            self.flags.fetch_or(FLAG_DRAINING, Ordering::Release);
+        }
+    }
+
     fn mark_closed(&self) {
         self.max_send_streams.store(0, Ordering::Release);
         self.flags.fetch_or(FLAG_CLOSED, Ordering::Release);
@@ -542,35 +578,69 @@ impl ConnState {
     }
 
     fn is_closed(&self) -> bool {
-        self.flags.load(Ordering::Acquire) & FLAG_CLOSED != 0
+        self.flags.load(Ordering::Acquire) & (FLAG_CLOSED | FLAG_DRAINING) != 0
     }
 }
 
-/// Minimal 9-byte HTTP/2 frame-header observer that watches inbound wire bytes until the peer's
-/// `SETTINGS` ACK arrives (proving the peer processed the client preface), then deactivates.
-struct PrefaceObserver {
+/// Minimal 9-byte HTTP/2 frame-header observer that watches inbound wire bytes for the peer's
+/// initial `SETTINGS` ACK (proving the peer processed the client preface) and any inbound `GOAWAY`
+/// frame (allowing lock-free [`Sender::is_closed`] and [`Connection::is_closed`] during graceful
+/// drains). Deactivates once both events have been observed.
+struct FrameObserver {
     header: [u8; 9],
     header_len: usize,
     payload_remaining: usize,
+    peer_ready: bool,
+    in_goaway: bool,
+    saw_goaway: bool,
 }
 
-impl PrefaceObserver {
+impl FrameObserver {
     fn new() -> Self {
         Self {
             header: [0; 9],
             header_len: 0,
             payload_remaining: 0,
+            peer_ready: false,
+            in_goaway: false,
+            saw_goaway: false,
         }
     }
 
-    fn observe(&mut self, mut bytes: &[u8]) -> bool {
+    /// Observe `bytes` read from the wire, returning `(newly_peer_ready, newly_saw_goaway, done)`.
+    fn observe(&mut self, mut bytes: &[u8]) -> (bool, bool, bool) {
         const FRAME_SETTINGS: u8 = 0x04;
+        const FRAME_GOAWAY: u8 = 0x07;
         const FLAG_ACK: u8 = 0x01;
 
+        let mut newly_peer_ready = false;
+        let mut newly_saw_goaway = false;
+
+        // Fast path: skipping inside a multi-read frame payload (e.g. large DATA frames).
+        if self.payload_remaining >= bytes.len() {
+            self.payload_remaining -= bytes.len();
+            if self.in_goaway && self.payload_remaining == 0 {
+                self.in_goaway = false;
+                self.saw_goaway = true;
+                newly_saw_goaway = true;
+            }
+            return (false, newly_saw_goaway, self.peer_ready && self.saw_goaway);
+        }
+
         while !bytes.is_empty() {
-            let skip = self.payload_remaining.min(bytes.len());
-            self.payload_remaining -= skip;
-            bytes = &bytes[skip..];
+            if self.payload_remaining > 0 {
+                let skip = self.payload_remaining.min(bytes.len());
+                self.payload_remaining -= skip;
+                bytes = &bytes[skip..];
+                if self.in_goaway && self.payload_remaining == 0 {
+                    self.in_goaway = false;
+                    self.saw_goaway = true;
+                    newly_saw_goaway = true;
+                }
+                if bytes.is_empty() {
+                    break;
+                }
+            }
 
             let take = (self.header.len() - self.header_len).min(bytes.len());
             self.header[self.header_len..][..take].copy_from_slice(&bytes[..take]);
@@ -581,29 +651,42 @@ impl PrefaceObserver {
                 let [l0, l1, l2, frame_type, flags, s0, s1, s2, s3] = self.header;
                 let length = u32::from_be_bytes([0, l0, l1, l2]) as usize;
                 let stream_id = u32::from_be_bytes([s0, s1, s2, s3]) & 0x7fff_ffff;
-                if frame_type == FRAME_SETTINGS
+                if !self.peer_ready
+                    && frame_type == FRAME_SETTINGS
                     && flags & FLAG_ACK != 0
                     && length == 0
                     && stream_id == 0
                 {
-                    return true;
+                    self.peer_ready = true;
+                    newly_peer_ready = true;
                 }
                 self.header_len = 0;
                 self.payload_remaining = length;
+                if frame_type == FRAME_GOAWAY && !self.saw_goaway {
+                    if length == 0 {
+                        self.saw_goaway = true;
+                        newly_saw_goaway = true;
+                    } else {
+                        self.in_goaway = true;
+                    }
+                }
             }
         }
-        false
+        (
+            newly_peer_ready,
+            newly_saw_goaway,
+            self.peer_ready && self.saw_goaway,
+        )
     }
 }
 
 /// `tokio::io` wrapper placed directly beneath `h2::client::Connection` so keep-alive timers
-/// measure real inbound wire reads (not buffered `RecvStream` dequeues) and
-/// [`Connection::peer_ready`] observes the peer's initial `SETTINGS` ACK with zero steady-state
-/// overhead.
+/// measure real inbound wire reads (not buffered `RecvStream` dequeues) and [`FrameObserver`]
+/// detects the peer's initial `SETTINGS` ACK and inbound `GOAWAY` frames lock-free.
 struct ActivityIo<T> {
     io: T,
     state: Arc<ConnState>,
-    preface: Option<PrefaceObserver>,
+    observer: Option<FrameObserver>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
@@ -617,11 +700,17 @@ impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
         let res = Pin::new(&mut this.io).poll_read(cx, buf);
         if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             this.state.touch();
-            if let Some(preface) = &mut this.preface
-                && preface.observe(&buf.filled()[before..])
-            {
-                this.state.mark_peer_ready();
-                this.preface = None;
+            if let Some(observer) = &mut this.observer {
+                let (peer_ready, saw_goaway, done) = observer.observe(&buf.filled()[before..]);
+                if peer_ready {
+                    this.state.mark_peer_ready();
+                }
+                if saw_goaway {
+                    this.state.mark_wire_goaway();
+                }
+                if done {
+                    this.observer = None;
+                }
             }
         }
         res
@@ -738,6 +827,12 @@ impl<T> Connection<T> {
         self.state.peer_ready()
     }
 
+    /// Lock-free check returning `true` once this connection has closed, processed a remote
+    /// `GOAWAY` frame, or exhausted its HTTP/2 stream ID space.
+    pub fn is_closed(&self) -> bool {
+        self.state.is_closed()
+    }
+
     /// Return `true` while a keep-alive `PING` probe is in flight awaiting the peer's `PONG`.
     ///
     /// Also readable lock-free on any cloned [`Sender::is_awaiting_pong`].
@@ -768,9 +863,10 @@ where
         let inner_poll = Pin::new(&mut *inner).poll(cx);
         // Publish any peer `SETTINGS_MAX_CONCURRENT_STREAMS` update before `poll_pong` can clear
         // `FLAG_AWAITING_PONG`, so concurrent checkouts never observe a cleared probe flag with a
-        // stale stream cap.
+        // stale stream cap. Also promote any inbound wire `GOAWAY` after `inner.poll` processes it.
         this.state
             .update_max_send_streams(inner.max_concurrent_send_streams());
+        this.state.promote_wire_goaway();
         if let Poll::Ready(res) = inner_poll {
             this.close();
             return Poll::Ready(res.map_err(ConnectionError::from));
@@ -864,7 +960,7 @@ where
         .handshake::<_, Bytes>(ActivityIo {
             io,
             state: Arc::clone(&state),
-            preface: Some(PrefaceObserver::new()),
+            observer: Some(FrameObserver::new()),
         })
         .await
         .map_err(ConnectionError::from)?;
@@ -957,26 +1053,43 @@ mod tests {
     const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
     #[test]
-    fn preface_observer_handles_byte_splits_and_rejects_malformed_or_http1_bytes() {
-        // Non-empty SETTINGS (6 bytes) followed by SETTINGS ACK, fed 1 byte at a time.
+    fn frame_observer_handles_byte_splits_settings_ack_goaway_and_malformed_frames() {
+        // Non-empty SETTINGS (6 bytes), SETTINGS ACK, non-empty DATA (5 bytes), then GOAWAY
+        // (8-byte payload), fed 1 byte at a time.
         let mut wire = Vec::new();
         wire.extend_from_slice(&[0, 0, 6, 0x04, 0x00, 0, 0, 0, 0, 0, 3, 0, 0, 0, 128]);
+        let ack_end = wire.len() + 9;
         wire.extend_from_slice(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]);
+        wire.extend_from_slice(&[
+            0, 0, 5, 0x00, 0x00, 0, 0, 0, 1, b'h', b'e', b'l', b'l', b'o',
+        ]);
+        wire.extend_from_slice(&[0, 0, 8, 0x07, 0x00, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
 
-        let mut observer = PrefaceObserver::new();
+        let mut observer = FrameObserver::new();
         for (i, byte) in wire.iter().enumerate() {
-            let ready = observer.observe(std::slice::from_ref(byte));
-            assert_eq!(ready, i + 1 == wire.len(), "mismatch at byte {i}");
+            let (peer_ready, saw_goaway, done) = observer.observe(std::slice::from_ref(byte));
+            assert_eq!(peer_ready, i + 1 == ack_end, "peer_ready mismatch at {i}");
+            assert_eq!(saw_goaway, i + 1 == wire.len(), "goaway mismatch at {i}");
+            assert_eq!(done, i + 1 == wire.len(), "done mismatch at {i}");
         }
 
         // Malformed SETTINGS ACK (non-zero length or non-zero stream ID) must not trigger ready.
-        let mut bad = PrefaceObserver::new();
-        assert!(!bad.observe(&[0, 0, 1, 0x04, 0x01, 0, 0, 0, 0, 0xff]));
-        assert!(!bad.observe(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 1]));
+        let mut bad = FrameObserver::new();
+        assert_eq!(
+            bad.observe(&[0, 0, 1, 0x04, 0x01, 0, 0, 0, 0, 0xff]),
+            (false, false, false)
+        );
+        assert_eq!(
+            bad.observe(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 1]),
+            (false, false, false)
+        );
 
-        // Plaintext HTTP/1.1 response must not trigger ready.
-        let mut http1 = PrefaceObserver::new();
-        assert!(!http1.observe(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+        // Plaintext HTTP/1.1 response must not trigger ready or goaway.
+        let mut http1 = FrameObserver::new();
+        assert_eq!(
+            http1.observe(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            (false, false, false)
+        );
     }
 
     #[test]
@@ -1006,6 +1119,7 @@ mod tests {
         ping_seen: Arc<Notify>,
         pongs: Arc<AtomicUsize>,
         pong_seen: Arc<Notify>,
+        conn_window_updates: Arc<AtomicUsize>,
         send_frame: mpsc::UnboundedSender<Vec<u8>>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -1054,6 +1168,7 @@ mod tests {
         let ping_seen = Arc::new(Notify::new());
         let pongs = Arc::new(AtomicUsize::new(0));
         let pong_seen = Arc::new(Notify::new());
+        let conn_window_updates = Arc::new(AtomicUsize::new(0));
         let (handshake_tx, handshake_rx) = oneshot::channel();
         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
@@ -1062,6 +1177,7 @@ mod tests {
             let ping_seen = Arc::clone(&ping_seen);
             let pongs = Arc::clone(&pongs);
             let pong_seen = Arc::clone(&pong_seen);
+            let conn_window_updates = Arc::clone(&conn_window_updates);
             async move {
                 let mut handshake_tx = Some(handshake_tx);
                 // Non-empty server SETTINGS frame (MAX_CONCURRENT_STREAMS = 128) to exercise
@@ -1147,6 +1263,17 @@ mod tests {
                                     pongs.fetch_add(1, Ordering::SeqCst);
                                     pong_seen.notify_waiters();
                                 }
+                                // Client connection-level WINDOW_UPDATE (stream 0).
+                                0x08 if payload.len() == 4
+                                    && (u32::from_be_bytes([header[5], header[6], header[7], header[8]])
+                                        & 0x7fff_ffff)
+                                        == 0 =>
+                                {
+                                    let inc = u32::from_be_bytes([
+                                        payload[0], payload[1], payload[2], payload[3],
+                                    ]) & 0x7fff_ffff;
+                                    conn_window_updates.fetch_add(inc as usize, Ordering::SeqCst);
+                                }
                                 _ => {}
                             }
                         }
@@ -1161,6 +1288,7 @@ mod tests {
                 ping_seen,
                 pongs,
                 pong_seen,
+                conn_window_updates,
                 send_frame: frame_tx,
                 task,
             },
@@ -1236,6 +1364,7 @@ mod tests {
 
         let cfg = ConnectionConfig::new()
             .with_initial_window_size(128 * 1024)
+            .with_initial_connection_window_size(256 * 1024)
             .with_max_frame_size(32 * 1024)
             .with_max_header_list_size(64 * 1024)
             .with_max_send_buffer_size(8 * 1024)
@@ -1245,6 +1374,7 @@ mod tests {
         assert_eq!(conn.max_concurrent_send_streams(), 42);
         assert_eq!(sender.max_concurrent_send_streams(), 42);
         assert!(!conn.peer_ready());
+        assert!(!conn.is_closed());
         assert!(!sender.is_closed());
 
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -1283,6 +1413,17 @@ mod tests {
         assert_eq!(observed_max, 128);
         assert_eq!(sender.max_concurrent_send_streams(), 128);
         assert!(!sender.is_closed());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while peer.conn_window_updates.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("with_initial_connection_window_size must emit a connection WINDOW_UPDATE");
+        assert_eq!(
+            peer.conn_window_updates.load(Ordering::SeqCst),
+            256 * 1024 - 65_535
+        );
 
         // Aborting/dropping the connection marks `sender.is_closed()` immediately.
         conn_task.abort();
@@ -1321,10 +1462,24 @@ mod tests {
             server_task.await.unwrap();
         });
 
-        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+        let (mut sender, mut conn) = handshake(client_io, &ConnectionConfig::new())
             .await
             .unwrap();
-        let conn_task = tokio::spawn(conn);
+        let (conn_closed_tx, conn_closed_rx) = oneshot::channel();
+        let conn_task = tokio::spawn(async move {
+            let mut conn_closed_tx = Some(conn_closed_tx);
+            std::future::poll_fn(|cx| {
+                let poll = Pin::new(&mut conn).poll(cx);
+                if conn.is_closed()
+                    && poll.is_pending()
+                    && let Some(tx) = conn_closed_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                poll
+            })
+            .await
+        });
 
         sender.ready().await.unwrap();
         assert!(sender.close_error().is_none());
@@ -1338,14 +1493,13 @@ mod tests {
             .unwrap();
 
         goaway_sent_rx.await.unwrap();
-        // Wait until client reads the GOAWAY frame while stream 1 is still open.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !sender.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("sender.is_closed() must report true during graceful GOAWAY drain");
+        // Wait until client reads the GOAWAY frame while stream 1 is still open. Both
+        // `Connection::is_closed()` and `Sender::is_closed()` must flip true lock-free.
+        tokio::time::timeout(Duration::from_secs(2), conn_closed_rx)
+            .await
+            .expect("Connection::is_closed() must report true during graceful GOAWAY drain")
+            .unwrap();
+        assert!(sender.is_closed());
         let close_err = sender
             .close_error()
             .expect("sender.close_error() must surface the remote GOAWAY during drain");

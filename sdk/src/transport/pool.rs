@@ -209,12 +209,12 @@ impl PooledConnection {
         }
     }
 
-    pub(super) fn try_acquire_permit(&self) -> Option<RequestPermit> {
+    pub(super) fn try_acquire_permit(&self) -> Option<(RequestPermit, bool)> {
         let mut state = self.shared.permits.lock().unwrap();
         if state.retired {
             return None;
         }
-        let peer_max_streams = match &*self.dial.borrow() {
+        let (peer_max_streams, reused) = match &*self.dial.borrow() {
             DialOutcome::Ready(sender) => {
                 if sender.is_awaiting_pong() {
                     // Skip connections whose keep-alive PING is awaiting PONG so new requests
@@ -223,9 +223,10 @@ impl PooledConnection {
                     // once PONG arrives.
                     return None;
                 }
-                sender.max_concurrent_send_streams()
+                (sender.max_concurrent_send_streams(), true)
             }
-            _ => usize::MAX,
+            DialOutcome::Pending => (usize::MAX, false),
+            DialOutcome::Failed(_) | DialOutcome::Aborted => return None,
         };
         if state.active_requests >= self.shared.effective_limit(peer_max_streams) {
             return None;
@@ -243,7 +244,7 @@ impl PooledConnection {
         state.active_requests += 1;
         state.idle_since = None;
         drop(state);
-        Some(RequestPermit(self.shared.clone()))
+        Some((RequestPermit(self.shared.clone()), reused))
     }
 }
 
@@ -293,8 +294,7 @@ fn try_checkout_existing(connections: &[PooledConnection]) -> Option<Checkout> {
         if !pooled.is_live() {
             continue;
         }
-        if let Some(permit) = pooled.try_acquire_permit() {
-            let reused = matches!(&*pooled.dial.borrow(), DialOutcome::Ready(_));
+        if let Some((permit, reused)) = pooled.try_acquire_permit() {
             return Some(Checkout {
                 id: pooled.id,
                 rx: pooled.dial.clone(),
@@ -487,7 +487,7 @@ impl PoolInner {
             }
             let _ = tx.send(DialOutcome::Ready(sender));
             // Drop the watch sender immediately so the pooled `watch::Receiver` owns the stored
-            // `SendRequest` and releases it once evicted or reaped.
+            // `Sender` and releases it once evicted or reaped.
             drop(tx);
 
             drive_connection(conn, &origin, id, &shared, &shutdown).await;
@@ -1000,7 +1000,6 @@ async fn execute_unary_on_stream(
                     }
                     HttpError::Transport(h2_err)
                 }
-                CollectBodyError::Protocol(msg) => HttpError::Protocol(msg),
             })?;
             // Keep `ResetOnDrop` armed on drop so any outbound request `DATA` still buffered in
             // `h2` is cleared if the peer completed an early 2xx response (`T10`).
@@ -1063,14 +1062,11 @@ async fn init_streaming_on_stream(
     ))
 }
 
-pub(super) fn dial_config(connection_timeout: Duration) -> DialConfig {
+fn dial_config(connection_timeout: Duration) -> DialConfig {
     DialConfig::new().with_pacing_budget(connection_timeout)
 }
 
-pub(super) async fn dial_http(
-    uri: Uri,
-    connection_timeout: Duration,
-) -> Result<TcpStream, DialError> {
+async fn dial_http(uri: Uri, connection_timeout: Duration) -> Result<TcpStream, DialError> {
     s2_h2::dial::http_uri(&uri, &dial_config(connection_timeout)).await
 }
 
@@ -1092,7 +1088,11 @@ async fn dial_https(
 
 #[cfg(feature = "rustls-aws-lc-rs")]
 fn sdk_feature_default_crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
-    Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    Some(Arc::clone(PROVIDER.get_or_init(|| {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    })))
 }
 
 #[cfg(not(feature = "rustls-aws-lc-rs"))]
@@ -1100,33 +1100,23 @@ fn sdk_feature_default_crypto_provider() -> Option<Arc<rustls::crypto::CryptoPro
     None
 }
 
-pub(super) fn resolve_sdk_crypto_provider_with(
-    explicit: Option<Arc<rustls::crypto::CryptoProvider>>,
-    process_default: Option<Arc<rustls::crypto::CryptoProvider>>,
-    feature_default: Option<Arc<rustls::crypto::CryptoProvider>>,
-) -> io::Result<Arc<rustls::crypto::CryptoProvider>> {
-    explicit
-        .or(process_default)
-        .or(feature_default)
+/// Translate `s2-sdk`'s `TlsConfig` into `s2_h2::tls::TlsConfig`, resolving both the default
+/// `CryptoProvider` and `RootCerts::Default` strictly against `s2-sdk`'s own enabled Cargo
+/// features so workspace feature unification on `s2-h2` cannot silently bypass `s2-sdk` feature
+/// selection.
+fn to_h2_tls_config(tls: &TlsConfig) -> io::Result<H2TlsConfig> {
+    let provider = tls
+        .crypto_provider
+        .clone()
+        .or_else(|| rustls::crypto::CryptoProvider::get_default().cloned())
+        .or_else(sdk_feature_default_crypto_provider)
         .ok_or_else(|| {
             io::Error::other(
                 "no rustls crypto provider configured; configure \
                  TlsConfig::with_crypto_provider(...) or install a process-global provider with \
                  s2_sdk::types::CryptoProvider::install_default",
             )
-        })
-}
-
-/// Translate `s2-sdk`'s `TlsConfig` into `s2_h2::tls::TlsConfig`, resolving both the default
-/// `CryptoProvider` and `RootCerts::Default` strictly against `s2-sdk`'s own enabled Cargo
-/// features so workspace feature unification on `s2-h2` cannot silently bypass `s2-sdk` feature
-/// selection.
-fn to_h2_tls_config(tls: &TlsConfig) -> io::Result<H2TlsConfig> {
-    let provider = resolve_sdk_crypto_provider_with(
-        tls.crypto_provider.clone(),
-        rustls::crypto::CryptoProvider::get_default().cloned(),
-        sdk_feature_default_crypto_provider(),
-    )?;
+        })?;
 
     let mut config = H2TlsConfig::new()
         .with_crypto_provider(provider)
