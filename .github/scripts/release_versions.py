@@ -32,11 +32,20 @@ def server_bump(old_sdk: str, sdk: str, old_server: str, server: str) -> str | N
     return None
 
 
+# Workspace crates intentionally published independently of the sdk/server version groups.
+INDEPENDENT_PACKAGES = {"s2-h2"}
+
+
 def groups() -> dict[str, list[str]]:
     packages = tomllib.loads(Path("release-plz.toml").read_text())["package"]
     result = {"sdk": [], "server": []}
     for package in packages:
-        result[package["version_group"]].append(package["name"])
+        name = package["name"]
+        if name in INDEPENDENT_PACKAGES:
+            if "version_group" in package:
+                raise ValueError(f"independent package {name} must not set version_group")
+            continue
+        result[package["version_group"]].append(name)
     return result
 
 

@@ -12,11 +12,11 @@ build *args: sync
 
 # Run clippy linter
 clippy *args: sync
-    cargo clippy --locked --workspace --all-features --all-targets {{args}} -- -D warnings --allow deprecated
+    cargo clippy --locked --workspace --all-features --all-targets {{args}} -- -D warnings
 
 # Run clippy on the simulator (separate workspace)
 sim-clippy *args:
-    RUSTFLAGS="--cfg tokio_unstable" cargo clippy --locked --manifest-path sim/Cargo.toml --all-targets {{args}} -- -D warnings --allow deprecated
+    RUSTFLAGS="--cfg tokio_unstable" cargo clippy --locked --manifest-path sim/Cargo.toml --all-targets {{args}} -- -D warnings
 
 # Ensure cargo-deny is installed
 _ensure-deny:

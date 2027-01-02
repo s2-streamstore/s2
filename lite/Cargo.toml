@@ -30,7 +30,7 @@ aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-types = { workspace = true }
 axum = { workspace = true, features = ["macros"] }
-axum-server = { workspace = true, features = ["tls-rustls"] }
+axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
@@ -48,7 +48,7 @@ prometheus = { workspace = true, features = ["process"] }
 prost = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
-rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
 s2-api = { workspace = true, features = ["axum"] }
 s2-common = { workspace = true, features = ["clap"] }
 s2-resource-spec = { workspace = true }

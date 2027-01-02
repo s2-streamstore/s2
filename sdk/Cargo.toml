@@ -16,7 +16,6 @@ features = [
     "gzip",
     "rustls-aws-lc-rs",
     "rustls-native-roots",
-    "rustls-ring",
     "rustls-webpki-roots",
     "zstd",
 ]
@@ -25,10 +24,9 @@ features = [
 default = ["rustls-aws-lc-rs", "rustls-native-roots", "zstd"]
 _hidden = ["dep:async-trait"]
 gzip = ["s2-api/gzip"]
-rustls-aws-lc-rs = ["rustls/aws-lc-rs"]
-rustls-native-roots = ["dep:rustls-native-certs"]
-rustls-ring = ["rustls/ring"]
-rustls-webpki-roots = ["dep:webpki-roots"]
+rustls-aws-lc-rs = ["rustls/aws-lc-rs", "s2-h2/rustls-aws-lc-rs"]
+rustls-native-roots = ["s2-h2/rustls-native-roots"]
+rustls-webpki-roots = ["s2-h2/rustls-webpki-roots"]
 zstd = ["s2-api/zstd"]
 
 [dependencies]
@@ -37,16 +35,15 @@ atomic-waker = { workspace = true }
 base64ct = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true }
 futures-core = { workspace = true }
-h2 = { workspace = true }
 http = { workspace = true }
 jiff = { workspace = true }
 pin-project-lite = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true, optional = true }
 s2-api = { workspace = true, default-features = false }
 s2-common = { workspace = true }
+s2-h2 = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -54,19 +51,20 @@ serde_urlencoded = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { workspace = true, features = ["tls12"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
 assert_matches = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
+h2 = { workspace = true }
+rcgen.workspace = true
 rstest = { workspace = true }
 sha2 = { workspace = true }
 test-context = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-rustls = { workspace = true }
 tokio-shared-rt = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 zstd = { workspace = true }

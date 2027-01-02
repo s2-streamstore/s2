@@ -1197,10 +1197,10 @@ impl Http2Config {
         }
         let stream_window = self
             .stream_receive_window
-            .unwrap_or(crate::client::DEFAULT_STREAM_RECEIVE_WINDOW);
+            .unwrap_or(crate::transport::DEFAULT_STREAM_RECEIVE_WINDOW);
         let max_concurrent = self
             .max_concurrent_requests
-            .unwrap_or(crate::client::DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION);
+            .unwrap_or(crate::transport::DEFAULT_MAX_CONCURRENT_REQUESTS_PER_CONNECTION);
         let required_conn_window = (max_concurrent as u64).saturating_mul(u64::from(stream_window));
         if let Some(conn_window) = self.connection_receive_window {
             if u64::from(conn_window) < required_conn_window {
@@ -1252,9 +1252,9 @@ impl fmt::Debug for RootCerts {
     }
 }
 
-/// TLS settings for HTTPS connections made by [`S2`](crate::S2).
+/// TLS 1.3 settings for HTTPS connections made by [`S2`](crate::S2).
 ///
-/// Defaults to verified TLS using the crate's enabled root-store and crypto-provider features
+/// Defaults to verified TLS 1.3 using the crate's enabled root-store and crypto-provider features
 /// (`rustls-native-roots` and `rustls-aws-lc-rs` by default). Plaintext `http://` endpoints do not
 /// initialize TLS.
 #[derive(Clone, Default)]
@@ -1308,15 +1308,16 @@ impl TlsConfig {
         }
     }
 
-    /// Skip TLS certificate verification (insecure).
+    /// Skip TLS server certificate chain, hostname, and validity checks while still verifying
+    /// TLS handshake signatures (insecure).
     ///
-    /// This is useful for connecting to endpoints with self-signed certificates
-    /// or certificates that don't match the hostname (similar to `curl -k`).
+    /// Useful for connecting to endpoints with self-signed X.509 v3 certificates or certificates
+    /// that do not match the hostname.
     ///
     /// # Warning
     ///
-    /// This disables certificate verification and should only be used for
-    /// testing or development purposes. **Never use this in production.**
+    /// This disables certificate trust verification and should only be used for testing or
+    /// development purposes. **Never use this in production.**
     ///
     /// Defaults to `false`.
     pub fn with_insecure_skip_cert_verification(self, skip: bool) -> Self {
@@ -1333,13 +1334,11 @@ impl TlsConfig {
     ///
     /// 1. Rustls's process-global default provider ([`CryptoProvider::get_default`], installed via
     ///    [`CryptoProvider::install_default`]), if one has been installed.
-    /// 2. Compile-time crate feature fallback: `rustls-aws-lc-rs` (enabled by default), then
-    ///    `rustls-ring`.
+    /// 2. Compile-time crate feature fallback: `rustls-aws-lc-rs` (enabled by default).
     /// 3. Otherwise, client initialization returns a [`ValidationError`] for HTTPS endpoints.
     ///
     /// Use this method to override the process-global or feature-default provider for a single
-    /// client (for example, to select a custom [`CryptoProvider`] or pick between `aws-lc-rs` and
-    /// `ring`).
+    /// client (for example, to supply a custom [`CryptoProvider`]).
     pub fn with_crypto_provider(self, provider: impl Into<Arc<CryptoProvider>>) -> Self {
         Self {
             crypto_provider: Some(provider.into()),
@@ -1353,14 +1352,6 @@ impl TlsConfig {
     #[cfg(feature = "rustls-aws-lc-rs")]
     pub fn with_aws_lc_rs_crypto_provider(self) -> Self {
         self.with_crypto_provider(rustls::crypto::aws_lc_rs::default_provider())
-    }
-
-    /// Use rustls's `ring` crypto provider.
-    ///
-    /// Requires the `rustls-ring` crate feature.
-    #[cfg(feature = "rustls-ring")]
-    pub fn with_ring_crypto_provider(self) -> Self {
-        self.with_crypto_provider(rustls::crypto::ring::default_provider())
     }
 
     /// Use an explicit rustls [`RootCertStore`] for verifying server certificates.

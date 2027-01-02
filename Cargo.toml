@@ -4,6 +4,7 @@ members = [
     "api",
     "cli",
     "common",
+    "h2",
     "lite",
     "resource-spec",
     "sdk",
@@ -50,10 +51,7 @@ futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 h2 = "0.4.21"
 http = "1"
-http-body-util = "0.1"
 humantime = "2.4"
-hyper = "1"
-hyper-util = "0.1.21"
 include_dir = "0.7.4"
 indexmap = "2.14"
 indicatif = "0.18"
@@ -77,10 +75,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rkyv = "0.8"
 rpassword = "8.0"
 rstest = "0.29"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8"
 s2-api = { path = "api", version = "0.59.0" }
 s2-common = { path = "common", version = "0.59.0" }
+s2-h2 = { path = "h2", version = "0.1.0" }
 s2-lite = { path = "lite", version = "0.62.0" }
 s2-resource-spec = { path = "resource-spec", version = "0.62.0" }
 s2-sdk = { path = "sdk", version = "0.59.0" }

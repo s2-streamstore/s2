@@ -1,0 +1,42 @@
+[package]
+name = "s2-h2"
+description = "Direct HTTP/2 client connection and TCP/TLS dialer primitives"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/s2-streamstore/s2/tree/main/h2"
+homepage.workspace = true
+documentation = "https://docs.rs/s2-h2/latest/s2_h2/"
+keywords = ["http2", "h2", "tls", "client", "tokio"]
+categories = ["network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+features = ["rustls-aws-lc-rs", "rustls-native-roots", "rustls-webpki-roots"]
+
+[features]
+default = []
+rustls-aws-lc-rs = ["rustls/aws-lc-rs"]
+rustls-native-roots = ["dep:rustls-native-certs"]
+rustls-webpki-roots = ["dep:webpki-roots"]
+
+[dependencies]
+bytes = { workspace = true }
+futures-core = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true, optional = true }
+socket2 = { workspace = true, features = ["all"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"

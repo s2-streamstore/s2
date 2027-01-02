@@ -1,10 +1,15 @@
+import tomllib
 import unittest
+from pathlib import Path
 
 from release_versions import groups, server_bump, update_body
 
 
 class ReleaseVersions(unittest.TestCase):
     def test_release_groups(self):
+        packages = tomllib.loads(Path("release-plz.toml").read_text())["package"]
+        ungrouped = [pkg["name"] for pkg in packages if "version_group" not in pkg]
+        self.assertEqual(ungrouped, ["s2-h2"])
         members = groups()
         self.assertCountEqual(members["sdk"], ["s2-common", "s2-api", "s2-sdk"])
         self.assertCountEqual(

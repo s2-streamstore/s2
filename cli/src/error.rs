@@ -279,7 +279,7 @@ fn is_not_implemented(err: &SdkError) -> bool {
 }
 
 pub fn is_valid_access_token(token: &str) -> bool {
-    !token.is_empty() && reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
+    !token.is_empty() && axum::http::HeaderValue::from_str(&format!("Bearer {token}")).is_ok()
 }
 
 #[cfg(test)]

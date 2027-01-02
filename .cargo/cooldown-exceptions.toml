@@ -1,14 +1,14 @@
 [[exception]]
 crate = "zbus"
-version = "5.19.2"
-advisory = "RUSTSEC-2026-0740"
-reason = "Backports fixes for D-Bus message memory exhaustion, disconnect, and panic vulnerabilities to zbus 5.x"
+version = "5.19.3"
+advisory = "RUSTSEC-2026-0752"
+reason = "Backports fix for D-Bus object server interface lookup deadlock to zbus 5.x"
 
 [[exception]]
 crate = "zbus_macros"
-version = "5.19.2"
-advisory = "RUSTSEC-2026-0740"
-reason = "Companion proc-macro crate required by zbus 5.19.2"
+version = "5.19.3"
+advisory = "RUSTSEC-2026-0752"
+reason = "Companion proc-macro crate required by zbus 5.19.3"
 
 [[exception]]
 crate = "zvariant"
