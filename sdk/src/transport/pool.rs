@@ -210,6 +210,10 @@ impl PooledConnection {
     }
 
     pub(super) fn try_acquire_permit(&self) -> Option<RequestPermit> {
+        let mut state = self.shared.permits.lock().unwrap();
+        if state.retired {
+            return None;
+        }
         let peer_max_streams = match &*self.dial.borrow() {
             DialOutcome::Ready(sender) => {
                 if sender.is_awaiting_pong() {
@@ -223,8 +227,7 @@ impl PooledConnection {
             }
             _ => usize::MAX,
         };
-        let mut state = self.shared.permits.lock().unwrap();
-        if state.retired || state.active_requests >= self.shared.effective_limit(peer_max_streams) {
+        if state.active_requests >= self.shared.effective_limit(peer_max_streams) {
             return None;
         }
         if state.active_requests == 0
@@ -761,14 +764,18 @@ impl Pool {
                 return Err(HttpError::Unsent(err));
             }
 
-            // Check retirement / peer stream cap / in-flight keep-alive probe and release
-            // `permits` before calling `sender.send_request` so we never hold `ConnShared.permits`
-            // across h2's lock. `sender.max_concurrent_send_streams()` is a lock-free atomic read
-            // published by `Connection::poll` before clearing `is_awaiting_pong()`.
-            let peer_max_streams = sender.max_concurrent_send_streams();
+            // Check in-flight keep-alive probe, then retirement and peer stream cap under
+            // `permits` (released before calling `sender.send_request` so we never hold
+            // `ConnShared.permits` across h2's lock). Reading `is_awaiting_pong()` before the
+            // lock-free `max_concurrent_send_streams()` load pairs with `Connection::poll`'s
+            // release order and compares against the freshest limit.
             let should_retry_checkout = (reused && sender.is_awaiting_pong()) || {
                 let state = permit.0.permits.lock().unwrap();
-                state.retired || state.active_requests > permit.0.effective_limit(peer_max_streams)
+                state.retired
+                    || state.active_requests
+                        > permit
+                            .0
+                            .effective_limit(sender.max_concurrent_send_streams())
             };
             if should_retry_checkout {
                 drop(permit);
