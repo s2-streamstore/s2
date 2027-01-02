@@ -1178,11 +1178,16 @@ async fn keep_alive_window_starts_after_slow_dial() {
 // spec: r1 C13b
 #[tokio::test(start_paused = true)]
 async fn idle_to_active_reuse_does_not_postpone_keep_alive_ping() {
-    // Test both idle-connection cases against a frozen peer:
+    // Test idle-connection keep-alive cases:
     // 1. Reused after 15 s idle (< 20 s): reuses the warm connection; PING fires 5 s later (20 s
     //    after last read) and times out 10 s after that (15 s after reuse).
     // 2. Idle for 30 s (> 20 s + 10 s): keep-alive probes while idle and evicts the dead connection
     //    by 30 s, so the next request dials a fresh connection instead of stalling.
+    // 3. Reuse between the PING (20 s) and PONG timeout (30 s) deadlines while a frozen peer is
+    //    unacknowledged: checkout skips the probing connection and dials a fresh one instead of
+    //    handing a new request to a connection about to time out.
+    // 4. Healthy peer ACKs the idle PING with PONG: connection remains live and is reused once the
+    //    probe completes.
     let make_pool = |dials: Arc<AtomicUsize>,
                      freeze: Arc<Notify>,
                      frozen: Arc<Notify>,
@@ -1366,6 +1371,117 @@ async fn idle_to_active_reuse_does_not_postpone_keep_alive_ping() {
         StatusCode::OK
     );
     assert_eq!(dials.load(Ordering::SeqCst), 2);
+    pool.close();
+    server_shutdown.cancel();
+
+    // Case 3: request arriving between the 20 s PING and 30 s PONG timeout skips the probing
+    // connection and succeeds on a fresh connection, while the dead connection is still evicted at
+    // 30 s.
+    let dials = Arc::new(AtomicUsize::new(0));
+    let freeze = Arc::new(Notify::new());
+    let frozen = Arc::new(Notify::new());
+    let server_shutdown = CancellationToken::new();
+    let pool = make_pool(
+        dials.clone(),
+        freeze.clone(),
+        frozen.clone(),
+        server_shutdown.clone(),
+    );
+
+    let req1 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        pool.execute_unary(req1).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+    freeze.notify_one();
+    frozen.notified().await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Advance past the 20 s PING trigger, then 5 s into the 10 s PONG timeout window.
+    tokio::time::advance(KEEP_ALIVE_INTERVAL).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(KEEP_ALIVE_TIMEOUT / 2).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        host_connection_count(&pool, TEST_ORIGIN),
+        1,
+        "probing connection should remain in pool until PONG timeout expires"
+    );
+
+    let req2 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        pool.execute_unary(req2).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        2,
+        "checkout must skip a connection with an in-flight keep-alive PING"
+    );
+    assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 2);
+
+    // Once the remaining PONG timeout elapses, the frozen connection is evicted while the healthy
+    // replacement stays pooled.
+    tokio::time::advance(KEEP_ALIVE_TIMEOUT / 2 + Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
+    pool.close();
+    server_shutdown.cancel();
+
+    // Case 4: healthy peer ACKs the idle PING; once PONG clears the probe flag, checkout reuses
+    // the warm connection without redialing.
+    let dials = Arc::new(AtomicUsize::new(0));
+    let freeze = Arc::new(Notify::new());
+    let frozen = Arc::new(Notify::new());
+    let server_shutdown = CancellationToken::new();
+    let pool = make_pool(
+        dials.clone(),
+        freeze.clone(),
+        frozen.clone(),
+        server_shutdown.clone(),
+    );
+
+    let req1 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        pool.execute_unary(req1).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(KEEP_ALIVE_INTERVAL + Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(host_connection_count(&pool, TEST_ORIGIN), 1);
+
+    let req2 = RequestBuilder::get(format!("{TEST_ORIGIN}/ok").parse().unwrap())
+        .build()
+        .unwrap();
+    assert_eq!(
+        pool.execute_unary(req2).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        1,
+        "healthy connection must remain reusable after idle PING receives PONG"
+    );
     pool.close();
     server_shutdown.cancel();
 }

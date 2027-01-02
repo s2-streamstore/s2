@@ -596,6 +596,21 @@ impl<T> Connection<T> {
     pub fn peer_ready(&self) -> bool {
         self.activity.peer_ready()
     }
+
+    /// Return `true` while a keep-alive `PING` probe is in flight awaiting the peer's `PONG`.
+    ///
+    /// Pools can use this to skip a connection whose liveness is currently unverified (and whose
+    /// keep-alive timeout is already counting down) during checkout without evicting a healthy
+    /// connection mid-probe.
+    pub fn is_awaiting_pong(&self) -> bool {
+        matches!(
+            self.keep_alive,
+            Some(KeepAliveDriver {
+                state: KeepAliveState::WaitingForPong,
+                ..
+            })
+        )
+    }
 }
 
 impl<T> Connection<T>
@@ -1188,17 +1203,27 @@ mod tests {
         let (mut sender, mut conn) = handshake(client_io, &cfg).await.unwrap();
         // Drive `&mut conn` inside a task that retains `conn` after completion so we also verify
         // that `KeepAliveTimeout` tears down the inner `h2` connection immediately on `Poll::Ready`
-        // rather than waiting for `Connection::drop`.
+        // rather than waiting for `Connection::drop`, and track `is_awaiting_pong()` transitions.
+        let awaiting_pong = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = oneshot::channel();
         let (release_conn_tx, release_conn_rx) = oneshot::channel::<()>();
-        let conn_task = tokio::spawn(async move {
-            let res = (&mut conn).await;
-            let _ = done_tx.send(res);
-            let _ = release_conn_rx.await;
-            drop(conn);
+        let conn_task = tokio::spawn({
+            let awaiting_pong = Arc::clone(&awaiting_pong);
+            async move {
+                let res = std::future::poll_fn(|cx| {
+                    let poll = Pin::new(&mut conn).poll(cx);
+                    awaiting_pong.store(conn.is_awaiting_pong(), Ordering::SeqCst);
+                    poll
+                })
+                .await;
+                let _ = done_tx.send(res);
+                let _ = release_conn_rx.await;
+                drop(conn);
+            }
         });
         handshake_done.await.unwrap();
         tokio::task::yield_now().await;
+        assert!(!awaiting_pong.load(Ordering::SeqCst));
 
         sender.ready().await.unwrap();
         let (inflight_resp, _) = sender
@@ -1216,15 +1241,18 @@ mod tests {
         peer.send_server_ping();
         peer.wait_pongs(1).await;
         assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
+        assert!(!awaiting_pong.load(Ordering::SeqCst));
 
         // At t = 16s (9s since the inbound frame, 16s since handshake), no PING yet.
         tokio::time::advance(Duration::from_secs(9)).await;
         tokio::task::yield_now().await;
         assert_eq!(peer.pings.load(Ordering::SeqCst), 0);
+        assert!(!awaiting_pong.load(Ordering::SeqCst));
 
         // Crossing t = 17s fires the client PING; silent peer then times out after 5s.
         tokio::time::advance(Duration::from_secs(2)).await;
         peer.wait_pings(1).await;
+        assert!(awaiting_pong.load(Ordering::SeqCst));
         assert!(!conn_task.is_finished());
 
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -1233,6 +1261,7 @@ mod tests {
             matches!(err, ConnectionError::KeepAliveTimeout),
             "got: {err:?}"
         );
+        assert!(!awaiting_pong.load(Ordering::SeqCst));
         // Even while `conn` is still retained alive, inner `h2` teardown must already have run.
         assert!(sender.is_closed());
         assert!(sender.close_error().is_some());

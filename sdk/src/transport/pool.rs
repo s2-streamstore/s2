@@ -107,6 +107,7 @@ pub(super) struct ConnShared {
     max_concurrent_requests: usize,
     pub(super) permits: Mutex<PermitState>,
     pub(super) peer_max_streams: AtomicUsize,
+    probing: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -120,6 +121,16 @@ impl ConnShared {
     fn update_peer_max_streams(&self, new_max: usize) {
         if self.peer_max_streams.load(Ordering::Acquire) != new_max {
             self.peer_max_streams.store(new_max, Ordering::Release);
+        }
+    }
+
+    fn is_probing(&self) -> bool {
+        self.probing.load(Ordering::Acquire)
+    }
+
+    fn set_probing(&self, probing: bool) {
+        if self.probing.load(Ordering::Relaxed) != probing {
+            self.probing.store(probing, Ordering::Release);
         }
     }
 
@@ -193,6 +204,7 @@ impl PooledConnection {
                 retired: false,
             }),
             peer_max_streams: AtomicUsize::new(usize::MAX),
+            probing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
         let permit = RequestPermit(shared.clone());
@@ -211,6 +223,12 @@ impl PooledConnection {
     }
 
     pub(super) fn try_acquire_permit(&self) -> Option<RequestPermit> {
+        if self.shared.is_probing() {
+            // Skip connections whose keep-alive PING is awaiting PONG so new requests (including
+            // non-idempotent appends) are not routed onto a connection whose probe deadline is
+            // already counting down. Healthy connections clear `probing` once PONG arrives.
+            return None;
+        }
         let mut state = self.shared.permits.lock().unwrap();
         if state.retired || state.active_requests >= self.shared.effective_limit() {
             return None;
@@ -505,6 +523,7 @@ async fn drive_connection<T>(
             res = std::future::poll_fn(|cx| {
                 let poll = Pin::new(&mut conn).poll(cx);
                 shared.update_peer_max_streams(conn.max_concurrent_send_streams());
+                shared.set_probing(conn.is_awaiting_pong());
                 poll
             }) => {
                 if let Err(err) = res {
@@ -754,11 +773,14 @@ impl Pool {
                 return Err(HttpError::Unsent(err));
             }
 
-            // Check retirement / peer stream cap and release `permits` before calling
-            // `sender.send_request` so we never hold `ConnShared.permits` across h2's lock.
+            // Check retirement / peer stream cap / in-flight keep-alive probe and release
+            // `permits` before calling `sender.send_request` so we never hold `ConnShared.permits`
+            // across h2's lock.
             let should_retry_checkout = {
                 let state = permit.0.permits.lock().unwrap();
-                state.retired || state.active_requests > permit.0.effective_limit()
+                state.retired
+                    || state.active_requests > permit.0.effective_limit()
+                    || (reused && permit.0.is_probing())
             };
             if should_retry_checkout {
                 drop(permit);
