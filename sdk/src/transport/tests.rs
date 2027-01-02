@@ -407,6 +407,7 @@ async fn stalled_non_2xx_error_body_preserves_status_for_unary_and_streaming() {
     assert!(bytes.is_empty());
 }
 
+// spec: r1 T7b
 #[tokio::test(start_paused = true)]
 async fn request_timeout_retires_stalled_connection_so_next_request_redials() {
     for stall_path in ["/stall-headers", "/stall-ok-body"] {
@@ -759,11 +760,9 @@ async fn pool_spills_over_when_peer_advertises_lower_max_concurrent_streams() {
         loop {
             let observed = {
                 let hosts = pool.inner.hosts.read().unwrap();
-                hosts.get(TEST_ORIGIN).and_then(|conns| {
-                    conns
-                        .first()
-                        .map(|c| c.shared.peer_max_streams.load(Ordering::Relaxed))
-                })
+                hosts
+                    .get(TEST_ORIGIN)
+                    .and_then(|conns| conns.first().and_then(PooledConnection::peer_max_streams))
             };
             if observed == Some(1) {
                 break;
@@ -1046,11 +1045,20 @@ async fn zero_peer_stream_cap_times_out_within_request_timeout() {
         connector,
         Http2Config::new().with_max_concurrent_requests(1),
     );
-    // Dial the connection and wait until `drive_connection` observes the peer's
+    // Dial the connection and wait until `Connection` observes the peer's
     // `SETTINGS_MAX_CONCURRENT_STREAMS = 0` frame before issuing the request.
     let (_id, permit) = checkout_permit(&pool, TEST_ORIGIN).await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while permit.0.peer_max_streams.load(Ordering::Acquire) != 0 {
+        loop {
+            let observed = {
+                let hosts = pool.inner.hosts.read().unwrap();
+                hosts
+                    .get(TEST_ORIGIN)
+                    .and_then(|conns| conns.first().and_then(PooledConnection::peer_max_streams))
+            };
+            if observed == Some(0) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -1651,4 +1659,131 @@ async fn s2_new_executes_https_h2_request_end_to_end() {
     insecure_s2.close();
 
     server.await.unwrap();
+}
+
+// spec: r1 E3, T2c
+#[tokio::test]
+async fn unary_append_no_side_effects_retries_unprocessed_goaway_only_above_last_stream_id() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn run_case(last_stream_id: u32) -> (Result<u64, crate::error::AppendError>, usize) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let connections = Arc::clone(&connections);
+            async move {
+                // Connection 1: read stream 1 HEADERS + DATA(END_STREAM), then send
+                // GOAWAY(last_stream_id, NO_ERROR) and close socket.
+                let (mut sock1, _) = listener.accept().await.unwrap();
+                connections.fetch_add(1, Ordering::SeqCst);
+                sock1
+                    .write_all(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                let mut preface = [0u8; 24];
+                sock1.read_exact(&mut preface).await.unwrap();
+
+                let mut hdr = [0u8; 9];
+                loop {
+                    sock1.read_exact(&mut hdr).await.unwrap();
+                    let len = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]) as usize;
+                    let frame_type = hdr[3];
+                    let flags = hdr[4];
+                    let mut payload = vec![0u8; len];
+                    if len > 0 {
+                        sock1.read_exact(&mut payload).await.unwrap();
+                    }
+                    if frame_type == 0x04 && flags & 0x01 == 0 {
+                        sock1
+                            .write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0])
+                            .await
+                            .unwrap();
+                    } else if frame_type == 0x00 && flags & 0x01 != 0 {
+                        break;
+                    }
+                }
+                let mut goaway = vec![0, 0, 8, 0x07, 0x00, 0, 0, 0, 0];
+                goaway.extend_from_slice(&last_stream_id.to_be_bytes());
+                goaway.extend_from_slice(&0u32.to_be_bytes()); // NO_ERROR
+                sock1.write_all(&goaway).await.unwrap();
+                sock1.flush().await.unwrap();
+                drop(sock1);
+
+                // Connection 2 (only expected when `last_stream_id == 0` triggers a retry).
+                if let Ok(Ok((sock2, _))) =
+                    tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+                {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let mut h2 = s2_h2::h2::server::handshake(sock2).await.unwrap();
+                    let mut tasks = Vec::new();
+                    while let Some(Ok((req, mut respond))) = h2.accept().await {
+                        tasks.push(tokio::spawn(async move {
+                            let _ =
+                                s2_h2::stream::collect_bounded(req.into_body(), 1024 * 1024).await;
+                            let ack = s2_api::v1::stream::proto::AppendAck {
+                                start: Some(s2_api::v1::stream::proto::StreamPosition {
+                                    seq_num: 0,
+                                    timestamp: 1,
+                                }),
+                                end: Some(s2_api::v1::stream::proto::StreamPosition {
+                                    seq_num: 1,
+                                    timestamp: 1,
+                                }),
+                                tail: Some(s2_api::v1::stream::proto::StreamPosition {
+                                    seq_num: 1,
+                                    timestamp: 1,
+                                }),
+                            };
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/protobuf")
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(resp, false).unwrap();
+                            send.send_data(Bytes::from(prost::Message::encode_to_vec(&ack)), true)
+                                .unwrap();
+                        }));
+                    }
+                    for task in tasks {
+                        task.await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let config = crate::S2Config::new("test-token")
+            .with_endpoints(crate::S2Endpoints::single(format!("http://{addr}")).unwrap())
+            .with_retry(
+                crate::types::RetryConfig::new()
+                    .with_max_attempts(2)
+                    .with_min_base_delay(Duration::from_millis(1))
+                    .with_max_base_delay(Duration::from_millis(1))
+                    .with_append_retry_policy(crate::types::AppendRetryPolicy::NoSideEffects),
+            );
+        let s2 = crate::S2::new(config).unwrap();
+        let stream = s2
+            .basin("test-basin".parse().unwrap())
+            .stream("test-stream".parse().unwrap());
+        let res = stream
+            .append(crate::types::AppendRecord::new("hello"))
+            .await
+            .map(|ack| ack.end.seq_num);
+        s2.close();
+        server.await.unwrap();
+        (res, connections.load(Ordering::SeqCst))
+    }
+
+    // Stream 1 > last_stream_id (0): server guaranteed stream 1 was unprocessed -> retried and
+    // succeeds on attempt 2 under `NoSideEffects`.
+    let (res_unprocessed, conns_unprocessed) = run_case(0).await;
+    assert_eq!(res_unprocessed.unwrap(), 1);
+    assert_eq!(conns_unprocessed, 2);
+
+    // Stream 1 <= last_stream_id (1): server may have processed stream 1 -> fails as indefinite
+    // on attempt 1 with no retry under `NoSideEffects`.
+    let (res_processed, conns_processed) = run_case(1).await;
+    let err = res_processed.unwrap_err();
+    assert!(!err.has_no_side_effects(), "got: {err:?}");
+    assert_eq!(conns_processed, 1);
 }

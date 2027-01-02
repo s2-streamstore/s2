@@ -24,7 +24,6 @@ use http::{
 use s2_api::compression;
 use s2_h2::{
     conn::H2Error,
-    h2,
     stream::{
         CollectError, RecvDataStream, ResetOnDrop, collect_bounded,
         next_capacity as h2_next_capacity, strip_connection_headers,
@@ -376,9 +375,9 @@ impl Stream for H2RecvStream {
 }
 
 impl H2RecvStream {
-    fn new(recv: h2::RecvStream, permit: Arc<RequestPermit>, retire_handle: RetireHandle) -> Self {
+    fn new(recv: RecvDataStream, permit: Arc<RequestPermit>, retire_handle: RetireHandle) -> Self {
         Self {
-            recv: RecvDataStream::new(recv),
+            recv,
             retire_handle,
             _permit: permit,
         }
@@ -388,7 +387,7 @@ impl H2RecvStream {
 pub(crate) struct StreamingResponse {
     status: StatusCode,
     headers: HeaderMap,
-    recv: h2::RecvStream,
+    recv: RecvDataStream,
     send: Option<H2SendStream>,
     permit: Arc<RequestPermit>,
     retire_handle: RetireHandle,
@@ -399,7 +398,7 @@ pub(crate) struct StreamingResponse {
 impl StreamingResponse {
     fn new(
         parts: http::response::Parts,
-        recv: h2::RecvStream,
+        recv: RecvDataStream,
         send: Option<ResetOnDrop>,
         permit: RequestPermit,
         retire_handle: RetireHandle,
@@ -508,7 +507,7 @@ enum CollectBodyError {
 }
 
 async fn collect_h2_recv_body(
-    recv: h2::RecvStream,
+    recv: RecvDataStream,
     limit: usize,
     deadline: Option<Instant>,
 ) -> Result<Bytes, CollectBodyError> {
@@ -524,7 +523,7 @@ async fn collect_h2_recv_body(
 async fn collect_and_decompress_error_body(
     status: StatusCode,
     headers: &HeaderMap,
-    recv: h2::RecvStream,
+    recv: RecvDataStream,
     deadline: Option<Instant>,
     retire_handle: &RetireHandle,
     compression: Compression,

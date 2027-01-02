@@ -1,6 +1,10 @@
 //! Direct HTTP/2 client connection and TCP/TLS 1.3 dialer primitives built on [`h2`] and
 //! [`tokio_rustls`], designed to sit beneath custom HTTP/2 connection pools.
 //!
+//! [`h2`], [`rustls`], and [`tokio_rustls`] are re-exported at the crate root because their types
+//! appear in `s2-h2`'s public API (breaking releases of those crates are also breaking for
+//! `s2-h2`).
+//!
 //! - [`tls`]: TLS 1.3 `rustls::ClientConfig` builder with `h2` ALPN, crypto provider resolution,
 //!   and root-store selection.
 //! - [`dial`]: RFC 8305 Happy Eyeballs TCP and TLS (`h2` ALPN) dialer with bounded DNS resolution

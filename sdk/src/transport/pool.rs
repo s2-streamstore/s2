@@ -7,7 +7,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, RwLock as StdRwLock, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -107,21 +107,12 @@ pub(super) struct PermitState {
 pub(super) struct ConnShared {
     max_concurrent_requests: usize,
     pub(super) permits: Mutex<PermitState>,
-    pub(super) peer_max_streams: AtomicUsize,
     closed: AtomicBool,
 }
 
 impl ConnShared {
-    fn effective_limit(&self) -> usize {
-        self.max_concurrent_requests
-            .min(self.peer_max_streams.load(Ordering::Acquire))
-            .max(1)
-    }
-
-    fn update_peer_max_streams(&self, new_max: usize) {
-        if self.peer_max_streams.load(Ordering::Acquire) != new_max {
-            self.peer_max_streams.store(new_max, Ordering::Release);
-        }
+    fn effective_limit(&self, peer_max_streams: usize) -> usize {
+        self.max_concurrent_requests.min(peer_max_streams).max(1)
     }
 
     fn mark_retired(&self) {
@@ -193,11 +184,18 @@ impl PooledConnection {
                 idle_since: None,
                 retired: false,
             }),
-            peer_max_streams: AtomicUsize::new(usize::MAX),
             closed: AtomicBool::new(false),
         });
         let permit = RequestPermit(shared.clone());
         (Self { id, shared, dial }, permit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn peer_max_streams(&self) -> Option<usize> {
+        match &*self.dial.borrow() {
+            DialOutcome::Ready(sender) => Some(sender.max_concurrent_send_streams()),
+            _ => None,
+        }
     }
 
     pub(super) fn is_live(&self) -> bool {
@@ -212,14 +210,21 @@ impl PooledConnection {
     }
 
     pub(super) fn try_acquire_permit(&self) -> Option<RequestPermit> {
-        if matches!(&*self.dial.borrow(), DialOutcome::Ready(sender) if sender.is_awaiting_pong()) {
-            // Skip connections whose keep-alive PING is awaiting PONG so new requests (including
-            // non-idempotent appends) are not routed onto a connection whose probe deadline is
-            // already counting down. Healthy connections clear the flag once PONG arrives.
-            return None;
-        }
+        let peer_max_streams = match &*self.dial.borrow() {
+            DialOutcome::Ready(sender) => {
+                if sender.is_awaiting_pong() {
+                    // Skip connections whose keep-alive PING is awaiting PONG so new requests
+                    // (including non-idempotent appends) are not routed onto a connection whose
+                    // probe deadline is already counting down. Healthy connections clear the flag
+                    // once PONG arrives.
+                    return None;
+                }
+                sender.max_concurrent_send_streams()
+            }
+            _ => usize::MAX,
+        };
         let mut state = self.shared.permits.lock().unwrap();
-        if state.retired || state.active_requests >= self.shared.effective_limit() {
+        if state.retired || state.active_requests >= self.shared.effective_limit(peer_max_streams) {
             return None;
         }
         if state.active_requests == 0
@@ -477,7 +482,6 @@ impl PoolInner {
                 let _ = tx.send(DialOutcome::Aborted);
                 return;
             }
-            shared.update_peer_max_streams(conn.max_concurrent_send_streams());
             let _ = tx.send(DialOutcome::Ready(sender));
             // Drop the watch sender immediately so the pooled `watch::Receiver` owns the stored
             // `SendRequest` and releases it once evicted or reaped.
@@ -509,11 +513,7 @@ async fn drive_connection<T>(
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
-            res = std::future::poll_fn(|cx| {
-                let poll = Pin::new(&mut conn).poll(cx);
-                shared.update_peer_max_streams(conn.max_concurrent_send_streams());
-                poll
-            }) => {
+            res = &mut conn => {
                 if let Err(err) = res {
                     tracing::debug!(
                         origin = %origin,
@@ -761,17 +761,14 @@ impl Pool {
                 return Err(HttpError::Unsent(err));
             }
 
-            // Refresh peer stream cap directly from `sender` (outside `hosts` and `permits`)
-            // before checking `effective_limit()` so a lowered `SETTINGS_MAX_CONCURRENT_STREAMS`
-            // processed in the same driver poll as a `PONG` cannot race past checkout; release
-            // `permits` before `send_request` so we never hold `ConnShared.permits` across h2's
-            // lock.
-            permit
-                .0
-                .update_peer_max_streams(sender.max_concurrent_send_streams());
+            // Check retirement / peer stream cap / in-flight keep-alive probe and release
+            // `permits` before calling `sender.send_request` so we never hold `ConnShared.permits`
+            // across h2's lock. `sender.max_concurrent_send_streams()` is a lock-free atomic read
+            // published by `Connection::poll` before clearing `is_awaiting_pong()`.
+            let peer_max_streams = sender.max_concurrent_send_streams();
             let should_retry_checkout = (reused && sender.is_awaiting_pong()) || {
                 let state = permit.0.permits.lock().unwrap();
-                state.retired || state.active_requests > permit.0.effective_limit()
+                state.retired || state.active_requests > permit.0.effective_limit(peer_max_streams)
             };
             if should_retry_checkout {
                 drop(permit);
@@ -998,16 +995,8 @@ async fn execute_unary_on_stream(
                 }
                 CollectBodyError::Protocol(msg) => HttpError::Protocol(msg),
             })?;
-            if upload.is_complete()
-                && let Some(send) = send_stream.as_mut()
-            {
-                // Both request upload (`END_STREAM`) and response body completed cleanly; disarm
-                // `ResetOnDrop` so drop does not record a spurious reset stream in `h2`. If the
-                // peer sent an early 2xx response while request bytes remain unsent, keep
-                // `ResetOnDrop` armed so drop sends `RST_STREAM(CANCEL)` and clears queued `DATA`
-                // (`T10`).
-                send.disarm();
-            }
+            // Keep `ResetOnDrop` armed on drop so any outbound request `DATA` still buffered in
+            // `h2` is cleared if the peer completed an early 2xx response (`T10`).
             drop(send_stream);
             decompress_body(&parts.headers, bytes, MAX_RESPONSE_BYTES, compression)?
         }

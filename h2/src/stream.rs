@@ -103,18 +103,23 @@ pub async fn next_capacity(
 }
 
 /// Wrapper around [`h2::SendStream<Bytes>`] that explicitly sends `RST_STREAM(CANCEL)` on drop
-/// while armed, clearing any outbound `DATA` frames still buffered in `h2`.
+/// while armed, clearing outbound `DATA` frames still buffered in `h2` once the stream has opened.
 ///
 /// # Lifecycle
 ///
 /// - Only wrap a [`h2::SendStream`] opened with `end_of_stream = false`.
-/// - Hold `ResetOnDrop` until the response body ([`h2::RecvStream`]) has been completely read (or
+/// - Hold `ResetOnDrop` until the response body ([`RecvDataStream`]) has been completely read (or
 ///   until you intentionally want to abort the stream). Dropping an armed `ResetOnDrop` while the
 ///   receive half is still open sends `RST_STREAM(CANCEL)` and aborts unread response data.
 /// - Once both upload and response have completed cleanly (i.e. `END_STREAM` sent and response body
-///   fully consumed), call [`disarm`](Self::disarm) before dropping. Calling `send_reset(CANCEL)`
-///   unconditionally in `h2 0.4.21` transitions local stream state and retains a reset-stream
-///   tracking entry for `reset_stream_duration` even when no wire frame is needed.
+///   fully consumed), callers that know the peer has already processed the complete request can
+///   call [`disarm`](Self::disarm) before dropping so `h2` does not retain a reset-stream tracking
+///   entry for `reset_stream_duration`.
+/// - Caveat for `pending_open` streams: if a stream has not yet opened on the wire (for example
+///   when the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is `0`) and bytes were queued directly onto
+///   the raw `h2::SendStream` bypassing flow-control capacity, `h2` cannot clear the queue until
+///   the stream opens and may transmit queued frames before `RST_STREAM(CANCEL)`. Using
+///   [`UploadBody`] avoids queuing non-empty `DATA` before capacity is granted.
 #[derive(Debug)]
 pub struct ResetOnDrop {
     inner: h2::SendStream<Bytes>,
@@ -163,6 +168,10 @@ impl Drop for ResetOnDrop {
 
 /// State for uploading a fixed [`Bytes`] request body over an [`h2::SendStream<Bytes>`] with
 /// flow control, typically raced concurrently against awaiting the response.
+///
+/// An empty body is already complete on construction and never writes `DATA` or `END_STREAM`; pass
+/// `end_of_stream = true` to [`Sender::send_request`](crate::conn::Sender::send_request) for
+/// bodyless requests.
 pub struct UploadBody {
     remaining: Bytes,
     chunk_size: usize,
@@ -255,7 +264,7 @@ impl UploadBody {
                 self.stopped = true;
                 return false;
             };
-            let take = self.remaining.len().min(cap);
+            let take = want.min(cap);
             let eos = take == self.remaining.len();
             let chunk = self.remaining.slice(..take);
             let sent_at = (self.record_timing && !self.body_sent).then(Instant::now);
@@ -311,6 +320,14 @@ impl RecvDataStream {
         Self(recv)
     }
 
+    /// Unwrap the underlying [`h2::RecvStream`].
+    ///
+    /// Note that reading directly from the unwrapped [`h2::RecvStream`] bypasses automatic
+    /// flow-control capacity release and [`H2Error`] `GOAWAY` redaction.
+    pub fn into_inner(self) -> h2::RecvStream {
+        self.0
+    }
+
     /// Return `true` if no further data frames can arrive on this stream.
     pub fn is_end_stream(&self) -> bool {
         self.0.is_end_stream()
@@ -358,6 +375,12 @@ impl RecvDataStream {
     }
 }
 
+impl From<h2::RecvStream> for RecvDataStream {
+    fn from(recv: h2::RecvStream) -> Self {
+        Self(recv)
+    }
+}
+
 impl Stream for RecvDataStream {
     type Item = Result<Bytes, H2Error>;
 
@@ -398,8 +421,11 @@ impl From<H2Error> for CollectError {
 
 /// Collect an HTTP/2 response stream up to `limit` bytes, returning single-frame bodies zero-copy
 /// and trimming excess buffer capacity on multi-frame bodies.
-pub async fn collect_bounded(recv: h2::RecvStream, limit: usize) -> Result<Bytes, CollectError> {
-    RecvDataStream::new(recv).collect_bounded(limit).await
+pub async fn collect_bounded(
+    recv: impl Into<RecvDataStream>,
+    limit: usize,
+) -> Result<Bytes, CollectError> {
+    recv.into().collect_bounded(limit).await
 }
 
 #[cfg(test)]
@@ -783,6 +809,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_body_respects_chunk_size_with_pre_reserved_capacity() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (max_chunk_tx, max_chunk_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut h2 = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut max_chunk_tx = Some(max_chunk_tx);
+            let mut tasks = Vec::new();
+            while let Some(Ok((req, mut respond))) = h2.accept().await {
+                let tx = max_chunk_tx.take().unwrap();
+                tasks.push(tokio::spawn(async move {
+                    let mut recv = req.into_body();
+                    let mut total = 0usize;
+                    let mut max_chunk = 0usize;
+                    while let Some(chunk) = recv.data().await {
+                        let chunk = chunk.unwrap();
+                        max_chunk = max_chunk.max(chunk.len());
+                        total += chunk.len();
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
+                    assert_eq!(total, 4096);
+                    let _ = tx.send(max_chunk);
+                    respond
+                        .send_response(
+                            Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+
+        let (mut sender, conn) = handshake(client_io, &ConnectionConfig::new())
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+        sender.ready().await.unwrap();
+        let (resp_fut, mut send) = sender
+            .send_request(
+                Request::put("http://localhost/chunk-cap").body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+        // Pre-reserve 4,096 bytes before invoking `UploadBody` with a 256-byte chunk limit.
+        assert_eq!(next_capacity(&mut send, 4096).await.unwrap(), Some(4096));
+        let mut upload = UploadBody::new(Bytes::from(vec![b'c'; 4096])).with_chunk_size(256);
+        assert!(upload.drive(&mut send).await);
+        assert!(upload.is_complete());
+        drop(send);
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            collect_bounded(resp.into_body(), 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            max_chunk_rx.await.unwrap() <= 256,
+            "UploadBody must not exceed configured chunk_size even with larger reserved capacity"
+        );
+
+        drop(sender);
+        let _ = conn_task.await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn upload_body_early_rejection_unblocks_stalled_upload() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
@@ -1144,7 +1244,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let mut recv_stream = RecvDataStream::new(resp_fut.await.unwrap().into_body());
+        let mut recv_stream = resp_fut.await.unwrap().into_body();
         assert_eq!(
             recv_stream.next_data().await.unwrap().unwrap().as_ref(),
             b"abcd"

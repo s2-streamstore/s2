@@ -9,7 +9,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
-/// ALPN protocol identifier for HTTP/2 over TLS (RFC 9113 §3.3).
+/// ALPN protocol identifier for HTTP/2 over TLS (RFC 9113 §3.2).
 pub const H2_ALPN: &[u8] = b"h2";
 
 /// Trust store selection for [`TlsConfig`].
@@ -389,6 +389,48 @@ mod tests {
             chain,
             "failed to load native root certificates: missing ca bundle"
         );
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    #[tokio::test]
+    async fn tls_config_rejects_tls12_server_hello() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Synthesize a minimal TLS 1.2 ServerHello (without TLS 1.3 supported_versions extension)
+        // and verify that a `TlsConfig`-built connector rejects the downgrade.
+        let connector = TlsConfig::new()
+            .with_crypto_provider(test_provider())
+            .with_insecure_skip_cert_verification(true)
+            .build_connector()
+            .unwrap();
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut client_hello = [0u8; 512];
+            let _ = server_io.read(&mut client_hello).await;
+            let mut body = Vec::with_capacity(38);
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x11; 32]);
+            body.push(0x00); // session_id len
+            body.extend_from_slice(&[0xc0, 0x2f]); // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            body.push(0x00); // compression
+            let mut hs = vec![0x02, 0x00, 0x00, body.len() as u8];
+            hs.extend_from_slice(&body);
+            let mut record = vec![0x16, 0x03, 0x03, 0x00, hs.len() as u8];
+            record.extend_from_slice(&hs);
+            let _ = server_io.write_all(&record).await;
+            let _ = server_io.flush().await;
+            let _ = server_io.read(&mut client_hello).await;
+        });
+
+        let server_name = ServerName::try_from("127.0.0.1").unwrap().to_owned();
+        let err = crate::dial::tls_handshake(client_io, server_name, &connector)
+            .await
+            .expect_err("TLS 1.3-only TlsConfig must reject a TLS 1.2 ServerHello");
+        assert!(
+            matches!(err, crate::dial::DialError::TlsHandshake(_)),
+            "got: {err:?}"
+        );
+        let _ = server_task.await;
     }
 
     #[cfg(all(feature = "rustls-aws-lc-rs", feature = "rustls-native-roots"))]

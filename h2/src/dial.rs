@@ -339,6 +339,9 @@ pub async fn http_uri(uri: &Uri, config: &DialConfig) -> Result<TcpStream, DialE
 }
 
 /// Dial a TLS + `h2` ALPN connection for an `https://` URI.
+///
+/// TLS protocol version policy follows `tls`; connectors built with [`crate::tls::TlsConfig`]
+/// enforce TLS 1.3 only.
 pub async fn https_uri(
     uri: &Uri,
     tls: &TlsConnector,
@@ -467,10 +470,11 @@ async fn dial_tls_addrs(
 }
 
 /// Perform a client TLS handshake over an arbitrary stream and verify that ALPN negotiated `h2`
-/// (RFC 9113 §3.3).
+/// (RFC 9113 §3.2).
 ///
 /// Useful for layering TLS + `h2` ALPN over custom stream connectors (such as simulated networks
-/// or L4 tunnels).
+/// or L4 tunnels). Protocol version enforcement follows `tls` (connectors constructed via
+/// [`crate::tls::TlsConfig`] enforce TLS 1.3 only).
 pub async fn tls_handshake<IO>(
     io: IO,
     server_name: ServerName<'static>,
@@ -622,6 +626,18 @@ async fn resolve_host(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
+    let host = host.to_owned();
+    resolve_blocking_with(dns_timeout, move || {
+        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+            .map(Iterator::collect::<Vec<_>>)
+    })
+    .await
+}
+
+async fn resolve_blocking_with(
+    dns_timeout: Option<Duration>,
+    lookup_fn: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, DialError> {
     let lookup = async {
         struct AbortOnDrop(tokio::task::AbortHandle);
         impl Drop for AbortOnDrop {
@@ -630,15 +646,11 @@ async fn resolve_host(
             }
         }
 
-        let host = host.to_owned();
         // Use `spawn_blocking` + `AbortOnDrop` instead of `tokio::net::lookup_host` so a timed-out
         // or dropped dial cancels still-queued lookups instead of starving the blocking pool
         // during resolver outages. (An OS `getaddrinfo` call already executing on a worker thread
         // cannot be interrupted.)
-        let handle = tokio::task::spawn_blocking(move || {
-            std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
-                .map(Iterator::collect::<Vec<_>>)
-        });
+        let handle = tokio::task::spawn_blocking(lookup_fn);
         let _abort = AbortOnDrop(handle.abort_handle());
         let addrs = handle
             .await
@@ -1474,7 +1486,22 @@ mod tests {
                 .unwrap();
             assert_eq!(ip_addrs, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))]);
 
-            // Hostname lookup hits `dns_timeout` and cancels its queued blocking task on drop.
+            // Queued lookup closure must time out and be cancelled before ever running once the
+            // blocking thread frees up.
+            let queued_ran = Arc::new(AtomicBool::new(false));
+            let queued_ran_clone = Arc::clone(&queued_ran);
+            let err = resolve_blocking_with(Some(Duration::from_millis(20)), move || {
+                queued_ran_clone.store(true, Ordering::SeqCst);
+                Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 80))])
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, DialError::Dns(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut),
+                "expected DNS timeout, got: {err:?}"
+            );
+
+            // End-to-end `tcp` with a hostname also honors `dns_timeout`.
             let cfg = DialConfig::new().with_dns_timeout(Duration::from_millis(20));
             let err = tcp("localhost", 80, &cfg).await.unwrap_err();
             assert!(
@@ -1482,7 +1509,8 @@ mod tests {
                 "expected DNS timeout, got: {err:?}"
             );
 
-            // Release the blocker and verify the pool is immediately free for unrelated work.
+            // Release the blocker and run a fresh blocking task so any uncancelled queued task
+            // would have executed ahead of it.
             let _ = release_tx.send(());
             blocker.await.unwrap();
             tokio::time::timeout(
@@ -1492,6 +1520,10 @@ mod tests {
             .await
             .expect("blocking pool should be unblocked promptly after timed-out DNS aborts")
             .unwrap();
+            assert!(
+                !queued_ran.load(Ordering::SeqCst),
+                "timed-out queued DNS blocking task must be cancelled before executing"
+            );
         });
     }
 

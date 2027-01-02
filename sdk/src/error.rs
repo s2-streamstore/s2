@@ -1954,12 +1954,8 @@ pub(crate) fn classify_http_error<E: TransportError>(
         }
         transport::HttpError::Transport(h2_err) => {
             let detail = h2_err.to_string();
-            let inner = h2_err.as_inner();
-            let refused = inner.is_reset()
-                && inner.is_remote()
-                && inner.reason() == Some(s2_h2::h2::Reason::REFUSED_STREAM);
             ConnectionLostError::new_with_context(detail, context)
-                .with_no_side_effects(refused)
+                .with_no_side_effects(h2_err.is_unprocessed())
                 .into()
         }
         transport::HttpError::Unsent(h2_err) => {
