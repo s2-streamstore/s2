@@ -195,8 +195,12 @@ impl UploadBody {
     ///
     /// Returns `true` if every byte was handed to `h2`, or `false` if `send` closed or returned
     /// an error before completion (the corresponding `ResponseFuture` or `RecvStream` carries the
-    /// authoritative HTTP/2 error).
+    /// authoritative HTTP/2 error). Once an upload fails, subsequent calls continue returning
+    /// `false` and [`is_complete`](Self::is_complete) remains `false`.
     pub async fn drive(&mut self, send: &mut h2::SendStream<Bytes>) -> bool {
+        if self.stopped {
+            return self.is_complete();
+        }
         while !self.remaining.is_empty() {
             let want = self.remaining.len().min(DEFAULT_SEND_CHUNK_BYTES);
             let Ok(Some(cap)) = next_capacity(send, want).await else {
@@ -204,13 +208,14 @@ impl UploadBody {
                 return false;
             };
             let take = self.remaining.len().min(cap);
-            let chunk = self.remaining.split_to(take);
-            let eos = self.remaining.is_empty();
+            let eos = take == self.remaining.len();
+            let chunk = self.remaining.slice(..take);
             let sent_at = (self.record_timing && !self.body_sent).then(Instant::now);
             if send.send_data(chunk, eos).is_err() {
                 self.stopped = true;
                 return false;
             }
+            let _ = self.remaining.split_to(take);
             self.body_sent = true;
             if self.first_sent_at.is_none() {
                 self.first_sent_at = sent_at;
@@ -666,8 +671,27 @@ mod tests {
         let mut upload = UploadBody::new(Bytes::from(vec![b'w'; 64 * 1024]));
         assert!(!upload.drive(&mut send_stream).await);
         assert!(!upload.is_complete());
+        assert!(!upload.drive(&mut send_stream).await);
         assert!(resp_fut.await.is_err());
         drop(send_stream);
+
+        // 5. Failed single-chunk upload on a closed send half must keep `is_complete()` and
+        //    `body_sent()` false and prevent a second `drive()` from falsely reporting success.
+        sender.ready().await.unwrap();
+        let (resp_fut, mut send_stream) = sender
+            .send_request(
+                Request::put("http://localhost/reject").body(()).unwrap(),
+                false,
+            )
+            .unwrap();
+        send_stream.send_data(Bytes::new(), true).unwrap();
+        let mut upload = UploadBody::new(Bytes::from_static(b"0123456789abcdef"));
+        assert!(!upload.drive(&mut send_stream).await);
+        assert!(!upload.is_complete());
+        assert!(!upload.body_sent());
+        assert!(!upload.drive(&mut send_stream).await);
+        drop(send_stream);
+        let _ = resp_fut.await;
 
         drop(sender);
         let _ = conn_task.await;

@@ -285,12 +285,18 @@ pub struct Sender {
 }
 
 impl Sender {
-    /// Return the underlying [`H2Error`] if the connection has already failed, received a remote
-    /// `GOAWAY`, or exhausted its HTTP/2 stream ID space.
+    /// Return the underlying [`H2Error`] if the connection can no longer open **new** streams
+    /// (because it has failed, received a remote `GOAWAY`, or exhausted its HTTP/2 stream ID
+    /// space).
     ///
     /// Returns `None` while the connection is still accepting streams (including when it is
     /// merely at peer concurrency capacity). Does not disturb any in-progress `poll_ready` waker
     /// on `self`.
+    ///
+    /// Because this reports a connection-level drain/close error rather than a stream-specific
+    /// outcome, do not pass it to [`is_unprocessed`] to decide whether an **already-sent**
+    /// request was unprocessed — inspect that request's own `ResponseFuture` or stream error
+    /// instead.
     pub fn close_error(&self) -> Option<H2Error> {
         // `SendRequest::clone` clears `pending`, so `poll_ready` on the clone checks only
         // `conn_error` (including remote `GOAWAY` while streams drain) and stream-ID availability
@@ -554,15 +560,23 @@ impl KeepAliveDriver {
 /// keep-alive `PING` probes. Completing or dropping `Connection` marks paired [`Sender`] handles
 /// closed and tears down the underlying transport.
 pub struct Connection<T> {
-    inner: h2::client::Connection<ActivityIo<T>, Bytes>,
+    inner: Option<h2::client::Connection<ActivityIo<T>, Bytes>>,
     activity: Arc<ReadActivity>,
     closed: Arc<AtomicBool>,
     keep_alive: Option<KeepAliveDriver>,
 }
 
+impl<T> Connection<T> {
+    fn close(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.keep_alive = None;
+        self.inner = None;
+    }
+}
+
 impl<T> Drop for Connection<T> {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
+        self.close();
     }
 }
 
@@ -589,9 +603,11 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     /// Current peer-advertised `SETTINGS_MAX_CONCURRENT_STREAMS` (or the configured initial cap
-    /// until the peer's `SETTINGS` frame is processed).
+    /// until the peer's `SETTINGS` frame is processed, or `0` after the connection has closed).
     pub fn max_concurrent_send_streams(&self) -> usize {
-        self.inner.max_concurrent_send_streams()
+        self.inner
+            .as_ref()
+            .map_or(0, h2::client::Connection::max_concurrent_send_streams)
     }
 }
 
@@ -604,66 +620,75 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        if let Poll::Ready(res) = Pin::new(&mut this.inner).poll(cx) {
-            this.closed.store(true, Ordering::Release);
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+
+        if let Poll::Ready(res) = Pin::new(inner).poll(cx) {
+            this.close();
             return Poll::Ready(res.map_err(ConnectionError::from));
         }
 
-        let Some(ka) = this.keep_alive.as_mut() else {
-            return Poll::Pending;
-        };
+        let terminal_err = 'ka: {
+            let Some(ka) = this.keep_alive.as_mut() else {
+                return Poll::Pending;
+            };
 
-        loop {
-            match ka.state {
-                KeepAliveState::WaitingForPong => {
-                    // Always poll PONG before timeout sleep so an already-arrived PONG wins.
-                    match ka.ping_pong.poll_pong(cx) {
-                        Poll::Ready(Ok(_)) => {
-                            let last_read = this
-                                .activity
-                                .last_read_at()
-                                .expect("keep-alive enables read tracking");
-                            ka.sleep
-                                .as_mut()
-                                .reset(deadline_after(last_read, ka.interval));
-                            ka.state = KeepAliveState::WaitingForPing;
-                        }
-                        Poll::Ready(Err(err)) => {
-                            this.closed.store(true, Ordering::Release);
-                            return Poll::Ready(Err(ConnectionError::from(err)));
-                        }
-                        Poll::Pending => {
-                            if ka.sleep.as_mut().poll(cx).is_ready() {
-                                this.closed.store(true, Ordering::Release);
-                                return Poll::Ready(Err(ConnectionError::KeepAliveTimeout));
+            loop {
+                match ka.state {
+                    KeepAliveState::WaitingForPong => {
+                        // Always poll PONG before timeout sleep so an already-arrived PONG wins.
+                        match ka.ping_pong.poll_pong(cx) {
+                            Poll::Ready(Ok(_)) => {
+                                let last_read = this
+                                    .activity
+                                    .last_read_at()
+                                    .expect("keep-alive enables read tracking");
+                                ka.sleep
+                                    .as_mut()
+                                    .reset(deadline_after(last_read, ka.interval));
+                                ka.state = KeepAliveState::WaitingForPing;
                             }
+                            Poll::Ready(Err(err)) => {
+                                break 'ka ConnectionError::from(err);
+                            }
+                            Poll::Pending => {
+                                if ka.sleep.as_mut().poll(cx).is_ready() {
+                                    break 'ka ConnectionError::KeepAliveTimeout;
+                                }
+                                return Poll::Pending;
+                            }
+                        }
+                    }
+                    KeepAliveState::WaitingForPing => {
+                        if ka.sleep.as_mut().poll(cx).is_pending() {
                             return Poll::Pending;
                         }
+                        let now = Instant::now();
+                        let last_read = this
+                            .activity
+                            .last_read_at()
+                            .expect("keep-alive enables read tracking");
+                        let next_ping_at = deadline_after(last_read, ka.interval);
+                        if next_ping_at > now {
+                            ka.sleep.as_mut().reset(next_ping_at);
+                            continue;
+                        }
+                        if let Err(err) = ka.ping_pong.send_ping(h2::Ping::opaque()) {
+                            break 'ka ConnectionError::from(err);
+                        }
+                        ka.sleep.as_mut().reset(deadline_after(now, ka.timeout));
+                        ka.state = KeepAliveState::WaitingForPong;
                     }
-                }
-                KeepAliveState::WaitingForPing => {
-                    if ka.sleep.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    let now = Instant::now();
-                    let last_read = this
-                        .activity
-                        .last_read_at()
-                        .expect("keep-alive enables read tracking");
-                    let next_ping_at = deadline_after(last_read, ka.interval);
-                    if next_ping_at > now {
-                        ka.sleep.as_mut().reset(next_ping_at);
-                        continue;
-                    }
-                    if let Err(err) = ka.ping_pong.send_ping(h2::Ping::opaque()) {
-                        this.closed.store(true, Ordering::Release);
-                        return Poll::Ready(Err(ConnectionError::from(err)));
-                    }
-                    ka.sleep.as_mut().reset(deadline_after(now, ka.timeout));
-                    ka.state = KeepAliveState::WaitingForPong;
                 }
             }
-        }
+        };
+
+        // Tear down the inner `h2` connection and socket immediately on terminal completion so
+        // callers driving `&mut Connection` in `select!` do not leave in-flight futures hanging or
+        // `Sender::ready()` succeeding if `Connection` is retained briefly after `Poll::Ready`.
+        this.close();
+        Poll::Ready(Err(terminal_err))
     }
 }
 
@@ -712,7 +737,7 @@ where
             closed: Arc::clone(&closed),
         },
         Connection {
-            inner,
+            inner: Some(inner),
             activity,
             closed,
             keep_alive,
@@ -759,12 +784,17 @@ pub fn is_per_stream_reset(err: &h2::Error) -> bool {
     err.is_reset() && err.reason() != Some(h2::Reason::REFUSED_STREAM)
 }
 
-/// Return `true` when the peer explicitly reported that the stream was not processed
+/// Return `true` when the peer explicitly reported that a **request** was not processed
 /// (`RST_STREAM(REFUSED_STREAM)` or remote `GOAWAY(NO_ERROR)`).
 ///
-/// Under RFC 9113 and `h2`, these errors guarantee the server did not process the stream, making a
-/// retry on another connection safe even for non-idempotent requests. For idempotent requests that
-/// also retry stale reused-socket I/O errors, combine with [`is_stale_reused_io`].
+/// Under RFC 9113 and `h2`, when returned by a request's own error path ([`Sender::ready`],
+/// [`Sender::send_request`], `ResponseFuture`, `SendStream`, or `RecvStream`), these errors
+/// guarantee the server did not process that stream, making a retry on another connection safe
+/// even for non-idempotent requests. Do **not** apply this predicate to a connection-level error
+/// (such as [`Sender::close_error`] or [`Connection`] termination) to classify an already-sent
+/// request, since in-flight streams at or below `last_stream_id` may still be processed during a
+/// graceful `GOAWAY` drain. For idempotent requests that also retry stale reused-socket I/O
+/// errors, combine with [`is_stale_reused_io`].
 pub fn is_unprocessed(err: &h2::Error) -> bool {
     (err.is_go_away() && err.is_remote() && err.reason() == Some(h2::Reason::NO_ERROR))
         || (err.is_reset() && err.is_remote() && err.reason() == Some(h2::Reason::REFUSED_STREAM))
@@ -1155,10 +1185,30 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_secs(5),
         ));
-        let (sender, conn) = handshake(client_io, &cfg).await.unwrap();
-        let conn_task = tokio::spawn(conn);
+        let (mut sender, mut conn) = handshake(client_io, &cfg).await.unwrap();
+        // Drive `&mut conn` inside a task that retains `conn` after completion so we also verify
+        // that `KeepAliveTimeout` tears down the inner `h2` connection immediately on `Poll::Ready`
+        // rather than waiting for `Connection::drop`.
+        let (done_tx, done_rx) = oneshot::channel();
+        let (release_conn_tx, release_conn_rx) = oneshot::channel::<()>();
+        let conn_task = tokio::spawn(async move {
+            let res = (&mut conn).await;
+            let _ = done_tx.send(res);
+            let _ = release_conn_rx.await;
+            drop(conn);
+        });
         handshake_done.await.unwrap();
         tokio::task::yield_now().await;
+
+        sender.ready().await.unwrap();
+        let (inflight_resp, _) = sender
+            .send_request(
+                http::Request::get("http://localhost/hang")
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
 
         // At t = 7s, an inbound frame from the peer resets the 10s keep-alive window to t = 17s.
         // Waiting for the client's PING ACK guarantees `ActivityIo::poll_read` recorded t = 7s.
@@ -1178,13 +1228,18 @@ mod tests {
         assert!(!conn_task.is_finished());
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        let err = conn_task.await.unwrap().unwrap_err();
+        let err = done_rx.await.unwrap().unwrap_err();
         assert!(
             matches!(err, ConnectionError::KeepAliveTimeout),
             "got: {err:?}"
         );
+        // Even while `conn` is still retained alive, inner `h2` teardown must already have run.
         assert!(sender.is_closed());
         assert!(sender.close_error().is_some());
+        assert!(sender.ready().await.is_err());
+        assert!(inflight_resp.await.is_err());
+        let _ = release_conn_tx.send(());
+        conn_task.await.unwrap();
         peer.abort();
 
         // `Duration::MAX` keep-alive durations must clamp without panicking.

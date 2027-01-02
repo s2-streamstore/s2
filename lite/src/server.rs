@@ -1147,7 +1147,7 @@ pub async fn run(args: LiteArgs) -> eyre::Result<ShutdownOutcome> {
             let cert_pem = tokio::fs::read(&cert_path).await?;
             let key_pem = tokio::fs::read(&key_path).await?;
             let certs = CertificateDer::pem_slice_iter(&cert_pem).collect::<Result<Vec<_>, _>>()?;
-            let key = PrivateKeyDer::from_pem_slice(&key_pem)?;
+            let key = private_key_from_pem(&key_pem)?;
             Some(build_tls13_server_config(certs, key)?)
         }
         (true, None, None) => {
@@ -1582,6 +1582,24 @@ impl BoundSocket {
 }
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn private_key_from_pem(key_pem: &[u8]) -> eyre::Result<PrivateKeyDer<'static>> {
+    // Match `axum_server::tls_rustls::RustlsConfig::from_pem_file`: scan the full file so a
+    // trailing/preceding bad PEM block does not shadow a valid key, while rejecting files with
+    // zero or multiple keys.
+    let mut key_result: Option<eyre::Result<PrivateKeyDer<'static>>> = None;
+    for item in PrivateKeyDer::pem_slice_iter(key_pem) {
+        match (&key_result, item) {
+            (Some(Ok(_)), Ok(_)) => {
+                eyre::bail!("private key file contains multiple keys (must contain exactly one)");
+            }
+            (Some(Ok(_)), Err(_)) => {}
+            (_, Ok(key)) => key_result = Some(Ok(key)),
+            (_, Err(err)) => key_result = Some(Err(err.into())),
+        }
+    }
+    key_result.unwrap_or_else(|| eyre::bail!("private key file contained no keys"))
+}
 
 fn build_tls13_server_config(
     certs: Vec<CertificateDer<'static>>,
@@ -2207,12 +2225,26 @@ mod tests {
         let certs = CertificateDer::pem_slice_iter(&cert_pem)
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+        let key = super::private_key_from_pem(&key_pem).unwrap();
         let from_pem = super::build_tls13_server_config(certs, key).unwrap();
         assert_eq!(
             from_pem.get_inner().alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+
+        // Empty / cert-only key file must be rejected.
+        assert!(super::private_key_from_pem(&cert_pem).is_err());
+
+        // Multiple keys in one file must be rejected.
+        let mut two_keys = key_pem.clone();
+        two_keys.extend_from_slice(&key_pem);
+        assert!(super::private_key_from_pem(&two_keys).is_err());
+
+        // A valid key following a malformed PEM section must still load (matching axum-server).
+        let mut malformed_then_valid =
+            b"-----BEGIN PRIVATE KEY-----\n!!!not-base64!!!\n-----END PRIVATE KEY-----\n".to_vec();
+        malformed_then_valid.extend_from_slice(&key_pem);
+        assert!(super::private_key_from_pem(&malformed_then_valid).is_ok());
     }
 
     #[test]

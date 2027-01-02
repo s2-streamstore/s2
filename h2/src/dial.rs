@@ -581,13 +581,31 @@ fn strip_ipv6_brackets(host: &str) -> &str {
 }
 
 /// Extract `(host, port)` from an HTTP [`Authority`], stripping IPv6 brackets and falling back to
-/// `default_port` when no port is present.
+/// `default_port` when no port is present. Rejects a present but invalid port (such as
+/// `example.com:65536`, `example.com:0`, or `example.com:`).
 pub fn parse_authority(authority: &Authority, default_port: u16) -> Result<(&str, u16), DialError> {
-    let host = strip_ipv6_brackets(authority.host());
+    let raw_host = authority.host();
+    let host = strip_ipv6_brackets(raw_host);
     if host.is_empty() {
         return Err(DialError::InvalidUri("host is missing"));
     }
-    Ok((host, authority.port_u16().unwrap_or(default_port)))
+    let host_port = authority
+        .as_str()
+        .rsplit_once('@')
+        .map_or(authority.as_str(), |(_, hp)| hp);
+    let port_suffix = host_port
+        .strip_prefix(raw_host)
+        .ok_or(DialError::InvalidUri("authority is invalid"))?;
+    let port = match port_suffix {
+        "" => default_port,
+        rest => rest
+            .strip_prefix(':')
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p != 0)
+            .ok_or(DialError::InvalidUri("port is invalid"))?,
+    };
+    Ok((host, port))
 }
 
 /// Extract `(host, port)` from `uri`, stripping IPv6 brackets and defaulting port to `80` (`http`)
@@ -1023,6 +1041,27 @@ mod tests {
             parse_authority(&"example.com".parse().unwrap(), 443).unwrap(),
             ("example.com", 443)
         );
+        for bad in [
+            "example.com:65536",
+            "[::1]:65536",
+            "example.com:0",
+            "example.com:",
+        ] {
+            assert!(
+                matches!(
+                    parse_authority(&bad.parse().unwrap(), 443),
+                    Err(DialError::InvalidUri("port is invalid"))
+                ),
+                "expected invalid port error for {bad:?}"
+            );
+        }
+        assert!(matches!(
+            parse_uri_host_port(
+                &"https://example.com:65536/v1".parse().unwrap(),
+                &Scheme::HTTPS
+            ),
+            Err(DialError::InvalidUri("port is invalid"))
+        ));
     }
 
     #[test]
