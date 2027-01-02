@@ -342,11 +342,9 @@ mod tests {
         let provider = test_provider();
         // Pair CA_B's certificate with SERVER's unrelated private key so the server's TLS
         // `CertificateVerify` signature does not verify under the presented certificate.
-        let wrong_cert = CertificateDer::from(crate::dial::test_certs::CA_B_CERT_DER.to_vec());
-        let key =
-            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-                crate::dial::test_certs::SERVER_KEY_PKCS8_DER.to_vec(),
-            ));
+        let certs = crate::dial::test_certs::get();
+        let wrong_cert = certs.ca_b_cert();
+        let key = certs.server_key();
         let signing_key = provider.key_provider.load_private_key(key).unwrap();
         let mismatched = Arc::new(rustls::sign::CertifiedKey::new(
             vec![wrong_cert],
@@ -365,7 +363,7 @@ mod tests {
         }
 
         let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(FixedCert(mismatched)));

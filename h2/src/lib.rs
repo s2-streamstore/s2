@@ -9,9 +9,10 @@
 //!   `tokio::net::lookup_host`, optional DNS/TCP/TLS timeouts, single-address fast paths, bracketed
 //!   IPv6 support, and optional TCP socket tuning.
 //! - [`conn`]: Single HTTP/2 connection handshake returning a [`conn::Sender`] (with synchronous
-//!   `is_closed()` including graceful `GOAWAY` drain detection) and [`conn::Connection`] driver
-//!   with real wire-read tracking, peer `SETTINGS` ACK detection (`peer_ready()`), HTTP/2 `PING`
-//!   keep-alive, `h2::Error` classification, and `GOAWAY`-redacted [`conn::H2Error`].
+//!   `is_closed()` / `close_error()` including graceful `GOAWAY` drain detection) and
+//!   [`conn::Connection`] driver with real wire-read tracking, peer `SETTINGS` ACK detection
+//!   (`peer_ready()`), HTTP/2 `PING` keep-alive, `h2::Error` classification, and `GOAWAY`-redacted
+//!   [`conn::H2Error`].
 //! - [`stream`]: Flow-controlled unary request uploads ([`stream::UploadBody`] +
 //!   [`stream::ResetOnDrop`]), auto-capacity-releasing receive streams
 //!   ([`stream::RecvDataStream`]), bounded collection ([`stream::collect_bounded`]), and RFC 9113

@@ -430,6 +430,7 @@ jobs:
       - name: Test s2-h2 feature matrix
         run: |
           cargo test --locked -p s2-h2 --no-default-features
+          cargo test --locked -p s2-h2 --features rustls-aws-lc-rs
           cargo test --locked -p s2-h2 --features rustls-aws-lc-rs,rustls-webpki-roots
           cargo test --locked -p s2-h2 --doc --no-default-features
           cargo test --locked -p s2-h2 --doc --all-features

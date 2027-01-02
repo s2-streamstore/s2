@@ -28,12 +28,13 @@ rustls = { workspace = true }
 rustls-native-certs = { workspace = true, optional = true }
 socket2 = { workspace = true, features = ["all"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "time"] }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
+rcgen.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints.rust]
